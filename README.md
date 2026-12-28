@@ -28,7 +28,9 @@ Your application decides whether to trust a certificate or a raw public key. Thi
 
 **DTLS 1.3 is experimental.** It has certificates, AES-GCM and ChaCha20-Poly1305, and the post-quantum key exchange X25519MLKEM768.
 
-The tests run it against OpenSSL, and DTLS 1.3 against wolfSSL too.
+The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 against mbedTLS too. They do so over a link that loses, repeats, delays and reorders datagrams as well.
+
+**A handshake can hang on such a link**, until it times out: when a peer sends a flight again and has divided it in another way, over fragments or over datagrams. With a pre-shared key no test has seen that.
 
 ## What does not
 

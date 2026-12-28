@@ -1,7 +1,8 @@
 # dtls-rs
 
 - **What it is**: the [README](README.md) says what works and what does not. The code started as a copy of dimpl.
-- **Checks**: `scripts/check.sh`, the same as CI. The fuzz targets are in `fuzz`, and `.github/workflows/fuzz.yml` runs them when started by hand.
+- **Checks**: `scripts/check.sh`, the same as CI. The fuzz targets are in `fuzz`, and `.github/workflows/fuzz.yml` runs them when started by hand. So does `.github/workflows/interop.yml` with many seeds of the bad link in `tests/interop`.
+- **Known failures**: a test named `known_failure_…` passes while a handshake hangs that should complete. Repair the cause, and it fails: then turn it into `completes`.
 - **Small devices**: `mcu` is a firmware that measures the flash, memory and time of a session ([README](mcu/README.md)).
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 
@@ -9,7 +10,7 @@
 
 - No I/O and no clock: the caller gives datagrams and the time. Only `src/instant.rs` reads a clock, with `std`, to convert `std::time::Instant` and for the wall clock in a hello.
 - The crate builds with `no_std` and `alloc`.
-- No C in what ships. The `aws-lc-rs` provider is on its way out, and will stay only as a peer in the tests: build nothing new on it. OpenSSL and wolfSSL are peers in the tests too.
+- No C in what ships. The `aws-lc-rs` provider is on its way out, and will stay only as a peer in the tests: build nothing new on it. OpenSSL, wolfSSL and mbedTLS are peers in the tests too ([tests/c-peers](tests/c-peers/README.md)).
 - No `unsafe`.
 - Bytes from the network never panic, and never make memory grow without a limit.
 - Behaviour the specification sets cites its section, such as `RFC 6347, section 4.2.3`.

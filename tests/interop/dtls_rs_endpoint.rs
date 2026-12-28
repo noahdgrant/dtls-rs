@@ -1,0 +1,178 @@
+//! dtls-rs as an endpoint of the link.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate, Instant, Output};
+use dtls::{NamedGroup, PeerRejected, PeerVerifier, PskResolver};
+
+use super::{Auth, Endpoint, Identity, PSK, PSK_IDENTITY, Setup, Side};
+
+/// The time of the link starts here.
+const START: Instant = Instant::from_micros(1_000_000);
+
+pub struct DtlsRs {
+    dtls: Dtls,
+    /// The certificate that the peer has to show, where only the application compares it.
+    expected: Option<&'static [u8]>,
+    deadline: Option<Duration>,
+    datagrams: VecDeque<Vec<u8>>,
+    received: Vec<Vec<u8>>,
+    is_connected: bool,
+}
+
+struct Psk;
+
+impl PskResolver for Psk {
+    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
+        (identity == PSK_IDENTITY.as_bytes()).then(|| PSK.to_vec())
+    }
+}
+
+/// Trusts the other side of the link.
+struct Trusted(Identity);
+
+impl PeerVerifier for Trusted {
+    fn verify_raw_public_key(&self, public_key: &[u8]) -> Result<Option<String>, PeerRejected> {
+        let is_known = public_key == self.0.public_key;
+        is_known
+            .then_some(None)
+            .ok_or(PeerRejected::CertificateUnknown)
+    }
+
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        let is_known = chain == [self.0.certificate];
+        is_known.then_some(None).ok_or(PeerRejected::UnknownCa)
+    }
+}
+
+impl DtlsRs {
+    pub fn new(setup: &Setup) -> Self {
+        let own = setup.side.identity();
+        let peer = setup.side.other().identity();
+        // It does not give up before the link is good again.
+        let config = Config::builder()
+            .mtu(setup.mtu.into())
+            .flight_retries(12)
+            .handshake_timeout(Duration::from_secs(500))
+            .dangerously_set_rng_seed(setup.seed * 2 + setup.side as u64);
+        let build = |config: ConfigBuilder| Arc::new(config.build().expect("config"));
+        let ecdsa = [Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8];
+        let credentials = Credentials::new(Arc::new(Trusted(setup.side.other().identity())));
+        let certificate = DtlsCertificate {
+            certificate: own.certificate.to_vec(),
+            private_key: own.private_key.to_vec(),
+        };
+
+        let mut dtls = match setup.auth {
+            Auth::Psk => {
+                let config = config.dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8]);
+                let config = match setup.side {
+                    Side::Client => config.with_psk_client(PSK_IDENTITY.into(), Arc::new(Psk)),
+                    Side::Server => config.with_psk_server(None, Arc::new(Psk)),
+                };
+                Dtls::new_12_psk(build(config), START)
+            }
+            Auth::RawPublicKey => {
+                let (public_key, private_key) = (own.public_key.into(), own.private_key.into());
+                let credentials = credentials.with_raw_public_key(public_key, private_key);
+                let config = build(config.dtls12_cipher_suites(&ecdsa));
+                Dtls::new_12_with_credentials(config, credentials, START).expect("credentials")
+            }
+            Auth::Certificate => {
+                let credentials = credentials.with_certificate(certificate);
+                let config = build(config.dtls12_cipher_suites(&ecdsa));
+                Dtls::new_12_with_credentials(config, credentials, START).expect("credentials")
+            }
+            Auth::Certificate13 => Dtls::new_13(build(config), certificate, START),
+            Auth::Certificate13SmallHello => {
+                let config = config.kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1]);
+                Dtls::new_13(build(config), certificate, START)
+            }
+        };
+        dtls.set_active(setup.side == Side::Client);
+
+        DtlsRs {
+            dtls,
+            expected: setup.auth.is_13().then_some(peer.certificate),
+            deadline: None,
+            datagrams: VecDeque::new(),
+            received: Vec::new(),
+            is_connected: false,
+        }
+    }
+
+    fn poll(&mut self) -> Result<(), String> {
+        let mut buffer = vec![0; 4096];
+        loop {
+            match self.dtls.poll_output(&mut buffer) {
+                Output::Packet(datagram) => self.datagrams.push_back(datagram.to_vec()),
+                Output::Connected => self.is_connected = true,
+                Output::PeerCert(certificate) => {
+                    if self.expected.is_some_and(|known| known != certificate) {
+                        return Err("the peer shows another certificate".into());
+                    }
+                }
+                Output::ApplicationData(data) => self.received.push(data.to_vec()),
+                Output::Timeout(at) => {
+                    self.deadline = Some(at.duration_since(START));
+                    return Ok(());
+                }
+                Output::PeerRawPublicKey(_) | Output::KeyingMaterial(..) => {}
+                other => return Err(format!("unexpected {other:?}")),
+            }
+        }
+    }
+
+    /// Set the time. It answers with what was due before.
+    fn set_time(&mut self, now: Duration) -> Result<(), String> {
+        let now = START.checked_add(now).expect("a time");
+        let handled = self.dtls.handle_timeout(now);
+        self.poll()?;
+        handled.map_err(|e| format!("dtls-rs: {e:?}"))
+    }
+}
+
+impl Endpoint for DtlsRs {
+    fn handle_datagram(&mut self, now: Duration, datagram: &[u8]) -> Result<(), String> {
+        self.set_time(now)?;
+        let handled = self.dtls.handle_packet(datagram);
+        self.poll()?;
+        handled.map_err(|e| format!("dtls-rs: {e:?}"))
+    }
+
+    fn handle_timeout(&mut self, now: Duration) -> Result<(), String> {
+        self.set_time(now)
+    }
+
+    fn deadline(&self) -> Option<Duration> {
+        self.deadline
+    }
+
+    fn poll_datagram(&mut self) -> Option<Vec<u8>> {
+        self.datagrams.pop_front()
+    }
+
+    /// dtls-rs keeps the size that it started with. See `Refragment`.
+    fn set_mtu(&mut self, _mtu: u16) {}
+
+    fn is_connected(&self) -> bool {
+        self.is_connected
+    }
+
+    fn send(&mut self, now: Duration, data: &[u8]) -> Result<(), String> {
+        self.set_time(now)?;
+        let sent = self.dtls.send_application_data(data);
+        self.poll()?;
+        let len = sent.map_err(|e| format!("dtls-rs: {e:?}"))?;
+        (len == data.len())
+            .then_some(())
+            .ok_or("dtls-rs did not take all data".into())
+    }
+
+    fn received(&mut self) -> Vec<Vec<u8>> {
+        std::mem::take(&mut self.received)
+    }
+}

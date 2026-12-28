@@ -100,6 +100,8 @@ portable-atomic-util = { version = "0.2", default-features = false, features = [
 
 [dev-dependencies]
 openssl = { version = "0.10.83", features = ["vendored"] }
+# What the openssl crate gives its pointers with, for the functions that it has no names for
+foreign-types = "0.3"
 libc = "0.2"
 # A peer with CBC of our own, for the tests
 aes = { version = "0.9", default-features = false }
@@ -112,3 +114,5 @@ bytes = "1"
 # wolfssl doesn't build on Windows
 [target.'cfg(not(windows))'.dev-dependencies]
 wolfssl = "8.1.0"
+# mbedTLS, and wolfSSL with what the crate above leaves out. Never published.
+c-peers = { path = "tests/c-peers" }
