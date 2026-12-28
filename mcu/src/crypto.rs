@@ -7,7 +7,7 @@ use ccm::{
     aead::AeadInOut,
     consts::{U8, U12},
 };
-use dtls_rs::{
+use dtls::{
     CryptoError, CryptoOperation,
     crypto::{
         Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, HashContext,

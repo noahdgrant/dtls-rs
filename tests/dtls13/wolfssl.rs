@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls};
 
 use crate::common::collect_packets;
 use crate::interop::{Peer, PeerEvent, interop_tests};

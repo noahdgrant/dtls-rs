@@ -20,8 +20,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls, ProtocolVersion, SrtpProfile};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls, ProtocolVersion, SrtpProfile};
 
 use crate::common::*;
 

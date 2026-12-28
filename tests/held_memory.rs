@@ -8,10 +8,10 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::crypto::Dtls12CipherSuite;
-use dtls_rs::{Config, ConfigBuilder, Credentials, Dtls, Error, Output};
-use dtls_rs::{PeerRejected, PeerVerifier, PskResolver};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, ConfigBuilder, Credentials, Dtls, Error, Output};
+use dtls::{PeerRejected, PeerVerifier, PskResolver};
 
 /// Counts what the current thread holds, as each test runs on its own.
 struct CountingAllocator;
@@ -124,7 +124,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
     let psk_suite = [Dtls12CipherSuite::PSK_AES128_CCM_8];
     #[cfg(feature = "rust-crypto")]
     let config = match endpoint.is_psk() {
-        true => config.with_crypto_provider(dtls_rs::crypto::rust_crypto::default_provider()),
+        true => config.with_crypto_provider(dtls::crypto::rust_crypto::default_provider()),
         false => config,
     };
     let config = match endpoint {

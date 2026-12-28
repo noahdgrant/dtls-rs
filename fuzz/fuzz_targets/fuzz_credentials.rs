@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::crypto::{CryptoProvider, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
-use dtls_rs::{CertificateError, CertificateType, Config, Credentials, CryptoError, Dtls};
-use dtls_rs::{DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::crypto::{CryptoProvider, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
+use dtls::{CertificateError, CertificateType, Config, Credentials, CryptoError, Dtls};
+use dtls::{DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_STEPS: usize = 60;

@@ -13,8 +13,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVersion};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVersion};
 
 use crate::common::{DrainedOutputs, drain_outputs};
 

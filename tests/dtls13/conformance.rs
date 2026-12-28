@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls};
 
 use crate::common::*;
 
@@ -180,7 +180,7 @@ fn server_does_not_echo_client_legacy_session_id() {
 
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[dtls_rs::NamedGroup::X25519])
+            .kx_groups(&[dtls::NamedGroup::X25519])
             .use_server_cookie(false)
             .build()
             .expect("build config"),
@@ -227,7 +227,7 @@ fn server_rejects_non_empty_client_legacy_cookie() {
 
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[dtls_rs::NamedGroup::X25519])
+            .kx_groups(&[dtls::NamedGroup::X25519])
             .use_server_cookie(false)
             .build()
             .expect("build config"),

@@ -5,12 +5,12 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::CryptoError;
-use dtls_rs::certificate::{CertificateError, generate_self_signed_certificate_with};
-use dtls_rs::crypto::{Buf, SignatureScheme, cert_named_group};
-use dtls_rs::crypto::{CryptoProvider, HashAlgorithm, NamedGroup, SignatureAlgorithm};
-use dtls_rs::crypto::{KeyProvider, SigningKey};
-use dtls_rs::{Config, Dtls, DtlsCertificate, Output};
+use dtls::CryptoError;
+use dtls::certificate::{CertificateError, generate_self_signed_certificate_with};
+use dtls::crypto::{Buf, SignatureScheme, cert_named_group};
+use dtls::crypto::{CryptoProvider, HashAlgorithm, NamedGroup, SignatureAlgorithm};
+use dtls::crypto::{KeyProvider, SigningKey};
+use dtls::{Config, Dtls, DtlsCertificate, Output};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 const SCHEMES: [(SignatureScheme, HashAlgorithm, NamedGroup); 2] = [
@@ -32,12 +32,9 @@ type NewDtls = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
 fn providers() -> Vec<(&'static str, CryptoProvider)> {
     let mut providers = Vec::new();
     #[cfg(feature = "aws-lc-rs")]
-    providers.push(("aws-lc-rs", dtls_rs::crypto::aws_lc_rs::default_provider()));
+    providers.push(("aws-lc-rs", dtls::crypto::aws_lc_rs::default_provider()));
     #[cfg(feature = "rust-crypto")]
-    providers.push((
-        "rust-crypto",
-        dtls_rs::crypto::rust_crypto::default_provider(),
-    ));
+    providers.push(("rust-crypto", dtls::crypto::rust_crypto::default_provider()));
     providers
 }
 
@@ -219,8 +216,8 @@ fn intermediate_list_limits() {
     for certs in [vec![vec![]], vec![vec![1]; 32]] {
         assert!(matches!(
             Config::builder().intermediates(certs).build(),
-            Err(dtls_rs::Error::ConfigError(
-                dtls_rs::ConfigError::InvalidIntermediates
+            Err(dtls::Error::ConfigError(
+                dtls::ConfigError::InvalidIntermediates
             ))
         ));
     }

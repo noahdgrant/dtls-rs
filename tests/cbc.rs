@@ -15,9 +15,9 @@ use cbc_peer::{ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
 use cbc_peer::{HEADER_LEN, IV_LEN, MAC_LEN, Offer};
 use cbc_peer::{PSK_AES128_CBC_SHA256, Polled, Protection, Session};
 use cbc_peer::{accept, begin_to_accept, connect, poll, read_client_hello, records};
-use dtls_rs::crypto::Dtls12CipherSuite;
-use dtls_rs::{Config, ConfigBuilder, ConfigError, Dtls, Error, HelloVerdict, Output, PskClient};
-use dtls_rs::{PskResolver, verify_client_hello};
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, ConfigBuilder, ConfigError, Dtls, Error, HelloVerdict, Output, PskClient};
+use dtls::{PskResolver, verify_client_hello};
 use openssl::ssl::SslOptions;
 use ossl_helper::{DtlsEvent, NO_ENCRYPT_THEN_MAC, OsslDtlsImpl};
 
@@ -69,8 +69,7 @@ fn psk_client_at(now: Instant, builder: ConfigBuilder) -> Dtls {
 /// A config with the provider that has all suites of these tests.
 fn any_suite() -> ConfigBuilder {
     #[cfg(feature = "rust-crypto")]
-    return Config::builder()
-        .with_crypto_provider(dtls_rs::crypto::rust_crypto::default_provider());
+    return Config::builder().with_crypto_provider(dtls::crypto::rust_crypto::default_provider());
     #[cfg(not(feature = "rust-crypto"))]
     Config::builder()
 }
@@ -427,7 +426,7 @@ fn they_are_off_unless_the_config_names_them() {
 
     let mut server = Dtls::new_12_psk(Arc::new(config), Instant::now());
     let error = handshake_with_ossl(&mut server, &mut ossl_with_cbc(true)).expect_err("no suite");
-    let expected = dtls_rs::SecurityError::NoMutuallyAcceptableCipherSuite;
+    let expected = dtls::SecurityError::NoMutuallyAcceptableCipherSuite;
     assert_eq!(error, Error::SecurityError(expected));
 
     // All suites are those without CBC, whoever turns the feature on.
@@ -859,8 +858,8 @@ fn pre_shared_keys_work_with_openssl() {
 
 #[cfg(feature = "rcgen")]
 mod certificates {
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::{Credentials, PeerRejected, PeerVerifier};
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::{Credentials, PeerRejected, PeerVerifier};
     use ossl_helper::{CertificateTypes, DtlsCertOptions, OsslDtlsCert, set_certificate_types};
 
     use super::*;
@@ -1032,7 +1031,7 @@ mod certificates {
             let at = HEADER_LEN + 12 + 35;
             assert_eq!(packet[at..at + 2], gcm.as_u16().to_be_bytes());
             packet[at..at + 2].copy_from_slice(&ECDSA_CBC.as_u16().to_be_bytes());
-            let refused = dtls_rs::SecurityError::ServerSelectedDisallowedCipherSuite(ECDSA_CBC);
+            let refused = dtls::SecurityError::ServerSelectedDisallowedCipherSuite(ECDSA_CBC);
             assert_eq!(
                 client.handle_packet(&packet),
                 Err(Error::SecurityError(refused))

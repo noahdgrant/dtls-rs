@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls, NamedGroup};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls, NamedGroup};
 
 #[path = "dtls13/common.rs"]
 mod common;

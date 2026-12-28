@@ -5,11 +5,11 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::crypto::{
+use dtls::crypto::{
     Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, Nonce,
     SupportedDtls12CipherSuite, TmpBuf,
 };
-use dtls_rs::{
+use dtls::{
     Config, ConfigBuilder, CryptoError, Dtls, Error, Output, PskResolver, ReceivedAlert,
     SecurityError,
 };
@@ -73,7 +73,7 @@ impl Cipher for Alerting<Box<dyn Cipher>> {
 
 fn provider() -> CryptoProvider {
     #[cfg(feature = "rust-crypto")]
-    let mut provider = dtls_rs::crypto::rust_crypto::default_provider();
+    let mut provider = dtls::crypto::rust_crypto::default_provider();
     #[cfg(not(feature = "rust-crypto"))]
     let mut provider = Config::default().crypto_provider().clone();
     let suites = provider.cipher_suites.iter().map(|suite| {
@@ -321,7 +321,7 @@ fn a_flood_of_unprotected_alerts_in_a_handshake_keeps_the_last() {
 fn unprotected_alerts_end_no_dtls13_handshake_that_ignores_them() {
     let now = Instant::now();
     let mut endpoints = [true, false].map(|is_client| {
-        let certificate = dtls_rs::certificate::generate_self_signed_certificate();
+        let certificate = dtls::certificate::generate_self_signed_certificate();
         let config = Arc::new(ignoring().build().expect("config"));
         let mut endpoint = Dtls::new_13(config, certificate.expect("certificate"), now);
         endpoint.set_active(is_client);
@@ -342,7 +342,7 @@ fn unprotected_alerts_end_no_dtls13_handshake_that_ignores_them() {
 fn dtls13_reports_them_too() {
     let now = Instant::now();
     let new = || {
-        let certificate = dtls_rs::certificate::generate_self_signed_certificate();
+        let certificate = dtls::certificate::generate_self_signed_certificate();
         let certificate = certificate.expect("certificate");
         Dtls::new_13(Arc::new(Config::default()), certificate, now)
     };

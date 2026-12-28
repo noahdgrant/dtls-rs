@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls, Output};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls, Output};
 
 use crate::common::*;
 
@@ -515,7 +515,7 @@ fn dtls13_unknown_warning_level_alert_is_still_fatal() {
         .expect_err("non-whitelisted alert must be fatal regardless of level");
     assert!(matches!(
         err,
-        dtls_rs::Error::SecurityError(dtls_rs::SecurityError::FatalAlert { description: 40 })
+        dtls::Error::SecurityError(dtls::SecurityError::FatalAlert { description: 40 })
     ));
 }
 

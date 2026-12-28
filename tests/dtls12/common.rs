@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::{Config, Dtls, Output, SrtpProfile};
+use dtls::{Config, Dtls, Output, SrtpProfile};
 
 /// Parsed DTLS 1.2 record header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +220,7 @@ pub fn complete_dtls12_handshake(
 /// Returns `(client, server, now)` with the handshake already completed.
 #[cfg(feature = "rcgen")]
 pub fn setup_connected_12_pair(now: Instant) -> (Dtls, Dtls, Instant) {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
@@ -285,7 +285,7 @@ pub fn client_error_with_tampered_server(
     client: &mut Dtls,
     server: &mut Dtls,
     mut tamper: impl FnMut(&mut [u8]),
-) -> Option<dtls_rs::Error> {
+) -> Option<dtls::Error> {
     let now = Instant::now();
     for _ in 0..30 {
         if let Err(e) = client.handle_timeout(now) {
@@ -313,7 +313,7 @@ pub fn raw_key_pair() -> (Vec<u8>, Vec<u8>) {
 
     let config = Config::default();
     let keys = config.crypto_provider().key_provider;
-    let scheme = dtls_rs::crypto::SignatureScheme::ECDSA_SECP256R1_SHA256;
+    let scheme = dtls::crypto::SignatureScheme::ECDSA_SECP256R1_SHA256;
     let key = keys.generate_signing_key(scheme).expect("generate key");
     let public_key = [&PREFIX[..], &key.public_key].concat();
     (public_key, key.private_key.clone())

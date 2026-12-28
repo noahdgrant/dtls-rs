@@ -5,8 +5,8 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Dtls, Error};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Dtls, Error};
 
 use crate::common::{default_config, drain_outputs};
 

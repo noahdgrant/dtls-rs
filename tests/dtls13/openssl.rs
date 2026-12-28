@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use dtls_rs::{Config, Dtls, NamedGroup};
+use dtls::{Config, Dtls, NamedGroup};
 
 use crate::interop::{Link, Peer, PeerEvent, interop_tests};
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, OsslDtlsCert, OsslDtlsImpl};

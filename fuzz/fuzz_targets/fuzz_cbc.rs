@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use cbc_peer::{APPLICATION_DATA, HEADER_LEN, IV_LEN, MAC_LEN, Offer, PSK_AES128_CBC_SHA256};
 use cbc_peer::{Protection, accept, connect, poll, record};
-use dtls_rs::crypto::Dtls12CipherSuite;
-use dtls_rs::{Config, Dtls, PskResolver};
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, Dtls, PskResolver};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_STEPS: usize = 30;

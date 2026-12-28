@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dtls_rs::SecurityError;
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm};
-use dtls_rs::crypto::{SignatureAlgorithm, SignatureVerifier};
-use dtls_rs::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
-use dtls_rs::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
+use dtls::SecurityError;
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm};
+use dtls::crypto::{SignatureAlgorithm, SignatureVerifier};
+use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
+use dtls::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
 
 use CertificateType::{RawPublicKey, X509};
 
@@ -960,7 +960,7 @@ const OSSL_SUITE: &str = "ECDHE-ECDSA-AES128-GCM-SHA256";
 fn one_suite() -> ConfigBuilder {
     #[cfg(feature = "rust-crypto")]
     let builder = Config::builder()
-        .with_crypto_provider(dtls_rs::crypto::rust_crypto::default_provider())
+        .with_crypto_provider(dtls::crypto::rust_crypto::default_provider())
         .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8]);
     #[cfg(not(feature = "rust-crypto"))]
     let builder =

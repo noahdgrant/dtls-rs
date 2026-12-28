@@ -18,7 +18,7 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::{Config, Dtls, certificate};
+use dtls::{Config, Dtls, certificate};
 
 /// DTLS record header length
 const DTLS_HEADER_LEN: usize = 13;

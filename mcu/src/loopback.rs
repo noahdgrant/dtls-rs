@@ -11,7 +11,7 @@ use crate::{
 pub fn run(usage: &mut Usage) {
     say!(
         "size of a session: {}",
-        core::mem::size_of::<dtls_rs::PskClient>()
+        core::mem::size_of::<dtls::PskClient>()
     );
     let mut spent = 0;
     let mut timed = |action: &mut dyn FnMut()| {

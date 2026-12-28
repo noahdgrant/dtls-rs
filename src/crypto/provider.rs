@@ -30,8 +30,8 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //! use std::time::Instant;
-//! use dtls_rs::{Config, Dtls, certificate};
-//! use dtls_rs::crypto::aws_lc_rs;
+//! use dtls::{Config, Dtls, certificate};
+//! use dtls::crypto::aws_lc_rs;
 //!
 //! let cert = certificate::generate_self_signed_certificate().unwrap();
 //! // Use the default aws-lc-rs provider (implicit)
@@ -70,10 +70,10 @@
 //! ## Example: Custom Cipher Suite
 //!
 //! ```
-//! use dtls_rs::CryptoError;
-//! use dtls_rs::crypto::{SupportedDtls12CipherSuite, Cipher, Dtls12CipherSuite, HashAlgorithm};
-//! use dtls_rs::crypto::{Buf, TmpBuf};
-//! use dtls_rs::crypto::{Aad, Nonce};
+//! use dtls::CryptoError;
+//! use dtls::crypto::{SupportedDtls12CipherSuite, Cipher, Dtls12CipherSuite, HashAlgorithm};
+//! use dtls::crypto::{Buf, TmpBuf};
+//! use dtls::crypto::{Aad, Nonce};
 //!
 //! #[derive(Debug)]
 //! struct MyCipher;
@@ -616,7 +616,7 @@ pub trait SupportedDtls13CipherSuite: CryptoSafe {
 /// ```
 /// # #[cfg(feature = "aws-lc-rs")]
 /// # fn main() {
-/// use dtls_rs::crypto::{CryptoProvider, aws_lc_rs};
+/// use dtls::crypto::{CryptoProvider, aws_lc_rs};
 ///
 /// // Use the default provider
 /// let provider = aws_lc_rs::default_provider();
@@ -715,7 +715,7 @@ impl CryptoProvider {
     /// ```
     /// # #[cfg(feature = "aws-lc-rs")]
     /// # fn main() {
-    /// use dtls_rs::crypto::{CryptoProvider, aws_lc_rs};
+    /// use dtls::crypto::{CryptoProvider, aws_lc_rs};
     ///
     /// // Install a default provider (can only be called once per process)
     /// CryptoProvider::install_default(aws_lc_rs::default_provider());
@@ -753,7 +753,7 @@ impl CryptoProvider {
     /// # Example
     ///
     /// ```
-    /// use dtls_rs::crypto::CryptoProvider;
+    /// use dtls::crypto::CryptoProvider;
     ///
     /// if let Some(provider) = CryptoProvider::get_default() {
     ///     // Use the installed default provider

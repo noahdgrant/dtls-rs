@@ -30,7 +30,7 @@ pub(crate) const MAX_TYPES: usize = 2;
 /// use std::sync::Arc;
 /// use std::time::Instant;
 ///
-/// use dtls_rs::{Config, Credentials, Dtls, PeerRejected, PeerVerifier};
+/// use dtls::{Config, Credentials, Dtls, PeerRejected, PeerVerifier};
 ///
 /// /// Trusts one key, in the form of a SubjectPublicKeyInfo.
 /// struct Pinned(Vec<u8>);
@@ -45,7 +45,7 @@ pub(crate) const MAX_TYPES: usize = 2;
 ///     }
 /// }
 ///
-/// # fn main() -> Result<(), dtls_rs::Error> {
+/// # fn main() -> Result<(), dtls::Error> {
 /// # let (server_key, my_public_key, my_private_key) = (vec![], vec![], vec![]);
 /// let credentials = Credentials::new(Arc::new(Pinned(server_key)))
 ///     .with_raw_public_key(my_public_key, my_private_key);
