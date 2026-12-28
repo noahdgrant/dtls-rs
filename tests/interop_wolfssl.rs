@@ -8,7 +8,7 @@ use std::time::Duration;
 use c_peers::{Config, Keys, Wolfssl};
 
 use interop::scenarios::{Kind, Peer};
-use interop::{Auth, Endpoint, PSK, PSK_IDENTITY, Setup, Side};
+use interop::{Auth, Endpoint, Faults, PSK, PSK_IDENTITY, Setup, Side};
 
 /// The datagrams stay as large as they are: wolfSSL cannot send a flight again in smaller ones.
 const PEER: Peer = Peer {
@@ -170,15 +170,28 @@ fn a_client_of_dtls_13_gets_through_a_bad_link() {
     );
 }
 
-/// A client may send its last flight again, whole or in part, after the server has completed. The server
-/// has to acknowledge it again (RFC 9147, section 5.8.1), and dtls-rs does so only for a Finished, with
-/// the numbers of the records that came first.
+/// The client acknowledges the first ServerHello after dtls-rs has sent it again. Each transmission
+/// counts (RFC 9147, section 7.2), but dtls-rs has forgotten the number of the first, and sends the
+/// ServerHello in front of what is really missing for as long as it lasts. wolfSSL does not go on from
+/// such a datagram.
 #[test]
 fn known_failure_a_server_of_dtls_13_on_a_bad_link() {
     PEER.known_failure(
         Side::Server,
         Auth::Certificate13SmallHello,
         Kind::BadLink,
-        &[40, 59],
+        &[80, 116, 224],
     );
+}
+
+/// The same, step by step: the Finished of the server is lost twice, and the acknowledgement of the first
+/// transmission comes after the second.
+#[test]
+fn known_failure_an_acknowledgement_names_an_earlier_server_hello() {
+    let faults = Faults {
+        lost: vec![(Side::Server, 4), (Side::Server, 8)],
+        late: vec![(Side::Client, 2, Duration::from_millis(1500))],
+        ..Faults::default()
+    };
+    PEER.known_failure_with(Side::Server, Auth::Certificate13SmallHello, 600, faults);
 }

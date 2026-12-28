@@ -1,7 +1,7 @@
 name: Interop
 
 # Handshakes over a bad link with many more seeds than scripts/check.sh tries. By hand only: 100 seeds
-# took 6 minutes on a laptop, without the build.
+# took 4 minutes on a laptop, without the build.
 on:
   workflow_dispatch:
     inputs:
@@ -36,4 +36,4 @@ jobs:
         run: >
           cargo test --locked --no-fail-fast --no-default-features --features rust-crypto,cbc
           --test bad_link --test interop_openssl --test interop_wolfssl --test interop_mbedtls
-          -- --nocapture bad_link another_size other_fragments
+          -- --nocapture bad_link other_fragments

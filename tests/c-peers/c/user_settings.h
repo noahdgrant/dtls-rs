@@ -8,6 +8,10 @@
 #define WOLFSSL_SEND_HRR_COOKIE
 /* It would not send a flight again within a second of the clock of the computer. */
 #define DTLS13_MIN_RTX_INTERVAL 0
+/* How many record numbers it remembers for each message that it has sent. The usual 3 are forgotten when
+ * it sends a flight again often, and then an acknowledgement that names one of them counts for nothing,
+ * against RFC 9147, section 7.2. What hangs is not the fault of dtls-rs then. */
+#define DTLS13_RETRANS_RN_SIZE 200
 #define NO_OLD_TLS
 #define HAVE_TLS_EXTENSIONS
 #define HAVE_SUPPORTED_CURVES

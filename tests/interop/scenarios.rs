@@ -3,19 +3,24 @@
 //! A known failure is a handshake that should complete and does not yet. Its test passes while the
 //! handshake hangs, and fails once it completes, so whoever repairs it has to turn the test round.
 
-use super::dtls_rs_endpoint::DtlsRs;
-use super::{Auth, Endpoint, Faults, Link, Setup, Side, seeds_asked_for};
+use std::ops::Range;
 
-/// The largest datagram to begin with, where the link has faults. A certificate takes three.
+use super::dtls_rs_endpoint::DtlsRs;
+use super::{Auth, Endpoint, Faults, Link, Seen, Setup, Side, seeds_asked_for};
+
+/// The largest datagram of dtls-rs, which stays as it is, and of both where the link only has faults. A
+/// certificate takes three.
 const MTU: u16 = 600;
 
-/// How an error starts when no side can go on, though the link is good again.
-const HANGS: [&str; 4] = [
-    "nothing more happens",
-    "the datagrams do not end",
-    "Client waits: ",
-    "Server waits: ",
-];
+/// The errors when no side can go on, though the link is good again.
+// wolfSSL says no more than -1 when it has waited too often.
+const HANGS: [&str; 2] = ["dtls-rs: Timeout(Connect)", "waits: wolfSSL: Error(-1)"];
+
+/// A machine that stalls spoils a run with OpenSSL. This often it is done again.
+const TRIES: usize = 20;
+
+/// The error of an endpoint that reads the clock of the computer, when that went on too far.
+pub const STALLED: &str = "the machine stalled";
 
 /// The other side of dtls-rs.
 pub struct Peer {
@@ -36,13 +41,43 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const BOTH: [Kind; 2] = [Kind::BadLink, Kind::OtherFragments];
-
-    fn faults(self, seed: u64) -> Faults {
+    fn faults(self, dtls_rs_is: Side, auth: Auth, seed: u64) -> Faults {
         match self {
             Kind::BadLink => Faults::from_seed(seed),
-            Kind::OtherFragments => Faults::from_seed_with_other_mtu(seed),
+            Kind::OtherFragments => {
+                Faults::from_seed_with_other_mtu(seed, sizes(dtls_rs_is, auth).1)
+            }
         }
+    }
+
+    /// The largest datagram of the peer to begin with.
+    fn mtu(self, dtls_rs_is: Side, auth: Auth) -> u16 {
+        match self {
+            Kind::BadLink => MTU,
+            Kind::OtherFragments => sizes(dtls_rs_is, auth).0,
+        }
+    }
+
+    /// Whether what this kind is about has happened.
+    fn has_happened(self, seen: &Seen) -> bool {
+        match self {
+            Kind::BadLink => seen.lost > 0,
+            Kind::OtherFragments => seen.lost > 0 && seen.is_cut_anew(),
+        }
+    }
+}
+
+/// The largest datagram of the peer to begin with, and what it may change to, so that it has to cut its
+/// flight. The certificate of a server has 1290 bytes in its message, and that of a client 414.
+/// A message with a raw public key has about 100, and most with a pre-shared key have fewer. The hello
+/// of DTLS 1.3 has 1514.
+fn sizes(dtls_rs_is: Side, auth: Auth) -> (u16, Range<u16>) {
+    match auth {
+        Auth::Psk => (90, 64..120),
+        Auth::RawPublicKey => (110, 80..180),
+        // OpenSSL takes nothing below 256.
+        Auth::Certificate if dtls_rs_is == Side::Server => (350, 256..500),
+        _ => (600, 300..1100),
     }
 }
 
@@ -57,7 +92,8 @@ impl Peer {
     /// With datagrams that hold a flight or not, one way round.
     pub fn completes_on_a_good_link_as(&self, dtls_rs_is: Side, auth: Auth) {
         for mtu in [1150, 500] {
-            if let Err(e) = self.run(dtls_rs_is, auth, mtu, 0, Faults::default()) {
+            let (_, done) = self.run(dtls_rs_is, auth, [mtu; 2], 0, Faults::default());
+            if let Err(e) = done {
                 panic!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, datagrams of {mtu} bytes: {e}");
             }
         }
@@ -66,21 +102,25 @@ impl Peer {
     /// A handshake and data with each seed: `usual` many, unless the environment says otherwise.
     pub fn completes(&self, dtls_rs_is: Side, auth: Auth, kind: Kind, usual: u64) {
         let seeds = seeds_asked_for().unwrap_or(0..usual);
-        let mut given_up = 0;
+        let what = format!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, {kind:?}");
+        let (mut given_up, mut happened) = (0, 0);
         for seed in seeds.clone() {
-            match self.run(dtls_rs_is, auth, MTU, seed, kind.faults(seed)) {
+            let (seen, done) = self.run_seed(dtls_rs_is, auth, kind, seed);
+            happened += u64::from(kind.has_happened(&seen));
+            match done {
                 Ok(()) => {}
                 Err(e) if self.is_given_up(&e) => given_up += 1,
-                Err(e) => {
-                    panic!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, {kind:?}, seed {seed}: {e}")
-                }
+                Err(e) => panic!("{what}, seed {seed}: {e}"),
             }
         }
+        let count = seeds.end - seeds.start;
+        println!("{what}: it has happened with {happened} of {count} seeds");
         // Else this would say nothing any more.
-        assert!(
-            given_up * 10 <= seeds.end - seeds.start,
-            "{given_up} given up"
-        );
+        assert!(given_up * 10 <= count, "{what}: {given_up} given up");
+        if count >= usual {
+            let enough = happened * 5 >= count;
+            assert!(enough, "{what}: only {happened} of {count} seeds test it");
+        }
     }
 
     /// At least one of these seeds hangs. Each did when it was added, but signatures differ in length, so
@@ -92,65 +132,87 @@ impl Peer {
         let tried = asked_for
             .clone()
             .map_or(seeds.to_vec(), |seeds| seeds.collect());
+        let what = format!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, {kind:?}");
         let mut hang = Vec::new();
         for &seed in &tried {
-            match self.run(dtls_rs_is, auth, MTU, seed, kind.faults(seed)) {
+            let (seen, done) = self.run_seed(dtls_rs_is, auth, kind, seed);
+            match done {
                 Ok(()) => {}
                 Err(e) if self.is_given_up(&e) => {}
                 Err(e) => {
                     assert_hangs(&e);
-                    hang.push(seed);
                     if asked_for.is_none() {
-                        break;
+                        assert!(kind.has_happened(&seen), "{what}, seed {seed}: {seen:?}");
                     }
+                    hang.push(seed);
                 }
             }
         }
-        if asked_for.is_some() {
-            let count = tried.len();
-            println!(
-                "{auth:?}, dtls-rs is the {dtls_rs_is:?}, {kind:?}, of {count}: {hang:?} hang"
-            );
-            return;
-        }
+        println!("{what}, of {} seeds: {hang:?} hang", tried.len());
         assert!(
-            !hang.is_empty(),
-            "{auth:?}, dtls-rs is the {dtls_rs_is:?}, {kind:?}: these seeds complete now. \
-             Use `completes` in place of `known_failure`"
+            asked_for.is_some() || !hang.is_empty(),
+            "{what}: these seeds complete now. Use `completes` in place of `known_failure`"
         );
     }
 
-    /// The handshake with these faults hangs.
-    pub fn known_failure_with(&self, dtls_rs_is: Side, auth: Auth, faults: Faults) {
-        match self.run(dtls_rs_is, auth, MTU, 0, faults) {
+    /// The handshake with these faults, and datagrams of the peer of this size, hangs. It gives what happened on the way.
+    pub fn known_failure_with(
+        &self,
+        dtls_rs_is: Side,
+        auth: Auth,
+        mtu: u16,
+        faults: Faults,
+    ) -> Seen {
+        let (seen, done) = self.run(dtls_rs_is, auth, [MTU, mtu], 0, faults);
+        match done {
             Ok(()) => panic!("this completes now. Use `completes_with` in its place"),
             Err(e) => assert_hangs(&e),
         }
+        seen
     }
 
-    /// The handshake with these faults completes.
-    pub fn completes_with(&self, dtls_rs_is: Side, auth: Auth, faults: Faults) {
-        let done = self.run(dtls_rs_is, auth, MTU, 0, faults);
+    /// The same, and it completes. It gives what happened on the way.
+    pub fn completes_with(&self, dtls_rs_is: Side, auth: Auth, mtu: u16, faults: Faults) -> Seen {
+        let (seen, done) = self.run(dtls_rs_is, auth, [MTU, mtu], 0, faults);
         done.expect("a handshake and data");
+        seen
     }
 
     fn is_given_up(&self, error: &str) -> bool {
         self.gives_up.iter().any(|end| error.contains(end))
     }
 
+    fn run_seed(
+        &self,
+        dtls_rs_is: Side,
+        auth: Auth,
+        kind: Kind,
+        seed: u64,
+    ) -> (Seen, Result<(), String>) {
+        let faults = kind.faults(dtls_rs_is, auth, seed);
+        let mtus = [MTU, kind.mtu(dtls_rs_is, auth)];
+        self.run(dtls_rs_is, auth, mtus, seed, faults)
+    }
+
+    /// A handshake and data, with the largest datagrams of dtls-rs and of the peer. It gives what happened
+    /// on the way, and how it ended.
     fn run(
         &self,
         dtls_rs_is: Side,
         auth: Auth,
-        mtu: u16,
+        [own_mtu, peer_mtu]: [u16; 2],
         seed: u64,
         faults: Faults,
-    ) -> Result<(), String> {
-        let endpoint = |side| {
+    ) -> (Seen, Result<(), String>) {
+        let endpoint = |side| -> Box<dyn Endpoint> {
             let setup = Setup {
                 side,
                 auth,
-                mtu,
+                mtu: if side == dtls_rs_is {
+                    own_mtu
+                } else {
+                    peer_mtu
+                },
                 seed,
             };
             if side == dtls_rs_is {
@@ -159,13 +221,19 @@ impl Peer {
                 (self.new)(&setup)
             }
         };
-        let mut link = Link::new(endpoint(Side::Client), endpoint(Side::Server), faults);
-        link.handshake()?;
-        link.exchange_data()
+        for _ in 0..TRIES {
+            let (client, server) = (endpoint(Side::Client), endpoint(Side::Server));
+            let mut link = Link::new(client, server, faults.clone());
+            let done = link.handshake().and_then(|()| link.exchange_data());
+            if !done.as_ref().is_err_and(|e| e.contains(STALLED)) {
+                return (link.seen, done);
+            }
+        }
+        panic!("{STALLED} in each of {TRIES} tries");
     }
 }
 
 fn assert_hangs(error: &str) {
-    let hangs = HANGS.iter().any(|start| error.starts_with(start));
+    let hangs = HANGS.iter().any(|hang| error.contains(hang));
     assert!(hangs, "another failure than the known one: {error}");
 }

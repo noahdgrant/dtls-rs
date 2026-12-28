@@ -21,6 +21,8 @@ pub struct DtlsRs {
     datagrams: VecDeque<Vec<u8>>,
     received: Vec<Vec<u8>>,
     is_connected: bool,
+    /// Whether the peer has to show a certificate or a raw public key, and has not yet.
+    lacks_credential: bool,
 }
 
 struct Psk;
@@ -101,6 +103,7 @@ impl DtlsRs {
             datagrams: VecDeque::new(),
             received: Vec::new(),
             is_connected: false,
+            lacks_credential: setup.auth != Auth::Psk,
         }
     }
 
@@ -111,6 +114,7 @@ impl DtlsRs {
                 Output::Packet(datagram) => self.datagrams.push_back(datagram.to_vec()),
                 Output::Connected => self.is_connected = true,
                 Output::PeerCert(certificate) => {
+                    self.lacks_credential = false;
                     if self.expected.is_some_and(|known| known != certificate) {
                         return Err("the peer shows another certificate".into());
                     }
@@ -118,9 +122,13 @@ impl DtlsRs {
                 Output::ApplicationData(data) => self.received.push(data.to_vec()),
                 Output::Timeout(at) => {
                     self.deadline = Some(at.duration_since(START));
+                    if self.is_connected && self.lacks_credential {
+                        return Err("connected, and the peer has not shown who it is".into());
+                    }
                     return Ok(());
                 }
-                Output::PeerRawPublicKey(_) | Output::KeyingMaterial(..) => {}
+                Output::PeerRawPublicKey(_) => self.lacks_credential = false,
+                Output::KeyingMaterial(..) => {}
                 other => return Err(format!("unexpected {other:?}")),
             }
         }

@@ -128,6 +128,7 @@ impl Archive {
         if !is_there {
             let mut curl = Command::new("curl");
             curl.args(["--fail", "--silent", "--show-error", "--location"]);
+            curl.args(["--connect-timeout", "20", "--max-time", "300"]);
             curl.args(["--retry", "5", "--output"]);
             run(curl.arg(&archive).arg(self.url));
         }

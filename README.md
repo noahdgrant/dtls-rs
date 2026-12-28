@@ -30,7 +30,12 @@ Your application decides whether to trust a certificate or a raw public key. Thi
 
 The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 against mbedTLS too. They do so over a link that loses, repeats, delays and reorders datagrams as well.
 
-**A handshake can hang on such a link**, until it times out: when a peer sends a flight again and has divided it in another way, over fragments or over datagrams. With a pre-shared key no test has seen that.
+**A handshake can hang**, until it times out. The tests named `known_failure_…` show when, with pre-shared keys too:
+
+- A peer sends a flight again and has divided it in another way, over fragments or over datagrams.
+- A datagram has more than 8 records in DTLS 1.2, or more than 16 in 1.3.
+- In DTLS 1.2, a client that puts several messages into a record does not get the last flight of the server, and sends its own again.
+- In DTLS 1.3, a client acknowledges an earlier transmission of the ServerHello.
 
 ## What does not
 

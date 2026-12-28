@@ -11,7 +11,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::time::Duration;
 
@@ -26,6 +26,13 @@ const TOO_LONG: Duration = Duration::from_secs(600);
 /// No handshake with its data takes this many datagrams. An endpoint that answers each datagram at once
 /// would go on without end, as the time of the link hardly moves.
 const TOO_MANY: usize = 2000;
+
+/// Nor does a test take this many steps. An endpoint whose deadline stays in the past would go on
+/// without end.
+const TOO_MANY_STEPS: usize = 20_000;
+
+/// The largest datagram for data, once the handshake is complete.
+const DATA_MTU: u16 = 1150;
 
 /// How long a datagram travels.
 const TRAVEL: Duration = Duration::from_millis(10);
@@ -112,6 +119,8 @@ pub struct Faults {
     pub late: Vec<(Side, usize, Duration)>,
     /// Once the two have sent this many datagrams, this is the largest that they send.
     pub mtu: Option<(usize, u16)>,
+    /// From this datagram of this side on, all get lost until it is connected.
+    pub silent: Option<(Side, usize)>,
     /// Faults that come from a seed.
     pub random: Option<RandomFaults>,
 }
@@ -128,6 +137,18 @@ pub struct RandomFaults {
 #[derive(Debug, Clone)]
 pub struct Random(u64);
 
+/// What has happened on the way during the handshake, for a test to see that it tests something.
+#[derive(Debug, Clone, Default)]
+pub struct Seen {
+    pub lost: usize,
+    /// The largest number of handshake messages in a record, and of records in a datagram. Neither
+    /// counts what is encrypted.
+    pub messages_in_a_record: usize,
+    pub records_in_a_datagram: usize,
+    /// The parts in which each message has come, by sender and number, where it is not encrypted.
+    fragments: BTreeMap<(Side, usize), BTreeSet<(usize, usize)>>,
+}
+
 pub struct Link {
     client: Box<dyn Endpoint>,
     server: Box<dyn Endpoint>,
@@ -138,6 +159,7 @@ pub struct Link {
     sent: [usize; 2],
     /// Those that never arrive.
     lost: BTreeSet<(Side, usize)>,
+    pub seen: Seen,
     is_traced: bool,
 }
 
@@ -195,12 +217,12 @@ impl Faults {
     }
 
     /// The faults of a seed. During the handshake the largest datagram changes.
-    pub fn from_seed_with_other_mtu(seed: u64) -> Self {
+    pub fn from_seed_with_other_mtu(seed: u64, sizes: Range<u16>) -> Self {
         let mut faults = Self::from_seed(seed);
         // Any other sequence than that of the faults.
         let mut random = Random(!seed);
-        let after = random.below(8) as usize;
-        faults.mtu = Some((after, 300 + random.below(800) as u16));
+        let after = random.below(16) as usize;
+        faults.mtu = Some((after, sizes.start + random.below(sizes.len() as u64) as u16));
         faults
     }
 
@@ -233,6 +255,36 @@ impl Faults {
     }
 }
 
+impl Seen {
+    /// Whether a message was sent again in other parts than before.
+    pub fn is_cut_anew(&self) -> bool {
+        self.fragments.values().any(|parts| {
+            // They are in order of their start.
+            let pairs = parts.iter().zip(parts.iter().skip(1));
+            pairs.into_iter().any(|(first, next)| next.0 < first.1)
+        })
+    }
+
+    fn add(&mut self, from: Side, datagram: &[u8]) {
+        let mut records = 0;
+        for (header, body) in plain_records(datagram) {
+            records += 1;
+            if header[0] != HANDSHAKE {
+                continue;
+            }
+            let messages = messages(body);
+            self.messages_in_a_record = self.messages_in_a_record.max(messages.len());
+            for (header, content) in messages {
+                let number = u24(&header[4..6]);
+                let start = u24(&header[6..9]);
+                let parts = self.fragments.entry((from, number)).or_default();
+                parts.insert((start, start + content.len()));
+            }
+        }
+        self.records_in_a_datagram = self.records_in_a_datagram.max(records);
+    }
+}
+
 impl Random {
     fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -257,6 +309,7 @@ impl Link {
             travelling: Vec::new(),
             sent: [0; 2],
             lost: BTreeSet::new(),
+            seen: Seen::default(),
             is_traced: std::env::var_os("INTEROP_TRACE").is_some(),
         }
     }
@@ -274,7 +327,9 @@ impl Link {
     /// Send data both ways at once. All that the link does not lose has to arrive once, and unchanged.
     pub fn exchange_data(&mut self) -> Result<(), String> {
         self.run_until(|link| link.travelling.is_empty())?;
+        self.faults.mtu = None;
         for side in Side::BOTH {
+            self.endpoint(side).set_mtu(DATA_MTU);
             self.endpoint(side).received();
         }
 
@@ -317,7 +372,7 @@ impl Link {
     }
 
     fn run_until(&mut self, done: impl Fn(&Self) -> bool) -> Result<(), String> {
-        loop {
+        for _ in 0..TOO_MANY_STEPS {
             self.take_datagrams();
             if done(self) {
                 return Ok(());
@@ -335,6 +390,7 @@ impl Link {
             self.step()
                 .map_err(|e| format!("{e}, at {:?}, {}", self.now, self.state()))?;
         }
+        Err(format!("the steps do not end, {}", self.state()))
     }
 
     /// Give the endpoints one datagram that has arrived, or else the time.
@@ -364,7 +420,16 @@ impl Link {
             while let Some(datagram) = self.endpoint(from).poll_datagram() {
                 let number = self.sent[from as usize];
                 self.sent[from as usize] += 1;
-                let delays = self.faults.delays(from, number);
+                let is_connected = self.client.is_connected() && self.server.is_connected();
+                let is_silent = self.is_silent(from, number);
+                let delays = match is_silent {
+                    true => Vec::new(),
+                    false => self.faults.delays(from, number),
+                };
+                if !is_connected {
+                    self.seen.add(from, &datagram);
+                    self.seen.lost += usize::from(delays.is_empty());
+                }
                 if self.is_traced {
                     let (now, content) = (self.now, trace::describe(&datagram));
                     println!("{now:?} {from:?} {number}, arrives after {delays:?}: {content}");
@@ -392,11 +457,48 @@ impl Link {
         }
     }
 
+    fn is_silent(&mut self, from: Side, number: usize) -> bool {
+        let Some((side, first)) = self.faults.silent else {
+            return false;
+        };
+        side == from && number >= first && !self.endpoint(side).is_connected()
+    }
+
     fn state(&self) -> String {
         let connected = [self.client.is_connected(), self.server.is_connected()];
         let Link { sent, lost, .. } = self;
         format!("client and server connected: {connected:?}, sent: {sent:?}, lost: {lost:?}")
     }
+}
+
+/// The header and the body of each record, up to the first of DTLS 1.3 that is encrypted: it has
+/// another header (RFC 9147, section 4).
+fn plain_records(mut datagram: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut out = Vec::new();
+    while let Some((header, rest)) = datagram.split_at_checked(RECORD_HEADER)
+        && header[0] >> 5 != 1
+        && let len = usize::from(u16::from_be_bytes([header[11], header[12]]))
+        && let Some((body, rest)) = rest.split_at_checked(len)
+    {
+        let is_encrypted = header[3..5] != [0, 0];
+        if !is_encrypted {
+            out.push((header, body));
+        }
+        datagram = rest;
+    }
+    out
+}
+
+/// The header and the content of each handshake message, or part of one, in a record.
+fn messages(mut body: &[u8]) -> Vec<(&[u8], &[u8])> {
+    let mut out = Vec::new();
+    while let Some((header, rest)) = body.split_at_checked(HANDSHAKE_HEADER)
+        && let Some((content, rest)) = rest.split_at_checked(u24(&header[9..12]))
+    {
+        out.push((header, content));
+        body = rest;
+    }
+    out
 }
 
 fn u24(bytes: &[u8]) -> usize {
