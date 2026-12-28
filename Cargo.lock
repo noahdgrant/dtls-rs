@@ -557,8 +557,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "dimpl"
-version = "0.10.0"
+name = "displaydoc"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
+name = "dtls-rs"
+version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -595,17 +606,6 @@ dependencies = [
  "x509-cert",
  "x509-parser",
  "zeroize",
-]
-
-[[package]]
-name = "displaydoc"
-version = "0.2.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6232dd377dcc64799954cbd3a9bb882e9cdc1308ccd87b1c098f1fb2eaf82a8"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.9",
 ]
 
 [[package]]

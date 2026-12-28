@@ -57,7 +57,7 @@ pub enum Error {
     /// should fall back to a DTLS 1.2 server and replay the buffered
     /// packets.
     ///
-    /// This value should never be seen outside dimpl. It's an internal
+    /// This value should never be seen outside dtls-rs. It's an internal
     /// value to communicate from dtls13/server.rs to lib.rs.
     #[doc(hidden)]
     Dtls12Fallback,
@@ -567,7 +567,7 @@ pub enum TimeoutError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConfigError {
-    /// The configured MTU is smaller than dimpl permits.
+    /// The configured MTU is smaller than dtls-rs permits.
     MtuTooSmall {
         /// The configured MTU.
         mtu: u16,
@@ -602,7 +602,7 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CryptoProviderValidationError {
-    /// The provider has no cipher suites supported by dimpl.
+    /// The provider has no cipher suites supported by dtls-rs.
     NoCipherSuites,
     /// The provider has ECDH cipher suites but no key exchange groups.
     EcdhCipherSuitesWithoutKeyExchangeGroups,
@@ -1347,7 +1347,10 @@ impl fmt::Display for CryptoProviderValidationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoCipherSuites => {
-                write!(f, "CryptoProvider has no cipher suites supported by dimpl")
+                write!(
+                    f,
+                    "CryptoProvider has no cipher suites supported by dtls-rs"
+                )
             }
             Self::EcdhCipherSuitesWithoutKeyExchangeGroups => write!(
                 f,

@@ -4,7 +4,7 @@
 //!
 //! After an honest handshake, the input makes records: honest ones, changed ones, and ones with a
 //! plaintext of its choice, which only a peer with the keys can make. A second and simple
-//! implementation says which of them are right. dimpl has to come to the same result, and
+//! implementation says which of them are right. dtls-rs has to come to the same result, and
 //! give no other sign.
 
 #[path = "../../tests/cbc_peer/mod.rs"]
@@ -15,8 +15,8 @@ use std::time::Instant;
 
 use cbc_peer::{APPLICATION_DATA, HEADER_LEN, IV_LEN, MAC_LEN, Offer, PSK_AES128_CBC_SHA256};
 use cbc_peer::{Protection, accept, connect, poll, record};
-use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, Dtls, PskResolver};
+use dtls_rs::crypto::Dtls12CipherSuite;
+use dtls_rs::{Config, Dtls, PskResolver};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_STEPS: usize = 30;

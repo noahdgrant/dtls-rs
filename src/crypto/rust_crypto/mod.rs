@@ -1,6 +1,6 @@
-//! RustCrypto cryptographic provider implementation for dimpl.
+//! RustCrypto cryptographic provider implementation for dtls-rs.
 //!
-//! This module provides a pure Rust cryptographic backend for dimpl using
+//! This module provides a pure Rust cryptographic backend for dtls-rs using
 //! crates from the [RustCrypto](https://github.com/RustCrypto) organization.
 //!
 //! # Feature Flag
@@ -10,7 +10,7 @@
 //! `rust-crypto`:
 //!
 //! ```toml
-//! dimpl = { version = "...", default-features = false, features = ["rust-crypto"] }
+//! dtls-rs = { version = "...", default-features = false, features = ["rust-crypto"] }
 //! ```
 //!
 //! # Usage
@@ -23,8 +23,8 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //! use std::time::Instant;
-//! use dimpl::{Config, Dtls, certificate};
-//! use dimpl::crypto::rust_crypto;
+//! use dtls_rs::{Config, Dtls, certificate};
+//! use dtls_rs::crypto::rust_crypto;
 //!
 //! let cert = certificate::generate_self_signed_certificate().unwrap();
 //! let config = Arc::new(

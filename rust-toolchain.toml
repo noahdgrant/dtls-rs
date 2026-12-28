@@ -1,0 +1,8 @@
+# The one Rust toolchain that scripts/check.sh, local builds and CI use. The oldest one
+# supported is `rust-version` in Cargo.toml, which scripts/check.sh builds with too.
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+# Microcontrollers: a Cortex-M4F without and with its FPU, and an ESP32-C3, which has no atomic
+# compare-and-swap.
+targets = ["thumbv7em-none-eabi", "thumbv7em-none-eabihf", "riscv32imc-unknown-none-elf"]

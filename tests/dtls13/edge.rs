@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{Config, Dtls, Output};
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::{Config, Dtls, Output};
 
 use crate::common::*;
 
@@ -515,7 +515,7 @@ fn dtls13_unknown_warning_level_alert_is_still_fatal() {
         .expect_err("non-whitelisted alert must be fatal regardless of level");
     assert!(matches!(
         err,
-        dimpl::Error::SecurityError(dimpl::SecurityError::FatalAlert { description: 40 })
+        dtls_rs::Error::SecurityError(dtls_rs::SecurityError::FatalAlert { description: 40 })
     ));
 }
 
@@ -1048,17 +1048,17 @@ fn dtls13_stale_finished_record(seq: u64) -> Vec<u8> {
 
 #[test]
 fn dtls13_alert_bad_certificate() {
-    // NOTE: dimpl does not perform certificate chain/trust validation. The library
+    // NOTE: dtls-rs does not perform certificate chain/trust validation. The library
     // surfaces the peer's leaf certificate via Output::PeerCert and delegates all
     // validation to the application layer. There is no configurable certificate
     // verifier or trust store that could cause the handshake to fail due to a
     // "bad certificate".
     //
-    // This test documents the gap: dimpl should ideally support a pluggable
+    // This test documents the gap: dtls-rs should ideally support a pluggable
     // certificate verifier callback (e.g., via Config) so that applications can
     // reject untrusted certificates and trigger an appropriate alert.
     //
-    // Since both endpoints use self-signed certificates and dimpl accepts them
+    // Since both endpoints use self-signed certificates and dtls-rs accepts them
     // unconditionally, we verify that the handshake completes and the peer
     // certificates are surfaced via Output::PeerCert. The application would
     // then inspect the certificate and decide whether to continue.
@@ -1136,7 +1136,7 @@ fn dtls13_alert_bad_certificate() {
     // and assert the handshake fails with an appropriate error.
 }
 
-/// Regression test for bug #1: advertised signature schemes must all be functional.
+/// Regression test: advertised signature schemes must all be functional.
 ///
 /// Previously, Ed25519 (0x0807) and RSA_PSS_RSAE_SHA256 (0x0804) were advertised
 /// in the ClientHello signature_algorithms extension but could not be verified,
@@ -1213,7 +1213,7 @@ fn dtls13_only_functional_signature_schemes_advertised() {
     );
 }
 
-/// Regression test for bug #2: a bad record in a multi-record datagram must not
+/// Regression test: a bad record in a multi-record datagram must not
 /// kill subsequent valid records.
 ///
 /// Previously, certain per-record errors (parse failure, content type recovery)
@@ -1277,7 +1277,7 @@ fn dtls13_bad_record_does_not_kill_datagram() {
     );
 }
 
-/// Regression test for bug #3: single replay window across epochs.
+/// Regression test: single replay window across epochs.
 ///
 /// Before the fix, a single `ReplayWindow` tracked all epochs. When a
 /// new-epoch record arrived (after KeyUpdate), the window advanced and
@@ -2167,7 +2167,7 @@ fn dtls13_half_closed_local_no_ack() {
     );
 }
 
-/// Regression for #213: with a fragmented server flight and a middle datagram
+/// Regression: with a fragmented server flight and a middle datagram
 /// dropped, a zero-floor timer driver must not busy-loop on handshake ACKs.
 #[test]
 fn handshake_ack_gap_does_not_busy_loop() {
@@ -2259,7 +2259,7 @@ fn handshake_ack_gap_does_not_busy_loop() {
             break;
         }
 
-        // Zero floor: take the earlier of the two timeouts (issue #213 driver).
+        // Zero floor: take the earlier of the two timeouts.
         let next = client_timeout.max(now).min(server_timeout.max(now));
         if next <= now {
             same_instant_wakes += 1;

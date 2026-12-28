@@ -1,10 +1,10 @@
-//! DTLS 1.2 interop tests: dimpl <-> OpenSSL (client + server).
+//! DTLS 1.2 interop tests: dtls-rs <-> OpenSSL (client + server).
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dimpl::{Config, Dtls, Output};
+use dtls_rs::{Config, Dtls, Output};
 
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, OsslDtlsCert};
 
@@ -44,7 +44,7 @@ fn dtls12_ossl_client_handshake() {
 
     let mut client = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: client_x509_der,
             private_key: client_pkey_der,
         },
@@ -224,7 +224,7 @@ fn dtls12_ossl_client_handshake() {
 fn dtls12_ossl_server_handshake() {
     let _ = env_logger::try_init();
 
-    // Generate certificates for both server (dimpl) and client (OpenSSL)
+    // Generate certificates for both server (dtls-rs) and client (OpenSSL)
     let server_cert_options = DtlsCertOptions::default();
     let server_cert = OsslDtlsCert::new(server_cert_options);
 
@@ -237,10 +237,10 @@ fn dtls12_ossl_server_handshake() {
         .expect("Failed to create DTLS client");
     client.set_active(true);
 
-    // Initialize dimpl server
+    // Initialize dtls-rs server
     let config = Arc::new(Config::default());
 
-    // dimpl Server expects its own certificate/private key (DER)
+    // dtls-rs Server expects its own certificate/private key (DER)
     let server_x509_der = server_cert
         .x509
         .to_der()
@@ -254,7 +254,7 @@ fn dtls12_ossl_server_handshake() {
 
     let mut server = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: server_x509_der,
             private_key: server_pkey_der,
         },
@@ -420,7 +420,7 @@ fn dtls12_ossl_client_retransmit_on_timeout() {
         .expect("Failed to create DTLS server");
     server.set_active(false);
 
-    // Initialize dimpl client
+    // Initialize dtls-rs client
     let config = Arc::new(Config::default());
     let client_x509_der = client_cert
         .x509
@@ -434,7 +434,7 @@ fn dtls12_ossl_client_retransmit_on_timeout() {
     let mut now = Instant::now();
     let mut client = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: client_x509_der,
             private_key: client_pkey_der,
         },
@@ -578,7 +578,7 @@ fn dtls12_ossl_client_handles_duplicates() {
         .expect("Failed to create DTLS server");
     server.set_active(false);
 
-    // Initialize dimpl client
+    // Initialize dtls-rs client
     let config = Arc::new(Config::default());
     let client_x509_der = client_cert
         .x509
@@ -591,7 +591,7 @@ fn dtls12_ossl_client_handles_duplicates() {
 
     let mut client = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: client_x509_der,
             private_key: client_pkey_der,
         },
@@ -723,7 +723,7 @@ fn dtls12_ossl_client_handles_duplicates() {
 fn dtls12_ossl_server_bidirectional_data() {
     let _ = env_logger::try_init();
 
-    // Generate certificates for both server (dimpl) and client (OpenSSL)
+    // Generate certificates for both server (dtls-rs) and client (OpenSSL)
     let server_cert_options = DtlsCertOptions::default();
     let server_cert = OsslDtlsCert::new(server_cert_options);
 
@@ -736,7 +736,7 @@ fn dtls12_ossl_server_bidirectional_data() {
         .expect("Failed to create DTLS client");
     client.set_active(true);
 
-    // Initialize dimpl server
+    // Initialize dtls-rs server
     let config = Arc::new(Config::default());
     let server_x509_der = server_cert
         .x509
@@ -749,7 +749,7 @@ fn dtls12_ossl_server_bidirectional_data() {
 
     let mut server = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: server_x509_der,
             private_key: server_pkey_der,
         },

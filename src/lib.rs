@@ -1,14 +1,18 @@
-//! dimpl — DTLS 1.2 and 1.3 implementation (Sans‑IO, Sync)
+//! DTLS 1.2 and 1.3 for small devices and the servers they talk to.
 //!
-//! dimpl is a DTLS 1.2 and 1.3 implementation aimed at WebRTC. It is a Sans‑IO
-//! state machine you embed into your own UDP/RTC event loop: you feed incoming
+//! dtls-rs is a Sans‑IO state machine you embed into your own event loop: you feed incoming
 //! datagrams, poll for outgoing records or timers, and wire up certificate
-//! verification and SRTP key export yourself.
+//! verification yourself. It does no I/O and gets the time from you.
+//!
+//! **It is not ready for production, and has not been audited.** DTLS 1.3 is experimental.
+//! dtls-rs comes from dimpl, by Martin Algesten and contributors.
 //!
 //! # Goals
-//! - **DTLS 1.2 and 1.3**: Implements the DTLS handshake and record layer used by WebRTC.
+//! - **DTLS 1.2**: The handshake and record layer that LwM2M and CoAP need. DTLS 1.3 and the
+//!   SRTP keys of WebRTC are there too.
 //! - **Safety**: `forbid(unsafe_code)` throughout the crate.
-//! - **Minimal Rust‑only deps**: Uses small, well‑maintained Rust crypto crates.
+//! - **Rust alone**: The `rust-crypto` provider has no C in it. The `aws-lc-rs` provider, which
+//!   is still the default, compiles C.
 //! - **Low overhead**: Tight control over allocations and buffers; Sans‑IO integration.
 //!
 //! ## Non‑goals
@@ -21,14 +25,14 @@
 //! ## Version selection
 //!
 //! Four constructors control which DTLS version is used:
-//! - [`Dtls::new_12`][new_12] — explicit DTLS 1.2 (certificate‑based)
-//! - [`Dtls::new_12_psk`][new_12_psk] — explicit DTLS 1.2 (PSK, no certificates)
-//! - [`Dtls::new_13`][new_13] — explicit DTLS 1.3
-//! - [`Dtls::new_auto`][new_auto] — auto‑sense: the first
+//! - [`Dtls::new_12`] — explicit DTLS 1.2 (certificate‑based)
+//! - [`Dtls::new_12_psk`] — explicit DTLS 1.2 (PSK, no certificates)
+//! - [`Dtls::new_13`] — explicit DTLS 1.3
+//! - [`Dtls::new_auto`] — auto‑sense: the first
 //!   incoming ClientHello determines the version (based on the
 //!   `supported_versions` extension)
 //!
-//! [`PskClient`][psk_client] is a DTLS 1.2 client with only pre-shared keys, for devices with little
+//! [`PskClient`] is a DTLS 1.2 client with only pre-shared keys, for devices with little
 //! flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 1.3.
 //!
 //! # Cryptography surface
@@ -70,7 +74,7 @@
 //! Use `ConfigBuilder::intermediates` to send a chain in issuer order after the leaf.
 //! The peer receives one `Output::Intermediate` per intermediate in reverse wire
 //! order, followed by
-//! [`Output::PeerCert`][peer_cert] with the peer's leaf
+//! [`Output::PeerCert`] with the peer's leaf
 //! certificate (DER). The crate uses that certificate to verify DTLS
 //! handshake messages, but it does not perform any PKI validation. Your
 //! application is responsible for validating the peer certificate according to
@@ -88,7 +92,7 @@
 //! The server gets it from `Dtls::server_name`.
 //!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
-//! The `PeerVerifier` gets the whole chain of the peer. dimpl does not check that it leads anywhere.
+//! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.
 //!
 //! ## CBC cipher suites
 //! Some endpoints must have a suite with CBC for old peers, as the servers of LwM2M do. The `cbc` feature adds
@@ -103,14 +107,14 @@
 //!
 //! ## Sans‑IO integration model
 //! Drive the engine with three calls:
-//! - [`Dtls::handle_packet`][handle_packet] — feed an entire
+//! - [`Dtls::handle_packet`] — feed an entire
 //!   received UDP datagram.
-//! - [`Dtls::poll_output`][poll_output] — drain pending output:
+//! - [`Dtls::poll_output`] — drain pending output:
 //!   DTLS records, timers, events.
-//! - [`Dtls::handle_timeout`][handle_timeout] — trigger
+//! - [`Dtls::handle_timeout`] — trigger
 //!   retransmissions/time‑based progress.
 //!
-//! The output is an [`Output`][output] enum with borrowed
+//! The output is an [`Output`] enum with borrowed
 //! references into your provided buffer:
 //! - `Packet(&[u8])`: send on your UDP socket
 //! - `BufferTooSmall { needed }`: resize the poll buffer and retry
@@ -155,7 +159,7 @@
 //! use std::sync::Arc;
 //! use std::time::Instant;
 //!
-//! use dimpl::{certificate, Config, Dtls, Output};
+//! use dtls_rs::{certificate, Config, Dtls, Output};
 //!
 //! // Stub I/O to keep the example focused on the state machine
 //! enum Event { Udp(Vec<u8>, Instant), Timer(Instant) }
@@ -164,7 +168,7 @@
 //! }
 //! fn send_udp(_bytes: &[u8]) {}
 //!
-//! fn example_event_loop(mut dtls: Dtls) -> Result<(), dimpl::Error> {
+//! fn example_event_loop(mut dtls: Dtls) -> Result<(), dtls_rs::Error> {
 //!     let mut next_wake: Option<Instant> = None;
 //!     let mut received_packet: Option<Vec<u8>> = None;
 //!     loop {
@@ -236,7 +240,7 @@
 //! use std::sync::Arc;
 //! use std::time::Instant;
 //!
-//! use dimpl::{Config, Dtls, PskResolver};
+//! use dtls_rs::{Config, Dtls, PskResolver};
 //!
 //! struct MyPsk;
 //!
@@ -262,7 +266,7 @@
 //! ```
 //!
 //! ### no_std
-//! Without the default `std` feature, dimpl is `no_std` with `alloc`. It builds for bare-metal targets
+//! Without the default `std` feature, dtls-rs is `no_std` with `alloc`. It builds for bare-metal targets
 //! such as `thumbv7em-none-eabi` and `riscv32imc-unknown-none-elf` with the `rust-crypto` provider
 //! (`aws-lc-rs` and `rcgen` need `std`).
 //! So `default-features = false` is a `no_std` build: add the `std` feature to keep the standard
@@ -284,19 +288,12 @@
 //! Rust 1.89.0
 //!
 //! ### Status
-//! - Session resumption is not implemented (WebRTC does a full handshake on ICE restart).
-//! - Renegotiation is not implemented (WebRTC does full restart).
+//! - Session resumption is not implemented.
+//! - Connection ID ([RFC 9146]) is not implemented.
+//! - Renegotiation is not implemented.
 //!
-//! [new_12]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_12
-//! [psk_client]: https://docs.rs/dimpl/latest/dimpl/struct.PskClient.html
-//! [new_12_psk]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_12_psk
-//! [new_13]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_13
-//! [new_auto]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.new_auto
-//! [peer_cert]: https://docs.rs/dimpl/latest/dimpl/enum.Output.html#variant.PeerCert
-//! [handle_packet]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.handle_packet
-//! [poll_output]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.poll_output
-//! [handle_timeout]: https://docs.rs/dimpl/latest/dimpl/struct.Dtls.html#method.handle_timeout
-//! [output]: https://docs.rs/dimpl/latest/dimpl/enum.Output.html
+//! [handle_packet]: Dtls::handle_packet
+//! [handle_timeout]: Dtls::handle_timeout
 //! [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 //! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
 //! [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
@@ -304,7 +301,7 @@
 //! [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 //! [RFC 7366]: https://www.rfc-editor.org/rfc/rfc7366
 //! [RFC 7457]: https://www.rfc-editor.org/rfc/rfc7457
-//!
+//! [RFC 9146]: https://www.rfc-editor.org/rfc/rfc9146
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]
 #![warn(clippy::all)]
@@ -1042,7 +1039,7 @@ impl Dtls {
     /// Emitting the first ClientHello fragment starts the client's handshake
     /// deadline; queuing output or returning [`Output::BufferTooSmall`] does not.
     /// Uses the logical time from [`Self::handle_timeout`]; refresh it first if
-    /// time has advanced. Caller-side transport delays are outside dimpl.
+    /// time has advanced. Caller-side transport delays are outside dtls-rs.
     /// Continue polling until [`Output::Timeout`].
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
         match self.inner.as_mut().unwrap() {

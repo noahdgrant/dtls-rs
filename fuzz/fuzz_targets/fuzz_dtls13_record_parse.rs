@@ -26,7 +26,7 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dimpl::{Config, Dtls, certificate};
+use dtls_rs::{Config, Dtls, certificate};
 
 /// DTLSPlaintext header length
 const PLAINTEXT_HEADER_LEN: usize = 13;

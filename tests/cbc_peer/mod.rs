@@ -1,11 +1,11 @@
-//! A client and a server with pre-shared keys and AES-128-CBC, which share no code with dimpl. They
+//! A client and a server with pre-shared keys and AES-128-CBC, which share no code with dtls-rs. They
 //! can send records that no honest peer would. The fuzz target `fuzz_cbc` uses them too.
 
 #![allow(dead_code)]
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
-use dimpl::{Dtls, Output};
+use dtls_rs::{Dtls, Output};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
@@ -26,7 +26,7 @@ pub const IV_LEN: usize = 16;
 pub const MAC_LEN: usize = 32;
 const BLOCK_LEN: usize = 16;
 
-/// What dimpl gave to its application and to the network.
+/// What dtls-rs gave to its application and to the network.
 #[derive(Default)]
 pub struct Polled {
     pub packets: Vec<Vec<u8>>,
@@ -226,7 +226,7 @@ pub struct Session {
     pub hello: ServerHello,
     /// What protects what we send.
     pub ours: Protection,
-    /// What protects what dimpl sends.
+    /// What protects what dtls-rs sends.
     pub theirs: Protection,
 }
 
@@ -267,7 +267,7 @@ fn extensions(encrypt_then_mac: Option<&[u8]>) -> Vec<u8> {
     out
 }
 
-/// What the ClientHello of dimpl says.
+/// What the ClientHello of dtls-rs says.
 pub struct ClientHello {
     random: [u8; 32],
     pub suites: Vec<u16>,

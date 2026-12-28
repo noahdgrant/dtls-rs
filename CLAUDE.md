@@ -1,144 +1,52 @@
-# AGENTS.md
+# dtls-rs
 
-Code style guide for agents working on dimpl.
+- **What it is**: the [README](README.md) says what works and what does not. The code started as a copy of dimpl.
+- **Checks**: `scripts/check.sh`, the same as CI. The fuzz targets are in `fuzz`, and `.github/workflows/fuzz.yml` runs them when started by hand.
+- **Small devices**: `mcu` is a firmware that measures the flash, memory and time of a session ([README](mcu/README.md)).
+- **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 
-## File Ordering
+## Rules
 
-1. Imports
-2. Constants
-3. Primary type (matches module name: `foo.rs` → `struct Foo`)
-4. Related types, ordered by first appearance in primary type's fields/variants
-5. `impl` block for primary type
-6. Helper types and functions
-7. Standard trait impls (`Display`, `Debug`, `From`)
-8. Tests (`#[cfg(test)] mod tests`)
+- No I/O and no clock: the caller gives datagrams and the time. Only `src/instant.rs` reads a clock, with `std`, to convert `std::time::Instant` and for the wall clock in a hello.
+- The crate builds with `no_std` and `alloc`.
+- No C in what ships. The `aws-lc-rs` provider is on its way out, and will stay only as a peer in the tests: build nothing new on it. OpenSSL and wolfSSL are peers in the tests too.
+- No `unsafe`.
+- Bytes from the network never panic, and never make memory grow without a limit.
+- Behaviour the specification sets cites its section, such as `RFC 6347, section 4.2.3`.
+- Each security check has a test that fails when the check is broken. Break it once to see that.
+- A test waits for the event it needs, not for time. The time a session is given is the test's own.
+- No committed file, issue, pull request or commit message describes a weakness that is still open. Tell the owner in private.
+- Never log a private key, a pre-shared key, a secret, a traffic key or decrypted data. What a handshake sends in plain text may be logged.
+- A committed file never names an issue or a pull request by number: say what it was about. Nothing links to an issue, a pull request or a person of dimpl's project.
 
-Example: `struct Foo { bar: Bar, baz: Baz }` → define `Bar` before `Baz`.
+## Layout of the code
 
-## State Machine Files (client.rs, server.rs)
+- **A file**: imports (std, other crates, then our own), constants, the type the module is named after, the types it uses in the order it names them, its `impl`, helpers, impls of standard traits, tests.
+- **`client.rs` and `server.rs`** follow the handshake: a module comment that shows the flights, the struct, `enum State` in the order of the protocol, the public methods, the handlers of the states in that same order, free functions.
+- **Modules** are private, and their parent re-exports what is public. Inside a private module write `pub`, and `pub(crate)` only to keep something out of the public API.
+- **Fields** are private, with methods to read them.
+- **`unwrap`** has a comment that says why it cannot fail.
+- **Examples in the docs** compile, so never `ignore`. `no_run` only for what needs a network or hardware.
 
-Protocol flow dictates ordering throughout:
+## Calling it
 
-1. Module-level comment documenting the protocol flow
-2. Imports
-3. Primary struct (`Client` / `Server`)
-4. `State` enum (variants in protocol order)
-5. `impl PrimaryType` (public API: `new`, `handle_*`, `poll_*`)
-6. `impl State` (`name()`, `make_progress()`, then handlers in enum order)
-7. Free helper functions (ordered by first use in protocol flow)
-
-## Imports
-
-Group: std → external → crate. Alphabetical within groups.
-
-```rust
-use std::collections::VecDeque;
-use std::time::Instant;
-
-use arrayvec::ArrayVec;
-
-use crate::buffer::Buf;
-use crate::engine::Engine;
-```
-
-Use short paths: `std::Vec` not `std::vec::Vec`.
-
-## Modules
-
-Private modules with selective re-exports:
+After each `handle_packet` or `handle_timeout`, call `poll_output` until it gives `Output::Timeout`. Until then the state is not consistent, in tests too:
 
 ```rust
-mod certificate;
-pub use certificate::Certificate;
-```
-
-## Visibility
-
-Prefer `pub` over `pub(crate)`. Only use `pub(crate)` when explicitly preventing
-items from becoming part of the public API. Internal modules that are kept private
-by their parent don't need `pub(crate)` on their items.
-
-```rust
-// Good: parent module is private, so pub here won't leak
-mod internal {
-    pub struct Helper;  // Not in public API because `internal` is private
-}
-
-// Bad: unnecessary restriction
-mod internal {
-    pub(crate) struct Helper;  // Redundant - parent already private
-}
-```
-
-## Fields and Methods
-
-Fields are private. Expose via getter methods.
-
-## Documentation
-
-Doc examples must compile and run as tests. Never use `ignore`. Use `no_run` only
-when hardware/network required.
-
-## Unwrap
-
-Comment `unwrap()` calls explaining why they're safe:
-
-```rust
-// unwrap: is ok because we set the random in handle_timeout
-let random = self.random.unwrap();
-```
-
-## CodeQL and Debug Logging
-
-Before changing a debug or trace log in response to a CodeQL sensitive-data
-report, check the actual fields being logged and whether they are public data
-already sent in unencrypted UDP packets. Much of the handshake is sent in
-plaintext; those public on-wire values are not sensitive to log merely because
-they are part of a cryptographic protocol.
-
-Keep useful logs of public handshake data. Document or dismiss false positives
-with the protocol reasoning instead of removing or redacting logs solely to
-satisfy CodeQL. Check the protocol version and handshake stage: private keys,
-PSKs, shared or derived secrets, traffic keys, and decrypted protected payloads
-are not public just because they are used during a handshake.
-
-## Sans-IO API Contract
-
-dimpl is Sans-IO: no sockets, no threads, no async. The caller drives I/O.
-
-**Poll-to-Timeout Rule**: Every mutation (`handle_packet`, `handle_timeout`) must
-be followed by polling until `Output::Timeout`:
-
-```rust
-client.handle_timeout(now);
+client.handle_timeout(now)?;
 loop {
     match client.poll_output(&mut buf) {
-        Output::Packet(data) => { /* send to peer */ }
-        Output::Connected => { /* handshake complete */ }
+        Output::Packet(data) => { /* send it to the peer */ }
+        Output::Connected => { /* the handshake is complete */ }
         Output::Timeout(when) => break,
+        _ => {}
     }
 }
 ```
 
-Never stop polling early. Internal state is only consistent after reaching `Timeout`.
-
 ## Memory
 
-**Summary**: Allocation-conscious design - pool reuse, single-copy, in-place
-mutation, boxing for ABI, bounded stack collections.
-
-**Buffer Pooling**
-- Reuse allocations instead of malloc/free per packet
-- Clear contents but retain capacity
-
-**Single-Copy Parsing**
-- One copy from network into working buffer
-- Parse and decrypt in-place on that buffer
-
-**ABI Optimization**
-- Box large inner data so outer structs fit in registers
-- Avoids memmove on function calls
-
-**Bounded Stack Collections**
-- Fixed-capacity arrays for small, known-bounded collections
-- Fail explicitly if bounds exceeded
+- A datagram is copied once, into a buffer from the pool, and parsed and decrypted there.
+- Buffers go back to the pool: clear them, and keep what they have allocated.
+- A small collection with a known limit is an `ArrayVec`, and going over the limit is an error.
+- Large inner data is boxed, so that moving the outer struct is cheap.

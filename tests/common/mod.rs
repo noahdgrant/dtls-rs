@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{Config, Dtls, DtlsCertificate, SrtpProfile};
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::{Config, Dtls, DtlsCertificate, SrtpProfile};
 
 use crate::common::{DrainedOutputs, drain_outputs};
 

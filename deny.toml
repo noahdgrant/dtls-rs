@@ -4,10 +4,9 @@
 # duplicate dependencies, and rustsec advisories (https://rustsec.org/advisories).
 #
 # Install: `cargo install cargo-deny`
-# Check: `cargo deny check` or run `cargo_deny.sh`.
+# Check: `cargo deny --all-features check`, as `scripts/check.sh` does.
 
-# Note: running just `cargo deny check` without a `--target` can result in
-# false positives due to https://github.com/EmbarkStudios/cargo-deny/issues/324
+# Without targets, cargo-deny reports crates that no target here uses.
 [graph]
 targets = [
   { triple = "aarch64-apple-darwin" },
@@ -31,7 +30,7 @@ ignore = []
 
 [bans]
 multiple-versions = "deny"
-wildcards = "allow"        # at least until https://github.com/EmbarkStudios/cargo-deny/issues/241 is fixed
+wildcards = "allow"
 deny = []
 
 skip = []

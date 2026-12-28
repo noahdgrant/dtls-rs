@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{Config, Dtls, Output};
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::{Config, Dtls, Output};
 
 #[derive(Clone, Copy, Debug)]
 enum Version {
@@ -204,7 +204,7 @@ fn dtls12_far_ahead_fragments_do_not_block_handshake_without_cookie() {
 
 /// A server that asks for no cookie never resets its queue during the
 /// handshake. A caller that has verified the peer's address, as ICE does,
-/// runs dimpl this way.
+/// runs dtls-rs this way.
 fn without_cookie() -> Config {
     Config::builder()
         .use_server_cookie(false)

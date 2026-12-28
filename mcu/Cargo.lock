@@ -366,8 +366,26 @@ dependencies = [
 ]
 
 [[package]]
-name = "dimpl"
-version = "0.10.0"
+name = "dtls-psk-mcu"
+version = "0.0.0"
+dependencies = [
+ "aes",
+ "ccm",
+ "cortex-m",
+ "cortex-m-rt",
+ "cortex-m-semihosting",
+ "dtls-rs",
+ "embedded-alloc",
+ "hmac",
+ "lwm2m-client",
+ "lwm2m-core",
+ "rtt-target",
+ "sha2",
+]
+
+[[package]]
+name = "dtls-rs"
+version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -394,24 +412,6 @@ dependencies = [
  "x25519-dalek",
  "x509-cert",
  "zeroize",
-]
-
-[[package]]
-name = "dtls-psk-mcu"
-version = "0.0.0"
-dependencies = [
- "aes",
- "ccm",
- "cortex-m",
- "cortex-m-rt",
- "cortex-m-semihosting",
- "dimpl",
- "embedded-alloc",
- "hmac",
- "lwm2m-client",
- "lwm2m-core",
- "rtt-target",
- "sha2",
 ]
 
 [[package]]

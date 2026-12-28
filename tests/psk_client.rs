@@ -6,11 +6,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::crypto::{CryptoProvider, Dtls12CipherSuite, SecureRandom, rust_crypto};
-use dimpl::{
+use dtls_rs::crypto::{CryptoProvider, Dtls12CipherSuite, SecureRandom, rust_crypto};
+use dtls_rs::{
     Config, ConfigBuilder, ConfigError, CryptoError, CryptoOperation, Dtls, Error, Output,
 };
-use dimpl::{PskClient, PskResolver, SecurityError};
+use dtls_rs::{PskClient, PskResolver, SecurityError};
 
 const IDENTITY: &[u8] = b"my-device";
 const KEY: &[u8] = b"0123456789abcdef";

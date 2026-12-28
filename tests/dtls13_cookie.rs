@@ -13,7 +13,7 @@ mod wolfssl_helper;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dimpl::{Config, Dtls, DtlsCertificate, NamedGroup};
+use dtls_rs::{Config, Dtls, DtlsCertificate, NamedGroup};
 
 use crate::common::drain_outputs;
 use crate::ossl_helper::{DtlsCertOptions, OsslDtlsCert};
@@ -372,7 +372,7 @@ fn dtls13_wolfssl_cookie_only_retry_preserves_key_share() {
                 .expect("receive client retry");
         }
     }
-    assert!(connected, "dimpl client connected");
+    assert!(connected, "dtls-rs client connected");
     assert!(server.is_connected(), "wolfSSL server connected");
 
     let payload = b"cookie retry interop";

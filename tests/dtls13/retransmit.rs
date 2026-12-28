@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Config, Dtls};
+use dtls_rs::{Config, Dtls};
 
 use crate::common::*;
 
 #[test]
 fn dtls13_client_retransmits_on_timeout() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -55,7 +55,7 @@ fn dtls13_client_retransmits_on_timeout() {
 
 #[test]
 fn dtls13_handshake_completes_after_packet_loss() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -124,7 +124,7 @@ fn dtls13_handshake_completes_after_packet_loss() {
 
 #[test]
 fn dtls13_handshake_completes_with_early_packet_loss() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -213,7 +213,7 @@ fn dtls13_handshake_completes_with_early_packet_loss() {
 /// ensuring retransmissions in later rounds get through.
 #[test]
 fn dtls13_handles_bidirectional_packet_loss() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -305,7 +305,7 @@ fn dtls13_handles_bidirectional_packet_loss() {
 /// Test random packet loss pattern (chaos test)
 #[test]
 fn dtls13_survives_random_packet_loss_pattern() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -388,7 +388,7 @@ fn dtls13_survives_random_packet_loss_pattern() {
 /// This test carefully controls packet delivery to verify the actual retransmit behavior.
 #[test]
 fn dtls13_selective_retransmit_only_missing_records() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -612,7 +612,7 @@ fn dtls13_selective_retransmit_only_missing_records() {
 /// Record each timeout value and verify they increase monotonically.
 #[test]
 fn dtls13_retransmit_exponential_backoff() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -699,7 +699,7 @@ fn dtls13_retransmit_exponential_backoff() {
 /// retransmission timer and the handshake still completes.
 #[test]
 fn dtls13_ack_loss_falls_back_to_timer() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -781,7 +781,7 @@ fn dtls13_ack_loss_falls_back_to_timer() {
 /// the HRR exchange and verify the handshake still completes via retransmission.
 #[test]
 fn dtls13_retransmit_during_hrr_flow() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -865,7 +865,7 @@ fn dtls13_retransmit_during_hrr_flow() {
 /// and verify the client eventually returns a timeout error.
 #[test]
 fn dtls13_handshake_timeout_aborts() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -964,7 +964,7 @@ fn dtls13_recovers_from_losing_any_server_flight_datagram() {
 ///
 /// Returns the number of datagrams in the flight.
 fn handshake_losing_server_datagram(lost: usize) -> usize {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");

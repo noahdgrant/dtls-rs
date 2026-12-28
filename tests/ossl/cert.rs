@@ -88,8 +88,7 @@ impl OsslDtlsCert {
         x509b.set_version(2)?; // X509.V3 (zero indexed)
 
         // For Firefox, the serial number must be unique across all certificates, including those of other
-        // processes/machines! See https://github.com/versatica/mediasoup/issues/127#issuecomment-474460153
-        // and https://github.com/algesten/str0m/issues/517
+        // processes/machines!
         let mut serial_buf = [0u8; 16];
         openssl::rand::rand_bytes(&mut serial_buf)?;
 
@@ -108,7 +107,6 @@ impl OsslDtlsCert {
         // (unsigned char*)params.common_name.c_str(), -1, -1, 0) ||
         //
         // libWebRTC allows this name to be configured by the user of the library.
-        // That's a future TODO for str0m.
         let mut nameb = X509Name::builder()?;
         nameb.append_entry_by_nid_with_type(
             Nid::COMMONNAME,

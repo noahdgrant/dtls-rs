@@ -1,7 +1,7 @@
 //! Cryptographic provider traits for pluggable crypto backends.
 //!
 //! This module defines the trait-based interface for cryptographic operations
-//! in dimpl, allowing users to provide custom crypto implementations.
+//! in dtls-rs, allowing users to provide custom crypto implementations.
 //!
 //! # Overview
 //!
@@ -30,8 +30,8 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //! use std::time::Instant;
-//! use dimpl::{Config, Dtls, certificate};
-//! use dimpl::crypto::aws_lc_rs;
+//! use dtls_rs::{Config, Dtls, certificate};
+//! use dtls_rs::crypto::aws_lc_rs;
 //!
 //! let cert = certificate::generate_self_signed_certificate().unwrap();
 //! // Use the default aws-lc-rs provider (implicit)
@@ -70,10 +70,10 @@
 //! ## Example: Custom Cipher Suite
 //!
 //! ```
-//! use dimpl::CryptoError;
-//! use dimpl::crypto::{SupportedDtls12CipherSuite, Cipher, Dtls12CipherSuite, HashAlgorithm};
-//! use dimpl::crypto::{Buf, TmpBuf};
-//! use dimpl::crypto::{Aad, Nonce};
+//! use dtls_rs::CryptoError;
+//! use dtls_rs::crypto::{SupportedDtls12CipherSuite, Cipher, Dtls12CipherSuite, HashAlgorithm};
+//! use dtls_rs::crypto::{Buf, TmpBuf};
+//! use dtls_rs::crypto::{Aad, Nonce};
 //!
 //! #[derive(Debug)]
 //! struct MyCipher;
@@ -319,7 +319,7 @@ pub trait SupportedKxGroup: CryptoSafe {
     }
 
     /// Start a new key exchange, drawing the ephemeral keypair's randomness
-    /// from `rng`. dimpl passes the provider's
+    /// from `rng`. dtls-rs passes the provider's
     /// [`secure_random`](CryptoProvider::secure_random), or the session's own
     /// source if it has one, so a caller that supplies its own randomness gets
     /// it in the key exchange too.
@@ -616,7 +616,7 @@ pub trait SupportedDtls13CipherSuite: CryptoSafe {
 /// ```
 /// # #[cfg(feature = "aws-lc-rs")]
 /// # fn main() {
-/// use dimpl::crypto::{CryptoProvider, aws_lc_rs};
+/// use dtls_rs::crypto::{CryptoProvider, aws_lc_rs};
 ///
 /// // Use the default provider
 /// let provider = aws_lc_rs::default_provider();
@@ -715,7 +715,7 @@ impl CryptoProvider {
     /// ```
     /// # #[cfg(feature = "aws-lc-rs")]
     /// # fn main() {
-    /// use dimpl::crypto::{CryptoProvider, aws_lc_rs};
+    /// use dtls_rs::crypto::{CryptoProvider, aws_lc_rs};
     ///
     /// // Install a default provider (can only be called once per process)
     /// CryptoProvider::install_default(aws_lc_rs::default_provider());
@@ -753,7 +753,7 @@ impl CryptoProvider {
     /// # Example
     ///
     /// ```
-    /// use dimpl::crypto::CryptoProvider;
+    /// use dtls_rs::crypto::CryptoProvider;
     ///
     /// if let Some(provider) = CryptoProvider::get_default() {
     ///     // Use the installed default provider

@@ -5,10 +5,10 @@
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 
-use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, Dtls, Error, HelloVerdict, InvalidStateError};
-use dimpl::{Output, ProtocolVersion, PskResolver, SecurityError};
-use dimpl::{VerifiedClientHello, verify_client_hello};
+use dtls_rs::crypto::Dtls12CipherSuite;
+use dtls_rs::{Config, ConfigBuilder, Dtls, Error, HelloVerdict, InvalidStateError};
+use dtls_rs::{Output, ProtocolVersion, PskResolver, SecurityError};
+use dtls_rs::{VerifiedClientHello, verify_client_hello};
 
 const ADDRESS: &[u8] = b"192.0.2.1:7";
 const SECRET: [u8; 32] = [1; 32];

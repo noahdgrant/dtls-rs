@@ -1,14 +1,16 @@
 [package]
-name = "dimpl"
-authors = ["Martin Algesten <martin@algesten.se>"]
-description = "DTLS 1.2/1.3 implementation (Sans‑IO, Sync)"
-version = "0.10.0"
+name = "dtls-rs"
+# It started as a copy of dimpl, by Martin Algesten and contributors.
+authors = ["Martin Algesten", "Noah Grant"]
+description = "DTLS 1.2 and 1.3 with no I/O and no clock, for small devices and the servers they talk to"
+version = "0.1.0"
+publish = false
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/algesten/dimpl"
+repository = "https://github.com/noahdgrant/dtls-rs"
 readme = "README.md"
-keywords = ["dtls", "tls", "webrtc", "psk"]
-categories = ["network-programming", "cryptography", "security"]
+keywords = ["dtls", "tls", "psk", "coap", "webrtc"]
+categories = ["network-programming", "cryptography", "embedded", "no-std"]
 
 # MSRV
 rust-version = "1.89.0"
@@ -16,7 +18,7 @@ rust-version = "1.89.0"
 [features]
 default = ["std", "aws-lc-rs", "rcgen"]
 
-# The standard library. Without it, dimpl is `no_std` with `alloc`.
+# The standard library. Without it, dtls-rs is `no_std` with `alloc`.
 # With it, the RustCrypto curves keep their default precomputed tables (faster, but larger
 # code: a no_std build for a microcontroller can do without them).
 std = [

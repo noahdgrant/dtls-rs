@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::crypto::{CryptoProvider, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
-use dimpl::{CertificateError, CertificateType, Config, Credentials, CryptoError, Dtls};
-use dimpl::{DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver};
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::crypto::{CryptoProvider, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
+use dtls_rs::{CertificateError, CertificateType, Config, Credentials, CryptoError, Dtls};
+use dtls_rs::{DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_STEPS: usize = 60;
@@ -242,7 +242,7 @@ fn verify_forged(data: &[u8]) {
     let peer = &identities().peer;
     let mut key = peer.public_key.clone();
     let mut certificate = peer.certificate.certificate.clone();
-    for change in data.chunks_exact(3).take(6) {
+    for change in data.as_chunks::<3>().0.iter().take(6) {
         let at = usize::from(u16::from_be_bytes([change[0], change[1]]));
         for bytes in [&mut key, &mut certificate] {
             let at = at % bytes.len();

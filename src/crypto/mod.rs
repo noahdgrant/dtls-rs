@@ -35,7 +35,7 @@ pub(crate) use dtls_aead::Iv;
 pub use crate::buffer::{Buf, TmpBuf};
 
 // Re-export all provider traits and types (similar to rustls structure)
-// This allows users to do: use dimpl::crypto::{CryptoProvider, SupportedDtls12CipherSuite, ...};
+// This allows users to do: use dtls_rs::crypto::{CryptoProvider, SupportedDtls12CipherSuite, ...};
 pub use provider::{
     ActiveKeyExchange, Cipher, CryptoProvider, CryptoSafe, FillRandom, GeneratedSigningKey,
     HashContext, HashProvider, HmacProvider, KeyProvider, SecureRandom, SignatureVerifier,

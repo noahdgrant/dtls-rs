@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Config, Dtls, DtlsCertificate, NamedGroup};
+use dtls_rs::{Config, Dtls, DtlsCertificate, NamedGroup};
 
 use crate::common::*;
 
 #[test]
 fn dtls13_handshake_with_small_mtu() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -77,7 +77,7 @@ fn dtls13_minimum_mtu_hybrid_retry_with_configured_queue_capacity() {
 }
 
 fn check_minimum_mtu_hybrid_retry(new_server: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls) {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let client_config = Config::builder()
         .mtu(64)
@@ -118,7 +118,7 @@ fn auto_server_accepts_minimum_mtu_hybrid_cookie_retry() {
 
 #[test]
 fn dtls13_large_application_data_fragmented() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -188,7 +188,7 @@ fn dtls13_large_application_data_fragmented() {
 
 #[test]
 fn dtls13_fragmentation_during_hrr() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -278,7 +278,7 @@ fn dtls13_fragmentation_during_hrr() {
 
 #[test]
 fn dtls13_fragmented_handshake_with_packet_loss() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -407,7 +407,7 @@ fn dtls13_fragmented_handshake_with_packet_loss() {
 /// to create a 10-byte overlap, and verifies the server completes the handshake.
 #[test]
 fn dtls13_overlapping_fragments_reassembled_successfully() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -556,7 +556,7 @@ fn dtls13_overlapping_fragments_reassembled_successfully() {
 
 #[test]
 fn dtls13_handshake_flight_over_12_records() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 

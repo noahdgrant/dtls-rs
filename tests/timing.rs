@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::NamedGroup;
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{Config, Dtls, DtlsCertificate, Error, Output, ProtocolVersion, TimeoutError};
+use dtls_rs::NamedGroup;
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::{Config, Dtls, DtlsCertificate, Error, Output, ProtocolVersion, TimeoutError};
 
 #[path = "dtls13/common.rs"]
 mod common;
@@ -485,7 +485,7 @@ fn clients_start_at_emission_not_construction_or_timeout() {
         client
             .handle_timeout(late)
             .expect("queue initial ClientHello");
-        // Test-only polling exception (#161): keep ClientHello queued across a
+        // Test-only polling exception: keep ClientHello queued across a
         // clock update to prove its timers start at emission, not construction.
         let emission = late + Duration::from_secs(60);
         client
@@ -513,7 +513,7 @@ fn too_small_output_does_not_start_or_exhaust_client_timers() {
         let mut client = version.endpoint(config(), certificate.clone(), base);
         client.set_active(true);
         client.handle_timeout(base).expect("queue ClientHello");
-        // Test-only polling exception (#161): retain the packet after each
+        // Test-only polling exception: retain the packet after each
         // BufferTooSmall to verify neither timer runs before successful output.
         for seconds in [1, 10, 100] {
             client
@@ -1069,7 +1069,7 @@ fn first_client_fragment_starts_deadline_and_later_emissions_do_not_refresh_it()
         let mut client = version.endpoint(config.clone(), certificate.clone(), base);
         client.set_active(true);
         client.handle_timeout(base).expect("queue fragments");
-        // Test-only polling exception (#161): leave the first fragment pending
+        // Test-only polling exception: leave the first fragment pending
         // after BufferTooSmall while advancing the logical clock.
         assert!(matches!(
             client.poll_output(&mut []),
@@ -1081,7 +1081,7 @@ fn first_client_fragment_starts_deadline_and_later_emissions_do_not_refresh_it()
             .expect("no emitted fragments yet");
         let mut buffer = [0; 64];
         assert!(matches!(client.poll_output(&mut buffer), Output::Packet(_)));
-        // Test-only polling exception (#161): pause after the first fragment
+        // Test-only polling exception: pause after the first fragment
         // to verify later fragments cannot refresh the original deadline.
         client
             .handle_timeout(emission + Duration::from_millis(70))

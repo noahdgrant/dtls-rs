@@ -6,7 +6,7 @@ use crate::instant::{Instant, anchor};
 pub trait InstantExt {
     /// Convert an Instant to a Duration for unix time.
     ///
-    /// Uses the wall-clock time recorded with dimpl's `Instant` anchor, so the
+    /// Uses the wall-clock time recorded with dtls-rs's `Instant` anchor, so the
     /// result is as accurate as the system clock was then. `None` if that
     /// clock, or the result, is before the unix epoch.
     fn to_unix_duration(&self) -> Option<Duration>;

@@ -5,12 +5,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dimpl::SecurityError;
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm};
-use dimpl::crypto::{SignatureAlgorithm, SignatureVerifier};
-use dimpl::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
-use dimpl::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
+use dtls_rs::SecurityError;
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm};
+use dtls_rs::crypto::{SignatureAlgorithm, SignatureVerifier};
+use dtls_rs::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
+use dtls_rs::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
 
 use CertificateType::{RawPublicKey, X509};
 
@@ -139,7 +139,7 @@ impl SignatureVerifier for Gullible {
 }
 
 /// An endpoint that shows a public key that is not its own. Without its own check of the
-/// signature, dimpl does not notice.
+/// signature, dtls-rs does not notice.
 fn impostor(credentials: Credentials, active: bool) -> Dtls {
     let provider = CryptoProvider {
         signature_verification: &Gullible,
@@ -554,7 +554,7 @@ fn no_type_in_common_ends_the_handshake() {
 fn a_server_cannot_select_what_was_not_offered() {
     let (client, server) = (Identity::new(), Identity::new());
     let not_offered = Some(CertificateError::CertificateTypeNotOffered.into());
-    // 1 is OpenPGP, which dimpl does not know
+    // 1 is OpenPGP, which dtls-rs does not know
     for (types, selected, description) in [
         (&[RawPublicKey][..], 0, 47),
         (&[RawPublicKey], 1, 47),
@@ -911,34 +911,34 @@ fn private_keys_of_openssl_load_in_all_their_forms() {
     }
 }
 
-/// Run a handshake with OpenSSL, and send data both ways. Returns what dimpl said, and whether
+/// Run a handshake with OpenSSL, and send data both ways. Returns what dtls-rs said, and whether
 /// the data passed. It does not if OpenSSL refuses us.
-fn handshake_with_ossl(dimpl: &mut Dtls, ossl: &mut OsslDtlsImpl) -> (DrainedOutputs, bool) {
+fn handshake_with_ossl(dtls_rs: &mut Dtls, ossl: &mut OsslDtlsImpl) -> (DrainedOutputs, bool) {
     let mut outputs = DrainedOutputs::default();
     let mut events = VecDeque::new();
     let now = Instant::now();
-    dimpl.handle_timeout(now).expect("start");
-    ossl.set_active(!dimpl.is_active());
+    dtls_rs.handle_timeout(now).expect("start");
+    ossl.set_active(!dtls_rs.is_active());
     let mut sent = false;
     loop {
-        let from_dimpl = keep(&mut outputs, drain_outputs(dimpl));
+        let from_dtls_rs = keep(&mut outputs, drain_outputs(dtls_rs));
         if !ossl.is_connected() && ossl.handle_handshake(&mut events).is_err() {
             return (outputs, false);
         }
-        let mut idle = from_dimpl.is_empty();
-        for packet in from_dimpl {
+        let mut idle = from_dtls_rs.is_empty();
+        for packet in from_dtls_rs {
             if ossl.handle_receive(&packet, &mut events).is_err() {
                 return (outputs, false);
             }
         }
         while let Some(packet) = ossl.poll_datagram() {
             idle = false;
-            dimpl.handle_packet(&packet).expect("dimpl");
+            dtls_rs.handle_packet(&packet).expect("dtls-rs");
         }
         if outputs.connected && ossl.is_connected() && !sent {
             sent = true;
             idle = false;
-            dimpl.send_application_data(b"ping").expect("send");
+            dtls_rs.send_application_data(b"ping").expect("send");
             ossl.handle_input(b"pong").expect("send");
         }
         if idle {
@@ -960,7 +960,7 @@ const OSSL_SUITE: &str = "ECDHE-ECDSA-AES128-GCM-SHA256";
 fn one_suite() -> ConfigBuilder {
     #[cfg(feature = "rust-crypto")]
     let builder = Config::builder()
-        .with_crypto_provider(dimpl::crypto::rust_crypto::default_provider())
+        .with_crypto_provider(dtls_rs::crypto::rust_crypto::default_provider())
         .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8]);
     #[cfg(not(feature = "rust-crypto"))]
     let builder =
@@ -981,9 +981,9 @@ fn both_types_work_with_openssl_in_both_roles() {
             })
             .expect("OpenSSL endpoint");
             let (credentials, _) = us.credentials(&[X509, RawPublicKey], &peer);
-            let mut dimpl = endpoint_with(one_suite(), credentials, active);
+            let mut dtls_rs = endpoint_with(one_suite(), credentials, active);
 
-            let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
+            let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
             let what = format!("client {active}, {certificate_type:?}: {outputs:?}");
             assert!(passed, "{what}");
             let shown = Some(peer.shown(certificate_type).to_vec());
@@ -1006,8 +1006,8 @@ fn a_client_without_the_type_that_openssl_asks_for_sends_none() {
     })
     .expect("OpenSSL endpoint");
     let (credentials, _) = us.credentials(&[RawPublicKey], &peer);
-    let mut dimpl = endpoint_with(one_suite(), credentials.accept(&[X509]), true);
-    let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
+    let mut dtls_rs = endpoint_with(one_suite(), credentials.accept(&[X509]), true);
+    let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
     assert!(passed, "{outputs:?}");
 }
 
@@ -1136,23 +1136,26 @@ fn openssl_reads_our_server_name_and_we_read_its_own() {
         })
         .expect("OpenSSL endpoint");
         let (credentials, _) = us.credentials(&[X509], &peer);
-        let credentials = credentials.with_server_name("from.dimpl.example");
-        let mut dimpl = endpoint_with(one_suite(), credentials, active);
+        let credentials = credentials.with_server_name("from.dtls-rs.example");
+        let mut dtls_rs = endpoint_with(one_suite(), credentials, active);
         if !active {
             ossl.set_host_name("from.openssl.example").expect("name");
         }
 
-        let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
+        let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
         assert!(passed, "client {active}: {outputs:?}");
         if active {
-            assert_eq!(seen.lock().unwrap().as_deref(), Some("from.dimpl.example"));
+            assert_eq!(
+                seen.lock().unwrap().as_deref(),
+                Some("from.dtls-rs.example")
+            );
         } else {
-            assert_eq!(dimpl.server_name(), Some("from.openssl.example"));
+            assert_eq!(dtls_rs.server_name(), Some("from.openssl.example"));
         }
     }
 }
 
-/// Certificates that nobody looks at but the verifier: dimpl only reads the first.
+/// Certificates that nobody looks at but the verifier: dtls-rs only reads the first.
 fn intermediates(count: usize, size: usize) -> Vec<Vec<u8>> {
     (0..count).map(|i| vec![i as u8; size]).collect()
 }
@@ -1255,7 +1258,7 @@ fn chains_work_with_openssl_in_both_roles() {
     let der = |cert: &OsslDtlsCert| cert.x509.to_der().expect("DER");
     for active in [true, false] {
         for with_chain in [true, false] {
-            let ours = OsslDtlsCert::signed("dimpl", &between);
+            let ours = OsslDtlsCert::signed("dtls-rs", &between);
             let theirs = OsslDtlsCert::signed("openssl", &between);
             let intermediates = with_chain.then(|| der(&between));
 
@@ -1279,9 +1282,9 @@ fn chains_work_with_openssl_in_both_roles() {
                 private_key: ours.pkey.private_key_to_pkcs8().expect("private key"),
             });
             let config = one_suite().intermediates(intermediates);
-            let mut dimpl = endpoint_with(config, credentials, active);
+            let mut dtls_rs = endpoint_with(config, credentials, active);
 
-            let (outputs, passed) = handshake_with_ossl(&mut dimpl, &mut ossl);
+            let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
             // Without the certificate in between, OpenSSL does not get to the authority.
             assert_eq!(passed, with_chain, "client {active}: {outputs:?}");
             assert_eq!(ossl.is_connected(), with_chain);

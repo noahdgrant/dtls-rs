@@ -3,7 +3,7 @@
 A firmware that measures what `PskClient` takes with `TLS_PSK_WITH_AES_128_CCM_8`: flash, the most heap and stack at each step, and time.
 It is for measuring only. Its random numbers are always the same.
 
-[`src/crypto.rs`](src/crypto.rs) is a crypto provider with that one cipher suite, so that no elliptic curve, certificate or AES-GCM is linked. It needs none of `dimpl`'s features.
+[`src/crypto.rs`](src/crypto.rs) is a crypto provider with that one cipher suite, so that no elliptic curve, certificate or AES-GCM is linked. It needs none of `dtls-rs`'s features.
 
 ## In QEMU, with both ends on the chip
 
@@ -17,7 +17,7 @@ qemu-system-arm -M mps2-an386 -nographic -serial null -monitor none -icount shif
 
 With `-icount shift=6` QEMU counts instructions and not cycles: 1.6 ticks are one instruction.
 
-`--no-default-features --features qemu,all-crypto` has all of `dimpl`'s cryptography instead.
+`--no-default-features --features qemu,all-crypto` has all of `dtls-rs`'s cryptography instead.
 `--features forged` also shows what forged datagrams make the client keep before the server's answer, which `max_queue_rx_bytes` limits.
 `HEAP_KIB` is the size of the heap, 64 unless set.
 

@@ -9,8 +9,8 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use dimpl::crypto::rust_crypto;
-use dimpl::{Config, Dtls, HelloVerdict, Output, PskResolver, verify_client_hello};
+use dtls_rs::crypto::rust_crypto;
+use dtls_rs::{Config, Dtls, HelloVerdict, Output, PskResolver, verify_client_hello};
 use libfuzzer_sys::fuzz_target;
 
 const SECRETS: [[u8; 32]; 2] = [[1; 32], [2; 32]];

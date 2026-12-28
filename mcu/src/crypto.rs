@@ -7,7 +7,7 @@ use ccm::{
     aead::AeadInOut,
     consts::{U8, U12},
 };
-use dimpl::{
+use dtls_rs::{
     CryptoError, CryptoOperation,
     crypto::{
         Aad, Buf, Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm, HashContext,
@@ -48,6 +48,10 @@ impl SignatureVerifier for NoCertificates {
         _: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Err(failed(CryptoOperation::VerifySignature))
+    }
+
+    fn check_public_key(&self, _: &[u8]) -> Result<(), CryptoError> {
+        Err(CryptoError::UnsupportedPublicKeyAlgorithm)
     }
 }
 
