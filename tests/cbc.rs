@@ -15,9 +15,9 @@ use cbc_peer::{ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
 use cbc_peer::{HEADER_LEN, IV_LEN, MAC_LEN, Offer};
 use cbc_peer::{PSK_AES128_CBC_SHA256, Polled, Protection, Session};
 use cbc_peer::{accept, begin_to_accept, connect, poll, read_client_hello, records};
-use dimpl::crypto::Dtls12CipherSuite;
-use dimpl::{Config, ConfigBuilder, ConfigError, Dtls, Error, HelloVerdict, Output, PskClient};
-use dimpl::{PskResolver, verify_client_hello};
+use dtls_rs::crypto::Dtls12CipherSuite;
+use dtls_rs::{Config, ConfigBuilder, ConfigError, Dtls, Error, HelloVerdict, Output, PskClient};
+use dtls_rs::{PskResolver, verify_client_hello};
 use openssl::ssl::SslOptions;
 use ossl_helper::{DtlsEvent, NO_ENCRYPT_THEN_MAC, OsslDtlsImpl};
 
@@ -69,7 +69,8 @@ fn psk_client_at(now: Instant, builder: ConfigBuilder) -> Dtls {
 /// A config with the provider that has all suites of these tests.
 fn any_suite() -> ConfigBuilder {
     #[cfg(feature = "rust-crypto")]
-    return Config::builder().with_crypto_provider(dimpl::crypto::rust_crypto::default_provider());
+    return Config::builder()
+        .with_crypto_provider(dtls_rs::crypto::rust_crypto::default_provider());
     #[cfg(not(feature = "rust-crypto"))]
     Config::builder()
 }
@@ -87,14 +88,14 @@ fn offer(encrypt_then_mac: bool) -> Offer<'static> {
     }
 }
 
-/// Which side dimpl is.
+/// Which side dtls-rs is.
 #[derive(Clone, Copy, Debug)]
 enum Role {
     Server,
     Client,
 }
 
-/// Each side of dimpl, with and without encrypt-then-MAC.
+/// Each side of dtls-rs, with and without encrypt-then-MAC.
 const EVERY: [(Role, bool); 4] = [
     (Role::Server, false),
     (Role::Server, true),
@@ -126,7 +127,7 @@ fn session(role: Role, encrypt_then_mac: bool) -> (Dtls, Session) {
     session_with(role, encrypt_then_mac, builder(&[PSK_CBC]))
 }
 
-/// What dimpl says to a datagram: neither an error nor an answer.
+/// What dtls-rs says to a datagram: neither an error nor an answer.
 fn receive(dtls: &mut Dtls, packet: &[u8]) -> Vec<Vec<u8>> {
     dtls.handle_packet(packet).expect("no error");
     let Polled {
@@ -426,7 +427,7 @@ fn they_are_off_unless_the_config_names_them() {
 
     let mut server = Dtls::new_12_psk(Arc::new(config), Instant::now());
     let error = handshake_with_ossl(&mut server, &mut ossl_with_cbc(true)).expect_err("no suite");
-    let expected = dimpl::SecurityError::NoMutuallyAcceptableCipherSuite;
+    let expected = dtls_rs::SecurityError::NoMutuallyAcceptableCipherSuite;
     assert_eq!(error, Error::SecurityError(expected));
 
     // All suites are those without CBC, whoever turns the feature on.
@@ -858,8 +859,8 @@ fn pre_shared_keys_work_with_openssl() {
 
 #[cfg(feature = "rcgen")]
 mod certificates {
-    use dimpl::certificate::generate_self_signed_certificate;
-    use dimpl::{Credentials, PeerRejected, PeerVerifier};
+    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls_rs::{Credentials, PeerRejected, PeerVerifier};
     use ossl_helper::{CertificateTypes, DtlsCertOptions, OsslDtlsCert, set_certificate_types};
 
     use super::*;
@@ -1031,7 +1032,7 @@ mod certificates {
             let at = HEADER_LEN + 12 + 35;
             assert_eq!(packet[at..at + 2], gcm.as_u16().to_be_bytes());
             packet[at..at + 2].copy_from_slice(&ECDSA_CBC.as_u16().to_be_bytes());
-            let refused = dimpl::SecurityError::ServerSelectedDisallowedCipherSuite(ECDSA_CBC);
+            let refused = dtls_rs::SecurityError::ServerSelectedDisallowedCipherSuite(ECDSA_CBC);
             assert_eq!(
                 client.handle_packet(&packet),
                 Err(Error::SecurityError(refused))

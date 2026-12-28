@@ -127,8 +127,6 @@ pub fn generate_self_signed_certificate_with(
 
     // Serial number: must be unique for Firefox compatibility, not only across all certificates
     // of this process, but also across all certificates of other processes/machines!
-    // See: https://github.com/versatica/mediasoup/issues/127#issuecomment-474460153
-    // and https://github.com/algesten/str0m/issues/517
     // Drawn from the provider's random source. The key pair comes from the key provider, which
     // like the key exchange groups uses its backend's own generator.
     let mut serial_buf = [0u8; 16];

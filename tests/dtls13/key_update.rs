@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Config, Dtls};
+use dtls_rs::{Config, Dtls};
 
 use crate::common::*;
 
@@ -11,7 +11,7 @@ use crate::common::*;
 /// Uses a low limit so the test can observe multiple transparent KeyUpdates.
 #[test]
 fn dtls13_key_update_on_aead_limit() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -92,7 +92,7 @@ fn dtls13_key_update_on_aead_limit() {
 /// simultaneous KeyUpdate contention.
 #[test]
 fn dtls13_key_update_bidirectional_after_limit() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -204,7 +204,7 @@ fn dtls13_key_update_bidirectional_after_limit() {
 /// when packets arrive out of order during the key transition.
 #[test]
 fn dtls13_key_update_old_epoch_packet_still_decrypted() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -346,7 +346,7 @@ fn dtls13_key_update_old_epoch_packet_still_decrypted() {
 /// and all messages must still be received.
 #[test]
 fn dtls13_key_update_multiple_sequential() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -430,7 +430,7 @@ fn dtls13_key_update_multiple_sequential() {
 /// subsequent data exchange must work normally.
 #[test]
 fn dtls13_key_update_with_packet_loss() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -556,7 +556,7 @@ fn dtls13_key_update_with_packet_loss() {
 /// exercising many more KeyUpdate cycles than the limit=10 tests above.
 #[test]
 fn dtls13_key_update_high_frequency() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -638,7 +638,7 @@ fn dtls13_key_update_high_frequency() {
 /// Losing the first ACK must not strand either peer's KeyUpdate.
 #[test]
 fn dtls13_key_update_retransmission_is_acked_again() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     for sender_is_client in [false, true] {
         let now = Instant::now();

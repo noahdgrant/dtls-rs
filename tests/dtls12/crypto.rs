@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dimpl::crypto::{Dtls12CipherSuite, SignatureAlgorithm};
-use dimpl::{Config, Dtls, Output};
+use dtls_rs::crypto::{Dtls12CipherSuite, SignatureAlgorithm};
+use dtls_rs::{Config, Dtls, Output};
 
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, DtlsPKeyType, OsslDtlsCert};
 
@@ -77,12 +77,12 @@ fn dtls12_all_cipher_suites() {
             continue;
         }
 
-        eprintln!("Testing suite (dimpl client ↔️ ossl server): {:?}", suite);
+        eprintln!("Testing suite (dtls-rs client ↔️ ossl server): {:?}", suite);
 
-        run_dimpl_client_vs_ossl_server_for_suite(suite);
+        run_dtls_rs_client_vs_ossl_server_for_suite(suite);
 
-        eprintln!("Testing suite (ossl client ↔️ dimpl server): {:?}", suite);
-        run_ossl_client_vs_dimpl_server_for_suite(suite);
+        eprintln!("Testing suite (ossl client ↔️ dtls-rs server): {:?}", suite);
+        run_ossl_client_vs_dtls_rs_server_for_suite(suite);
     }
 }
 
@@ -107,7 +107,7 @@ fn config_for_suite(suite: Dtls12CipherSuite) -> Arc<Config> {
     )
 }
 
-fn run_dimpl_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
+fn run_dtls_rs_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
     // Generate certificates for both client and server matching the suite's signature algorithm
     let pkey_type = match suite.signature_algorithm() {
         Some(SignatureAlgorithm::ECDSA) => DtlsPKeyType::EcDsaP256,
@@ -131,7 +131,7 @@ fn run_dimpl_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
         .expect("Failed to create DTLS server");
     server.set_active(false);
 
-    // Initialize dimpl client restricted to the single suite.
+    // Initialize dtls-rs client restricted to the single suite.
     let config = config_for_suite(suite);
 
     // DER encodings for our client
@@ -145,7 +145,7 @@ fn run_dimpl_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
 
     let mut client = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: client_x509_der,
             private_key: client_pkey_der,
         },
@@ -217,7 +217,7 @@ fn run_dimpl_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
     );
 }
 
-fn run_ossl_client_vs_dimpl_server_for_suite(suite: Dtls12CipherSuite) {
+fn run_ossl_client_vs_dtls_rs_server_for_suite(suite: Dtls12CipherSuite) {
     // Generate certificates for both ends
     let pkey_type = match suite.signature_algorithm() {
         Some(SignatureAlgorithm::ECDSA) => DtlsPKeyType::EcDsaP256,
@@ -240,7 +240,7 @@ fn run_ossl_client_vs_dimpl_server_for_suite(suite: Dtls12CipherSuite) {
         .expect("Failed to create DTLS client");
     ossl_client.set_active(true);
 
-    // dimpl server with single-suite config.
+    // dtls-rs server with single-suite config.
     let config = config_for_suite(suite);
 
     let server_x509_der = server_cert.x509.to_der().expect("server cert der");
@@ -253,7 +253,7 @@ fn run_ossl_client_vs_dimpl_server_for_suite(suite: Dtls12CipherSuite) {
 
     let mut server = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: server_x509_der,
             private_key: server_pkey_der,
         },
@@ -330,7 +330,7 @@ fn run_ossl_client_vs_dimpl_server_for_suite(suite: Dtls12CipherSuite) {
     assert_eq!(
         server_kx_group,
         Some(NAMED_GROUP_X25519),
-        "dimpl server should negotiate X25519 for suite {:?}",
+        "dtls-rs server should negotiate X25519 for suite {:?}",
         suite
     );
 }

@@ -10,8 +10,8 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use dimpl::crypto::{Dtls12CipherSuite, rust_crypto};
-use dimpl::{Config, ConfigBuilder, Dtls, Output, PskClient, PskResolver};
+use dtls_rs::crypto::{Dtls12CipherSuite, rust_crypto};
+use dtls_rs::{Config, ConfigBuilder, Dtls, Output, PskClient, PskResolver};
 use libfuzzer_sys::fuzz_target;
 
 const SECRET: &[u8] = b"secret";

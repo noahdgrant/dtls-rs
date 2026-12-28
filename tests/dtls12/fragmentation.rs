@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use dimpl::{Config, Dtls, Output};
+use dtls_rs::{Config, Dtls, Output};
 
 #[cfg(feature = "rcgen")]
 use crate::common::*;
@@ -56,7 +56,7 @@ fn run_client_server_with_mtu(mtu: usize) -> (usize, usize) {
 
     let mut client = Dtls::new_12(
         config,
-        dimpl::DtlsCertificate {
+        dtls_rs::DtlsCertificate {
             certificate: client_x509_der,
             private_key: client_pkey_der,
         },
@@ -224,11 +224,11 @@ fn dtls12_fragmentation_increases_packet_count() {
 
 #[test]
 #[cfg(feature = "rcgen")]
-fn dtls12_fragmentation_dimpl_to_dimpl() {
-    //! Verify that a dimpl-to-dimpl handshake completes successfully with a
+fn dtls12_fragmentation_dtls_rs_to_dtls_rs() {
+    //! Verify that a dtls-rs-to-dtls-rs handshake completes successfully with a
     //! small MTU that forces handshake message fragmentation.
 
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -287,11 +287,11 @@ fn dtls12_fragmentation_dimpl_to_dimpl() {
 
     assert!(
         client_connected,
-        "Client should connect with small MTU (dimpl-to-dimpl)"
+        "Client should connect with small MTU (dtls-rs-to-dtls-rs)"
     );
     assert!(
         server_connected,
-        "Server should connect with small MTU (dimpl-to-dimpl)"
+        "Server should connect with small MTU (dtls-rs-to-dtls-rs)"
     );
     assert!(
         max_packet_size <= 200,
@@ -307,7 +307,7 @@ fn dtls12_fragmented_handshake_with_packet_loss() {
     //! Drop the first packet of the first flight, then trigger a retransmit.
     //! Verify the handshake still completes.
 
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -388,7 +388,7 @@ fn dtls12_out_of_order_fragments() {
     //! reverse the packet order. Verify the handshake still completes, proving
     //! fragment reassembly handles out-of-order delivery.
 
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 

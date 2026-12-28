@@ -1,8 +1,8 @@
-//! dimpl's point in time.
+//! dtls-rs's point in time.
 //!
 //! [`Instant`] is the same type with and without the `std` feature, so
 //! enabling `std` (Cargo features are additive) never changes what code
-//! written for a `no_std` build sees. dimpl never reads a clock itself: the
+//! written for a `no_std` build sees. dtls-rs never reads a clock itself: the
 //! caller supplies the time.
 //!
 //! - In every build, an `Instant` can be made from a monotonic count since an
@@ -89,13 +89,13 @@ impl Instant {
     }
 }
 
-/// The `std::time::Instant` that dimpl's zero stands for, and the
+/// The `std::time::Instant` that dtls-rs's zero stands for, and the
 /// `SystemTime` of the same moment (for DTLS 1.2's `gmt_unix_time`; `None` if
 /// the system clock can't go back that far).
 ///
 /// Fixed the first time it's needed, about a year before then (less only
 /// where `std::time::Instant` can't go back that far), so that any instant
-/// the caller took before dimpl first saw one still converts.
+/// the caller took before dtls-rs first saw one still converts.
 #[cfg(feature = "std")]
 pub fn anchor() -> &'static (std::time::Instant, Option<std::time::SystemTime>) {
     use std::sync::OnceLock;
@@ -148,11 +148,11 @@ impl Sub<Instant> for Instant {
 
 #[cfg(feature = "std")]
 impl From<std::time::Instant> for Instant {
-    /// Exact, except that an instant from before dimpl's anchor (about a year
-    /// before dimpl first saw a time) becomes the anchor itself.
+    /// Exact, except that an instant from before dtls-rs's anchor (about a year
+    /// before dtls-rs first saw a time) becomes the anchor itself.
     fn from(t: std::time::Instant) -> Self {
         let Some(since) = t.checked_duration_since(anchor().0) else {
-            warn!("std::time::Instant from before dimpl's time anchor: using the anchor");
+            warn!("std::time::Instant from before dtls-rs's time anchor: using the anchor");
             return Instant(0);
         };
         Instant(u64::try_from(since.as_nanos()).unwrap_or(u64::MAX))
@@ -210,7 +210,7 @@ mod tests {
         let later = Instant::now();
         let early: Instant = early.into();
         assert!(later - early >= Duration::from_millis(2));
-        // A minute earlier than dimpl's first conversion still converts exactly.
+        // A minute earlier than dtls-rs's first conversion still converts exactly.
         if let Some(minute_ago) = std::time::Instant::now().checked_sub(Duration::from_secs(60)) {
             let d = Instant::from(minute_ago);
             assert_eq!(std::time::Instant::from(d), minute_ago);

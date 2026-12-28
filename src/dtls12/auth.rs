@@ -316,6 +316,7 @@ fn check_key_pair(
     private_key: &mut dyn SigningKey,
     config: &Config,
 ) -> Result<(), Error> {
+    // Only signed and checked here. The text is as old as the crate, and has its first name.
     const DATA: &[u8] = b"dimpl raw public key";
 
     if private_key.public_key().as_deref() == Some(public_key) {

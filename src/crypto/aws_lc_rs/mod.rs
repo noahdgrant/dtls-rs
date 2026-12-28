@@ -1,6 +1,6 @@
-//! AWS-LC-RS cryptographic provider implementation for dimpl.
+//! AWS-LC-RS cryptographic provider implementation for dtls-rs.
 //!
-//! This module provides the default cryptographic backend for dimpl using
+//! This module provides the default cryptographic backend for dtls-rs using
 //! [aws-lc-rs](https://github.com/aws/aws-lc-rs), Amazon's cryptographic library
 //! based on AWS-LC (a fork of BoringSSL).
 //!
@@ -8,10 +8,10 @@
 //!
 //! This module is only available when the `aws-lc-rs` feature is enabled. The `aws-lc-rs`
 //! feature is included in the default features, so it's enabled by default. To use
-//! dimpl without this module, disable default features:
+//! dtls-rs without this module, disable default features:
 //!
 //! ```toml
-//! dimpl = { version = "...", default-features = false }
+//! dtls-rs = { version = "...", default-features = false }
 //! ```
 //!
 //! # Usage
@@ -23,7 +23,7 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //! use std::time::Instant;
-//! use dimpl::{Config, Dtls, certificate};
+//! use dtls_rs::{Config, Dtls, certificate};
 //!
 //! let cert = certificate::generate_self_signed_certificate().unwrap();
 //! // Implicitly uses aws-lc-rs default provider
@@ -41,8 +41,8 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //! use std::time::Instant;
-//! use dimpl::{Config, Dtls, certificate};
-//! use dimpl::crypto::aws_lc_rs;
+//! use dtls_rs::{Config, Dtls, certificate};
+//! use dtls_rs::crypto::aws_lc_rs;
 //!
 //! let cert = certificate::generate_self_signed_certificate().unwrap();
 //! let config = Arc::new(

@@ -1743,7 +1743,7 @@ impl Engine {
 
         // A gap keeps `maybe_schedule_handshake_ack` wanting a zero-delay ACK.
         // After we flush one, wait RTO/4 before arming another so poll/handle_timeout
-        // cannot busy-loop sending ACKs with the clock stuck (issue #213).
+        // cannot busy-loop sending ACKs with the clock stuck.
         if self.has_gap_in_incoming_handshake() {
             self.handshake_ack_deadline = Some(deadline(now, self.timers.rto() / 4));
         }

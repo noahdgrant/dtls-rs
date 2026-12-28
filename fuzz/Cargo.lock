@@ -324,8 +324,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "dimpl"
-version = "0.10.0"
+name = "dtls-rs"
+version = "0.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -358,11 +358,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "dimpl-fuzz"
+name = "dtls-rs-fuzz"
 version = "0.0.0"
 dependencies = [
  "aes",
- "dimpl",
+ "dtls-rs",
  "hmac",
  "libfuzzer-sys",
  "sha2",

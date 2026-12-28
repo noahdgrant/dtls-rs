@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::crypto::{Dtls12CipherSuite, NamedGroup};
-use dimpl::{Config, Dtls, Error, PskResolver, SecurityError};
+use dtls_rs::crypto::{Dtls12CipherSuite, NamedGroup};
+use dtls_rs::{Config, Dtls, Error, PskResolver, SecurityError};
 
 use crate::common::{deliver_packets, drain_outputs};
 use crate::ossl_helper::{DtlsEvent, OsslDtlsImpl};
@@ -151,11 +151,11 @@ fn psk_configs_for_suite(suite: Dtls12CipherSuite) -> (Arc<Config>, Arc<Config>)
     (client, server)
 }
 
-fn psk_provider(suites: &[Dtls12CipherSuite]) -> dimpl::crypto::CryptoProvider {
+fn psk_provider(suites: &[Dtls12CipherSuite]) -> dtls_rs::crypto::CryptoProvider {
     let mut provider = match suites {
         #[cfg(feature = "rust-crypto")]
         suites if suites.contains(&Dtls12CipherSuite::PSK_AES128_CCM_8) => {
-            dimpl::crypto::rust_crypto::default_provider()
+            dtls_rs::crypto::rust_crypto::default_provider()
         }
         _ => Config::default().crypto_provider().clone(),
     };
@@ -497,13 +497,13 @@ fn psk_valid_identity_succeeds() {
         }
     }
 
-    let server_config = dimpl::Config::builder()
+    let server_config = dtls_rs::Config::builder()
         .with_psk_server(None, Arc::new(AlwaysPassResolver))
         .build()
         .expect("server config should build");
     let mut server = Dtls::new_12_psk(Arc::new(server_config), Instant::now());
 
-    let client_config = dimpl::Config::builder()
+    let client_config = dtls_rs::Config::builder()
         .with_psk_client(b"test_identity".to_vec(), Arc::new(AlwaysPassResolver))
         .build()
         .expect("client config should build");
@@ -667,7 +667,7 @@ fn ossl_cipher(suite: Dtls12CipherSuite) -> &'static str {
 }
 
 #[test]
-fn dtls12_psk_dimpl_client_vs_ossl_server() {
+fn dtls12_psk_dtls_rs_client_vs_ossl_server() {
     let _ = env_logger::try_init();
 
     for &suite in PSK_SUITES {
@@ -711,7 +711,10 @@ fn dtls12_psk_dimpl_client_vs_ossl_server() {
             }
         }
 
-        assert!(client_connected, "dimpl client should connect ({suite:?})");
+        assert!(
+            client_connected,
+            "dtls-rs client should connect ({suite:?})"
+        );
         assert!(
             server_connected,
             "OpenSSL server should connect ({suite:?})"
@@ -744,13 +747,13 @@ fn dtls12_psk_dimpl_client_vs_ossl_server() {
                 .app_data
                 .iter()
                 .any(|d| d == b"pong"),
-            "dimpl client should receive server's application data ({suite:?})"
+            "dtls-rs client should receive server's application data ({suite:?})"
         );
     }
 }
 
 #[test]
-fn dtls12_psk_ossl_client_vs_dimpl_server() {
+fn dtls12_psk_ossl_client_vs_dtls_rs_server() {
     let _ = env_logger::try_init();
 
     for &suite in PSK_SUITES {
@@ -806,7 +809,10 @@ fn dtls12_psk_ossl_client_vs_dimpl_server() {
             client_connected,
             "OpenSSL client should connect ({suite:?})"
         );
-        assert!(server_connected, "dimpl server should connect ({suite:?})");
+        assert!(
+            server_connected,
+            "dtls-rs server should connect ({suite:?})"
+        );
         assert_eq!(
             client.psk_hint().as_deref(),
             Some(&b"hint"[..]),
@@ -825,7 +831,7 @@ fn dtls12_psk_ossl_client_vs_dimpl_server() {
                 .app_data
                 .iter()
                 .any(|d| d == b"ping"),
-            "dimpl server should receive client's application data ({suite:?})"
+            "dtls-rs server should receive client's application data ({suite:?})"
         );
 
         server
@@ -853,7 +859,7 @@ fn ecdhe_psk_params_offset(body: &[u8]) -> usize {
 #[test]
 fn ecdhe_psk_client_rejects_non_named_curve() {
     use crate::common::{client_error_with_tampered_server, server_key_exchange_body_mut};
-    use dimpl::SecurityError;
+    use dtls_rs::SecurityError;
 
     let _ = env_logger::try_init();
 
@@ -885,7 +891,7 @@ fn ecdhe_psk_client_rejects_non_named_curve() {
 #[test]
 fn ecdhe_psk_client_rejects_group_it_did_not_offer() {
     use crate::common::{client_error_with_tampered_server, server_key_exchange_body_mut};
-    use dimpl::CryptoError;
+    use dtls_rs::CryptoError;
 
     let _ = env_logger::try_init();
 

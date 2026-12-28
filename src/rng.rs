@@ -1,6 +1,6 @@
 //! The engine's random source.
 //!
-//! Every random value dimpl draws (handshake randoms, cookie secrets, DTLS 1.2
+//! Every random value dtls-rs draws (handshake randoms, cookie secrets, DTLS 1.2
 //! explicit nonces, dummy PSKs, retransmit timer jitter and the AEAD KeyUpdate
 //! threshold jitter) comes from the configured crypto provider's
 //! [`SecureRandom`], the same source the provider uses for its own keys.

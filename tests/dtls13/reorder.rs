@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::Dtls;
+use dtls_rs::Dtls;
 
 use crate::common::*;
 
 #[test]
 fn dtls13_handles_duplicate_packets() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -69,7 +69,7 @@ fn dtls13_handles_duplicate_packets() {
 
 #[test]
 fn dtls13_handles_out_of_order_packets() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -133,7 +133,7 @@ fn dtls13_handles_out_of_order_packets() {
 /// Uses deterministic reordering pattern with sufficient rounds for retransmissions.
 #[test]
 fn dtls13_handles_severely_reordered_packets() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -207,7 +207,7 @@ fn dtls13_handles_severely_reordered_packets() {
 /// Uses deterministic hold pattern with sufficient rounds for retransmissions.
 #[test]
 fn dtls13_handles_delayed_burst_delivery() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -293,7 +293,7 @@ fn dtls13_handles_delayed_burst_delivery() {
 /// Uses deterministic replay pattern with sufficient rounds for retransmissions.
 #[test]
 fn dtls13_handles_interleaved_old_and_new_packets() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -370,7 +370,7 @@ fn dtls13_handles_interleaved_old_and_new_packets() {
 /// silently dropped because it falls outside the 64-packet replay window.
 #[test]
 fn dtls13_replay_window_rejects_old_record() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -457,7 +457,7 @@ fn dtls13_replay_window_rejects_old_record() {
 /// received by the server — the duplicate is rejected by the replay window.
 #[test]
 fn dtls13_replay_window_rejects_duplicate_app_data() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -532,7 +532,7 @@ fn dtls13_replay_window_rejects_duplicate_app_data() {
 /// window). Both should be accepted and the data received.
 #[test]
 fn dtls13_replay_window_accepts_within_range() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -623,7 +623,7 @@ fn dtls13_replay_window_accepts_within_range() {
 /// server since they are all within the 64-packet replay window.
 #[test]
 fn dtls13_reorder_app_data_after_handshake() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 

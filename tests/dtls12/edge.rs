@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::crypto::Dtls12CipherSuite;
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::crypto::Dtls12CipherSuite;
 #[cfg(feature = "rust-crypto")]
-use dimpl::crypto::rust_crypto;
-use dimpl::{Config, Dtls, Output};
+use dtls_rs::crypto::rust_crypto;
+use dtls_rs::{Config, Dtls, Output};
 
 use crate::common::*;
 
@@ -1083,7 +1083,7 @@ fn dtls12_fatal_alert_during_handshake() {
     let err = result.unwrap_err();
     assert!(matches!(
         err,
-        dimpl::Error::SecurityError(dimpl::SecurityError::FatalAlert { description: 40 })
+        dtls_rs::Error::SecurityError(dtls_rs::SecurityError::FatalAlert { description: 40 })
     ));
 }
 

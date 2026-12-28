@@ -30,7 +30,7 @@ pub(crate) const MAX_TYPES: usize = 2;
 /// use std::sync::Arc;
 /// use std::time::Instant;
 ///
-/// use dimpl::{Config, Credentials, Dtls, PeerRejected, PeerVerifier};
+/// use dtls_rs::{Config, Credentials, Dtls, PeerRejected, PeerVerifier};
 ///
 /// /// Trusts one key, in the form of a SubjectPublicKeyInfo.
 /// struct Pinned(Vec<u8>);
@@ -45,7 +45,7 @@ pub(crate) const MAX_TYPES: usize = 2;
 ///     }
 /// }
 ///
-/// # fn main() -> Result<(), dimpl::Error> {
+/// # fn main() -> Result<(), dtls_rs::Error> {
 /// # let (server_key, my_public_key, my_private_key) = (vec![], vec![], vec![]);
 /// let credentials = Credentials::new(Arc::new(Pinned(server_key)))
 ///     .with_raw_public_key(my_public_key, my_private_key);
@@ -105,7 +105,7 @@ pub trait PeerVerifier: Send + Sync + UnwindSafe + RefUnwindSafe {
 
     /// Whether to trust a certificate.
     ///
-    /// `chain` is what the peer sent: its own certificate first, and at least that one. dimpl has
+    /// `chain` is what the peer sent: its own certificate first, and at least that one. dtls-rs has
     /// not looked at any of them. That each is signed by the next, the time, the names and the
     /// usages are for this function to check. The peer's certificate can also be compared with
     /// one that is known.

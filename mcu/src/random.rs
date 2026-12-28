@@ -21,14 +21,14 @@ pub fn fill(bytes: &mut [u8]) {
 pub struct Source;
 
 #[cfg(feature = "psk-only")]
-impl dimpl::crypto::SecureRandom for Source {
-    fn fill(&self, bytes: &mut [u8]) -> Result<(), dimpl::CryptoError> {
+impl dtls_rs::crypto::SecureRandom for Source {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), dtls_rs::CryptoError> {
         fill(bytes);
         Ok(())
     }
 }
 
-/// What the `getrandom` crate calls, for the parts of `dimpl` that do not use its trait.
+/// What the `getrandom` crate calls, for the parts of `dtls-rs` that do not use its trait.
 #[cfg(feature = "all-crypto")]
 #[unsafe(no_mangle)]
 unsafe extern "Rust" fn __getrandom_v03_custom(to: *mut u8, length: usize) -> Result<(), u32> {

@@ -1,18 +1,18 @@
-//! DTLS 1.3 interop tests: dimpl <-> WolfSSL
+//! DTLS 1.3 interop tests: dtls-rs <-> WolfSSL
 //!
 //! The scenarios are shared with OpenSSL and live in `interop.rs`.
 //!
 //! Not covered here because WolfSSL can't do it in this setup:
 //! - SRTP keying material: the server doesn't negotiate `use_srtp` by default.
-//! - HelloRetryRequest for another group: the server accepts every group dimpl offers,
+//! - HelloRetryRequest for another group: the server accepts every group dtls-rs offers,
 //!   so its retry only carries a cookie.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{Config, Dtls};
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::{Config, Dtls};
 
 use crate::common::collect_packets;
 use crate::interop::{Peer, PeerEvent, interop_tests};

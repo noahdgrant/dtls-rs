@@ -143,9 +143,9 @@ impl NamedGroup {
     pub const Secp224r1: Self = Self(21);
     /// secp256k1.
     pub const Secp256k1: Self = Self(22);
-    /// secp256r1 / P-256 (supported by dimpl).
+    /// secp256r1 / P-256 (supported by dtls-rs).
     pub const Secp256r1: Self = Self(23);
-    /// secp384r1 / P-384 (supported by dimpl).
+    /// secp384r1 / P-384 (supported by dtls-rs).
     pub const Secp384r1: Self = Self(24);
     /// secp521r1 / P-521.
     pub const Secp521r1: Self = Self(25);
@@ -299,9 +299,9 @@ impl HashAlgorithm {
     pub const SHA1: Self = Self(2);
     /// SHA-224 hash.
     pub const SHA224: Self = Self(3);
-    /// SHA-256 hash (supported by dimpl).
+    /// SHA-256 hash (supported by dtls-rs).
     pub const SHA256: Self = Self(4);
-    /// SHA-384 hash (supported by dimpl).
+    /// SHA-384 hash (supported by dtls-rs).
     pub const SHA384: Self = Self(5);
     /// SHA-512 hash.
     pub const SHA512: Self = Self(6);

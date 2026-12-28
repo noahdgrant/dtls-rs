@@ -4,8 +4,8 @@ use alloc::{boxed::Box, vec::Vec};
 use core::time::Duration;
 
 #[cfg(not(feature = "lwm2m"))]
-use dimpl::Dtls;
-use dimpl::{Arc, Config, ConfigBuilder, Error, Instant, Output, PskClient, PskResolver};
+use dtls_rs::Dtls;
+use dtls_rs::{Arc, Config, ConfigBuilder, Error, Instant, Output, PskClient, PskResolver};
 
 use crate::memory::now;
 
@@ -27,7 +27,9 @@ pub struct Happened {
     pub connected: bool,
 }
 
-/// What each end needs of `dimpl`. Only with both ends on the chip is there a server in the program.
+/// What each end needs of `dtls-rs`. Only with both ends on the chip is there a server in the program.
+// Without a box for the larger one, as that would change what is measured.
+#[allow(clippy::large_enum_variant)]
 enum End {
     Client(PskClient),
     #[cfg(not(feature = "lwm2m"))]
@@ -76,10 +78,10 @@ fn config() -> ConfigBuilder {
     #[cfg(feature = "psk-only")]
     let provider = crate::crypto::provider();
     #[cfg(not(feature = "psk-only"))]
-    let provider = dimpl::crypto::rust_crypto::default_provider();
+    let provider = dtls_rs::crypto::rust_crypto::default_provider();
     Config::builder()
         .with_crypto_provider(provider)
-        .dtls12_cipher_suites(&[dimpl::crypto::Dtls12CipherSuite::PSK_AES128_CCM_8])
+        .dtls12_cipher_suites(&[dtls_rs::crypto::Dtls12CipherSuite::PSK_AES128_CCM_8])
         .handshake_timeout(Duration::from_secs(60))
         .flight_retries(5)
         .max_queue_rx(5)

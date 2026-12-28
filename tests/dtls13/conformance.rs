@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::certificate::generate_self_signed_certificate;
-use dimpl::{Config, Dtls};
+use dtls_rs::certificate::generate_self_signed_certificate;
+use dtls_rs::{Config, Dtls};
 
 use crate::common::*;
 
@@ -40,7 +40,7 @@ fn insert_legacy_session_id(packet: &[u8], session_id: &[u8]) -> Vec<u8> {
     let sid_len_offset = BODY_OFFSET + 2 + 32;
     assert_eq!(
         packet[sid_len_offset], 0,
-        "dimpl ClientHello starts with empty session id"
+        "dtls-rs ClientHello starts with empty session id"
     );
 
     let mut out = packet.to_vec();
@@ -61,7 +61,7 @@ fn insert_legacy_cookie(packet: &[u8], cookie: &[u8]) -> Vec<u8> {
     let cookie_len_offset = sid_len_offset + 1 + packet[sid_len_offset] as usize;
     assert_eq!(
         packet[cookie_len_offset], 0,
-        "dimpl ClientHello starts with empty legacy cookie"
+        "dtls-rs ClientHello starts with empty legacy cookie"
     );
 
     let mut out = packet.to_vec();
@@ -180,7 +180,7 @@ fn server_does_not_echo_client_legacy_session_id() {
 
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[dimpl::NamedGroup::X25519])
+            .kx_groups(&[dtls_rs::NamedGroup::X25519])
             .use_server_cookie(false)
             .build()
             .expect("build config"),
@@ -227,7 +227,7 @@ fn server_rejects_non_empty_client_legacy_cookie() {
 
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[dimpl::NamedGroup::X25519])
+            .kx_groups(&[dtls_rs::NamedGroup::X25519])
             .use_server_cookie(false)
             .build()
             .expect("build config"),

@@ -1,6 +1,6 @@
 //! Validation and filtering for crypto providers.
 //!
-//! This module defines the validation rules for crypto providers used with dimpl,
+//! This module defines the validation rules for crypto providers used with dtls-rs,
 //! based on the documented support in lib.rs.
 
 use alloc::vec::Vec;
@@ -17,7 +17,7 @@ fn provider_error(error: CryptoProviderValidationError) -> Error {
 }
 
 impl CryptoProvider {
-    /// Returns an iterator over validated cipher suites supported by dimpl.
+    /// Returns an iterator over validated cipher suites supported by dtls-rs.
     ///
     /// Only cipher suites documented in lib.rs are returned:
     /// - `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`
@@ -34,7 +34,7 @@ impl CryptoProvider {
             .filter(|cs| cs.suite().is_supported() && !cs.suite().is_cbc())
     }
 
-    /// Returns an iterator over validated key exchange groups supported by dimpl.
+    /// Returns an iterator over validated key exchange groups supported by dtls-rs.
     ///
     /// Only key exchange groups documented in lib.rs are returned:
     /// - X25519
@@ -71,9 +71,9 @@ impl CryptoProvider {
             .any(|cs| cs.suite().has_ecc())
     }
 
-    /// Validates the provider configuration for use with dimpl.
+    /// Validates the provider configuration for use with dtls-rs.
     ///
-    /// This ensures the provider meets dimpl's requirements:
+    /// This ensures the provider meets dtls-rs's requirements:
     /// - At least one supported cipher suite
     /// - ECDH cipher suites have matching key exchange groups
     /// - Hash providers support required algorithms

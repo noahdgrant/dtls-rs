@@ -11,7 +11,7 @@ use crate::{
 pub fn run(usage: &mut Usage) {
     say!(
         "size of a session: {}",
-        core::mem::size_of::<dimpl::PskClient>()
+        core::mem::size_of::<dtls_rs::PskClient>()
     );
     let mut spent = 0;
     let mut timed = |action: &mut dyn FnMut()| {
@@ -27,7 +27,7 @@ pub fn run(usage: &mut Usage) {
     let mut client = client.unwrap();
     usage.report("client made");
     say!("ticks to make it: {took}");
-    let mut server = as_peer(|| Session::server());
+    let mut server = as_peer(Session::server);
     let mut to_server = VecDeque::<Vec<u8>>::new();
     let mut connected = false;
     // What the server does is not to be seen in the client's stack.

@@ -1,6 +1,6 @@
 //! Buffer management for efficient memory reuse.
 //!
-//! This module provides buffer types used throughout dimpl for managing byte data
+//! This module provides buffer types used throughout dtls-rs for managing byte data
 //! with minimal allocations. The [`BufferPool`] allows reusing buffers, and [`Buf`]
 //! wraps `Vec<u8>` with convenient operations for protocol data handling.
 
@@ -78,10 +78,10 @@ impl fmt::Debug for BufferPool {
     }
 }
 
-/// Growable buffer wrapper used throughout dimpl for efficient memory management.
+/// Growable buffer wrapper used throughout dtls-rs for efficient memory management.
 ///
 /// This wrapper around `Vec<u8>` provides convenient access to byte buffers
-/// and integrates with dimpl's buffer pooling system.
+/// and integrates with dtls-rs's buffer pooling system.
 /// When filling a borrowed `&mut Buf`, mutate its contents instead of replacing
 /// the buffer so its pool provenance is preserved.
 #[derive(Default)]

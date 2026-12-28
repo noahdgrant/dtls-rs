@@ -1606,7 +1606,7 @@ fn select_ske_signature_algorithm(
 fn select_certificate_request_sig_algs(
     client_algs: Option<&SignatureAndHashAlgorithmVec>,
 ) -> SignatureAndHashAlgorithmVec {
-    // Only select algorithms supported by dimpl's signature verifiers.
+    // Only select algorithms supported by dtls-rs's signature verifiers.
     let ours = SignatureAndHashAlgorithm::supported();
 
     // Build intersection preserving client preference order

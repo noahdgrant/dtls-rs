@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dimpl::{Config, Dtls, Output, ProtocolVersion, PskResolver};
+use dtls_rs::{Config, Dtls, Output, ProtocolVersion, PskResolver};
 
 use crate::common::*;
 
@@ -59,7 +59,7 @@ fn run_handshake(
 
 #[test]
 fn auto_server_with_dtls13_client() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -86,7 +86,7 @@ fn auto_server_with_dtls13_client() {
 
 #[test]
 fn auto_server_send_application_data_pending() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let client_cert = generate_self_signed_certificate().unwrap();
     let server_cert = generate_self_signed_certificate().unwrap();
@@ -112,7 +112,7 @@ fn auto_server_send_application_data_pending() {
 
 #[test]
 fn auto_server_protocol_version_pending() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let client_cert = generate_self_signed_certificate().unwrap();
     let server_cert = generate_self_signed_certificate().unwrap();
@@ -135,7 +135,7 @@ fn auto_server_protocol_version_pending() {
 
 #[test]
 fn auto_server_with_dtls12_client() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -162,7 +162,7 @@ fn auto_server_with_dtls12_client() {
 
 #[test]
 fn auto_server_with_auto_client() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -190,7 +190,7 @@ fn auto_server_with_auto_client() {
 
 #[test]
 fn auto_server_with_dtls12_client_no_cookie() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -218,7 +218,7 @@ fn auto_server_with_dtls12_client_no_cookie() {
 
 #[test]
 fn auto_server_with_dtls13_client_no_cookie() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -247,7 +247,7 @@ fn auto_server_with_dtls13_client_no_cookie() {
 /// RFC 5246, section 7.2.2.
 #[test]
 fn auto_server_tells_a_client_with_only_dtls10_so() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let now = Instant::now();
     let certificate = || generate_self_signed_certificate().unwrap();
@@ -260,16 +260,16 @@ fn auto_server_tells_a_client_with_only_dtls10_so() {
 
     let mut server = Dtls::new_auto(default_config(), certificate(), now);
     server.handle_timeout(now).unwrap();
-    let error = dimpl::SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
+    let error = dtls_rs::SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
     let result = server.handle_packet(&hello);
-    assert_eq!(result, Err(dimpl::Error::SecurityError(error)));
+    assert_eq!(result, Err(dtls_rs::Error::SecurityError(error)));
     let alert = [21, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 70];
     assert_eq!(collect_packets(&mut server), [alert]);
 }
 
 #[test]
 fn auto_server_dtls12_fallback_application_data() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -323,7 +323,7 @@ fn auto_server_dtls12_fallback_application_data() {
 
 #[test]
 fn auto_server_dtls13_application_data() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -377,8 +377,8 @@ fn auto_server_dtls13_application_data() {
 
 #[test]
 fn auto_server_dtls12_fallback_keying_material() {
-    use dimpl::SrtpProfile;
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::SrtpProfile;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -437,8 +437,8 @@ fn auto_server_dtls12_fallback_keying_material() {
 
 #[test]
 fn auto_server_dtls13_keying_material() {
-    use dimpl::SrtpProfile;
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::SrtpProfile;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -497,7 +497,7 @@ fn auto_server_dtls13_keying_material() {
 
 #[test]
 fn auto_server_set_active_creates_client_pending() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
@@ -525,7 +525,7 @@ fn auto_server_set_active_creates_client_pending() {
 /// DTLS 1.3 client with small MTU → fragmented ClientHello → auto server connects as 1.3.
 #[test]
 fn auto_server_with_fragmented_dtls13_client_hello() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -552,7 +552,7 @@ fn auto_server_with_fragmented_dtls13_client_hello() {
 /// DTLS 1.3 client with very small MTU (100 bytes) → heavily fragmented CH → auto server 1.3.
 #[test]
 fn auto_server_with_heavily_fragmented_dtls13_client_hello() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -584,7 +584,7 @@ fn auto_server_with_heavily_fragmented_dtls13_client_hello() {
 /// Both client and server with small MTU → fragmented CH → auto server 1.3 + data exchange.
 #[test]
 fn auto_server_fragmented_ch_application_data() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -622,7 +622,7 @@ fn auto_server_fragmented_ch_application_data() {
 /// Fragmented DTLS 1.3 ClientHello with no-cookie config → auto server 1.3.
 #[test]
 fn auto_server_fragmented_ch_no_cookie() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -648,14 +648,13 @@ fn auto_server_fragmented_ch_no_cookie() {
 // Auto server + DTLS 1.2 PSK client → fallback picks PSK-mode Server12
 // ============================================================================
 
-/// Regression for https://github.com/algesten/dimpl/issues/100 — a
-/// `Dtls::new_auto` server configured with `with_psk_server` must accept a
+/// Regression: a `Dtls::new_auto` server configured with `with_psk_server` must accept a
 /// DTLS 1.2 PSK client. Before the fix the fallback always constructed a
 /// certificate-auth Server12 and failed with "No mutually acceptable cipher
 /// suite".
 #[test]
 fn auto_server_psk_fallback_with_dtls12_psk_client() {
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -697,8 +696,8 @@ fn auto_server_psk_fallback_with_dtls12_psk_client() {
 /// Fragmented DTLS 1.3 ClientHello → keying material matches between client and auto server.
 #[test]
 fn auto_server_fragmented_ch_keying_material() {
-    use dimpl::SrtpProfile;
-    use dimpl::certificate::generate_self_signed_certificate;
+    use dtls_rs::SrtpProfile;
+    use dtls_rs::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 

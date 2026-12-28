@@ -1,11 +1,11 @@
-//! DTLS 1.3 interop tests: dimpl <-> OpenSSL
+//! DTLS 1.3 interop tests: dtls-rs <-> OpenSSL
 //!
 //! The scenarios are shared with WolfSSL and live in `interop.rs`.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use dimpl::{Config, Dtls, NamedGroup};
+use dtls_rs::{Config, Dtls, NamedGroup};
 
 use crate::interop::{Link, Peer, PeerEvent, interop_tests};
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, OsslDtlsCert, OsslDtlsImpl};
@@ -30,7 +30,7 @@ fn client_hrr_flow() {
     let mut link = Link::new(Arc::new(config), Dtls::new_13, server, true);
     link.connect();
     assert!(
-        link.dimpl_was_sent(&HELLO_RETRY_RANDOM),
+        link.dtls_rs_was_sent(&HELLO_RETRY_RANDOM),
         "server should ask for a P-384 key share"
     );
 }
@@ -45,20 +45,20 @@ fn server_small_peer_mtu() {
     check_small_peer_mtu(false);
 }
 
-/// dimpl must reassemble the handshake messages OpenSSL fragments.
-fn check_small_peer_mtu(dimpl_is_client: bool) {
+/// dtls-rs must reassemble the handshake messages OpenSSL fragments.
+fn check_small_peer_mtu(dtls_rs_is_client: bool) {
     let mut peer = OsslDtlsCert::new(DtlsCertOptions::default())
         .new_dtls_impl()
         .expect("OpenSSL endpoint");
     peer.set_mtu(256).expect("OpenSSL MTU");
-    peer.set_active(!dimpl_is_client);
-    if !dimpl_is_client {
+    peer.set_active(!dtls_rs_is_client);
+    if !dtls_rs_is_client {
         let connected = peer.handle_handshake(&mut VecDeque::new());
         connected.expect("OpenSSL ClientHello");
     }
 
     let config = Arc::new(Config::default());
-    let mut link = Link::new(config, Dtls::new_13, peer, dimpl_is_client);
+    let mut link = Link::new(config, Dtls::new_13, peer, dtls_rs_is_client);
     link.connect();
     assert!(link.max_peer_packet() <= 256, "{}", link.max_peer_packet());
 }
