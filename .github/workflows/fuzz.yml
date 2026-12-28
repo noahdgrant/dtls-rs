@@ -1,15 +1,8 @@
 name: Fuzz
 
+# By hand only while the repository is private, where minutes are limited.
 on:
-  push:
-    # on-main is a branch of this fork, where nobody opens a pull request.
-    branches: ['main', 'on-main']
-  pull_request:
-  # Allow manual trigger
   workflow_dispatch:
-  # Run fuzz tests daily
-  schedule:
-    - cron: '0 0 * * *'
 
 permissions:
   contents: read
