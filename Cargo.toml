@@ -1,0 +1,109 @@
+[package]
+name = "dimpl"
+authors = ["Martin Algesten <martin@algesten.se>"]
+description = "DTLS 1.2/1.3 implementation (Sans‑IO, Sync)"
+version = "0.10.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/algesten/dimpl"
+readme = "README.md"
+keywords = ["dtls", "tls", "webrtc", "psk"]
+categories = ["network-programming", "cryptography", "security"]
+
+# MSRV
+rust-version = "1.89.0"
+
+[features]
+default = ["std", "aws-lc-rs", "rcgen"]
+
+# The standard library. Without it, dimpl is `no_std` with `alloc`.
+# With it, the RustCrypto curves keep their default precomputed tables (faster, but larger
+# code: a no_std build for a microcontroller can do without them).
+std = [
+    "x25519-dalek?/precomputed-tables",
+    "p256?/std", "p256?/precomputed-tables",
+    "p384?/std", "p384?/precomputed-tables",
+]
+
+# Default crypto provider
+aws-lc-rs = ["dep:aws-lc-rs", "_crypto-common", "std"]
+
+# Pure Rust crypto provider
+rust-crypto = [
+            "dep:aes-gcm", "dep:chacha20poly1305", "dep:chacha20", "dep:p256",
+            "dep:p384", "dep:x25519-dalek", "dep:sha2", "dep:hmac", "dep:hkdf",
+            "dep:ecdsa", "dep:ml-kem",
+            "dep:ccm", "dep:aes",
+            "_crypto-common"
+]
+
+# The DTLS 1.2 cipher suites with AES-128-CBC and HMAC-SHA256, for endpoints that must have them.
+# A config still has to name them. They use RustCrypto with every crypto provider.
+cbc = ["dep:aes", "dep:sha2"]
+
+# Internal for all cryptos
+_crypto-common = ["dep:der", "dep:pkcs8", "dep:sec1", "dep:spki", "dep:x509-cert"]
+
+# Self-signed certificate generation.
+# rcgen only encodes the certificate: the crypto provider generates the key, draws the serial
+# number and signs. Pair it with a provider feature or an installed default provider.
+rcgen = ["dep:rcgen", "dep:time", "std"]
+
+[dependencies]
+log = "0.4.29"
+nom = { version = "8", default-features = false, features = ["alloc"] }
+rand = { version = "0.10", default-features = false, features = ["alloc", "std_rng", "sys_rng"] }
+time = { version = "0.3", features = ["formatting"], optional = true }
+arrayvec = { version = "0.7.6", default-features = false }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+# Without std: storage for CryptoProvider::install_default (the program
+# provides the critical-section implementation).
+critical-section = { version = "1.2", optional = true }
+
+der = { version = "0.8", default-features = false, features = ["alloc", "oid"], optional = true }
+pkcs8 = { version = "0.11", default-features = false, features = ["alloc", "pem"], optional = true }
+sec1 = { version = "0.8", default-features = false, features = ["alloc", "der"], optional = true }
+spki = { version = "0.8", default-features = false, features = ["alloc"], optional = true }
+x509-cert = { version = "0.3", default-features = false, optional = true }
+
+# aws-lc-rs backend
+aws-lc-rs = { version = "^1.16", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+
+# RustCrypto backend
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pkcs8", "alloc", "getrandom"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pkcs8", "alloc", "getrandom"], optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+hmac = { version = "0.13", default-features = false, optional = true }
+hkdf = { version = "0.13", default-features = false, optional = true }
+ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "pkcs8", "alloc"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"], optional = true }
+chacha20 = { version = "0.10", default-features = false, optional = true }
+ccm = { version = "0.6", default-features = false, optional = true }
+aes = { version = "0.9", default-features = false, optional = true }
+x25519-dalek = { version = "3", default-features = false, features = ["getrandom", "static_secrets", "zeroize"], optional = true }
+ml-kem = { version = "0.3.4", default-features = false, features = ["getrandom", "zeroize"], optional = true }
+
+# certificate generation
+rcgen = { version = "0.14.7", default-features = false, optional = true }
+
+# Arc for targets without atomic compare-and-swap (e.g. riscv32imc, thumbv6m).
+[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
+portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
+
+[dev-dependencies]
+openssl = { version = "0.10.83", features = ["vendored"] }
+libc = "0.2"
+# A peer with CBC of our own, for the tests
+aes = { version = "0.9", default-features = false }
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+env_logger = "0.11.9"
+x509-parser = "0.18"
+bytes = "1"
+
+# wolfssl doesn't build on Windows
+[target.'cfg(not(windows))'.dev-dependencies]
+wolfssl = "8.1.0"

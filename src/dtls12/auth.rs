@@ -1,0 +1,468 @@
+//! The certificates and raw public keys of a DTLS 1.2 session: ours, and what we take of the peer.
+
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use arrayvec::ArrayVec;
+use zeroize::Zeroizing;
+
+use crate::buffer::Buf;
+use crate::client_hello::HANDSHAKE_FAILURE;
+use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
+use crate::credentials::{PeerRejected, PeerVerifier};
+use crate::crypto::SigningKey;
+use crate::dtls12::client::{CertificateStates, certificate_states};
+use crate::dtls12::message::{Asn1Cert, Certificate, Dtls12CipherSuite, ExtensionType};
+use crate::dtls12::message::{OfferedTypes, SelectedTypes, is_host_name, serialize_host_name};
+use crate::sync::Arc;
+use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate, Error};
+
+/// Alerts of RFC 5246, section 7.2.
+const BAD_CERTIFICATE: u8 = 42;
+const UNSUPPORTED_CERTIFICATE: u8 = 43;
+const ILLEGAL_PARAMETER: u8 = 47;
+const DECRYPT_ERROR: u8 = 51;
+const UNSUPPORTED_EXTENSION: u8 = 110;
+
+/// An extension that a client adds to its hello.
+pub type ExtraExtension = (ExtensionType, Vec<u8>);
+
+/// Our certificates and raw public keys, and which type each end shows.
+pub struct CertificateAuth {
+    identities: ArrayVec<LoadedIdentity, MAX_TYPES>,
+    /// The types we take from the peer, the preferred one first.
+    accepted: CertificateTypes,
+    /// `None` if the application looks at the certificate after the handshake, as with
+    /// [`Dtls::new_12`](crate::Dtls::new_12).
+    verifier: Option<Arc<dyn PeerVerifier>>,
+    /// The identity in use, once the two ends agreed.
+    selected: Option<usize>,
+    /// The type that the peer shows, once the two ends agreed.
+    peer_type: Option<CertificateType>,
+    /// What only a client with certificates does. It is only reached from here, so that a program
+    /// that never makes a `CertificateAuth` does not contain it.
+    pub(super) client_states: CertificateStates,
+    client_hello_extensions: Vec<ExtraExtension>,
+}
+
+struct LoadedIdentity {
+    certificate_type: CertificateType,
+    shown: Vec<u8>,
+    private_key: Box<dyn SigningKey>,
+}
+
+/// Why a handshake ends, and the alert that tells the peer.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub alert: u8,
+    pub error: CertificateError,
+}
+
+/// The alert for a peer whose proof of its private key is not one.
+pub fn proof_alert(error: &CryptoError, has_raw_public_key: bool) -> u8 {
+    let alert = match error {
+        // The certificate or public key of the peer is damaged.
+        CryptoError::CertificateParseFailed
+        | CryptoError::InvalidSubjectPublicKey
+        | CryptoError::MissingEcCurveParameter
+        | CryptoError::InvalidEcCurveParameter
+        | CryptoError::InvalidPublicKey(_) => BAD_CERTIFICATE,
+        CryptoError::UnsupportedPublicKeyAlgorithm | CryptoError::UnsupportedEcCurve => {
+            UNSUPPORTED_CERTIFICATE
+        }
+        // The peer signed in a way that we did not offer.
+        CryptoError::SignatureAlgorithmNotOfferedByClient
+        | CryptoError::SignatureAlgorithmMismatch { .. }
+        | CryptoError::UnsupportedSignatureAlgorithm(_)
+        | CryptoError::UnsupportedSignaturePair { .. }
+        | CryptoError::UnsupportedSignatureVerification { .. } => ILLEGAL_PARAMETER,
+        // RFC 5246, section 7.2.2: it was not possible to verify a signature.
+        _ => DECRYPT_ERROR,
+    };
+    match has_raw_public_key {
+        true => raw_public_key_alert(alert),
+        false => alert,
+    }
+}
+
+/// The alert for a peer with a raw public key, in place of this one. Those about certificates must
+/// not be used with these keys (RFC 7925, section 6).
+fn raw_public_key_alert(alert: u8) -> u8 {
+    match alert {
+        // From bad_certificate to certificate_unknown, unknown_ca and access_denied.
+        42..=46 | 48 | 49 => HANDSHAKE_FAILURE,
+        alert => alert,
+    }
+}
+
+impl CertificateAuth {
+    /// One certificate, and an application that looks at that of the peer itself.
+    ///
+    /// Panics if the certificate is empty or the private key cannot be read: `DtlsCertificate`
+    /// then has a mistake of the program that made it.
+    pub fn new(certificate: DtlsCertificate, config: &Config, role: &str) -> Self {
+        assert!(
+            !certificate.certificate.is_empty(),
+            "{role} certificate cannot be empty"
+        );
+        let key_der = Zeroizing::new(certificate.private_key);
+        let private_key = config
+            .crypto_provider()
+            .key_provider
+            .load_private_key(&key_der)
+            .unwrap_or_else(|e| panic!("Failed to parse {role} private key: {e:?}"));
+        let identity = LoadedIdentity {
+            certificate_type: CertificateType::X509,
+            shown: certificate.certificate,
+            private_key,
+        };
+        CertificateAuth {
+            identities: ArrayVec::from_iter([identity]),
+            accepted: CertificateTypes::from_iter([CertificateType::X509]),
+            verifier: None,
+            selected: None,
+            peer_type: None,
+            client_states: certificate_states,
+            client_hello_extensions: Vec::new(),
+        }
+    }
+
+    pub fn with_credentials(credentials: Credentials, config: &Config) -> Result<Self, Error> {
+        let accepted = credentials.accepted();
+        let mut identities = ArrayVec::new();
+        for identity in credentials.identities {
+            if identity.shown.is_empty() {
+                return Err(Error::CertificateError(CertificateError::NoCredentials));
+            }
+            let mut private_key = config
+                .crypto_provider()
+                .key_provider
+                .load_private_key(&identity.private_key)
+                .map_err(Error::CryptoError)?;
+            if identity.certificate_type == CertificateType::RawPublicKey {
+                check_key_pair(&identity.shown, &mut *private_key, config)?;
+            }
+            identities.push(LoadedIdentity {
+                certificate_type: identity.certificate_type,
+                shown: identity.shown,
+                private_key,
+            });
+        }
+        if identities.is_empty() || accepted.is_empty() {
+            return Err(Error::CertificateError(CertificateError::NoCredentials));
+        }
+        let own = own_types(&identities);
+        let mut client_hello_extensions = certificate_type_extensions(&own, &accepted);
+        if let Some(name) = credentials.server_name {
+            if !is_host_name(&name) {
+                return Err(ConfigError::InvalidServerName.into());
+            }
+            client_hello_extensions.push((ExtensionType::ServerName, serialize_host_name(&name)));
+        }
+        Ok(CertificateAuth {
+            client_hello_extensions,
+            identities,
+            accepted,
+            verifier: Some(credentials.verifier),
+            selected: None,
+            peer_type: None,
+            client_states: certificate_states,
+        })
+    }
+
+    /// Whether the verifier decides on the peer, during the handshake.
+    pub fn has_verifier(&self) -> bool {
+        self.verifier.is_some()
+    }
+
+    /// A certificate suite needs a key of ours that can sign for it. Pre-shared keys are only
+    /// allowed beside credentials: `Dtls::new_12` is documented to have certificates only.
+    pub fn is_cipher_suite_compatible(&self, suite: Dtls12CipherSuite) -> bool {
+        match suite.signature_algorithm() {
+            Some(algorithm) => self
+                .identities
+                .iter()
+                .any(|own| own.private_key.algorithm() == algorithm),
+            None => self.has_verifier(),
+        }
+    }
+
+    /// What a client adds to its hello. It is made in advance, so that this is all that a client
+    /// without certificates contains of it.
+    pub fn client_hello_extensions(&self) -> &[ExtraExtension] {
+        &self.client_hello_extensions
+    }
+
+    /// For a client: take what the server chose, which must be what we offered.
+    pub fn take_server_choice(&mut self, chosen: SelectedTypes) -> Result<(), Refusal> {
+        self.peer_type = Some(server_choice(&self.accepted, chosen.server)?);
+        // A server that does not know RFC 7250 asks for a certificate, which we may not have.
+        // Without the extension, the type only matters if the server asks for one.
+        let own = own_types(&self.identities);
+        let client_type = match chosen.client {
+            Some(_) => server_choice(&own, chosen.client)?,
+            None => CertificateType::X509,
+        };
+        self.selected = self.identity(client_type);
+        Ok(())
+    }
+
+    /// For a server: choose the types, in the client's order. The answer has the types that
+    /// belong in the ServerHello, by RFC 7250, section 4.2.
+    pub fn choose_types(
+        &mut self,
+        offered: &OfferedTypes,
+        ask_client: bool,
+    ) -> Result<SelectedTypes, Refusal> {
+        const DEFAULT: &[CertificateType] = &[CertificateType::X509];
+
+        let nothing_in_common = Refusal {
+            alert: UNSUPPORTED_CERTIFICATE,
+            error: CertificateError::NoCommonCertificateType,
+        };
+        let own = own_types(&self.identities);
+        let ours = offered.server.as_deref().unwrap_or(DEFAULT);
+        let Some(ours) = ours.iter().find(|t| own.contains(t)) else {
+            return Err(nothing_in_common);
+        };
+        self.selected = self.identity(*ours);
+        let mut answer = SelectedTypes {
+            server: offered.server.is_some().then_some(ours.as_u8()),
+            client: None,
+        };
+        self.peer_type = None;
+        if ask_client {
+            let theirs = offered.client.as_deref().unwrap_or(DEFAULT);
+            let Some(theirs) = theirs.iter().find(|t| self.accepted.contains(t)) else {
+                return Err(nothing_in_common);
+            };
+            self.peer_type = Some(*theirs);
+            answer.client = offered.client.is_some().then_some(theirs.as_u8());
+        }
+        Ok(answer)
+    }
+
+    pub fn peer_type(&self) -> Option<CertificateType> {
+        self.peer_type
+    }
+
+    pub fn private_key(&self) -> Option<&dyn SigningKey> {
+        Some(&*self.identities[self.selected?].private_key)
+    }
+
+    pub fn private_key_mut(&mut self) -> Option<&mut dyn SigningKey> {
+        Some(&mut *self.identities[self.selected?].private_key)
+    }
+
+    /// The body of our Certificate message. The intermediates come after an X.509 certificate.
+    pub fn serialize_certificate(&self, intermediates: &[Vec<u8>], out: &mut Buf) {
+        let identity = self.selected.map(|index| &self.identities[index]);
+        // RFC 5246, section 7.4.6: a client without a suitable certificate sends an empty list.
+        let Some(identity) = identity else {
+            return out.extend_from_slice(&[0; 3]);
+        };
+        let der = &identity.shown;
+        match identity.certificate_type {
+            CertificateType::X509 => {
+                let list = ArrayVec::from_iter([Asn1Cert(0..der.len())]);
+                Certificate::new(list).serialize_with_intermediates(der, intermediates, out);
+            }
+            // RFC 7250, section 3: it has only its own length, and is not in a list.
+            CertificateType::RawPublicKey => {
+                out.extend_from_slice(&(der.len() as u32).to_be_bytes()[1..]);
+                out.extend_from_slice(der);
+            }
+        }
+    }
+
+    /// Ask the verifier about what the peer sent. An application without one looks at the
+    /// certificate itself, and gets no raw public key, as those are not accepted then.
+    ///
+    /// Gives the name that the verifier has for the peer.
+    pub fn verify_peer(&self, chain: &[Buf]) -> Result<Option<String>, Refusal> {
+        let verified = match (&self.verifier, self.peer_type, chain) {
+            (_, None, _) | (_, _, []) => Err(PeerRejected::CertificateUnknown),
+            (Some(verifier), Some(CertificateType::RawPublicKey), [public_key]) => {
+                verifier.verify_raw_public_key(public_key)
+            }
+            (Some(verifier), Some(CertificateType::X509), _) => {
+                let chain: Vec<&[u8]> = chain.iter().map(|der| &der[..]).collect();
+                verifier.verify_certificate(&chain)
+            }
+            (None, Some(CertificateType::X509), _) => Ok(None),
+            (_, Some(CertificateType::RawPublicKey), _) => Err(PeerRejected::BadCertificate),
+        };
+        verified.map_err(|rejected| Refusal {
+            alert: match self.peer_type {
+                Some(CertificateType::RawPublicKey) => raw_public_key_alert(rejected.alert()),
+                _ => rejected.alert(),
+            },
+            error: CertificateError::PeerRejected(rejected),
+        })
+    }
+
+    fn identity(&self, certificate_type: CertificateType) -> Option<usize> {
+        self.identities
+            .iter()
+            .position(|own| own.certificate_type == certificate_type)
+    }
+}
+
+/// Whether a raw public key is one, and that of the private key.
+fn check_key_pair(
+    public_key: &[u8],
+    private_key: &mut dyn SigningKey,
+    config: &Config,
+) -> Result<(), Error> {
+    const DATA: &[u8] = b"dimpl raw public key";
+
+    if private_key.public_key().as_deref() == Some(public_key) {
+        return Ok(());
+    }
+    // There can be another form of the same key, or a backend that does not say. So do what the
+    // peer will do.
+    let hash = private_key.hash_algorithm();
+    let mut signature = Buf::new();
+    private_key
+        .sign(DATA, hash, &mut signature)
+        .map_err(Error::CryptoError)?;
+    let verified = config
+        .crypto_provider()
+        .signature_verification
+        .verify_signature_with_public_key(
+            public_key,
+            DATA,
+            &signature,
+            hash,
+            private_key.algorithm(),
+        );
+    verified.map_err(|error| match error {
+        CryptoError::SignatureVerificationFailed { .. } | CryptoError::InvalidSignatureFormat => {
+            Error::CertificateError(CertificateError::PrivateKeyMismatch)
+        }
+        error => Error::CryptoError(error),
+    })
+}
+
+fn own_types(identities: &[LoadedIdentity]) -> CertificateTypes {
+    identities.iter().map(|own| own.certificate_type).collect()
+}
+
+/// The extensions of RFC 7250, section 4.1, for a client. Without a type other than X.509 it must
+/// leave them out.
+fn certificate_type_extensions(
+    own: &CertificateTypes,
+    accepted: &CertificateTypes,
+) -> Vec<ExtraExtension> {
+    [
+        (ExtensionType::ClientCertificateType, own),
+        (ExtensionType::ServerCertificateType, accepted),
+    ]
+    .into_iter()
+    .filter(|(_, types)| !is_only_x509(types))
+    .map(|(extension, types)| {
+        let mut data = vec![types.len() as u8];
+        data.extend(types.iter().map(|t| t.as_u8()));
+        (extension, data)
+    })
+    .collect()
+}
+
+/// The type a server chose, given what we offered it.
+fn server_choice(
+    offered: &CertificateTypes,
+    chosen: Option<u8>,
+) -> Result<CertificateType, Refusal> {
+    let refuse = |alert, error| Err(Refusal { alert, error });
+    let Some(chosen) = chosen else {
+        // The server does not know RFC 7250, or chose no type.
+        if offered.contains(&CertificateType::X509) {
+            return Ok(CertificateType::X509);
+        }
+        let error = CertificateError::NoCommonCertificateType;
+        return refuse(UNSUPPORTED_CERTIFICATE, error);
+    };
+    if is_only_x509(offered) {
+        // RFC 5246, section 7.4.1.4: we did not send the extension that this answers.
+        let error = CertificateError::CertificateTypeNotOffered;
+        return refuse(UNSUPPORTED_EXTENSION, error);
+    }
+    match CertificateType::from_u8(chosen) {
+        Some(chosen) if offered.contains(&chosen) => Ok(chosen),
+        _ => refuse(
+            ILLEGAL_PARAMETER,
+            CertificateError::CertificateTypeNotOffered,
+        ),
+    }
+}
+
+fn is_only_x509(types: &CertificateTypes) -> bool {
+    types[..] == [CertificateType::X509]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CertificateType::{RawPublicKey, X509};
+
+    fn types(types: &[CertificateType]) -> CertificateTypes {
+        types.iter().copied().collect()
+    }
+
+    #[test]
+    fn a_server_without_rfc_7250_shows_a_certificate() {
+        assert_eq!(server_choice(&types(&[X509]), None), Ok(X509));
+        assert_eq!(server_choice(&types(&[RawPublicKey, X509]), None), Ok(X509));
+        let refusal = Refusal {
+            alert: UNSUPPORTED_CERTIFICATE,
+            error: CertificateError::NoCommonCertificateType,
+        };
+        assert_eq!(server_choice(&types(&[RawPublicKey]), None), Err(refusal));
+    }
+
+    #[test]
+    fn a_server_chooses_from_the_offer() {
+        let both = types(&[X509, RawPublicKey]);
+        assert_eq!(server_choice(&both, Some(0)), Ok(X509));
+        assert_eq!(server_choice(&both, Some(2)), Ok(RawPublicKey));
+        for (offered, chosen, alert) in [
+            (&both, 1, ILLEGAL_PARAMETER),
+            (&types(&[RawPublicKey]), 0, ILLEGAL_PARAMETER),
+            // It answers an extension that was not in the hello.
+            (&types(&[X509]), 0, UNSUPPORTED_EXTENSION),
+            (&types(&[X509]), 2, UNSUPPORTED_EXTENSION),
+        ] {
+            let refusal = Refusal {
+                alert,
+                error: CertificateError::CertificateTypeNotOffered,
+            };
+            assert_eq!(server_choice(offered, Some(chosen)), Err(refusal));
+        }
+    }
+
+    #[test]
+    fn nothing_is_trusted_that_no_one_can_look_at() {
+        let mut auth = CertificateAuth {
+            identities: ArrayVec::new(),
+            accepted: CertificateTypes::new(),
+            verifier: None,
+            selected: None,
+            peer_type: None,
+            client_states: certificate_states,
+            client_hello_extensions: Vec::new(),
+        };
+        let mut shown = Buf::new();
+        shown.push(1);
+        let shown = [shown];
+        // Before the two ends agreed on a type.
+        assert!(auth.verify_peer(&shown).is_err());
+        // Without a verifier, the application only gets to see certificates.
+        auth.peer_type = Some(RawPublicKey);
+        assert!(auth.verify_peer(&shown).is_err());
+        auth.peer_type = Some(X509);
+        assert!(auth.verify_peer(&shown).is_ok());
+        assert!(auth.verify_peer(&[]).is_err());
+    }
+}

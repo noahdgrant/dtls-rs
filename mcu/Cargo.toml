@@ -1,0 +1,45 @@
+# A workspace of its own, as it only builds for a microcontroller.
+[workspace]
+
+[package]
+name = "dtls-psk-mcu"
+description = "Measures DTLS 1.2 with a pre-shared key on a Cortex-M4F"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+default = ["qemu", "psk-only"]
+# Where it runs: QEMU's mps2-an386, or an nRF52833 with a debug probe.
+qemu = ["dep:cortex-m-semihosting"]
+nrf52833 = ["dep:rtt-target"]
+# Which cryptography: all that dimpl has, or only what TLS_PSK_WITH_AES_128_CCM_8 needs.
+all-crypto = ["dtls", "dimpl/rust-crypto"]
+psk-only = ["dtls", "dep:aes", "dep:ccm", "dep:hmac", "dep:sha2"]
+dtls = ["dep:dimpl"]
+# Also what forged datagrams make the client keep.
+forged = []
+# The LwM2M client, with a server on the computer behind QEMU's serial port (bridge.py). Without
+# it, both ends of the session are on the chip.
+lwm2m = ["dep:lwm2m-client", "dep:lwm2m-core"]
+
+[dependencies]
+aes = { version = "0.9", default-features = false, optional = true }
+ccm = { version = "0.6", default-features = false, optional = true }
+cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7.5"
+cortex-m-semihosting = { version = "0.5", optional = true }
+dimpl = { path = "..", default-features = false, optional = true }
+embedded-alloc = { version = "0.7.0", default-features = false, features = ["llff"] }
+hmac = { version = "0.13", default-features = false, optional = true }
+lwm2m-client = { version = "0.1.0", optional = true }
+lwm2m-core = { version = "0.1.0", optional = true }
+rtt-target = { version = "0.6", optional = true }
+sha2 = { version = "0.11", default-features = false, optional = true }
+
+[profile.release]
+codegen-units = 1
+debug = 2 # Not in what is flashed.
+lto = "fat"
+opt-level = "s"

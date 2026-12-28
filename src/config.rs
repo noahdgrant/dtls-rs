@@ -1,0 +1,1539 @@
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt;
+use core::panic::{RefUnwindSafe, UnwindSafe};
+use core::time::Duration;
+
+use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
+use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
+use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
+use crate::sync::Arc;
+use crate::types::{Dtls13CipherSuite, NamedGroup};
+use crate::{ConfigError, Error, SecurityError, SrtpProfile};
+
+const MAX_TIMING_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
+/// Room for a Finished in one record: the headers of the record (13) and of the message (12), its 12
+/// bytes, and the most that a suite with CBC adds.
+#[cfg(feature = "cbc")]
+const CBC_MIN_MTU: usize = 13 + 12 + 12 + crate::crypto::cbc::MIN_FRAGMENT_LEN;
+
+/// Callback for resolving PSK identities to shared secrets.
+///
+/// Implement this trait and provide it via [`ConfigBuilder::with_psk_client`]
+/// or [`ConfigBuilder::with_psk_server`] to enable PSK cipher suites.
+pub trait PskResolver: Send + Sync + UnwindSafe + RefUnwindSafe {
+    /// Look up a pre-shared key by the peer's identity.
+    ///
+    /// Returns the shared secret bytes, or `None` if the identity is unknown.
+    ///
+    /// The client of a server is not told which it was. For an unknown identity and for a wrong key
+    /// it gets the same alert, `decrypt_error`, when the next whole 100 ms have passed since its
+    /// ClientKeyExchange came. The time is that of the last `handle_timeout`, so call that with the
+    /// current time before each `handle_packet`.
+    ///
+    /// So the alert does not show how long this function took, if that and what the server computes
+    /// with the key are done within 100 ms. This function should still take equally long for a known
+    /// and an unknown identity: the caller does nothing else meanwhile, and how long it then takes to
+    /// answer something else can show the difference.
+    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>>;
+}
+
+/// PSK configuration for a DTLS endpoint.
+///
+/// Use [`Psk::Client`] for endpoints that initiate PSK handshakes (send identity),
+/// and [`Psk::Server`] for endpoints that resolve incoming identities.
+///
+/// `#[non_exhaustive]` so new variants (e.g. DTLS 1.3 external PSKs) or new
+/// fields can be added without a major version bump.
+#[derive(Clone)]
+#[non_exhaustive]
+pub enum Psk {
+    /// Client-side PSK: sends `identity` during handshake, uses `resolver`
+    /// to look up the shared secret.
+    #[non_exhaustive]
+    Client {
+        /// The identity to send to the server.
+        identity: Vec<u8>,
+        /// Resolver for looking up shared secrets.
+        resolver: Arc<dyn PskResolver>,
+    },
+    /// Server-side PSK: optionally sends a `hint` to help the client choose
+    /// an identity, uses `resolver` to look up secrets by client identity.
+    #[non_exhaustive]
+    Server {
+        /// Optional hint sent to the client in ServerKeyExchange.
+        hint: Option<Vec<u8>>,
+        /// Resolver for looking up shared secrets.
+        resolver: Arc<dyn PskResolver>,
+    },
+}
+
+/// The suites with CBC that the list of the application names.
+#[cfg(feature = "cbc")]
+fn cbc_cipher_suites(
+    named: Option<&Vec<Dtls12CipherSuite>>,
+) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> + use<> {
+    let named = named.cloned();
+    let suites = crate::crypto::cbc::CIPHER_SUITES.iter().copied();
+    suites.filter(move |cs| {
+        named
+            .as_ref()
+            .is_some_and(|list| list.contains(&cs.suite()))
+    })
+}
+
+#[cfg(all(test, feature = "aws-lc-rs"))]
+use crate::crypto::aws_lc_rs;
+
+#[cfg(all(test, feature = "rust-crypto"))]
+use crate::crypto::rust_crypto;
+
+/// DTLS configuration shared by all connections.
+///
+/// Build with [`Config::builder()`] or use [`Config::default()`].
+#[derive(Clone)]
+pub struct Config {
+    mtu: usize,
+    max_queue_rx: usize,
+    max_queue_rx_bytes: usize,
+    max_handshake_records: usize,
+    max_handshake_bytes: usize,
+    max_queue_tx: usize,
+    require_client_certificate: bool,
+    intermediates: Vec<Vec<u8>>,
+    use_server_cookie: bool,
+    ignore_unprotected_alerts: bool,
+    flight_start_rto: Duration,
+    flight_retries: usize,
+    handshake_timeout: Duration,
+    crypto_provider: CryptoProvider,
+    rng_seed: Option<u64>,
+    aead_encryption_limit: u64,
+    dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
+    dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
+    kx_groups: Vec<&'static dyn SupportedKxGroup>,
+    srtp_profiles: Option<Vec<SrtpProfile>>,
+    psk: Option<Psk>,
+    psk_server_name: Option<String>,
+}
+
+impl Config {
+    /// Create a new configuration builder.
+    pub fn builder() -> ConfigBuilder {
+        ConfigBuilder {
+            mtu: 1150,
+            max_queue_rx: 30,
+            max_queue_rx_bytes: 64 * 1024,
+            max_handshake_records: 8,
+            max_handshake_bytes: usize::MAX,
+            max_queue_tx: 10,
+            require_client_certificate: true,
+            intermediates: Vec::new(),
+            use_server_cookie: true,
+            ignore_unprotected_alerts: false,
+            flight_start_rto: Duration::from_secs(1),
+            flight_retries: 4,
+            handshake_timeout: Duration::from_secs(40),
+            crypto_provider: None,
+            rng_seed: None,
+            aead_encryption_limit: 1 << 23,
+            dtls12_cipher_suites: None,
+            dtls13_cipher_suites: None,
+            kx_groups: None,
+            srtp_profiles: None,
+            psk: None,
+            psk_server_name: None,
+        }
+    }
+
+    /// Max transmission unit.
+    ///
+    /// The largest size UDP packets we will produce.
+    #[inline(always)]
+    pub fn mtu(&self) -> usize {
+        self.mtu
+    }
+
+    /// Max amount of incoming packets to buffer before dropping more input.
+    #[inline(always)]
+    pub fn max_queue_rx(&self) -> usize {
+        self.max_queue_rx
+    }
+
+    /// Max memory for incoming packets that cannot be authenticated yet, in bytes.
+    ///
+    /// See [`ConfigBuilder::max_queue_rx_bytes`].
+    #[inline(always)]
+    pub fn max_queue_rx_bytes(&self) -> usize {
+        self.max_queue_rx_bytes
+    }
+
+    /// Max records in an incoming packet during a DTLS 1.2 handshake.
+    ///
+    /// See [`ConfigBuilder::max_handshake_records`].
+    #[inline(always)]
+    pub fn max_handshake_records(&self) -> usize {
+        self.max_handshake_records
+    }
+
+    /// Max bytes to read from a peer for a DTLS 1.2 handshake.
+    ///
+    /// See [`ConfigBuilder::max_handshake_bytes`].
+    #[inline(always)]
+    pub fn max_handshake_bytes(&self) -> usize {
+        self.max_handshake_bytes
+    }
+
+    /// Max amount of outgoing packets to buffer.
+    #[inline(always)]
+    pub fn max_queue_tx(&self) -> usize {
+        self.max_queue_tx
+    }
+
+    /// For a server, require a client certificate.
+    ///
+    /// This will cause the server to send a CertificateRequest message.
+    /// Makes the server fail if the client does not send a certificate.
+    ///
+    /// Applies only to certificate-authenticated cipher suites. For RFC 4279
+    /// PSK suites the client never sends a certificate, so this flag has no
+    /// effect on a negotiated PSK handshake.
+    #[inline(always)]
+    pub fn require_client_certificate(&self) -> bool {
+        self.require_client_certificate
+    }
+
+    pub(crate) fn intermediates(&self) -> &[Vec<u8>] {
+        &self.intermediates
+    }
+
+    /// Whether the server sends a cookie exchange before the handshake.
+    ///
+    /// When true (the default), the server requires a stateless cookie
+    /// roundtrip for DoS protection: HelloVerifyRequest in DTLS 1.2,
+    /// HelloRetryRequest with a cookie in DTLS 1.3.
+    ///
+    /// When false, the server skips the cookie exchange. A DTLS 1.3 server
+    /// can still send a HelloRetryRequest to request a different key share.
+    #[inline(always)]
+    pub fn use_server_cookie(&self) -> bool {
+        self.use_server_cookie
+    }
+
+    /// Whether the handshake goes on after an alert that is not protected.
+    ///
+    /// See [`ConfigBuilder::ignore_unprotected_alerts`].
+    #[inline(always)]
+    pub fn ignore_unprotected_alerts(&self) -> bool {
+        self.ignore_unprotected_alerts
+    }
+
+    /// Time of first retry.
+    ///
+    /// Every flight restarts with this value.
+    /// Doubled for every retry with a ±25% jitter.
+    #[inline(always)]
+    pub fn flight_start_rto(&self) -> Duration {
+        self.flight_start_rto
+    }
+
+    /// Max number of retries per flight.
+    #[inline(always)]
+    pub fn flight_retries(&self) -> usize {
+        self.flight_retries
+    }
+
+    /// Timeout for the entire handshake, regardless of flights.
+    #[inline(always)]
+    pub fn handshake_timeout(&self) -> Duration {
+        self.handshake_timeout
+    }
+
+    /// Cryptographic provider.
+    ///
+    /// Provides all cryptographic operations (ciphers, key exchange, signing, etc.).
+    #[inline(always)]
+    pub fn crypto_provider(&self) -> &CryptoProvider {
+        &self.crypto_provider
+    }
+
+    /// Optional seed for deterministic random number generation.
+    ///
+    /// When set, most non-cryptographic randomness (backoff jitter, TLS random bytes,
+    /// AEAD nonces, cookie secrets) will be deterministic based on this seed.
+    /// This is useful for testing and reproducibility.
+    /// Without a seed, these values come from the crypto provider's `secure_random`.
+    ///
+    /// Note: Cryptographic operations (key exchange, signatures) always use
+    /// secure system randomness regardless of this setting.
+    #[inline(always)]
+    pub fn rng_seed(&self) -> Option<u64> {
+        self.rng_seed
+    }
+
+    /// Maximum number of AEAD encryptions before triggering a KeyUpdate.
+    ///
+    /// When the number of application-epoch ciphertext records reaches this
+    /// limit, the endpoint automatically initiates a KeyUpdate to rotate keys.
+    /// Defaults to 2^23 (8,388,608).
+    #[inline(always)]
+    pub fn aead_encryption_limit(&self) -> u64 {
+        self.aead_encryption_limit
+    }
+
+    /// PSK configuration, if any.
+    pub fn psk(&self) -> Option<&Psk> {
+        self.psk.as_ref()
+    }
+
+    /// PSK identity for the client to send during handshake.
+    pub fn psk_identity(&self) -> Option<&[u8]> {
+        match &self.psk {
+            Some(Psk::Client { identity, .. }) => Some(identity),
+            _ => None,
+        }
+    }
+
+    /// The name of the server that a client with only pre-shared keys asks for, if it has one.
+    ///
+    /// See [`ConfigBuilder::with_psk_server_name`].
+    pub fn psk_server_name(&self) -> Option<&str> {
+        self.psk_server_name.as_deref()
+    }
+
+    /// PSK identity hint for the server to send during handshake.
+    pub fn psk_identity_hint(&self) -> Option<&[u8]> {
+        match &self.psk {
+            Some(Psk::Server { hint, .. }) => hint.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// PSK resolver for looking up shared secrets by identity.
+    pub fn psk_resolver(&self) -> Option<&dyn PskResolver> {
+        match &self.psk {
+            Some(Psk::Client { resolver, .. } | Psk::Server { resolver, .. }) => {
+                Some(resolver.as_ref())
+            }
+            None => None,
+        }
+    }
+
+    /// Allowed DTLS 1.2 cipher suites, filtered by the config's allow-list.
+    ///
+    /// Returns all provider-supported DTLS 1.2 cipher suites when no filter
+    /// is set. When a filter is set via the builder's `dtls12_cipher_suites`
+    /// method, only suites in both the provider and the filter are returned.
+    ///
+    /// PSK cipher suites are excluded when no [`PskResolver`] is configured,
+    /// preventing a certificate-mode endpoint from negotiating a PSK suite
+    /// and inadvertently skipping certificate authentication.
+    ///
+    /// The suites with CBC of the `cbc` feature are only returned when the
+    /// filter names them, and come last.
+    pub fn dtls12_cipher_suites(
+        &self,
+    ) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> + '_ {
+        let filter = self.dtls12_cipher_suites.as_ref();
+        let has_psk = self.psk.is_some();
+        let suites =
+            self.crypto_provider
+                .supported_cipher_suites()
+                .filter(move |cs| match filter {
+                    Some(list) => list.contains(&cs.suite()),
+                    None => true,
+                });
+        #[cfg(feature = "cbc")]
+        let suites = suites.chain(cbc_cipher_suites(filter));
+        suites.filter(move |cs| has_psk || !cs.suite().is_psk())
+    }
+
+    /// The suite of the provider, or that with CBC, whether it is allowed or not.
+    pub(crate) fn find_dtls12_cipher_suite(
+        &self,
+        suite: Dtls12CipherSuite,
+    ) -> Option<&'static dyn SupportedDtls12CipherSuite> {
+        let suites = self.crypto_provider.cipher_suites.iter();
+        #[cfg(feature = "cbc")]
+        let suites = crate::crypto::cbc::CIPHER_SUITES.iter().chain(suites);
+        suites.copied().find(|cs| cs.suite() == suite)
+    }
+
+    /// Allowed DTLS 1.3 cipher suites, filtered by the config's allow-list.
+    ///
+    /// Returns all provider DTLS 1.3 cipher suites when no filter is set.
+    /// When a filter is set via the builder's `dtls13_cipher_suites` method,
+    /// only suites in both the provider and the filter are returned.
+    pub fn dtls13_cipher_suites(
+        &self,
+    ) -> impl Iterator<Item = &'static dyn SupportedDtls13CipherSuite> + '_ {
+        let filter = self.dtls13_cipher_suites.as_ref();
+        self.crypto_provider
+            .dtls13_cipher_suites
+            .iter()
+            .copied()
+            .filter(move |cs| match filter {
+                Some(list) => list.contains(&cs.suite()),
+                None => true,
+            })
+    }
+
+    /// Explicitly configured SRTP profiles, in the supplied order.
+    ///
+    /// Returns `None` when the default list is used, or `Some(&[])` when
+    /// DTLS-SRTP is disabled.
+    pub fn srtp_profiles(&self) -> Option<&[SrtpProfile]> {
+        self.srtp_profiles.as_deref()
+    }
+
+    pub(crate) fn effective_srtp_profiles(&self) -> &[SrtpProfile] {
+        self.srtp_profiles().unwrap_or(SrtpProfile::ALL)
+    }
+
+    pub(crate) fn validate_use_srtp(&self, present: bool) -> Result<(), Error> {
+        if present && self.effective_srtp_profiles().is_empty() {
+            return Err(SecurityError::UnexpectedUseSrtpExtension.into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_srtp_profile(&self, profile: SrtpProfile) -> Result<(), Error> {
+        if !self.effective_srtp_profiles().contains(&profile) {
+            return Err(SecurityError::ServerSelectedDisallowedSrtpProfile(profile).into());
+        }
+        Ok(())
+    }
+
+    /// Allowed key exchange groups, filtered by the config's allow-list.
+    ///
+    /// Groups follow the explicit builder order, or provider order by default.
+    pub fn kx_groups(&self) -> impl Iterator<Item = &'static dyn SupportedKxGroup> + '_ {
+        self.kx_groups.iter().copied()
+    }
+
+    pub(crate) fn initial_auto_kx_group(&self) -> Option<&'static dyn SupportedKxGroup> {
+        let mut groups = self.kx_groups();
+        let first = groups.next()?;
+        if first.name() == NamedGroup::X25519MLKEM768 {
+            let x25519 = self
+                .kx_groups()
+                .find(|group| group.name() == NamedGroup::X25519);
+            return x25519
+                .or_else(|| groups.find(|group| group.name().is_supported()))
+                .or(Some(first));
+        }
+        Some(first)
+    }
+}
+
+/// Builder for [`Config`]. See each setter for defaults.
+pub struct ConfigBuilder {
+    mtu: usize,
+    max_queue_rx: usize,
+    max_queue_rx_bytes: usize,
+    max_handshake_records: usize,
+    max_handshake_bytes: usize,
+    max_queue_tx: usize,
+    require_client_certificate: bool,
+    intermediates: Vec<Vec<u8>>,
+    use_server_cookie: bool,
+    ignore_unprotected_alerts: bool,
+    flight_start_rto: Duration,
+    flight_retries: usize,
+    handshake_timeout: Duration,
+    crypto_provider: Option<CryptoProvider>,
+    rng_seed: Option<u64>,
+    aead_encryption_limit: u64,
+    dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
+    dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
+    kx_groups: Option<Vec<NamedGroup>>,
+    srtp_profiles: Option<Vec<SrtpProfile>>,
+    psk: Option<Psk>,
+    psk_server_name: Option<String>,
+}
+
+impl ConfigBuilder {
+    /// Set the max transmission unit (MTU).
+    ///
+    /// The largest size UDP packets we will produce.
+    /// Defaults to 1150.
+    pub fn mtu(mut self, mtu: usize) -> Self {
+        self.mtu = mtu;
+        self
+    }
+
+    /// Set the max amount of incoming packets to buffer before dropping more input.
+    ///
+    /// Defaults to 30.
+    pub fn max_queue_rx(mut self, max_queue_rx: usize) -> Self {
+        self.max_queue_rx = max_queue_rx;
+        self
+    }
+
+    /// Set the max memory for incoming packets that cannot be authenticated yet,
+    /// in bytes.
+    ///
+    /// Until the peer's keys are installed, anyone who can forge the peer's
+    /// address can fill the receive queue. This limits what the queue holds,
+    /// with what it has to know of each packet. Beyond it packets are dropped,
+    /// like ones lost in transit. Once there are keys only
+    /// [`Self::max_queue_rx`] applies.
+    ///
+    /// The buffers that wait to be reused have the same limit, and so have the
+    /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.
+    /// Whole messages of the peer are also put together, and kept for the hash
+    /// of the handshake. So all that an endpoint holds can be more than this:
+    ///
+    /// * Packets that lead to nothing make it keep up to 2 times the limit, and
+    ///   3 times with `new_auto`. The peak is 3 and 4 times the limit.
+    /// * A forged flight of DTLS 1.2, with messages that each fill the limit,
+    ///   makes it keep up to 5 times the limit with pre-shared keys. The peak is
+    ///   6 times the limit. With certificates or raw public keys it keeps up to 6
+    ///   times the limit, however long the chain is, and the peak is 9 times.
+    ///
+    /// These were measured, without the packet that is being handled, and with
+    /// 1 KiB more at most for what does not grow with the limit. It is 4 KiB for
+    /// a server that takes certificates or raw public keys.
+    ///
+    /// The largest flight of the peer must fit, with some hundred bytes more
+    /// for each packet. A small device that only uses pre-shared keys can do
+    /// with 4 KiB. Certificates need more, and chains of them most. Defaults to
+    /// 64 KiB.
+    pub fn max_queue_rx_bytes(mut self, max_queue_rx_bytes: usize) -> Self {
+        self.max_queue_rx_bytes = max_queue_rx_bytes;
+        self
+    }
+
+    /// Set how many records a packet of the peer may have during a DTLS 1.2 handshake.
+    ///
+    /// Each record takes memory and time, however small it is, and anyone can send some that is not
+    /// protected. A packet with more is dropped unread. A client with a pre-shared key sends 3 at once,
+    /// and one with a certificate or a raw public key 5, unless it splits a message.
+    ///
+    /// Never are more than 8 taken, also after the handshake. Defaults to 8.
+    pub fn max_handshake_records(mut self, max_handshake_records: usize) -> Self {
+        self.max_handshake_records = max_handshake_records;
+        self
+    }
+
+    /// Set how many bytes to read from a peer for one DTLS 1.2 handshake.
+    ///
+    /// A packet beyond it is dropped, so the handshake then ends by its
+    /// [`handshake_timeout`](Self::handshake_timeout). All packets count, also the repeated ones and
+    /// what is dropped, but not one with too many records, and not the alerts that are not protected,
+    /// which anyone can forge.
+    ///
+    /// Defaults to no limit.
+    pub fn max_handshake_bytes(mut self, max_handshake_bytes: usize) -> Self {
+        self.max_handshake_bytes = max_handshake_bytes;
+        self
+    }
+
+    /// Set the max amount of outgoing packets to buffer.
+    ///
+    /// Defaults to 10.
+    pub fn max_queue_tx(mut self, max_queue_tx: usize) -> Self {
+        self.max_queue_tx = max_queue_tx;
+        self
+    }
+
+    /// Set whether to require a client certificate (for servers).
+    ///
+    /// This will cause the server to send a CertificateRequest message.
+    /// Makes the server fail if the client does not send a certificate.
+    /// Defaults to true.
+    ///
+    /// Applies only to certificate-authenticated cipher suites. For RFC 4279
+    /// PSK suites the client never sends a certificate, so this flag has no
+    /// effect on a negotiated PSK handshake; no opt-out is required when
+    /// combining this builder with [`with_psk_server`](Self::with_psk_server).
+    pub fn require_client_certificate(mut self, require: bool) -> Self {
+        self.require_client_certificate = require;
+        self
+    }
+
+    /// Set the intermediate certificates to send after the local leaf.
+    ///
+    /// Supply one DER-encoded certificate per item in wire order, starting
+    /// with the issuer of the leaf. The leaf and key stay in `DtlsCertificate`.
+    /// Each call replaces the previous list. The default list is empty.
+    ///
+    /// At most 31 intermediates can accompany the leaf.
+    /// Large chains may also need a higher [`max_queue_tx`](Self::max_queue_tx)
+    /// on the sender and [`max_queue_rx`](Self::max_queue_rx) on the receiver.
+    pub fn intermediates(mut self, certs: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        self.intermediates = certs.into_iter().collect();
+        self
+    }
+
+    /// Set whether the server sends a cookie exchange before the handshake.
+    ///
+    /// When true (the default), the server requires a stateless cookie
+    /// roundtrip for DoS protection: HelloVerifyRequest in DTLS 1.2,
+    /// HelloRetryRequest with a cookie in DTLS 1.3.
+    ///
+    /// When false, the server skips the cookie exchange. A DTLS 1.3 server
+    /// can still send a HelloRetryRequest to request a different key share.
+    pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
+        self.use_server_cookie = use_cookie;
+        self
+    }
+
+    /// Set whether the handshake goes on after an alert that is not protected.
+    ///
+    /// Until there are keys no alert is protected, so anyone who can send from
+    /// the address of the peer can forge one. When false (the default), a fatal
+    /// one ends the handshake. DTLS 1.3 ignores the level: there any ends it but
+    /// user_canceled, and close_notify, after which later records are dropped.
+    ///
+    /// When true, such an alert ends nothing and changes nothing.
+    /// [`Dtls::poll_alert`](crate::Dtls::poll_alert) still gives it, so the
+    /// application can end the handshake itself, by dropping the endpoint. If it
+    /// does not, a peer that did refuse is only noticed at the
+    /// [`handshake_timeout`](Self::handshake_timeout).
+    ///
+    /// Once there are keys, an alert that is not protected never ends anything,
+    /// whatever this is.
+    ///
+    /// It does not hold for a client of [`Dtls::new_auto`](crate::Dtls::new_auto)
+    /// until it knows the version: before that an alert is an error, like all else
+    /// that does not tell the version.
+    pub fn ignore_unprotected_alerts(mut self, ignore: bool) -> Self {
+        self.ignore_unprotected_alerts = ignore;
+        self
+    }
+
+    /// Set the time of first retry.
+    ///
+    /// Each flight starts its timer when its first packet is emitted. The base
+    /// interval doubles after every retry, with independent +/-25% jitter on
+    /// each interval. This is proportional even for sub-second values; the
+    /// minimum jittered interval is 1 nanosecond. Backoff arithmetic saturates
+    /// on overflow. Also governs DTLS 1.3 KeyUpdate flights.
+    ///
+    /// Defaults to 1 second. Must be nonzero and at most ten years (3650 days).
+    pub fn flight_start_rto(mut self, rto: Duration) -> Self {
+        self.flight_start_rto = rto;
+        self
+    }
+
+    /// Set the max number of retries per flight.
+    ///
+    /// Excludes the initial transmission: zero disables retransmissions.
+    /// Timer-driven and duplicate-triggered retransmissions share this budget.
+    /// Once the handshake has completed locally, the final flight is still
+    /// resent in answer to the peer's retransmitted final flight, as
+    /// RFC 6347 §4.2.4 requires. Also governs DTLS 1.3 KeyUpdate flights.
+    /// Defaults to 4.
+    pub fn flight_retries(mut self, retries: usize) -> Self {
+        self.flight_retries = retries;
+        self
+    }
+
+    /// Set the timeout for the entire handshake, regardless of flights.
+    ///
+    /// Starts when the client emits its first ClientHello packet through
+    /// [`crate::Output::Packet`], or when the server accepts its first
+    /// structurally valid ClientHello fragment, even if its body is later rejected.
+    /// A corrected ClientHello shares the same deadline for this peer.
+    /// Construction and idle time consume no budget. Uses the logical time
+    /// supplied to [`crate::Dtls::handle_timeout`].
+    ///
+    /// The absolute deadline survives Auto version selection, cookie exchanges,
+    /// later flights, and retransmissions. It is disabled after completion and
+    /// does not apply to application traffic or DTLS 1.3 KeyUpdate.
+    ///
+    /// Retry exhaustion may fail earlier; increasing this timeout does not
+    /// increase [`Self::flight_retries`]. With the defaults, an unanswered flight
+    /// exhausts retries after roughly 31 seconds, before the 40-second deadline.
+    ///
+    /// Defaults to 40 seconds. Must be nonzero and at most ten years (3650 days).
+    pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
+    /// Set a custom crypto provider.
+    ///
+    /// If not set, the default aws-lc-rs provider will be used, if the feature
+    /// flag `aws-lc-rs` is enabled.
+    pub fn with_crypto_provider(mut self, provider: CryptoProvider) -> Self {
+        self.crypto_provider = Some(provider);
+        self
+    }
+
+    /// Set a seed for deterministic random number generation.
+    ///
+    /// When set, most non-cryptographic randomness (backoff jitter, TLS random bytes,
+    /// AEAD nonces, cookie secrets) will be deterministic based on this seed.
+    ///
+    /// This is useful for testing and reproducibility.
+    /// Without a seed, these values come from the crypto provider's `secure_random`.
+    ///
+    /// Note: Cryptographic operations (key exchange, signatures) always use
+    /// secure system randomness regardless of this setting.
+    pub fn dangerously_set_rng_seed(mut self, seed: u64) -> Self {
+        self.rng_seed = Some(seed);
+        self
+    }
+
+    /// Set the maximum number of AEAD encryptions before triggering a KeyUpdate.
+    ///
+    /// Defaults to 2^23 (8,388,608).
+    pub fn aead_encryption_limit(mut self, limit: u64) -> Self {
+        self.aead_encryption_limit = limit;
+        self
+    }
+
+    /// Restrict which DTLS 1.2 cipher suites are offered and accepted.
+    ///
+    /// Only cipher suites present in both this list and the provider will
+    /// be used. Passing an empty slice disables DTLS 1.2 (as long as
+    /// DTLS 1.3 suites remain).
+    ///
+    /// By default all provider-supported DTLS 1.2 cipher suites are used.
+    ///
+    /// # Suites with CBC
+    ///
+    /// The `cbc` feature adds `ECDHE_ECDSA_AES128_CBC_SHA256` and
+    /// `PSK_AES128_CBC_SHA256`, for an endpoint that has to reach peers without
+    /// anything better, as an LwM2M server does. They are off unless this list
+    /// names them, because their design allows attacks that AEAD suites do not
+    /// have (RFC 7457, section 2.4). `Dtls12CipherSuite::all()` has neither.
+    ///
+    /// - A server only chooses one if it has no other suite in common with the
+    ///   client, wherever it is in this list.
+    /// - A client offers them after all others, wherever they are in this list,
+    ///   and the server chooses. **A server that chooses one although it has
+    ///   better ones that the client offers cannot be told from one that has
+    ///   nothing else.** Nobody on the way can bring that about: a handshake
+    ///   whose hellos were changed fails (RFC 5246, section 7.4.9). So only
+    ///   name them for a client that has to reach such a server. Without that
+    ///   it refuses a server that chooses one.
+    /// - A client of [`Dtls::new_auto`](crate::Dtls::new_auto) never offers one.
+    /// - A client that offers them also offers encrypt-then-MAC (RFC 7366), and
+    ///   if both sides have it, it is used. Then a forged record is refused
+    ///   before anything of it is decrypted.
+    /// - Otherwise the MAC does not cover the padding. An endpoint that shows what
+    ///   is wrong with a forged record, if only by how long it takes, then
+    ///   gives away what is in other records. Here every wrong record is
+    ///   dropped in silence. The code that checks padding and MAC is written with no
+    ///   branch, index or number of hashed blocks that depends on them, only
+    ///   on the length of the record, which anyone sees.
+    ///
+    /// What that does not promise: Rust does not guarantee that a compiler
+    /// keeps such code free of branches. The `subtle` crate makes it unlikely,
+    /// no more. AES and SHA-256 are those of the RustCrypto crates `aes` and
+    /// `sha2`, whichever crypto provider there is. They are written without
+    /// tables or branches that depend on secrets, for processors on which
+    /// integer arithmetic takes the same time for all values. And once a
+    /// record is accepted, what the application does with it takes a time that
+    /// can depend on its content and length, as with every suite.
+    ///
+    /// These suites need an [`mtu`](Self::mtu) of at least 101.
+    pub fn dtls12_cipher_suites(mut self, suites: &[Dtls12CipherSuite]) -> Self {
+        self.dtls12_cipher_suites = Some(suites.to_vec());
+        self
+    }
+
+    /// Restrict which DTLS 1.3 cipher suites are offered and accepted.
+    ///
+    /// Only cipher suites present in both this list and the provider will
+    /// be used. Passing an empty slice disables DTLS 1.3 (as long as
+    /// DTLS 1.2 suites remain).
+    ///
+    /// By default all provider DTLS 1.3 cipher suites are used.
+    pub fn dtls13_cipher_suites(mut self, suites: &[Dtls13CipherSuite]) -> Self {
+        self.dtls13_cipher_suites = Some(suites.to_vec());
+        self
+    }
+
+    /// Replace the default SRTP profile list with the supplied list and order.
+    ///
+    /// Clients advertise this order; servers select their first shared profile
+    /// in this order for both DTLS 1.2 and 1.3.
+    /// An empty list disables DTLS-SRTP.
+    /// The list must contain no duplicates; otherwise
+    /// [`Self::build`] returns [`ConfigError::InvalidSrtpProfiles`].
+    ///
+    /// When unset, [`SrtpProfile::ALL`] is used.
+    ///
+    /// ```
+    /// use dimpl::{Config, SrtpProfile};
+    ///
+    /// # #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
+    /// # {
+    /// let config = Config::builder()
+    ///     .srtp_profiles(&[
+    ///         SrtpProfile::AEAD_AES_256_GCM,
+    ///         SrtpProfile::AES128_CM_SHA1_80,
+    ///     ])
+    ///     .build()?;
+    /// # }
+    /// # Ok::<(), dimpl::Error>(())
+    /// ```
+    pub fn srtp_profiles(mut self, profiles: &[SrtpProfile]) -> Self {
+        self.srtp_profiles = Some(profiles.to_vec());
+        self
+    }
+
+    /// Restrict which key exchange groups are offered and accepted.
+    ///
+    /// Only groups present in both this list and the provider will be
+    /// used. Order determines preference (first = most preferred).
+    ///
+    /// By default all provider-supported groups are used in provider order.
+    /// Explicit DTLS 1.3 clients send a share for the first group, fragmenting
+    /// the ClientHello as needed. Auto clients start with a classical share
+    /// and advertise the hybrid group for a HelloRetryRequest.
+    /// DTLS 1.2 servers select their first mutually supported classical group.
+    /// DTLS 1.3 servers first select their most preferred mutually supported
+    /// post-quantum group and request its share if needed. If none is shared,
+    /// they accept the first usable classical share in client order, or request
+    /// their first mutually supported classical group when no share is usable.
+    pub fn kx_groups(mut self, groups: &[NamedGroup]) -> Self {
+        self.kx_groups = Some(groups.to_vec());
+        self
+    }
+
+    /// Configure PSK for a client endpoint.
+    ///
+    /// The `identity` is sent to the server during the handshake.
+    /// The `resolver` looks up the shared secret by identity.
+    pub fn with_psk_client(mut self, identity: Vec<u8>, resolver: Arc<dyn PskResolver>) -> Self {
+        self.psk = Some(Psk::Client { identity, resolver });
+        self
+    }
+
+    /// The DNS name of the server that a client with only pre-shared keys wants, which it tells the
+    /// server at the start of the handshake (RFC 6066, section 3).
+    ///
+    /// It goes with [`with_psk_client`](Self::with_psk_client), for
+    /// [`Dtls::new_12_psk`](crate::Dtls::new_12_psk) and [`PskClient`](crate::PskClient). A client
+    /// with [`Credentials`](crate::Credentials) has its name in those, and a server ignores this.
+    ///
+    /// It is a full name, without a dot at its end. An IP address is not allowed, and one with
+    /// characters outside ASCII is written in its form that starts with `xn--`. With any other
+    /// name, [`build`](Self::build) fails.
+    ///
+    /// Anybody on the way can read it.
+    pub fn with_psk_server_name(mut self, name: impl Into<String>) -> Self {
+        self.psk_server_name = Some(name.into());
+        self
+    }
+
+    /// Configure PSK for a server endpoint.
+    ///
+    /// The optional `hint` is sent to the client in ServerKeyExchange.
+    /// The `resolver` looks up the shared secret by client identity.
+    pub fn with_psk_server(
+        mut self,
+        hint: Option<Vec<u8>>,
+        resolver: Arc<dyn PskResolver>,
+    ) -> Self {
+        self.psk = Some(Psk::Server { hint, resolver });
+        self
+    }
+
+    /// Build the configuration.
+    ///
+    /// Validates timing settings and the crypto provider before returning the
+    /// configuration. Returns `Error::ConfigError` for invalid settings.
+    ///
+    /// The crypto provider is selected in the following priority order:
+    /// 1. Explicit provider set via `with_crypto_provider()`
+    /// 2. Default provider installed via `CryptoProvider::install_default()`
+    /// 3. AWS-LC provider (if `aws-lc-rs` feature is enabled)
+    /// 4. RustCrypto provider (if `rust-crypto` feature is enabled)
+    /// 5. Panic if no provider is available
+    pub fn build(self) -> Result<Config, Error> {
+        // Both versions support 32 entries including the leaf.
+        if self.intermediates.len() > 31 || self.intermediates.iter().any(Vec::is_empty) {
+            return Err(ConfigError::InvalidIntermediates.into());
+        }
+        if self.handshake_timeout.is_zero() || self.handshake_timeout > MAX_TIMING_DURATION {
+            return Err(ConfigError::InvalidHandshakeTimeout.into());
+        }
+        if self.flight_start_rto.is_zero() || self.flight_start_rto > MAX_TIMING_DURATION {
+            return Err(ConfigError::InvalidFlightStartRto.into());
+        }
+        if let Some(profiles) = &self.srtp_profiles {
+            let has_duplicates = (0..profiles.len()).any(|i| profiles[..i].contains(&profiles[i]));
+            if has_duplicates {
+                return Err(ConfigError::InvalidSrtpProfiles.into());
+            }
+        }
+
+        if let Some(name) = &self.psk_server_name
+            && !is_host_name(name)
+        {
+            return Err(ConfigError::InvalidServerName.into());
+        }
+
+        let crypto_provider = self
+            .crypto_provider
+            .or_else(CryptoProvider::resolve_default);
+
+        let crypto_provider = crypto_provider.expect(
+            "No crypto provider available. Either set one explicitly via \
+             with_crypto_provider(), install a default via CryptoProvider::install_default() (without std: \
+             with the 'critical-section' feature), or enable the 'aws-lc-rs' or 'rust-crypto' feature.",
+        );
+
+        // Always validate the crypto provider
+        crypto_provider.validate()?;
+
+        // Validate MTU: must be large enough for DTLS record + handshake headers
+        if self.mtu < 64 {
+            return Err(Error::ConfigError(ConfigError::MtuTooSmall {
+                mtu: self.mtu as u16,
+                minimum: 64,
+            }));
+        }
+
+        // Validate aead_encryption_limit: must be at least 1
+        if self.aead_encryption_limit == 0 {
+            return Err(Error::ConfigError(ConfigError::AeadEncryptionLimitTooSmall));
+        }
+
+        // Validate cipher suite filters: at least one version must have suites.
+        // Mirror Config::dtls12_cipher_suites() by dropping PSK suites when no PSK
+        // is configured, so a PSK-only filter without a PSK resolver fails fast.
+        let has_psk = self.psk.is_some();
+        #[allow(unused_mut)]
+        let mut dtls12_suites: Vec<_> = {
+            let all = crypto_provider.supported_cipher_suites();
+            match &self.dtls12_cipher_suites {
+                Some(list) => all
+                    .filter(|cs| list.contains(&cs.suite()))
+                    .filter(|cs| has_psk || !cs.suite().is_psk())
+                    .collect(),
+                None => all.filter(|cs| has_psk || !cs.suite().is_psk()).collect(),
+            }
+        };
+        #[cfg(feature = "cbc")]
+        {
+            let named = self.dtls12_cipher_suites.as_ref();
+            let cbc = cbc_cipher_suites(named).filter(|cs| has_psk || !cs.suite().is_psk());
+            let before = dtls12_suites.len();
+            dtls12_suites.extend(cbc);
+            if dtls12_suites.len() > before && self.mtu < CBC_MIN_MTU {
+                return Err(Error::ConfigError(ConfigError::MtuTooSmall {
+                    mtu: self.mtu as u16,
+                    minimum: CBC_MIN_MTU as u16,
+                }));
+            }
+        }
+        let dtls12_count = dtls12_suites.len();
+        let dtls13_count = {
+            let all = crypto_provider.dtls13_cipher_suites.iter();
+            match &self.dtls13_cipher_suites {
+                Some(list) => all.filter(|cs| list.contains(&cs.suite())).count(),
+                None => all.count(),
+            }
+        };
+        if dtls12_count + dtls13_count == 0 {
+            return Err(Error::ConfigError(
+                ConfigError::NoCipherSuitesAfterFiltering,
+            ));
+        }
+
+        // When PSK is configured, at least one negotiable DTLS 1.2 suite must be
+        // a PSK suite. The PSK suites we implement are all DTLS 1.2,
+        // so a surviving DTLS 1.3 suite is not a fallback: Dtls::new_12_psk only
+        // speaks DTLS 1.2, and under AuthMode::Psk every non-PSK suite is rejected
+        // by CryptoContext::is_cipher_suite_compatible.
+        if has_psk && !dtls12_suites.iter().any(|cs| cs.suite().is_psk()) {
+            return Err(Error::ConfigError(
+                ConfigError::PskConfiguredWithoutPskCipherSuite,
+            ));
+        }
+
+        // All ECDHE suites, cert or PSK authenticated, require a compatible key
+        // exchange group; plain PSK suites don't negotiate one. Every DTLS 1.3
+        // suite does.
+        let dtls12_needs_kx = dtls12_suites.iter().any(|cs| cs.suite().has_ecc());
+        let dtls13_needs_kx = dtls13_count > 0;
+
+        // Validate kx_groups filter: each enabled version needs compatible groups
+        // (plain-PSK-only DTLS 1.2 configs don't need key exchange groups)
+        let mut kx_groups: Vec<_> = crypto_provider.supported_kx_groups().collect();
+        if let Some(names) = &self.kx_groups {
+            kx_groups.retain(|group| names.contains(&group.name()));
+            kx_groups.sort_by_key(|group| names.iter().position(|name| *name == group.name()));
+        }
+        let has_dtls12_group = kx_groups.iter().any(|group| group.name().is_supported());
+        if dtls12_needs_kx && !has_dtls12_group {
+            return Err(Error::ConfigError(
+                ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering,
+            ));
+        }
+        if dtls13_needs_kx && kx_groups.is_empty() {
+            return Err(Error::ConfigError(
+                ConfigError::NoDtls13KeyExchangeGroupsAfterFiltering,
+            ));
+        }
+
+        Ok(Config {
+            mtu: self.mtu,
+            max_queue_rx: self.max_queue_rx,
+            max_queue_rx_bytes: self.max_queue_rx_bytes,
+            max_handshake_records: self.max_handshake_records,
+            max_handshake_bytes: self.max_handshake_bytes,
+            max_queue_tx: self.max_queue_tx,
+            require_client_certificate: self.require_client_certificate,
+            intermediates: self.intermediates,
+            use_server_cookie: self.use_server_cookie,
+            ignore_unprotected_alerts: self.ignore_unprotected_alerts,
+            flight_start_rto: self.flight_start_rto,
+            flight_retries: self.flight_retries,
+            handshake_timeout: self.handshake_timeout,
+            crypto_provider,
+            rng_seed: self.rng_seed,
+            aead_encryption_limit: self.aead_encryption_limit,
+            dtls12_cipher_suites: self.dtls12_cipher_suites,
+            dtls13_cipher_suites: self.dtls13_cipher_suites,
+            kx_groups,
+            srtp_profiles: self.srtp_profiles,
+            psk: self.psk,
+            psk_server_name: self.psk_server_name,
+        })
+    }
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config::builder()
+            .build()
+            .expect("Default config should always validate")
+    }
+}
+
+impl fmt::Debug for Psk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Psk::Client { identity, .. } => f
+                .debug_struct("Psk::Client")
+                .field("identity", &identity)
+                .field("resolver", &"...")
+                .finish(),
+            Psk::Server { hint, .. } => f
+                .debug_struct("Psk::Server")
+                .field("hint", &hint)
+                .field("resolver", &"...")
+                .finish(),
+        }
+    }
+}
+
+impl fmt::Debug for Config {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Config")
+            .field("mtu", &self.mtu)
+            .field("max_queue_rx", &self.max_queue_rx)
+            .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
+            .field("max_handshake_records", &self.max_handshake_records)
+            .field("max_handshake_bytes", &self.max_handshake_bytes)
+            .field("max_queue_tx", &self.max_queue_tx)
+            .field(
+                "require_client_certificate",
+                &self.require_client_certificate,
+            )
+            .field("use_server_cookie", &self.use_server_cookie)
+            .field("ignore_unprotected_alerts", &self.ignore_unprotected_alerts)
+            .field("flight_start_rto", &self.flight_start_rto)
+            .field("flight_retries", &self.flight_retries)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("crypto_provider", &self.crypto_provider)
+            .field("rng_seed", &self.rng_seed)
+            .field("aead_encryption_limit", &self.aead_encryption_limit)
+            .field("dtls12_cipher_suites", &self.dtls12_cipher_suites)
+            .field("dtls13_cipher_suites", &self.dtls13_cipher_suites)
+            .field("kx_groups", &self.kx_groups)
+            .field("srtp_profiles", &self.srtp_profiles)
+            .field("psk", &self.psk)
+            .field("psk_server_name", &self.psk_server_name)
+            .finish()
+    }
+}
+
+impl fmt::Debug for ConfigBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigBuilder")
+            .field("mtu", &self.mtu)
+            .field("max_queue_rx", &self.max_queue_rx)
+            .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
+            .field("max_handshake_records", &self.max_handshake_records)
+            .field("max_handshake_bytes", &self.max_handshake_bytes)
+            .field("max_queue_tx", &self.max_queue_tx)
+            .field(
+                "require_client_certificate",
+                &self.require_client_certificate,
+            )
+            .field("use_server_cookie", &self.use_server_cookie)
+            .field("ignore_unprotected_alerts", &self.ignore_unprotected_alerts)
+            .field("flight_start_rto", &self.flight_start_rto)
+            .field("flight_retries", &self.flight_retries)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("crypto_provider", &self.crypto_provider)
+            .field("rng_seed", &self.rng_seed)
+            .field("aead_encryption_limit", &self.aead_encryption_limit)
+            .field("dtls12_cipher_suites", &self.dtls12_cipher_suites)
+            .field("dtls13_cipher_suites", &self.dtls13_cipher_suites)
+            .field("kx_groups", &self.kx_groups)
+            .field("srtp_profiles", &self.srtp_profiles)
+            .field("psk", &self.psk)
+            .field("psk_server_name", &self.psk_server_name)
+            .finish()
+    }
+}
+
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_srtp_profile_lists_are_rejected() {
+        assert!(matches!(
+            Config::builder()
+                .srtp_profiles(&[SrtpProfile::AEAD_AES_256_GCM, SrtpProfile::AEAD_AES_256_GCM])
+                .build(),
+            Err(Error::ConfigError(ConfigError::InvalidSrtpProfiles))
+        ));
+    }
+
+    #[test]
+    fn timing_defaults() {
+        let config = Config::default();
+        assert_eq!(config.handshake_timeout(), Duration::from_secs(40));
+        assert_eq!(config.flight_start_rto(), Duration::from_secs(1));
+        assert_eq!(config.flight_retries(), 4);
+    }
+
+    #[test]
+    fn timing_duration_bounds() {
+        for duration in [
+            Duration::ZERO,
+            MAX_TIMING_DURATION + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            let error = Config::builder()
+                .handshake_timeout(duration)
+                .build()
+                .expect_err("unsupported handshake timeout");
+            assert_eq!(
+                error,
+                Error::ConfigError(ConfigError::InvalidHandshakeTimeout)
+            );
+            assert_eq!(
+                error.to_string(),
+                "config error: handshake_timeout must be nonzero and at most 3650 days"
+            );
+            let error = Config::builder()
+                .flight_start_rto(duration)
+                .build()
+                .expect_err("unsupported initial RTO");
+            assert_eq!(
+                error,
+                Error::ConfigError(ConfigError::InvalidFlightStartRto)
+            );
+            assert_eq!(
+                error.to_string(),
+                "config error: flight_start_rto must be nonzero and at most 3650 days"
+            );
+        }
+        for duration in [Duration::from_nanos(1), MAX_TIMING_DURATION] {
+            for retries in [0, usize::MAX] {
+                let config = Config::builder()
+                    .handshake_timeout(duration)
+                    .flight_start_rto(duration)
+                    .flight_retries(retries)
+                    .build()
+                    .expect("supported timing boundaries");
+                assert_eq!(config.handshake_timeout(), duration);
+                assert_eq!(config.flight_start_rto(), duration);
+                assert_eq!(config.flight_retries(), retries);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_zero_mtu() {
+        match Config::builder().mtu(0).build() {
+            Err(Error::ConfigError(ConfigError::MtuTooSmall { mtu, minimum })) => {
+                assert_eq!(mtu, 0);
+                assert_eq!(minimum, 64);
+            }
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for MTU=0"),
+        }
+    }
+
+    #[test]
+    fn rejects_small_mtu() {
+        match Config::builder().mtu(32).build() {
+            Err(Error::ConfigError(ConfigError::MtuTooSmall { mtu, minimum })) => {
+                assert_eq!(mtu, 32);
+                assert_eq!(minimum, 64);
+            }
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for MTU=32"),
+        }
+    }
+
+    #[test]
+    fn accepts_minimum_mtu() {
+        Config::builder()
+            .mtu(64)
+            .build()
+            .expect("MTU 64 should be accepted");
+    }
+
+    #[test]
+    fn rejects_zero_aead_limit() {
+        match Config::builder().aead_encryption_limit(0).build() {
+            Err(Error::ConfigError(ConfigError::AeadEncryptionLimitTooSmall)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for aead_encryption_limit=0"),
+        }
+    }
+
+    #[test]
+    fn accepts_minimum_aead_limit() {
+        Config::builder()
+            .aead_encryption_limit(1)
+            .build()
+            .expect("aead_encryption_limit 1 should be accepted");
+    }
+
+    #[test]
+    fn filter_dtls12_cipher_suite() {
+        let config = Config::builder()
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256])
+            .build()
+            .expect("should accept single DTLS 1.2 suite");
+        let suites: Vec<_> = config.dtls12_cipher_suites().map(|cs| cs.suite()).collect();
+        assert_eq!(suites, &[Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256]);
+    }
+
+    #[test]
+    fn filter_dtls13_cipher_suite() {
+        let config = Config::builder()
+            .dtls13_cipher_suites(&[Dtls13CipherSuite::AES_256_GCM_SHA384])
+            .build()
+            .expect("should accept single DTLS 1.3 suite");
+        let suites: Vec<_> = config.dtls13_cipher_suites().map(|cs| cs.suite()).collect();
+        assert_eq!(suites, &[Dtls13CipherSuite::AES_256_GCM_SHA384]);
+    }
+
+    #[test]
+    fn filter_kx_groups_in_configured_order() {
+        let config = Config::builder()
+            .kx_groups(&[
+                NamedGroup::Secp384r1,
+                NamedGroup::X25519,
+                NamedGroup::Secp384r1,
+            ])
+            .build()
+            .expect("should accept single kx group");
+        let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
+        assert_eq!(groups, &[NamedGroup::Secp384r1, NamedGroup::X25519]);
+    }
+
+    #[test]
+    fn empty_dtls12_filter_disables_version() {
+        let config = Config::builder()
+            .dtls12_cipher_suites(&[])
+            .build()
+            .expect("should accept empty DTLS 1.2 when 1.3 has suites");
+        assert_eq!(config.dtls12_cipher_suites().count(), 0);
+        assert!(config.dtls13_cipher_suites().count() > 0);
+    }
+
+    #[test]
+    fn empty_dtls13_filter_disables_version() {
+        let config = Config::builder()
+            .dtls13_cipher_suites(&[])
+            .build()
+            .expect("should accept empty DTLS 1.3 when 1.2 has suites");
+        assert!(config.dtls12_cipher_suites().count() > 0);
+        assert_eq!(config.dtls13_cipher_suites().count(), 0);
+    }
+
+    #[test]
+    fn both_empty_filters_rejected() {
+        match Config::builder()
+            .dtls12_cipher_suites(&[])
+            .dtls13_cipher_suites(&[])
+            .build()
+        {
+            Err(Error::ConfigError(ConfigError::NoCipherSuitesAfterFiltering)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error when both versions are empty"),
+        }
+    }
+
+    #[test]
+    fn empty_kx_groups_filter_rejected() {
+        match Config::builder().kx_groups(&[]).build() {
+            Err(Error::ConfigError(
+                ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering
+                | ConfigError::NoDtls13KeyExchangeGroupsAfterFiltering,
+            )) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for empty kx groups"),
+        }
+    }
+
+    #[test]
+    fn x25519_only_accepted_for_dtls12() {
+        // X25519 is supported for DTLS 1.2 and should be accepted.
+        let config = Config::builder()
+            .dtls13_cipher_suites(&[])
+            .kx_groups(&[NamedGroup::X25519])
+            .build()
+            .expect("X25519-only should be accepted for DTLS 1.2");
+        let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
+        assert_eq!(groups, &[NamedGroup::X25519]);
+    }
+
+    #[test]
+    fn x25519_only_accepted_for_dtls13_only() {
+        // X25519-only is fine when DTLS 1.2 is disabled.
+        let config = Config::builder()
+            .dtls12_cipher_suites(&[])
+            .kx_groups(&[NamedGroup::X25519])
+            .build()
+            .expect("X25519-only should be accepted for DTLS 1.3-only config");
+        let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
+        assert_eq!(groups, &[NamedGroup::X25519]);
+    }
+
+    #[test]
+    #[cfg(feature = "rust-crypto")]
+    fn hybrid_group_requires_dtls13() {
+        let provider = rust_crypto::default_provider();
+        let result = Config::builder()
+            .with_crypto_provider(provider.clone())
+            .kx_groups(&[NamedGroup::X25519MLKEM768])
+            .build();
+        assert!(matches!(
+            result,
+            Err(Error::ConfigError(
+                ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering
+            ))
+        ));
+        Config::builder()
+            .with_crypto_provider(provider)
+            .dtls12_cipher_suites(&[])
+            .kx_groups(&[NamedGroup::X25519MLKEM768])
+            .build()
+            .expect("hybrid-only DTLS 1.3 config");
+    }
+
+    #[test]
+    fn kx_groups_match_provider_when_unfiltered() {
+        let config = Config::default();
+        let from_config: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
+        let from_provider: Vec<_> = config
+            .crypto_provider()
+            .supported_kx_groups()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(from_config, from_provider);
+    }
+
+    #[test]
+    fn no_filter_returns_all() {
+        let config = Config::default();
+        // Default provider should have at least 2 DTLS 1.2 and 2 DTLS 1.3 suites
+        // (PSK suites are excluded without a resolver, so only non-PSK count)
+        assert!(config.dtls12_cipher_suites().count() >= 2);
+        assert!(config.dtls13_cipher_suites().count() >= 2);
+        assert!(config.kx_groups().count() >= 2);
+    }
+
+    #[test]
+    fn psk_suites_excluded_without_resolver() {
+        let config = Config::default();
+        assert!(
+            config.dtls12_cipher_suites().all(|cs| !cs.suite().is_psk()),
+            "PSK suites should be excluded when no PskResolver is configured"
+        );
+    }
+
+    #[test]
+    fn psk_suites_included_with_resolver() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                None
+            }
+        }
+
+        let config = Config::builder()
+            .with_psk_server(None, Arc::new(DummyResolver))
+            .build()
+            .expect("config with PSK resolver should build");
+        assert!(
+            config.dtls12_cipher_suites().any(|cs| cs.suite().is_psk()),
+            "PSK suites should be included when a PskResolver is configured"
+        );
+    }
+
+    #[test]
+    fn psk_config_with_only_non_psk_dtls12_filter_rejected() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"key".to_vec())
+            }
+        }
+
+        // PSK config but the user filtered DTLS 1.2 down to a cert-only suite
+        // and disabled DTLS 1.3. AuthMode::Psk would reject every surviving
+        // suite at runtime, so build() should fail fast here.
+        let result = Config::builder()
+            .with_psk_client(b"identity".to_vec(), Arc::new(DummyResolver))
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256])
+            .dtls13_cipher_suites(&[])
+            .build();
+        match result {
+            Err(Error::ConfigError(ConfigError::PskConfiguredWithoutPskCipherSuite)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for PSK config with only non-PSK suites"),
+        }
+    }
+
+    #[test]
+    fn psk_with_dtls13_but_no_psk_dtls12_suite_rejected() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"key".to_vec())
+            }
+        }
+
+        // PSK configured, DTLS 1.2 filtered to cert-only, DTLS 1.3 left enabled.
+        // The surviving DTLS 1.3 suite is not a fallback for Dtls::new_12_psk,
+        // so build() must reject this config instead of producing one that can
+        // never complete a PSK handshake.
+        let result = Config::builder()
+            .with_psk_client(b"identity".to_vec(), Arc::new(DummyResolver))
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256])
+            .build();
+        match result {
+            Err(Error::ConfigError(ConfigError::PskConfiguredWithoutPskCipherSuite)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!(
+                "expected error for PSK config with only non-PSK DTLS 1.2 suites, \
+                 even when DTLS 1.3 is enabled"
+            ),
+        }
+    }
+
+    #[cfg(feature = "rust-crypto")]
+    #[test]
+    fn psk_with_cert_dtls12_and_empty_kx_groups_rejected() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"key".to_vec())
+            }
+        }
+
+        // Mixed config: PSK is set, but a cert-based DTLS 1.2 suite is also in
+        // the filter alongside a PSK suite. That cert suite still needs an
+        // ECDHE group, so kx_groups(&[]) must fail build — the fact that PSK
+        // is also configured does not excuse the missing groups.
+        let result = Config::builder()
+            .with_crypto_provider(rust_crypto::default_provider())
+            .with_psk_server(None, Arc::new(DummyResolver))
+            .dtls12_cipher_suites(&[
+                Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+                Dtls12CipherSuite::PSK_AES128_CCM_8,
+            ])
+            .dtls13_cipher_suites(&[])
+            .kx_groups(&[])
+            .build();
+        match result {
+            Err(Error::ConfigError(ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!(
+                "expected error when a cert-based DTLS 1.2 suite is enabled \
+                 without any kx groups, even alongside PSK"
+            ),
+        }
+    }
+
+    #[test]
+    fn ecdhe_psk_only_with_empty_kx_groups_rejected() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"key".to_vec())
+            }
+        }
+
+        // ECDHE_PSK authenticates with the PSK but still negotiates an ECDHE
+        // group, so a PSK-only filter that keeps it must have kx groups.
+        let result = Config::builder()
+            .with_psk_server(None, Arc::new(DummyResolver))
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256])
+            .dtls13_cipher_suites(&[])
+            .kx_groups(&[])
+            .build();
+        match result {
+            Err(Error::ConfigError(ConfigError::NoDtls12KeyExchangeGroupsAfterFiltering)) => {}
+            Err(other) => panic!("expected ConfigError, got: {other:?}"),
+            Ok(_) => panic!("expected error for ECDHE_PSK without any kx groups"),
+        }
+    }
+
+    #[cfg(feature = "rust-crypto")]
+    #[test]
+    fn psk_client_with_empty_kx_groups_builds() {
+        struct DummyResolver;
+        impl PskResolver for DummyResolver {
+            fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+                Some(b"key".to_vec())
+            }
+        }
+
+        // PSK suites don't need ECDHE groups. A truly PSK-only endpoint (with
+        // the DTLS 1.2 filter narrowed to PSK suites and DTLS 1.3 disabled)
+        // should be able to opt out of kx_groups entirely.
+        Config::builder()
+            .with_crypto_provider(rust_crypto::default_provider())
+            .with_psk_client(b"identity".to_vec(), Arc::new(DummyResolver))
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8])
+            .dtls13_cipher_suites(&[])
+            .kx_groups(&[])
+            .build()
+            .expect("PSK-only client with empty kx_groups should build");
+    }
+
+    #[test]
+    fn filter_with_explicit_provider() {
+        #[cfg(feature = "aws-lc-rs")]
+        {
+            let config = Config::builder()
+                .with_crypto_provider(aws_lc_rs::default_provider())
+                .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384])
+                .dtls13_cipher_suites(&[Dtls13CipherSuite::AES_128_GCM_SHA256])
+                .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
+                .build()
+                .expect("should accept filtered config with explicit provider");
+            let suites12: Vec<_> = config.dtls12_cipher_suites().map(|cs| cs.suite()).collect();
+            assert_eq!(
+                suites12,
+                &[Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384]
+            );
+            let suites13: Vec<_> = config.dtls13_cipher_suites().map(|cs| cs.suite()).collect();
+            assert_eq!(suites13, &[Dtls13CipherSuite::AES_128_GCM_SHA256]);
+            let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
+            assert_eq!(groups, &[NamedGroup::X25519, NamedGroup::Secp256r1]);
+        }
+    }
+}
