@@ -3,7 +3,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use dtls_rs::SrtpProfile;
+use dtls::SrtpProfile;
 use openssl::dh::Dh;
 use openssl::ssl::{
     Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslVerifyMode, SslVersion,

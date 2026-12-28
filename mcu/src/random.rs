@@ -21,8 +21,8 @@ pub fn fill(bytes: &mut [u8]) {
 pub struct Source;
 
 #[cfg(feature = "psk-only")]
-impl dtls_rs::crypto::SecureRandom for Source {
-    fn fill(&self, bytes: &mut [u8]) -> Result<(), dtls_rs::CryptoError> {
+impl dtls::crypto::SecureRandom for Source {
+    fn fill(&self, bytes: &mut [u8]) -> Result<(), dtls::CryptoError> {
         fill(bytes);
         Ok(())
     }

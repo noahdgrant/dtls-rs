@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::Dtls;
+use dtls::Dtls;
 
 use crate::common::*;
 
 #[test]
 fn dtls12_application_data_exchange() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -96,7 +96,7 @@ fn dtls12_application_data_exchange() {
 
 #[test]
 fn dtls12_multiple_application_data_messages() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -186,7 +186,7 @@ fn dtls12_multiple_application_data_messages() {
 
 #[test]
 fn dtls12_bidirectional_data_exchange() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -277,7 +277,7 @@ fn dtls12_bidirectional_data_exchange() {
 
 #[test]
 fn dtls12_many_small_messages() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -349,7 +349,7 @@ fn dtls12_many_small_messages() {
 
 #[test]
 fn dtls12_large_application_data() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 

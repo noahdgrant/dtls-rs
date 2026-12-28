@@ -4,8 +4,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::crypto::{Dtls12CipherSuite, SignatureAlgorithm};
-use dtls_rs::{Config, Dtls, Output};
+use dtls::crypto::{Dtls12CipherSuite, SignatureAlgorithm};
+use dtls::{Config, Dtls, Output};
 
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, DtlsPKeyType, OsslDtlsCert};
 
@@ -145,7 +145,7 @@ fn run_dtls_rs_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
 
     let mut client = Dtls::new_12(
         config,
-        dtls_rs::DtlsCertificate {
+        dtls::DtlsCertificate {
             certificate: client_x509_der,
             private_key: client_pkey_der,
         },
@@ -253,7 +253,7 @@ fn run_ossl_client_vs_dtls_rs_server_for_suite(suite: Dtls12CipherSuite) {
 
     let mut server = Dtls::new_12(
         config,
-        dtls_rs::DtlsCertificate {
+        dtls::DtlsCertificate {
             certificate: server_x509_der,
             private_key: server_pkey_der,
         },

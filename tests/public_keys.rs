@@ -2,8 +2,8 @@
 
 #![cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
 
-use dtls_rs::CryptoError;
-use dtls_rs::crypto::{CryptoProvider, NamedGroup};
+use dtls::CryptoError;
+use dtls::crypto::{CryptoProvider, NamedGroup};
 use openssl::bn::BigNumContext;
 use openssl::ec::{Asn1Flag, EcGroup, EcKey, PointConversionForm};
 use openssl::nid::Nid;
@@ -17,9 +17,9 @@ const CURVES: [(Nid, NamedGroup); 2] = [
 fn providers() -> Vec<CryptoProvider> {
     vec![
         #[cfg(feature = "aws-lc-rs")]
-        dtls_rs::crypto::aws_lc_rs::default_provider(),
+        dtls::crypto::aws_lc_rs::default_provider(),
         #[cfg(feature = "rust-crypto")]
-        dtls_rs::crypto::rust_crypto::default_provider(),
+        dtls::crypto::rust_crypto::default_provider(),
     ]
 }
 

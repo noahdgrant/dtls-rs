@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::{Dtls, NamedGroup, Output};
+use dtls::{Dtls, NamedGroup, Output};
 
 use crate::common::*;
 
 #[test]
 fn dtls13_application_data_exchange() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -96,7 +96,7 @@ fn dtls13_application_data_exchange() {
 
 #[test]
 fn dtls13_multiple_application_data_messages() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -171,7 +171,7 @@ fn dtls13_multiple_application_data_messages() {
 
 #[test]
 fn dtls13_bidirectional_data_exchange() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -248,7 +248,7 @@ fn dtls13_bidirectional_data_exchange() {
 
 #[test]
 fn dtls13_many_small_messages() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -315,7 +315,7 @@ fn dtls13_many_small_messages() {
 /// with the Finished message in the same packet.
 #[test]
 fn dtls13_piggybacks_app_data_with_finished() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -411,7 +411,7 @@ fn dtls13_piggybacks_app_data_with_finished() {
 /// Test that server can piggyback application data with its first response (Finished).
 #[test]
 fn dtls13_server_piggybacks_app_data_with_finished() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -517,7 +517,7 @@ fn dtls13_server_piggybacks_app_data_with_finished() {
 /// 6. Client completes handshake and decrypts the cached app data
 #[test]
 fn dtls13_caches_app_data_when_handshake_packet_lost() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -639,7 +639,7 @@ fn dtls13_caches_app_data_when_handshake_packet_lost() {
 /// in an oversized datagram. The receiver must decrypt and deliver the full payload.
 #[test]
 fn dtls13_large_application_data() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -734,8 +734,8 @@ fn dtls13_large_application_data() {
 /// all 15 are received, confirming data flows correctly on the new epoch keys.
 #[test]
 fn dtls13_data_after_key_update() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -827,8 +827,8 @@ fn dtls13_data_after_key_update() {
 /// the transmit queue overflows. Verifies `Error::TransmitQueueFull` is returned.
 #[test]
 fn dtls13_queue_overflow_tx() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -881,7 +881,7 @@ fn dtls13_queue_overflow_tx() {
             Err(e) => {
                 eprintln!("TX queue overflow at message {}: {}", i, e);
                 assert!(
-                    matches!(e, dtls_rs::Error::TransmitQueueFull),
+                    matches!(e, dtls::Error::TransmitQueueFull),
                     "Expected TransmitQueueFull, got: {}",
                     e
                 );
@@ -904,8 +904,8 @@ fn dtls13_queue_overflow_tx() {
 /// do not fit and that the connection keeps working.
 #[test]
 fn dtls13_queue_overflow_rx() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 

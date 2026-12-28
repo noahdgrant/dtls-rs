@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::{CertificateError, Config, Dtls, DtlsCertificate, Error, SrtpProfile};
+use dtls::{CertificateError, Config, Dtls, DtlsCertificate, Error, SrtpProfile};
 
 use crate::common::*;
 use crate::shared::{SRTP_PROFILE_CASES, handshake_with_srtp};
@@ -83,7 +83,7 @@ fn dtls13_disjoint_srtp_profiles_complete_without_srtp_keys() {
 
 #[test]
 fn dtls13_empty_client_certificate_is_rejected_when_required() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let now = Instant::now();
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
@@ -115,7 +115,7 @@ fn dtls13_empty_client_certificate_is_rejected_when_required() {
                     assert!(
                         matches!(
                             alert_result,
-                            Err(Error::SecurityError(dtls_rs::SecurityError::FatalAlert {
+                            Err(Error::SecurityError(dtls::SecurityError::FatalAlert {
                                 description: 116
                             }))
                         ),
@@ -136,7 +136,7 @@ fn dtls13_empty_client_certificate_is_rejected_when_required() {
 
 #[test]
 fn dtls13_client_certificate_not_required() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let now = Instant::now();
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
@@ -157,11 +157,11 @@ fn dtls13_client_certificate_not_required() {
 mod pqc {
     use std::collections::VecDeque;
 
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
     #[cfg(feature = "rust-crypto")]
-    use dtls_rs::crypto::rust_crypto;
-    use dtls_rs::crypto::{CryptoProvider, aws_lc_rs};
-    use dtls_rs::{Config, NamedGroup, ProtocolVersion};
+    use dtls::crypto::rust_crypto;
+    use dtls::crypto::{CryptoProvider, aws_lc_rs};
+    use dtls::{Config, NamedGroup, ProtocolVersion};
 
     use super::*;
 
@@ -460,7 +460,7 @@ mod pqc {
 
 #[test]
 fn dtls13_basic_handshake() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -511,7 +511,7 @@ fn dtls13_basic_handshake() {
 
 #[test]
 fn dtls13_handshake_with_keying_material() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -578,7 +578,7 @@ fn dtls13_handshake_with_keying_material() {
 
 #[test]
 fn dtls13_peer_certificate_exchange() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -650,7 +650,7 @@ fn dtls13_peer_certificate_exchange() {
 
 #[test]
 fn dtls13_srtp_keying_material_correct_size() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -712,7 +712,7 @@ fn dtls13_srtp_keying_material_correct_size() {
 
 #[test]
 fn dtls13_hello_retry_request_flow() {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -780,10 +780,10 @@ fn dtls13_hello_retry_request_flow() {
 #[test]
 #[cfg(feature = "aws-lc-rs")]
 fn dtls13_handshake_aes_256_gcm() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::Dtls13CipherSuite;
-    use dtls_rs::crypto::aws_lc_rs;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::Dtls13CipherSuite;
+    use dtls::crypto::aws_lc_rs;
 
     let _ = env_logger::try_init();
 
@@ -803,7 +803,7 @@ fn dtls13_handshake_aes_256_gcm() {
     // Leak the filtered vec to get a &'static slice
     let aes256_static: &'static [_] = Box::leak(aes256_only.into_boxed_slice());
 
-    let provider = dtls_rs::crypto::CryptoProvider {
+    let provider = dtls::crypto::CryptoProvider {
         dtls13_cipher_suites: aes256_static,
         ..default
     };
@@ -862,10 +862,10 @@ fn dtls13_handshake_aes_256_gcm() {
 #[test]
 #[cfg(feature = "aws-lc-rs")]
 fn dtls13_handshake_chacha20_poly1305() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::Dtls13CipherSuite;
-    use dtls_rs::crypto::aws_lc_rs;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::Dtls13CipherSuite;
+    use dtls::crypto::aws_lc_rs;
 
     let _ = env_logger::try_init();
 
@@ -886,7 +886,7 @@ fn dtls13_handshake_chacha20_poly1305() {
 
     let chacha_static: &'static [_] = Box::leak(chacha_only.into_boxed_slice());
 
-    let provider = dtls_rs::crypto::CryptoProvider {
+    let provider = dtls::crypto::CryptoProvider {
         dtls13_cipher_suites: chacha_static,
         ..default
     };
@@ -945,10 +945,10 @@ fn dtls13_handshake_chacha20_poly1305() {
 #[test]
 #[cfg(feature = "aws-lc-rs")]
 fn dtls13_handshake_secp256r1_key_exchange() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::NamedGroup;
-    use dtls_rs::crypto::aws_lc_rs;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::NamedGroup;
+    use dtls::crypto::aws_lc_rs;
 
     let _ = env_logger::try_init();
 
@@ -967,7 +967,7 @@ fn dtls13_handshake_secp256r1_key_exchange() {
 
     let p256_static: &'static [_] = Box::leak(p256_only.into_boxed_slice());
 
-    let client_provider = dtls_rs::crypto::CryptoProvider {
+    let client_provider = dtls::crypto::CryptoProvider {
         kx_groups: p256_static,
         ..default.clone()
     };
@@ -1033,9 +1033,9 @@ fn dtls13_handshake_secp256r1_key_exchange() {
 
 #[test]
 fn dtls13_handshake_x25519_key_exchange() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::NamedGroup;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::NamedGroup;
 
     let _ = env_logger::try_init();
 
@@ -1098,8 +1098,8 @@ fn dtls13_handshake_x25519_key_exchange() {
 
 #[test]
 fn dtls13_handshake_client_certificate_auth() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -1175,8 +1175,8 @@ fn dtls13_handshake_client_certificate_auth() {
 
 #[test]
 fn dtls13_handshake_timeout_expires() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -1232,10 +1232,10 @@ fn dtls13_hrr_with_p256_then_x25519() {
     // Client offers P-256 key_share but server prefers X25519. Since the
     // client's key_share does not match the server's preferred group, the
     // server sends HelloRetryRequest asking the client to retry with X25519.
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::NamedGroup;
-    use dtls_rs::crypto::aws_lc_rs;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::NamedGroup;
+    use dtls::crypto::aws_lc_rs;
 
     let _ = env_logger::try_init();
 
@@ -1262,7 +1262,7 @@ fn dtls13_hrr_with_p256_then_x25519() {
     });
     let client_groups_static: &'static [_] = Box::leak(client_groups_sorted.into_boxed_slice());
 
-    let client_provider = dtls_rs::crypto::CryptoProvider {
+    let client_provider = dtls::crypto::CryptoProvider {
         kx_groups: client_groups_static,
         ..default.clone()
     };
@@ -1278,7 +1278,7 @@ fn dtls13_hrr_with_p256_then_x25519() {
     server_groups_sorted.sort_by_key(|g| if g.name() == NamedGroup::X25519 { 0 } else { 1 });
     let server_groups_static: &'static [_] = Box::leak(server_groups_sorted.into_boxed_slice());
 
-    let server_provider = dtls_rs::crypto::CryptoProvider {
+    let server_provider = dtls::crypto::CryptoProvider {
         kx_groups: server_groups_static,
         ..default
     };
@@ -1361,10 +1361,10 @@ fn dtls13_hrr_with_p256_then_x25519() {
 #[test]
 #[cfg(feature = "aws-lc-rs")]
 fn dtls13_hrr_handshake_completes_after_packet_loss() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::NamedGroup;
-    use dtls_rs::crypto::aws_lc_rs;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::NamedGroup;
+    use dtls::crypto::aws_lc_rs;
 
     let _ = env_logger::try_init();
 
@@ -1390,7 +1390,7 @@ fn dtls13_hrr_handshake_completes_after_packet_loss() {
     });
     let client_groups_static: &'static [_] = Box::leak(client_groups_sorted.into_boxed_slice());
 
-    let client_provider = dtls_rs::crypto::CryptoProvider {
+    let client_provider = dtls::crypto::CryptoProvider {
         kx_groups: client_groups_static,
         ..default.clone()
     };
@@ -1412,7 +1412,7 @@ fn dtls13_hrr_handshake_completes_after_packet_loss() {
     });
     let server_groups_static: &'static [_] = Box::leak(server_groups_sorted.into_boxed_slice());
 
-    let server_provider = dtls_rs::crypto::CryptoProvider {
+    let server_provider = dtls::crypto::CryptoProvider {
         kx_groups: server_groups_static,
         ..default
     };
@@ -1524,8 +1524,8 @@ fn dtls13_hrr_handshake_completes_after_packet_loss() {
 
 #[test]
 fn dtls13_handshake_no_client_auth() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -1602,8 +1602,8 @@ fn dtls13_handshake_no_client_auth() {
 /// auth is NOT requested (regression test for flight_begin fix).
 #[test]
 fn dtls13_no_client_auth_retransmit_finished() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
 
@@ -1676,11 +1676,11 @@ fn dtls13_no_client_auth_retransmit_finished() {
 #[test]
 #[cfg(feature = "rust-crypto")]
 fn dtls13_handshake_chacha20_poly1305_rust_crypto() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::Dtls13CipherSuite;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::Dtls13CipherSuite;
     #[cfg(feature = "rust-crypto")]
-    use dtls_rs::crypto::rust_crypto;
+    use dtls::crypto::rust_crypto;
 
     let _ = env_logger::try_init();
 
@@ -1701,7 +1701,7 @@ fn dtls13_handshake_chacha20_poly1305_rust_crypto() {
 
     let chacha_static: &'static [_] = Box::leak(chacha_only.into_boxed_slice());
 
-    let provider = dtls_rs::crypto::CryptoProvider {
+    let provider = dtls::crypto::CryptoProvider {
         dtls13_cipher_suites: chacha_static,
         ..default
     };
@@ -1760,11 +1760,11 @@ fn dtls13_handshake_chacha20_poly1305_rust_crypto() {
 #[test]
 #[cfg(feature = "rust-crypto")]
 fn dtls13_handshake_x25519_rust_crypto() {
-    use dtls_rs::Config;
-    use dtls_rs::certificate::generate_self_signed_certificate;
-    use dtls_rs::crypto::NamedGroup;
+    use dtls::Config;
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::NamedGroup;
     #[cfg(feature = "rust-crypto")]
-    use dtls_rs::crypto::rust_crypto;
+    use dtls::crypto::rust_crypto;
 
     let _ = env_logger::try_init();
 
@@ -1785,7 +1785,7 @@ fn dtls13_handshake_x25519_rust_crypto() {
 
     let x25519_static: &'static [_] = Box::leak(x25519_only.into_boxed_slice());
 
-    let provider = dtls_rs::crypto::CryptoProvider {
+    let provider = dtls::crypto::CryptoProvider {
         kx_groups: x25519_static,
         ..default
     };

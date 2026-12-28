@@ -90,8 +90,8 @@ impl VerifiedClientHello {
 /// ```
 /// # #[cfg(feature = "rust-crypto")]
 /// # {
-/// use dtls_rs::crypto::rust_crypto::default_provider;
-/// use dtls_rs::{HelloVerdict, verify_client_hello};
+/// use dtls::crypto::rust_crypto::default_provider;
+/// use dtls::{HelloVerdict, verify_client_hello};
 ///
 /// let provider = default_provider();
 /// // Now, and a minute ago.
@@ -106,7 +106,7 @@ impl VerifiedClientHello {
 ///     HelloVerdict::Verified(_hello) => { /* Dtls::handle_client_hello of a new server */ }
 /// }
 /// # }
-/// # Ok::<(), dtls_rs::CryptoError>(())
+/// # Ok::<(), dtls::CryptoError>(())
 /// ```
 pub fn verify_client_hello(
     provider: &CryptoProvider,

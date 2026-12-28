@@ -23,8 +23,8 @@
 //! # fn main() {
 //! use std::sync::Arc;
 //! use std::time::Instant;
-//! use dtls_rs::{Config, Dtls, certificate};
-//! use dtls_rs::crypto::rust_crypto;
+//! use dtls::{Config, Dtls, certificate};
+//! use dtls::crypto::rust_crypto;
 //!
 //! let cert = certificate::generate_self_signed_certificate().unwrap();
 //! let config = Arc::new(

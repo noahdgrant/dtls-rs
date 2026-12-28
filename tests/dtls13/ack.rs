@@ -5,8 +5,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls, ProtocolVersion};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls, ProtocolVersion};
 
 use crate::common::drain_outputs;
 

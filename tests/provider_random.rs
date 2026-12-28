@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::crypto::aws_lc_rs::default_provider;
-use dtls_rs::crypto::{CryptoProvider, SecureRandom};
-use dtls_rs::{Config, CryptoError, CryptoOperation, Dtls};
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::crypto::aws_lc_rs::default_provider;
+use dtls::crypto::{CryptoProvider, SecureRandom};
+use dtls::{Config, CryptoError, CryptoOperation, Dtls};
 
 /// Counts the bytes drawn from it, filling them from the aws-lc-rs source.
 #[derive(Debug)]

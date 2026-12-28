@@ -5,9 +5,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::NamedGroup;
-use dtls_rs::certificate::generate_self_signed_certificate;
-use dtls_rs::{Config, Dtls, DtlsCertificate, Error, Output, ProtocolVersion, TimeoutError};
+use dtls::NamedGroup;
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, Dtls, DtlsCertificate, Error, Output, ProtocolVersion, TimeoutError};
 
 #[path = "dtls13/common.rs"]
 mod common;

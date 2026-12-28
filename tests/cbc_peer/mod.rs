@@ -5,7 +5,7 @@
 
 use aes::Aes128;
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt};
-use dtls_rs::{Dtls, Output};
+use dtls::{Dtls, Output};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 

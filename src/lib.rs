@@ -159,7 +159,7 @@
 //! use std::sync::Arc;
 //! use std::time::Instant;
 //!
-//! use dtls_rs::{certificate, Config, Dtls, Output};
+//! use dtls::{certificate, Config, Dtls, Output};
 //!
 //! // Stub I/O to keep the example focused on the state machine
 //! enum Event { Udp(Vec<u8>, Instant), Timer(Instant) }
@@ -168,7 +168,7 @@
 //! }
 //! fn send_udp(_bytes: &[u8]) {}
 //!
-//! fn example_event_loop(mut dtls: Dtls) -> Result<(), dtls_rs::Error> {
+//! fn example_event_loop(mut dtls: Dtls) -> Result<(), dtls::Error> {
 //!     let mut next_wake: Option<Instant> = None;
 //!     let mut received_packet: Option<Vec<u8>> = None;
 //!     loop {
@@ -240,7 +240,7 @@
 //! use std::sync::Arc;
 //! use std::time::Instant;
 //!
-//! use dtls_rs::{Config, Dtls, PskResolver};
+//! use dtls::{Config, Dtls, PskResolver};
 //!
 //! struct MyPsk;
 //!

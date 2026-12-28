@@ -46,6 +46,8 @@ With a clone of the repository beside your crate:
 dtls-rs = { path = "../dtls-rs", default-features = false, features = ["std", "rust-crypto"] }
 ```
 
+The package is `dtls-rs`, and in code it is `dtls`. If you also depend on the crate `dtls` itself, rename one of the two in your `Cargo.toml`.
+
 | Feature | |
 |---|---|
 | `rust-crypto` | The cryptography in Rust. The CCM suites need it |
@@ -61,7 +63,7 @@ A client with a pre-shared key:
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::{Config, Dtls, Output, PskResolver};
+use dtls::{Config, Dtls, Output, PskResolver};
 
 struct Keys;
 

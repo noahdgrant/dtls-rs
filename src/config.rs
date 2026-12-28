@@ -760,7 +760,7 @@ impl ConfigBuilder {
     /// When unset, [`SrtpProfile::ALL`] is used.
     ///
     /// ```
-    /// use dtls_rs::{Config, SrtpProfile};
+    /// use dtls::{Config, SrtpProfile};
     ///
     /// # #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     /// # {
@@ -771,7 +771,7 @@ impl ConfigBuilder {
     ///     ])
     ///     .build()?;
     /// # }
-    /// # Ok::<(), dtls_rs::Error>(())
+    /// # Ok::<(), dtls::Error>(())
     /// ```
     pub fn srtp_profiles(mut self, profiles: &[SrtpProfile]) -> Self {
         self.srtp_profiles = Some(profiles.to_vec());

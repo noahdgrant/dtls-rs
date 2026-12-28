@@ -18,7 +18,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::{Config, Dtls, DtlsCertificate, Output};
+use dtls::{Config, Dtls, DtlsCertificate, Output};
 
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, OsslDtlsCert};
 

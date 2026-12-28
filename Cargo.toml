@@ -15,6 +15,9 @@ categories = ["network-programming", "cryptography", "embedded", "no-std"]
 # MSRV
 rust-version = "1.89.0"
 
+[lib]
+name = "dtls"
+
 [features]
 default = ["std", "aws-lc-rs", "rcgen"]
 

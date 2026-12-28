@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls_rs::{Config, Dtls, NamedGroup, Output, SrtpProfile};
+use dtls::{Config, Dtls, NamedGroup, Output, SrtpProfile};
 
 /// Collected outputs from polling an endpoint to `Timeout`.
 #[derive(Default, Debug)]
@@ -134,7 +134,7 @@ pub fn dtls13_config_with_mtu(mtu: usize) -> Arc<Config> {
 /// Returns `(client, server, now)` with the handshake already completed.
 #[cfg(feature = "rcgen")]
 pub fn setup_connected_13_pair(now: Instant) -> (Dtls, Dtls, Instant) {
-    use dtls_rs::certificate::generate_self_signed_certificate;
+    use dtls::certificate::generate_self_signed_certificate;
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");

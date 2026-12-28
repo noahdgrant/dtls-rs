@@ -13,7 +13,7 @@ mod wolfssl_helper;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls_rs::{Config, Dtls, DtlsCertificate, NamedGroup};
+use dtls::{Config, Dtls, DtlsCertificate, NamedGroup};
 
 use crate::common::drain_outputs;
 use crate::ossl_helper::{DtlsCertOptions, OsslDtlsCert};
