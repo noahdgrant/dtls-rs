@@ -1,0 +1,39 @@
+name: Interop
+
+# Handshakes over a bad link with many more seeds than scripts/check.sh tries. By hand only: 100 seeds
+# took 4 minutes on a laptop, without the build.
+on:
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: How many seeds
+        default: "100"
+      first_seed:
+        description: The first one. Another number each time tries something new
+        default: "1000"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Handshakes over a bad link
+        env:
+          INTEROP_SEEDS: ${{ inputs.seeds }}
+          INTEROP_FIRST_SEED: ${{ inputs.first_seed }}
+        run: >
+          cargo test --locked --no-fail-fast --no-default-features --features rust-crypto,cbc
+          --test bad_link --test interop_openssl --test interop_wolfssl --test interop_mbedtls
+          -- --nocapture bad_link other_fragments
