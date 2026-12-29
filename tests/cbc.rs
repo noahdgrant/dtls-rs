@@ -217,11 +217,17 @@ fn wrong_records(
         }),
     ];
     if ours.encrypt_then_mac {
-        let mut other = honest.clone();
-        *other.last_mut().unwrap() ^= 1;
-        wrong.push(("MAC", other));
+        // Its first, a middle and its last byte
+        for from_end in [MAC_LEN, MAC_LEN / 2, 1] {
+            let mut other = honest.clone();
+            let at = other.len() - from_end;
+            other[at] ^= 1;
+            wrong.push(("MAC", other));
+        }
     } else {
-        wrong.push(("MAC", changed(content.len())));
+        for at in [0, MAC_LEN / 2, MAC_LEN - 1] {
+            wrong.push(("MAC", changed(content.len() + at)));
+        }
         wrong.push(("content", changed(0)));
     }
     wrong

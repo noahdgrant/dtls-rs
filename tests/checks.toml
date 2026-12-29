@@ -1,0 +1,2829 @@
+# Each security check, the tests that fail when it is broken, and what it says when it is broken.
+# scripts/break-checks.py breaks them in turn. A check that moves is changed here too.
+#
+# name      `NAME` takes the check away. `NAME/WEAKER` leaves one that is easier to get past, and
+#           `what` then says how.
+# provider  Which cryptography it is built with, when not rust-crypto.
+# tests     `target::path`. Each of them has to fail. `lib` is for the tests in src.
+# places    Where `code` becomes `broken`. One with several places is broken in all of them at once,
+#           as when only one is broken another still refuses.
+# after     Text that is in the file once, when `code` is there more often: the first `code` after
+#           it.
+
+# DTLS 1.2: Finished and the keys
+
+[[check]]
+name = "12-client-finished"
+what = "The client checks the Finished of the server"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!is_eq'
+broken = 'false'
+
+[[check]]
+name = "12-client-finished/last-byte"
+what = "Only the last byte of Finished is compared"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = 'verify_data.last() == expected.last()'
+
+[[check]]
+name = "12-client-finished/first-bytes"
+what = "Only the first bytes of Finished are compared"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = 'verify_data[..4] == expected[..4]'
+
+[[check]]
+name = "12-client-finished/middle"
+what = "The middle of Finished is not compared"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }'
+
+[[check]]
+name = "12-client-finished/sha384"
+what = "Finished is not checked with SHA-384"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || client.engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }'
+
+[[check]]
+name = "12-client-finished/psk"
+what = "Finished is not checked with a pre-shared key"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || client.engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }'
+
+[[check]]
+name = "12-client-finished/with-certificate"
+what = "Finished is not checked when the server asks for a certificate"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || client.certificate_requested }'
+
+[[check]]
+name = "12-server-finished"
+what = "The server checks the Finished of the client"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!is_eq'
+broken = 'false'
+
+[[check]]
+name = "12-server-finished/last-byte"
+what = "Only the last byte of Finished is compared"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = 'verify_data.last() == expected.last()'
+
+[[check]]
+name = "12-server-finished/first-bytes"
+what = "Only the first bytes of Finished are compared"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = 'verify_data[..4] == expected[..4]'
+
+[[check]]
+name = "12-server-finished/middle"
+what = "The middle of Finished is not compared"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }'
+
+[[check]]
+name = "12-server-finished/sha384"
+what = "Finished is not checked with SHA-384"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || server.engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }'
+
+[[check]]
+name = "12-server-finished/psk"
+what = "Finished is not checked with a pre-shared key"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || server.engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }'
+
+[[check]]
+name = "12-server-finished/after-cookie"
+what = "Finished is not checked by a server that asks for a cookie itself"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_data.ct_eq(expected.as_slice()).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || server.engine.config().use_server_cookie() }'
+
+[[check]]
+name = "12-finished-transcript"
+what = "Finished covers all messages before it"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+after = '''master_secret,
+            label,'''
+code = 'handshake_hash'
+broken = '&handshake_hash[..0]'
+
+[[check]]
+name = "12-client-extended-master-secret"
+what = "The client refuses a server without extended master secret"
+rfc = "RFC 7627, section 5.3"
+tests = ["refusals::dtls12::neither_side_goes_on_without_extended_master_secret"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!extended_master_secret'
+broken = 'false'
+
+[[check]]
+name = "12-server-extended-master-secret"
+what = "The server refuses a client without extended master secret"
+rfc = "RFC 7627, section 5.3"
+tests = ["refusals::dtls12::neither_side_goes_on_without_extended_master_secret"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!client_offers_ems'
+broken = 'false'
+
+[[check]]
+name = "12-master-secret-session-hash"
+what = "The master secret is for this handshake"
+rfc = "RFC 7627, section 4"
+tests = ["refusals::dtls12::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+after = '"extended master secret",'
+code = 'session_hash'
+broken = '&session_hash[..0]'
+
+# DTLS 1.2: what the hellos agree on
+
+[[check]]
+name = "12-client-version"
+what = "The client refuses a ServerHello of another version"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'server_hello.server_version != ProtocolVersion::DTLS1_2'
+broken = 'false'
+
+[[check]]
+name = "12-client-extension-twice"
+what = "The client refuses an extension that is there twice"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = 'existing.extension_type == ext.extension_type'
+broken = 'false'
+
+[[check]]
+name = "12-client-retry-version"
+what = "The client refuses a HelloVerifyRequest of another version"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::a_client_refuses_a_hello_verify_request_of_another_version"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'h.server_version != ProtocolVersion::DTLS1_2'
+broken = 'false'
+
+[[check]]
+name = "12-server-version"
+what = "The server refuses a client without DTLS 1.2"
+rfc = "RFC 5246, appendix E.1"
+tests = ["refusals::dtls12::a_server_refuses_what_it_does_not_have"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'ch.version_without_dtls12()'
+broken = 'None'
+
+[[check]]
+name = "12-client-compression"
+what = "The client refuses compression, which it did not offer"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'server_hello.compression_method != CompressionMethod::Null'
+broken = 'false'
+
+[[check]]
+name = "server-compression"
+what = "The server refuses a client that does not offer null compression"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = [
+  "refusals::dtls12::a_server_refuses_what_it_does_not_have",
+  "refusals::dtls13::neither_side_takes_another_version_or_compression",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!has_null'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!has_null_compression'
+broken = 'false'
+
+[[check.places]]
+file = "src/types.rs"
+after = '/// Returns true if this compression method is supported by this implementation.'
+code = 'Self::supported().contains(self)'
+broken = 'true'
+
+[[check]]
+name = "12-client-suite"
+what = "The client refuses a cipher suite that it did not offer"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!is_offered || !client.engine.is_cipher_suite_allowed(cs)'
+broken = 'false'
+
+[[check]]
+name = "12-client-suite-for-credentials"
+what = "The client refuses a cipher suite that is not for what it has"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["psk_client::refuses_a_suite_without_the_pre_shared_key"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!is_compatible'
+broken = 'false'
+
+[[check]]
+name = "12-server-suite"
+what = "The server only takes a cipher suite that it is configured for"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["refusals::dtls12::a_server_refuses_what_it_does_not_have"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.is_cipher_suite_allowed(*s)'
+broken = 'true'
+
+[[check]]
+name = "12-server-extension-twice"
+what = "The server refuses an extension that is there twice"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'existing.extension_type == extension.extension_type'
+broken = 'false'
+
+[[check]]
+name = "12-client-group"
+what = "The client refuses a group that it did not offer"
+rfc = "RFC 8422, section 5.4"
+tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn check_group_offered'
+code = 'g.name() == group'
+broken = 'true'
+
+[[check]]
+name = "12-client-curve-type"
+what = "The client only takes a named curve"
+rfc = "RFC 8422, section 5.4"
+tests = [
+  "dtls12::handshake::dtls12_client_rejects_non_named_curve",
+  "dtls12::psk::ecdhe_psk_client_rejects_non_named_curve",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn await_server_key_exchange_ecdhe('
+code = 'curve_type != CurveType::NamedCurve'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn await_server_key_exchange_ecdhe_psk('
+code = 'curve_type != CurveType::NamedCurve'
+broken = 'false'
+
+[[check]]
+name = "12-client-psk-group"
+what = "The client refuses a group that it did not offer with ECDHE_PSK"
+rfc = "RFC 5489, section 2"
+tests = ["dtls12::psk::ecdhe_psk_client_rejects_group_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn await_server_key_exchange_ecdhe_psk('
+code = 'check_group_offered(client, named_group)?;'
+broken = '{}'
+
+[[check]]
+name = "12-client-srtp-profile"
+what = "The client refuses an SRTP profile that it did not offer"
+rfc = "RFC 5764, section 4.1.1"
+tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
+
+[[check.places]]
+file = "src/config.rs"
+code = '!self.effective_srtp_profiles().contains(&profile)'
+broken = 'false'
+
+[[check]]
+name = "client-srtp-not-offered"
+what = "The client refuses use_srtp when it did not offer it"
+rfc = "RFC 5764, section 4.1.1"
+tests = [
+  "lib::dtls12::client::tests::server_cannot_select_an_unoffered_srtp_profile",
+  "lib::dtls13::client::tests::server_cannot_select_an_unoffered_srtp_profile",
+]
+
+[[check.places]]
+file = "src/config.rs"
+code = 'present && self.effective_srtp_profiles().is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-client-certificate-type"
+what = "The client refuses a type of certificate that it did not offer"
+rfc = "RFC 7250, section 4.2"
+tests = ["dtls12::credentials::a_server_cannot_select_what_was_not_offered"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'offered.contains(&chosen)'
+broken = 'true'
+
+# DTLS 1.2: who the peer is
+
+[[check]]
+name = "12-client-signature"
+what = "The client checks the signature of the server"
+rfc = "RFC 5246, section 7.4.3"
+tests = [
+  "refusals::dtls12::a_client_refuses_a_wrong_signature",
+  "refusals::dtls12::a_client_refuses_a_certificate_of_somebody_else",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '''client.engine.crypto_context().verify_signature(
+            &signed_data,
+            &temp_signed,
+            signature_bytes,
+            cert_der,
+        )'''
+broken = '{ let _ = (cert_der, &temp_signed); Ok::<(), crate::CryptoError>(()) }'
+
+[[check]]
+name = "12-client-signature/last-of-chain"
+what = "The key may be that of the last certificate of the chain"
+rfc = "RFC 5246, section 7.4.3"
+tests = ["refusals::dtls12::neither_side_takes_a_signature_by_another_certificate_of_the_chain"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '''client.engine.crypto_context().verify_signature(
+            &signed_data,
+            &temp_signed,
+            signature_bytes,
+            cert_der,
+        )'''
+broken = '''client.engine.crypto_context().verify_signature(
+            &signed_data,
+            &temp_signed,
+            signature_bytes,
+            client.server_certificates.last().unwrap_or(cert_der),
+        )'''
+
+[[check]]
+name = "12-client-signature-randoms"
+what = "The signature of the server is for this handshake"
+rfc = "RFC 5246, section 7.4.3"
+tests = ["refusals::dtls12::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client_random.serialize(&mut signed_data);'
+broken = 'signed_data.extend_from_slice(&[0; 32]);'
+
+[[check]]
+name = "12-client-signature-algorithm"
+what = "The client refuses a signature with an algorithm that it did not offer"
+rfc = "RFC 5246, section 7.4.3"
+tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!offered'
+broken = 'false'
+
+[[check]]
+name = "12-client-no-certificate"
+what = "The client refuses a server without a certificate"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::dtls12::neither_side_goes_on_without_a_certificate"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'certificate.certificate_list.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-client-own-signature"
+what = "The client does not sign with a hash that the server did not ask for"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::a_client_does_not_sign_with_what_was_not_requested"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!cr.supports_hash_algorithm(hash_algorithm)'
+broken = 'false'
+
+[[check]]
+name = "12-server-signature"
+what = "The server checks the signature of the client"
+rfc = "RFC 5246, section 7.4.8"
+tests = [
+  "refusals::dtls12::a_server_refuses_a_wrong_signature",
+  "refusals::dtls12::a_server_refuses_a_certificate_of_somebody_else",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = '''&server.client_certificates[0],
+        );
+        if let Err(error) = '''
+code = 'verified'
+broken = 'Ok(())'
+
+[[check]]
+name = "12-server-signature/last-of-chain"
+what = "The key may be that of the last certificate of the chain"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::neither_side_takes_a_signature_by_another_certificate_of_the_chain"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '&server.client_certificates[0]'
+broken = 'server.client_certificates.last().unwrap()'
+
+[[check]]
+name = "12-server-signature-transcript"
+what = "The signature of the client is for this handshake"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '&server.engine.transcript()[..signed_len]'
+broken = '&server.engine.transcript()[..0]'
+
+[[check]]
+name = "12-server-no-certificate"
+what = "The server refuses a client without the certificate that it asked for"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["refusals::dtls12::neither_side_goes_on_without_a_certificate"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'cert_ranges.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-server-certificate-verify-left-out"
+what = "The server does not take a certificate without the signature by its key"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!server.client_certificates.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-server-certificate-left-out"
+what = "The server does not go on without the Certificate message that it asked for"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn send_server_hello_done('
+code = 'server.engine.config().require_client_certificate()'
+broken = 'false'
+
+[[check]]
+name = "12-client-verifier"
+what = "The client goes by what the application says of the server"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["dtls12::credentials::a_chain_is_only_as_good_as_the_key_of_its_first_certificate"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'auth.verify_peer(&client.server_certificates)'
+broken = 'Ok::<_, crate::dtls12::auth::Refusal>({ let _ = auth; None })'
+
+[[check]]
+name = "12-server-verifier"
+what = "The server goes by what the application says of the client"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["dtls12::credentials::a_chain_is_only_as_good_as_the_key_of_its_first_certificate"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'auth.verify_peer(&server.client_certificates)'
+broken = 'Ok::<_, crate::dtls12::auth::Refusal>(None)'
+
+[[check]]
+name = "own-raw-public-key"
+what = "A raw public key has to be that of the private key"
+rfc = "RFC 7250, section 3"
+tests = ["dtls12::credentials::a_raw_public_key_has_to_belong_to_its_private_key"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'check_key_pair(&identity.shown, &mut *private_key, config)?;'
+broken = '{ let _ = &mut private_key; }'
+
+[[check]]
+name = "signature-hash"
+what = "A signature with a hash that nobody offered is refused"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["dtls12::credentials::a_proof_with_an_algorithm_that_was_not_offered_is_refused"]
+
+[[check.places]]
+file = "src/crypto/provider.rs"
+code = '*s == sig_alg && *h == hash_alg && *g == group'
+broken = '{ let _ = h; *s == sig_alg && *g == group }'
+
+[[check.places]]
+file = "src/crypto/rust_crypto/sign.rs"
+code = 'unreachable!()'
+broken = 'Box::from(sha2::Sha256::digest(data).as_slice())'
+
+[[check]]
+name = "provider-signature"
+what = "The cryptography checks an ECDSA signature"
+rfc = "RFC 8422, section 5.10"
+tests = [
+  "refusals::dtls12::a_client_refuses_a_wrong_signature",
+  "refusals::dtls12::a_server_refuses_a_wrong_signature",
+  "refusals::provider::a_wrong_signature_is_refused",
+]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/sign.rs"
+code = '''verified.map_err(|_| CryptoError::SignatureVerificationFailed {
+        signature: sig_alg,
+        hash: hash_alg,
+        group,
+    })'''
+broken = '{ let _ = (verified, group); Ok(()) }'
+
+[[check]]
+name = "provider-signature/p384"
+what = "Any signature is right for a P-384 key"
+rfc = "RFC 8422, section 5.10"
+tests = ["refusals::provider::a_wrong_signature_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/sign.rs"
+code = '''verified.map_err(|_| CryptoError::SignatureVerificationFailed {
+        signature: sig_alg,
+        hash: hash_alg,
+        group,
+    })'''
+broken = '''{ if group == NamedGroup::Secp384r1 { return Ok(()); } verified.map_err(|_| CryptoError::SignatureVerificationFailed {
+        signature: sig_alg,
+        hash: hash_alg,
+        group,
+    }) }'''
+
+[[check]]
+name = "aws-lc-rs-signature"
+what = "The cryptography checks an ECDSA signature"
+rfc = "RFC 8422, section 5.10"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_wrong_signature_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/sign.rs"
+code = '''public_key
+        .verify(data, signature)
+        .map_err(|_| CryptoError::SignatureVerificationFailed {
+            signature: sig_alg,
+            hash: hash_alg,
+            group,
+        })'''
+broken = '{ let _ = public_key.verify(data, signature); Ok(()) }'
+
+[[check]]
+name = "aws-lc-rs-signature/p384"
+what = "Any signature is right for a P-384 key"
+rfc = "RFC 8422, section 5.10"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_wrong_signature_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/sign.rs"
+code = '''public_key
+        .verify(data, signature)
+        .map_err(|_| CryptoError::SignatureVerificationFailed {
+            signature: sig_alg,
+            hash: hash_alg,
+            group,
+        })'''
+broken = '''{ if group == NamedGroup::Secp384r1 { return Ok(()); } public_key
+        .verify(data, signature)
+        .map_err(|_| CryptoError::SignatureVerificationFailed {
+            signature: sig_alg,
+            hash: hash_alg,
+            group,
+        }) }'''
+
+[[check]]
+name = "aws-lc-rs-aead"
+what = "The cryptography refuses a ciphertext that was changed"
+rfc = "RFC 5116, section 2.2"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/cipher_suite.rs"
+after = 'impl Cipher for AesGcm {'
+code = '''self
+            .key
+            .open_in_place(aws_nonce, aws_aad, ciphertext.as_mut())
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?'''
+broken = 'match self.key.open_in_place(aws_nonce, aws_aad, ciphertext.as_mut()) { Ok(plaintext) => plaintext, Err(_) => &mut [] }'
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/cipher_suite.rs"
+after = 'impl Cipher for ChaCha20Poly1305Cipher {'
+code = '''self
+            .key
+            .open_in_place(aws_nonce, aws_aad, ciphertext.as_mut())
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?'''
+broken = 'match self.key.open_in_place(aws_nonce, aws_aad, ciphertext.as_mut()) { Ok(plaintext) => plaintext, Err(_) => &mut [] }'
+
+[[check]]
+name = "aws-lc-rs-aead/chacha20"
+what = "A ciphertext of ChaCha20-Poly1305 is not checked"
+rfc = "RFC 5116, section 2.2"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/cipher_suite.rs"
+after = 'impl Cipher for ChaCha20Poly1305Cipher {'
+code = '''self
+            .key
+            .open_in_place(aws_nonce, aws_aad, ciphertext.as_mut())
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?'''
+broken = 'match self.key.open_in_place(aws_nonce, aws_aad, ciphertext.as_mut()) { Ok(plaintext) => plaintext, Err(_) => &mut [] }'
+
+[[check]]
+name = "aws-lc-rs-aead/aes"
+what = "A ciphertext of AES-GCM is not checked"
+rfc = "RFC 5116, section 2.2"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/cipher_suite.rs"
+after = 'impl Cipher for AesGcm {'
+code = '''self
+            .key
+            .open_in_place(aws_nonce, aws_aad, ciphertext.as_mut())
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?'''
+broken = 'match self.key.open_in_place(aws_nonce, aws_aad, ciphertext.as_mut()) { Ok(plaintext) => plaintext, Err(_) => &mut [] }'
+
+[[check]]
+name = "provider-x25519-zero"
+what = "A shared secret that is zero is refused"
+rfc = "RFC 8422, section 5.11"
+tests = ["refusals::provider::a_public_key_that_is_not_one_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+code = '!shared_secret.was_contributory()'
+broken = 'false'
+
+[[check]]
+name = "provider-aead"
+what = "The cryptography refuses a ciphertext that was changed"
+rfc = "RFC 5116, section 2.2"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+after = 'impl Cipher for AesGcm {'
+code = '''cipher
+                    .decrypt_in_place(&aes_nonce, &aad, ciphertext)
+                    .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = cipher.decrypt_in_place(&aes_nonce, &aad, ciphertext); }'
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+after = '''.map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
+            }
+            AesGcm::Aes256(cipher) => {'''
+code = '''cipher
+                    .decrypt_in_place(&aes_nonce, &aad, ciphertext)
+                    .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = cipher.decrypt_in_place(&aes_nonce, &aad, ciphertext); }'
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+code = '''self.cipher
+            .decrypt_in_place(&chacha_nonce, &aad, ciphertext)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = self.cipher.decrypt_in_place(&chacha_nonce, &aad, ciphertext); }'
+
+[[check.places]]
+file = "src/crypto/ccm_cipher.rs"
+code = '''self.cipher
+            .decrypt_inout_detached(&ccm_nonce, &aad[..], ciphertext.as_mut().into(), &tag)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = self.cipher.decrypt_inout_detached(&ccm_nonce, &aad[..], ciphertext.as_mut().into(), &tag); }'
+
+[[check]]
+name = "provider-aead/ccm-8"
+what = "A ciphertext of AES-CCM-8 is not checked"
+rfc = "RFC 5116, section 2.2"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/ccm_cipher.rs"
+code = '''self.cipher
+            .decrypt_inout_detached(&ccm_nonce, &aad[..], ciphertext.as_mut().into(), &tag)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = self.cipher.decrypt_inout_detached(&ccm_nonce, &aad[..], ciphertext.as_mut().into(), &tag); }'
+
+[[check]]
+name = "provider-aead/chacha20"
+what = "A ciphertext of ChaCha20-Poly1305 is not checked"
+rfc = "RFC 5116, section 2.2"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+code = '''self.cipher
+            .decrypt_in_place(&chacha_nonce, &aad, ciphertext)
+            .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = self.cipher.decrypt_in_place(&chacha_nonce, &aad, ciphertext); }'
+
+[[check]]
+name = "provider-aead/aes-256"
+what = "A ciphertext of AES-256-GCM is not checked"
+rfc = "RFC 5116, section 2.2"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+after = '''.map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;
+            }
+            AesGcm::Aes256(cipher) => {'''
+code = '''cipher
+                    .decrypt_in_place(&aes_nonce, &aad, ciphertext)
+                    .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = cipher.decrypt_in_place(&aes_nonce, &aad, ciphertext); }'
+
+[[check]]
+name = "provider-aead/aes-128"
+what = "A ciphertext of AES-128-GCM is not checked"
+rfc = "RFC 5116, section 2.2"
+tests = ["refusals::provider::a_changed_ciphertext_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+after = 'impl Cipher for AesGcm {'
+code = '''cipher
+                    .decrypt_in_place(&aes_nonce, &aad, ciphertext)
+                    .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
+broken = '{ let _ = cipher.decrypt_in_place(&aes_nonce, &aad, ciphertext); }'
+
+# DTLS 1.2: pre-shared keys
+
+[[check]]
+name = "12-psk-unknown-identity"
+what = "The server refuses an identity that it does not know, also from who can foresee its random numbers"
+rfc = "RFC 4279, section 2"
+tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_in"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.psk_valid == Some(false)'
+broken = 'false'
+
+[[check]]
+name = "12-psk-unknown-identity/without-ecdhe"
+what = "With PSK_AES128_CCM_8, the server takes an identity that it does not know"
+rfc = "RFC 4279, section 2"
+tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_in"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.psk_valid == Some(false)'
+broken = 'server.psk_valid == Some(false) && server.engine.cipher_suite() != Some(crate::dtls12::message::Dtls12CipherSuite::PSK_AES128_CCM_8)'
+
+[[check]]
+name = "12-psk-random-stand-in"
+what = "The key for an identity that is not known is random"
+rfc = "RFC 4279, section 2"
+tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_with_a_key_of_zeros"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.random()?'
+broken = '{ server.psk_valid = Some(true); [0; DUMMY_PSK_LEN] }'
+
+[[check]]
+name = "12-psk-random-stand-in/without-ecdhe"
+what = "With PSK_AES128_CCM_8, the key for an identity that is not known is zeros"
+rfc = "RFC 4279, section 2"
+tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_with_a_key_of_zeros"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.random()?'
+broken = 'if server.engine.cipher_suite() == Some(crate::dtls12::message::Dtls12CipherSuite::PSK_AES128_CCM_8) { server.psk_valid = Some(true); [0; DUMMY_PSK_LEN] } else { server.engine.rng.random()? }'
+
+[[check]]
+name = "12-psk-in-secret"
+what = "With ECDHE, the secret has the pre-shared key too"
+rfc = "RFC 5489, section 2"
+tests = ["refusals::dtls12::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+after = 'pub fn compute_ecdhe_psk_pre_master_secret'
+code = 'pms.extend_from_slice(psk);'
+broken = '{}'
+
+# DTLS 1.2: cookies
+
+[[check]]
+name = "12-cookie"
+what = "The server checks the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_cookie_is_for_one_address"]
+
+[[check.places]]
+file = "src/client_hello.rs"
+code = 'expected.as_ref().ct_eq(cookie.as_ref()).into()'
+broken = '{ let _ = expected; !cookie.as_ref().is_empty() }'
+
+[[check]]
+name = "12-cookie/last-byte"
+what = "Only the last byte of the cookie is compared"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/client_hello.rs"
+code = 'expected.as_ref().ct_eq(cookie.as_ref()).into()'
+broken = 'expected.as_ref().last() == cookie.as_ref().last()'
+
+[[check]]
+name = "12-cookie/first-byte"
+what = "Only the first byte of the cookie is compared"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/client_hello.rs"
+code = 'expected.as_ref().ct_eq(cookie.as_ref()).into()'
+broken = 'expected.as_ref().first() == cookie.as_ref().first()'
+
+[[check]]
+name = "12-cookie/server-itself"
+what = "A server that asks for a cookie itself takes any"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'verify_cookie(hmac_provider, &secret, &[], body, &ch.cookie)'
+broken = '!ch.cookie.is_empty()'
+
+[[check]]
+name = "12-cookie-address"
+what = "A cookie is for one address"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_cookie_is_for_one_address"]
+
+[[check.places]]
+file = "src/client_hello.rs"
+code = 'data.extend_from_slice(address);'
+broken = '{}'
+
+[[check]]
+name = "12-cookie-hello"
+what = "A cookie is for one ClientHello: before the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_cookie_is_for_the_parameters_of_a_hello"]
+
+[[check.places]]
+file = "src/client_hello.rs"
+code = 'data.extend_from_slice(before);'
+broken = '{}'
+
+[[check]]
+name = "12-cookie-suites"
+what = "A cookie is for one ClientHello: behind the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_cookie_is_for_the_parameters_of_a_hello"]
+
+[[check.places]]
+file = "src/client_hello.rs"
+code = 'data.extend_from_slice(after);'
+broken = '{}'
+
+# DTLS 1.2: records
+
+[[check]]
+name = "12-replay"
+what = "A record is taken once"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = ["refusals::dtls12::a_record_is_taken_once"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.replay.check(seq.sequence_number)'
+broken = 'true'
+
+[[check]]
+name = "12-replay-before-authentication"
+what = "A forged record does not move the replay window"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = ["refusals::dtls12::a_changed_record_is_dropped_and_changes_nothing"]
+
+[[check.places]]
+file = "src/dtls12/incoming.rs"
+code = '!decrypt.replay_check(sequence)'
+broken = '{ let fresh = decrypt.replay_check(sequence); decrypt.replay_update(sequence); !fresh }'
+
+[[check]]
+name = "replay-window"
+what = "The replay window knows which records it saw"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = '(self.window & mask) == 0'
+broken = '{ let _ = mask; true }'
+
+[[check]]
+name = "replay-window/forgets"
+what = "The window forgets what it saw when a newer record comes"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = 'self.window <<= delta;'
+broken = 'self.window = 0;'
+
+[[check]]
+name = "replay-window/late-unmarked"
+what = "A record that is 32 to 63 behind is not marked"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = 'offset < 64'
+broken = 'offset < 32'
+
+[[check]]
+name = "replay-window/late-again"
+what = "A record that is 32 to 63 behind is always taken"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = '(self.window & mask) == 0'
+broken = '{ offset >= 32 || (self.window & mask) == 0 }'
+
+[[check]]
+name = "replay-window/jump"
+what = "A jump of 63 clears the window"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = 'delta > 63'
+broken = 'delta > 62'
+
+[[check]]
+name = "replay-window-old"
+what = "A record that is too old is refused"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = 'offset >= 64'
+broken = '{ if offset >= 64 { return true; } false }'
+
+[[check]]
+name = "replay-window-old/one-more"
+what = "A record that is just too old is taken"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = [
+  "refusals::dtls12::a_record_is_taken_once",
+  "refusals::dtls13::a_record_is_taken_once",
+]
+
+[[check.places]]
+file = "src/window.rs"
+code = 'offset >= 64'
+broken = '{ if offset == 64 { return true; } offset > 64 }'
+
+[[check]]
+name = "12-sequence-number"
+what = "Each record has its own sequence number"
+rfc = "RFC 6347, section 4.1"
+tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.sequence_epoch_n.sequence_number += 1;'
+broken = '{}'
+
+[[check]]
+name = "12-explicit-nonce"
+what = "A nonce is never used again with the same key"
+rfc = "RFC 5288, section 3"
+tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
+code = 'self.rng.random()?'
+broken = '[7; 8]'
+
+[[check]]
+name = "12-explicit-nonce/repeats"
+what = "The nonce comes again after 256 records"
+rfc = "RFC 5288, section 3"
+tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
+code = 'self.rng.random()?'
+broken = '[0, 0, 0, 0, 0, 0, 0, sequence.sequence_number as u8]'
+
+[[check]]
+name = "12-nonce"
+what = "The nonce of ChaCha20-Poly1305 has the sequence number"
+rfc = "RFC 7905, section 2"
+tests = ["refusals::dtls12::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
+code = 'Nonce::xor(iv.as_12_bytes(), seq64)'
+broken = 'Nonce::xor(iv.as_12_bytes(), 0)'
+
+[[check]]
+name = "12-nonce/repeats"
+what = "The nonce comes again after 256 records"
+rfc = "RFC 7905, section 2"
+tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
+code = 'Nonce::xor(iv.as_12_bytes(), seq64)'
+broken = 'Nonce::xor(iv.as_12_bytes(), seq64 & !0xff00)'
+
+[[check]]
+name = "12-cbc-iv"
+what = "The IV of a record with CBC is random"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["cbc::records_have_new_ivs_and_the_length_they_should"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// The IV must be one that nobody can foresee'
+code = 'self.rng.random()?'
+broken = '[7; 16]'
+
+[[check]]
+name = "12-old-epoch"
+what = "No record of the handshake is left when the client connects"
+rfc = "RFC 6347, section 4.1"
+tests = ["pre_encryption::dtls12_client_errors_on_old_epoch_at_handshake_completion"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'record.record().sequence.epoch != 1'
+broken = 'false'
+
+[[check]]
+name = "12-server-old-epoch"
+what = "No record of the handshake is left when the server connects"
+rfc = "RFC 6347, section 4.1"
+tests = ["pre_encryption::dtls12_server_errors_on_old_epoch_at_handshake_completion"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'record.record().sequence.epoch != 1'
+broken = 'false'
+
+[[check]]
+name = "12-epoch"
+what = "A record of an epoch that does not exist is dropped"
+rfc = "RFC 6347, section 4.1"
+tests = ["refusals::dtls12::a_record_of_an_epoch_that_does_not_exist_is_dropped"]
+
+[[check.places]]
+file = "src/dtls12/incoming.rs"
+code = 'parsed.record.sequence.epoch > 1'
+broken = 'false'
+
+[[check]]
+name = "12-plaintext-data"
+what = "Data is never taken without protection"
+rfc = "RFC 6347, section 4.1"
+tests = ["refusals::dtls12::nothing_in_plaintext_counts_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls12/message/record.rs"
+after = '// the epoch-0 content types this implementation supports.'
+code = 'epoch == 0'
+broken = 'false'
+
+[[check]]
+name = "12-plaintext-handshake"
+what = "A handshake message that has to be protected is dropped in plaintext"
+rfc = "RFC 6347, section 4.1"
+tests = ["refusals::dtls12::a_finished_in_plaintext_is_dropped"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '''record.record().content_type == ContentType::Handshake
+            && epoch == 0
+            && self.peer_encryption_enabled'''
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.peer_encryption_enabled && first_record.record().sequence.epoch == 0'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '''self.peer_encryption_enabled
+            && seq_current.epoch == 0
+            && first.record().content_type == ContentType::Handshake'''
+broken = 'false'
+
+[[check]]
+name = "12-plaintext-alert"
+what = "An alert that has to be protected is dropped in plaintext"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::nothing_in_plaintext_counts_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.peer_encryption_enabled || self.config.ignore_unprotected_alerts()'
+broken = 'self.config.ignore_unprotected_alerts()'
+
+[[check]]
+name = "12-change-cipher-spec"
+what = "A ChangeCipherSpec that is not one is dropped"
+rfc = "RFC 5246, section 7.1"
+tests = ["refusals::dtls12::neither_side_takes_a_change_cipher_spec_that_is_not_one"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'record.record().fragment(record.buffer()) != [1]'
+broken = 'false'
+
+[[check]]
+name = "12-ciphertext-before-keys"
+what = "Ciphertext from before there are keys is not kept"
+rfc = "RFC 6347, section 4.1"
+tests = ["refusals::dtls12::ciphertext_from_before_there_are_keys_does_no_harm"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '!self.peer_encryption_enabled && incoming.first().record().sequence.epoch != 0'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'pub fn discard_undecryptable(&mut self) {'
+code = 'record.record().sequence.epoch != 0'
+broken = 'false'
+
+[[check]]
+name = "12-protected-handshake-opaque"
+what = "Nothing in ciphertext is read before it is authenticated"
+rfc = "RFC 6347, section 4.1.2.1"
+tests = ["premature_records::dtls12_pre_encryption_handshake_ciphertext_cannot_advance_the_handshake"]
+
+[[check.places]]
+file = "src/dtls12/incoming.rs"
+code = '(record.sequence.epoch == 0 || authenticated)'
+broken = '{ let _ = authenticated; true }'
+
+[[check]]
+name = "12-renegotiation"
+what = "A new handshake after the first is refused"
+rfc = "RFC 5246, section 7.4.1.1"
+tests = ["refusals::dtls12::another_handshake_is_refused"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.release_app_data && handshake.header.message_seq >= self.peer_handshake_seq_no'
+broken = 'false'
+
+[[check]]
+name = "12-data-after-close"
+what = "Nothing is taken after close_notify"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::nothing_counts_after_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '''self.close_notify_received
+            && record.record().content_type == ContentType::ApplicationData'''
+broken = 'false'
+
+[[check]]
+name = "12-fatal-alert"
+what = "A fatal alert of the peer ends the session"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "dtls12::edge::dtls12_fatal_alert_during_handshake",
+  "refusals::dtls12::a_fatal_alert_ends_the_session",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'fragment.len() >= 2 && fragment[0] == 2'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'level == 2'
+broken = 'false'
+
+[[check]]
+name = "12-data-before-finished"
+what = "Data waits until Finished was checked"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::neither_side_gives_data_to_its_application_before_finished"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn poll_app_data'
+code = '!self.release_app_data'
+broken = 'false'
+
+[[check]]
+name = "12-message-end"
+what = "A message has nothing behind its end"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "refusals::dtls12::a_client_refuses_a_wrong_finished",
+  "refusals::dtls12::a_server_refuses_a_wrong_finished",
+]
+
+[[check.places]]
+file = "src/dtls12/message/handshake.rs"
+code = '!rest.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-message-type"
+what = "Only a message of the type that comes next is read"
+rfc = "RFC 5246, section 7.3"
+tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'first.header.msg_type != wanted'
+broken = 'false'
+
+[[check]]
+name = "12-message-number"
+what = "Only the next message is read"
+rfc = "RFC 6347, section 4.2.2"
+tests = ["refusals::dtls12::neither_side_connects_when_a_number_is_left_out"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'first.header.message_seq != expected_seq'
+broken = 'false'
+
+[[check]]
+name = "12-short-record"
+what = "A record too short for its protection is dropped"
+rfc = "RFC 5246, section 6.2.3.3"
+tests = ["dtls12::edge::dtls12_short_encrypted_records_do_not_panic"]
+
+[[check.places]]
+file = "src/dtls12/incoming.rs"
+code = '(dtls.length as usize) < decrypt.min_protected_fragment_len()'
+broken = 'false'
+
+# CBC
+
+[[check]]
+name = "cbc-mac"
+what = "The MAC inside is checked"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = 'good_padding & mac.ct_eq(&mac_at(plaintext, len))'
+broken = '{ let _ = mac; good_padding }'
+
+[[check]]
+name = "cbc-mac/last-byte"
+what = "Only the last byte of the MAC is compared"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = 'good_padding & mac.ct_eq(&mac_at(plaintext, len))'
+broken = '{ let last = mac.len() - 1; good_padding & mac[last..].ct_eq(&mac_at(plaintext, len)[last..]) }'
+
+[[check]]
+name = "cbc-mac/first-byte"
+what = "Only the first byte of the MAC is compared"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = 'good_padding & mac.ct_eq(&mac_at(plaintext, len))'
+broken = 'good_padding & mac[..1].ct_eq(&mac_at(plaintext, len)[..1])'
+
+[[check]]
+name = "cbc-padding"
+what = "The padding is checked"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = '!is_padding | byte.ct_eq(&padding)'
+broken = '{ let _ = byte; !is_padding | is_padding }'
+
+[[check]]
+name = "cbc-padding-length"
+what = "Padding is not longer than its record"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = '!longest.ct_lt(&u32::from(padding))'
+broken = 'Choice::from(1)'
+
+[[check]]
+name = "cbc-encrypt-then-mac"
+what = "With encrypt-then-MAC, the MAC is checked"
+rfc = "RFC 7366, section 3"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = '!bool::from(mac[..].ct_eq(received))'
+broken = 'false'
+
+[[check]]
+name = "cbc-encrypt-then-mac/last-byte"
+what = "Only the last byte of the MAC is compared"
+rfc = "RFC 7366, section 3"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = '!bool::from(mac[..].ct_eq(received))'
+broken = 'mac.last() != received.last()'
+
+[[check]]
+name = "cbc-encrypt-then-mac/first-byte"
+what = "Only the first byte of the MAC is compared"
+rfc = "RFC 7366, section 3"
+tests = ["cbc::every_wrong_record_is_dropped_in_silence"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = '!bool::from(mac[..].ct_eq(received))'
+broken = 'mac.first() != received.first()'
+
+[[check]]
+name = "cbc-blocks"
+what = "A record with CBC is whole blocks"
+rfc = "RFC 5246, section 6.2.3.2"
+tests = ["lib::crypto::cbc::tests::a_ciphertext_without_whole_blocks_is_refused_even_if_the_mac_is_right"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = '!fragment.len().is_multiple_of(BLOCK_LEN)'
+broken = 'false'
+
+[[check]]
+name = "cbc-encrypt-then-mac-agreed"
+what = "The server uses encrypt-then-MAC when the client has it"
+rfc = "RFC 7366, section 3"
+tests = ["cbc::an_alert_of_the_peer_closes_the_session"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '''cs.is_cbc()
+                && ch
+                    .extensions
+                    .iter()
+                    .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac)'''
+broken = 'false'
+
+# DTLS 1.3: Finished and the transcript
+
+[[check]]
+name = "13-client-finished"
+what = "The client checks the Finished of the server"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!is_eq'
+broken = 'false'
+
+[[check]]
+name = "13-client-finished/last-byte"
+what = "Only the last byte of Finished is compared"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = 'verify_data.last() == expected_verify_data.last()'
+
+[[check]]
+name = "13-client-finished/first-bytes"
+what = "Only the first bytes of Finished are compared"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = 'verify_data[..4] == expected_verify_data[..4]'
+
+[[check]]
+name = "13-client-finished/middle"
+what = "The middle of Finished is not compared"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let middle = verify_data.len() / 2; verify_data[..middle] == expected_verify_data[..middle] && verify_data[middle + 1..] == expected_verify_data[middle + 1..] }'
+
+[[check]]
+name = "13-client-finished/sha384"
+what = "Finished is not checked with SHA-384"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(&*expected_verify_data).into(); is_eq || expected_verify_data.len() == 48 }'
+
+[[check]]
+name = "13-client-finished/after-retry"
+what = "Finished is not checked after a HelloRetryRequest"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(&*expected_verify_data).into(); is_eq || client.hello_retry }'
+
+[[check]]
+name = "13-client-finished/with-certificate"
+what = "Finished is not checked when the server asks for a certificate"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(&*expected_verify_data).into(); is_eq || client.client_auth_requested }'
+
+[[check]]
+name = "13-server-finished"
+what = "The server checks the Finished of the client"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!is_eq'
+broken = 'false'
+
+[[check]]
+name = "13-server-finished/last-byte"
+what = "Only the last byte of Finished is compared"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = 'verify_data.last() == expected_verify_data.last()'
+
+[[check]]
+name = "13-server-finished/first-bytes"
+what = "Only the first bytes of Finished are compared"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = 'verify_data[..4] == expected_verify_data[..4]'
+
+[[check]]
+name = "13-server-finished/middle"
+what = "The middle of Finished is not compared"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let middle = verify_data.len() / 2; verify_data[..middle] == expected_verify_data[..middle] && verify_data[middle + 1..] == expected_verify_data[middle + 1..] }'
+
+[[check]]
+name = "13-server-finished/sha384"
+what = "Finished is not checked with SHA-384"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(&*expected_verify_data).into(); is_eq || expected_verify_data.len() == 48 }'
+
+[[check]]
+name = "13-server-finished/after-retry"
+what = "Finished is not checked after a HelloRetryRequest"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(&*expected_verify_data).into(); is_eq || server.hello_retry }'
+
+[[check]]
+name = "13-server-finished/without-certificate"
+what = "Finished is not checked without a certificate of the client"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_finished"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_data.ct_eq(&*expected_verify_data).into()'
+broken = '{ let is_eq: bool = verify_data.ct_eq(&*expected_verify_data).into(); is_eq || !server.client_auth_requested }'
+
+[[check]]
+name = "13-retry-transcript"
+what = "After a retry, the transcript begins with the hash of the first ClientHello"
+rfc = "RFC 8446, section 4.4.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'hash_ctx.update(&self.transcript[..split_at]);'
+broken = '{}'
+
+# DTLS 1.3: what the hellos agree on
+
+[[check]]
+name = "13-client-legacy-version"
+what = "The client refuses a ServerHello with another legacy version"
+rfc = "RFC 9147, section 5.4"
+tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = 'false'
+
+[[check]]
+name = "13-client-version"
+what = "The client refuses a ServerHello that does not select DTLS 1.3"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.selected_version() != Some(ProtocolVersion::DTLS1_3)'
+broken = 'false'
+
+[[check]]
+name = "13-client-retry-version"
+what = "The client refuses a HelloRetryRequest that does not select DTLS 1.3"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!hrr_version_ok'
+broken = 'false'
+
+[[check]]
+name = "13-client-compression"
+what = "The client refuses compression"
+rfc = "RFC 8446, section 4.1.3"
+tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.legacy_compression_method != CompressionMethod::Null'
+broken = 'false'
+
+[[check]]
+name = "13-client-suite"
+what = "The client refuses a cipher suite that it did not offer"
+rfc = "RFC 8446, section 4.1.3"
+tests = ["refusals::dtls13::neither_side_takes_a_cipher_suite_that_it_does_not_have"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!client.engine.is_cipher_suite_allowed(cs)'
+broken = 'false'
+
+[[check]]
+name = "13-client-retry-suite"
+what = "The client refuses a cipher suite in a HelloRetryRequest that it did not offer"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''!client
+                .engine
+                .is_cipher_suite_allowed(server_hello.cipher_suite)'''
+broken = 'false'
+
+[[check]]
+name = "13-client-second-retry"
+what = "The client refuses a second HelloRetryRequest"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'if server_hello.is_hello_retry_request() {'
+code = 'client.hello_retry'
+broken = 'false'
+
+[[check]]
+name = "13-client-group"
+what = "The client refuses a key share of another group than its own"
+rfc = "RFC 8446, section 4.2.8"
+tests = ["refusals::dtls13::a_client_refuses_a_key_share_of_another_group"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'key_exchange.group() != server_group'
+broken = 'false'
+
+[[check]]
+name = "13-client-extension-twice"
+what = "The client refuses an extension in ServerHello that is there twice"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls13/message/server_hello.rs"
+code = 'existing.extension_type == ext.extension_type'
+broken = 'false'
+
+[[check]]
+name = "13-client-encrypted-extension-twice"
+what = "The client refuses an extension in EncryptedExtensions that is there twice"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls13/message/encrypted_extensions.rs"
+code = 'existing.extension_type == ext.extension_type'
+broken = 'false'
+
+[[check]]
+name = "13-server-legacy-version"
+what = "The server refuses a ClientHello with another legacy version"
+rfc = "RFC 9147, section 5.3"
+tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = 'false'
+
+[[check]]
+name = "13-server-version"
+what = "The server refuses a client without DTLS 1.3"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!supported_versions_ok'
+broken = 'false'
+
+[[check]]
+name = "13-server-suite"
+what = "The server only takes a cipher suite that it is configured for"
+rfc = "RFC 8446, section 4.1.1"
+tests = ["refusals::dtls13::neither_side_takes_a_cipher_suite_that_it_does_not_have"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.engine.is_cipher_suite_allowed(**cs)'
+broken = '{ let _ = cs; true }'
+
+[[check]]
+name = "13-server-extension-twice"
+what = "The server refuses an extension that is there twice"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls13/message/client_hello.rs"
+code = 'existing.extension_type == extension.extension_type'
+broken = 'false'
+
+[[check]]
+name = "13-server-legacy-cookie"
+what = "The server refuses a cookie of DTLS 1.2"
+rfc = "RFC 9147, section 5.3"
+tests = ["dtls13::rcgen::conformance::server_rejects_non_empty_client_legacy_cookie"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!client_hello.legacy_cookie.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-server-cookie"
+what = "The server checks the cookie"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!bool::from(cookie.ct_eq(&expected))'
+broken = 'false'
+
+[[check]]
+name = "13-server-cookie/last-byte"
+what = "Only the last byte of the cookie is compared"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!bool::from(cookie.ct_eq(&expected))'
+broken = 'cookie.last() != expected.last()'
+
+[[check]]
+name = "13-server-cookie/first-byte"
+what = "Only the first byte of the cookie is compared"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!bool::from(cookie.ct_eq(&expected))'
+broken = 'cookie.first() != expected.first()'
+
+[[check]]
+name = "13-server-cookie/one-for-all"
+what = "The cookie is the same for every ClientHello"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'fn compute_cookie('
+code = '&client_random.bytes'
+broken = '&[0; 32]'
+
+[[check]]
+name = "13-server-second-retry"
+what = "The server does not ask for a retry twice"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::a_server_asks_for_another_hello_only_once"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'if retry_cookie.is_some() || retry_group.is_some() {'
+code = 'server.hello_retry'
+broken = 'false'
+
+# DTLS 1.3: who the peer is
+
+[[check]]
+name = "13-client-signature"
+what = "The client checks the signature of the server"
+rfc = "RFC 8446, section 4.4.3"
+tests = [
+  "refusals::dtls13::a_client_refuses_a_wrong_signature",
+  "refusals::dtls13::neither_side_takes_a_certificate_of_somebody_else",
+]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''client.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?;'''
+broken = '{ let _ = (cert_der, hash_alg, sig_alg); }'
+
+[[check]]
+name = "13-client-signature/last-of-chain"
+what = "The key may be that of the last certificate of the chain"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_by_another_certificate_of_the_chain"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''client
+            .server_certificates
+            .first()'''
+broken = 'client.server_certificates.last()'
+
+[[check]]
+name = "13-client-signature/after-retry"
+what = "The signature is not checked after a HelloRetryRequest"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_signature"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''client.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?;'''
+broken = '''if !client.hello_retry { client.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?; }'''
+
+[[check]]
+name = "13-client-signature/with-certificate"
+what = "The signature is not checked when the server asks for a certificate"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::a_client_refuses_a_wrong_signature"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''client.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?;'''
+broken = '''if !client.client_auth_requested { client.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?; }'''
+
+[[check]]
+name = "13-client-signature-context"
+what = "The signature of the server is one of a server"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_of_the_other_side"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'signed_content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");'
+broken = 'signed_content.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");'
+
+[[check]]
+name = "13-client-signature-transcript"
+what = "The signature of the server is for this handshake"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'b"TLS 1.3, server CertificateVerify'
+code = 'signed_content.extend_from_slice(&transcript_hash);'
+broken = '{}'
+
+[[check]]
+name = "13-client-signature-scheme"
+what = "The client refuses a signature scheme that it did not offer"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_scheme_that_does_not_fit"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!SignatureScheme::supported().contains(&scheme)'
+broken = 'false'
+
+[[check]]
+name = "13-client-signature-curve"
+what = "The client refuses a signature scheme that is not for the key"
+rfc = "RFC 8446, section 4.2.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_scheme_that_does_not_fit"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'verify_scheme_curve(scheme, cert_der)?;'
+broken = '{}'
+
+[[check]]
+name = "13-client-certificate-context"
+what = "The client refuses a certificate that answers a request"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::a_client_refuses_a_certificate_with_a_context"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!certificate.context_range.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-client-no-certificate"
+what = "The client refuses a server without a certificate"
+rfc = "RFC 8446, section 4.4.2.4"
+tests = ["refusals::dtls13::neither_side_goes_on_without_a_certificate"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'certificate.certificate_list.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-client-certificate-verify-left-out"
+what = "The client does not take a certificate without the signature by its key"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''client.engine.next_handshake(
+            MessageType::CertificateVerify,
+            &mut client.defragment_buffer,
+        )?'''
+broken = '{ if client.engine.has_complete_handshake(MessageType::Finished) { return Ok(Self::AwaitFinished); } client.engine.next_handshake(MessageType::CertificateVerify, &mut client.defragment_buffer)? }'
+
+[[check]]
+name = "13-client-certificate-left-out"
+what = "The client does not go on without the Certificate message"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''client.engine.next_handshake(
+            MessageType::CertificateRequest,
+            &mut client.defragment_buffer,
+        )?'''
+broken = '{ if client.engine.has_complete_handshake(MessageType::Finished) { return Ok(Self::AwaitFinished); } client.engine.next_handshake(MessageType::CertificateRequest, &mut client.defragment_buffer)? }'
+
+[[check]]
+name = "13-server-signature"
+what = "The server checks the signature of the client"
+rfc = "RFC 8446, section 4.4.3"
+tests = [
+  "refusals::dtls13::a_server_refuses_a_wrong_signature",
+  "refusals::dtls13::neither_side_takes_a_certificate_of_somebody_else",
+]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '''server.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?;'''
+broken = '{ let _ = (cert_der, hash_alg, sig_alg); }'
+
+[[check]]
+name = "13-server-signature/last-of-chain"
+what = "The key may be that of the last certificate of the chain"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_by_another_certificate_of_the_chain"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '''server
+            .client_certificates
+            .first()'''
+broken = 'server.client_certificates.last()'
+
+[[check]]
+name = "13-server-signature/after-retry"
+what = "The signature is not checked after a HelloRetryRequest"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::a_server_refuses_a_wrong_signature"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '''server.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?;'''
+broken = '''if !server.hello_retry { server.engine.verify_signature(
+            cert_der,
+            &signed_content,
+            &signature_copy,
+            hash_alg,
+            sig_alg,
+        )?; }'''
+
+[[check]]
+name = "13-server-signature-context"
+what = "The signature of the client is one of a client"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_of_the_other_side"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'signed_content.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");'
+broken = 'signed_content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");'
+
+[[check]]
+name = "13-server-signature-transcript"
+what = "The signature of the client is for this handshake"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'b"TLS 1.3, client CertificateVerify'
+code = 'signed_content.extend_from_slice(&transcript_hash);'
+broken = '{}'
+
+[[check]]
+name = "13-server-signature-scheme"
+what = "The server refuses a signature scheme that it did not offer"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_scheme_that_does_not_fit"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!SignatureScheme::supported().contains(&scheme)'
+broken = 'false'
+
+[[check]]
+name = "13-server-signature-curve"
+what = "The server refuses a signature scheme that is not for the key"
+rfc = "RFC 8446, section 4.2.3"
+tests = ["refusals::dtls13::neither_side_takes_a_signature_scheme_that_does_not_fit"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'verify_scheme_curve(scheme, cert_der)?;'
+broken = '{}'
+
+[[check]]
+name = "13-server-no-certificate"
+what = "The server refuses a client without the certificate that it asked for"
+rfc = "RFC 8446, section 4.4.2.4"
+tests = ["refusals::dtls13::neither_side_goes_on_without_a_certificate"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'certificate.certificate_list.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-server-certificate-verify-left-out"
+what = "The server does not take a certificate without the signature by its key"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '''server.engine.next_handshake(
+            MessageType::CertificateVerify,
+            &mut server.defragment_buffer,
+        )?'''
+broken = '{ if server.engine.has_complete_handshake(MessageType::Finished) { return Ok(Self::AwaitFinished); } server.engine.next_handshake(MessageType::CertificateVerify, &mut server.defragment_buffer)? }'
+
+[[check]]
+name = "13-server-certificate-left-out"
+what = "The server does not go on without the Certificate message that it asked for"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'fn send_finished('
+code = 'server.client_auth_requested'
+broken = 'false'
+
+# DTLS 1.3: records
+
+[[check]]
+name = "13-replay-handshake"
+what = "A record of the handshake is taken once"
+rfc = "RFC 9147, section 4.5.1"
+tests = ["refusals::dtls13::a_repeated_record_of_the_handshake_gets_no_answer"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.hs_replay.check(seq.sequence_number)'
+broken = 'true'
+
+[[check]]
+name = "13-replay"
+what = "A record with data is taken once"
+rfc = "RFC 9147, section 4.5.1"
+tests = ["refusals::dtls13::a_record_is_taken_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'entry.replay.check(seq.sequence_number)'
+broken = '{ let _ = entry; true }'
+
+[[check]]
+name = "13-replay/after-key-update"
+what = "After a KeyUpdate, a record is taken again"
+rfc = "RFC 9147, section 4.5.1"
+tests = ["refusals::dtls13::a_record_is_taken_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'entry.replay.check(seq.sequence_number)'
+broken = '{ entry.epoch > 3 || entry.replay.check(seq.sequence_number) }'
+
+[[check]]
+name = "13-replay/older-epoch"
+what = "A record of an epoch that is not the newest is taken again"
+rfc = "RFC 9147, section 4.5.1"
+tests = ["refusals::dtls13::a_record_of_the_epoch_before_a_key_update_is_taken_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'entry.replay.check(seq.sequence_number)'
+broken = '{ self.app_recv_keys.last().is_some_and(|newest| newest.epoch != seq.epoch) || entry.replay.check(seq.sequence_number) }'
+
+[[check]]
+name = "13-replay/forgets"
+what = "A KeyUpdate empties the windows of the epochs before it"
+rfc = "RFC 9147, section 4.5.1"
+tests = ["refusals::dtls13::a_record_of_the_epoch_before_a_key_update_is_taken_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn update_recv_keys('
+code = 'self.derive_epoch_keys(&next_secret)?'
+broken = '{ let keys = self.derive_epoch_keys(&next_secret)?; for entry in &mut self.app_recv_keys { entry.replay = ReplayWindow::new(); } keys }'
+
+[[check]]
+name = "13-replay-before-authentication"
+what = "A forged record does not move the replay window"
+rfc = "RFC 9147, section 4.5.1"
+tests = ["refusals::dtls13::a_changed_record_is_dropped_and_changes_nothing"]
+
+[[check.places]]
+file = "src/dtls13/incoming.rs"
+code = '!decrypt.replay_check(full_sequence)'
+broken = '{ let fresh = decrypt.replay_check(full_sequence); decrypt.replay_update(full_sequence); !fresh }'
+
+[[check]]
+name = "13-nonce"
+what = "The nonce has the sequence number"
+rfc = "RFC 8446, section 5.3"
+tests = ["refusals::dtls13::an_honest_peer_connects"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'Nonce::xor(&keys.iv, seq)'
+broken = 'Nonce::xor(&keys.iv, 0)'
+
+[[check]]
+name = "13-nonce/repeats"
+what = "The nonce comes again after 256 records"
+rfc = "RFC 8446, section 5.3"
+tests = ["refusals::dtls13::each_record_has_another_sequence_number"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'Nonce::xor(&keys.iv, seq)'
+broken = 'Nonce::xor(&keys.iv, seq & 0xff)'
+
+[[check]]
+name = "13-inner-type"
+what = "A record of only zeros is dropped"
+rfc = "RFC 8446, section 5.4"
+tests = ["refusals::dtls13::a_record_of_only_zeros_is_dropped"]
+
+[[check.places]]
+file = "src/dtls13/incoming.rs"
+after = 'fn recover_inner_content_type('
+code = 'return Err(InternalError::parse(nom::error::ErrorKind::Fail));'
+broken = 'return Ok((ContentType::ApplicationData, 0));'
+
+[[check]]
+name = "13-sequence-number-handshake"
+what = "Each record of the handshake has its own sequence number"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["refusals::dtls13::each_record_has_another_sequence_number"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.hs_send_seq += 1;'
+broken = '{}'
+
+[[check]]
+name = "13-sequence-number"
+what = "Each record with data has its own sequence number"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["refusals::dtls13::each_record_has_another_sequence_number"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.app_send_seq += 1;'
+broken = '{}'
+
+[[check]]
+name = "13-sequence-limit"
+what = "The sequence number does not go on after its last value"
+rfc = "RFC 9147, section 4.2"
+tests = ["lib::dtls13::engine::tests::epoch_0_sequence_number_rejects_overflow"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.sequence_epoch_0.sequence_number >= MAX_SEQUENCE_NUMBER'
+broken = 'false'
+
+[[check]]
+name = "13-sequence-limit/previous-keys"
+what = "It goes on with the keys from before a KeyUpdate"
+rfc = "RFC 9147, section 4.2"
+tests = ["lib::dtls13::engine::tests::protected_sequence_numbers_reject_overflow"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.prev_app_send_seq >= MAX_SEQUENCE_NUMBER'
+broken = 'false'
+
+[[check]]
+name = "13-sequence-limit/data"
+what = "It goes on with the keys of the data"
+rfc = "RFC 9147, section 4.2"
+tests = ["lib::dtls13::engine::tests::protected_sequence_numbers_reject_overflow"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.app_send_seq >= MAX_SEQUENCE_NUMBER'
+broken = 'false'
+
+[[check]]
+name = "13-sequence-limit/handshake"
+what = "It goes on with the keys of the handshake"
+rfc = "RFC 9147, section 4.2"
+tests = ["lib::dtls13::engine::tests::protected_sequence_numbers_reject_overflow"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.hs_send_seq >= MAX_SEQUENCE_NUMBER'
+broken = 'false'
+
+[[check]]
+name = "13-key-limit"
+what = "The keys are changed before their limit"
+rfc = "RFC 8446, section 5.5"
+tests = ["dtls13::rcgen::conformance::application_data_waits_for_key_update_ack"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.app_send_record_count >= self.aead_encryption_threshold'
+broken = 'false'
+
+[[check]]
+name = "13-client-old-epoch"
+what = "No record of the handshake is left when the client connects"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["pre_encryption::dtls13_client_errors_on_old_epoch_at_handshake_completion"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'record.record().sequence.epoch < 3'
+broken = 'false'
+
+[[check]]
+name = "13-server-old-epoch"
+what = "No record of the handshake is left when the server connects"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["pre_encryption::dtls13_server_errors_on_old_epoch_at_handshake_completion"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'record.record().sequence.epoch < 3'
+broken = 'false'
+
+[[check]]
+name = "13-plaintext-data"
+what = "Data is never taken without protection"
+rfc = "RFC 9147, section 4.1"
+tests = ["refusals::dtls13::nothing_in_plaintext_counts_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls13/message/record.rs"
+after = '''// plaintext content types in DTLS 1.3. Reject all others.
+        match '''
+code = 'content_type'
+broken = 'ContentType::Alert'
+
+[[check]]
+name = "13-plaintext-handshake"
+what = "A handshake message that has to be protected is dropped in plaintext"
+rfc = "RFC 9147, section 4.1"
+tests = ["refusals::dtls13::a_finished_in_plaintext_is_dropped"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''epoch == 0
+            && self.peer_encryption_enabled
+            && record.record().content_type == ContentType::Handshake'''
+broken = 'false'
+
+[[check]]
+name = "13-plaintext-alert"
+what = "An alert or ACK that has to be protected is dropped in plaintext"
+rfc = "RFC 9147, section 4.1"
+tests = ["refusals::dtls13::nothing_in_plaintext_counts_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''epoch == 0
+            && self.peer_encryption_enabled
+            && matches!(
+                record.record().content_type,
+                ContentType::Ack | ContentType::Alert
+            )'''
+broken = 'false'
+
+[[check]]
+name = "13-plaintext-alert/ack"
+what = "An ACK in plaintext counts for protected records"
+rfc = "RFC 9147, section 4.1"
+tests = ["refusals::dtls13::an_ack_for_the_last_flight_is_protected"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''epoch == 0
+            && self.peer_encryption_enabled
+            && matches!(
+                record.record().content_type,
+                ContentType::Ack | ContentType::Alert
+            )'''
+broken = '{ epoch == 0 && self.peer_encryption_enabled && record.record().content_type == ContentType::Alert }'
+
+[[check]]
+name = "13-plaintext-alert/alert"
+what = "An alert that has to be protected counts in plaintext"
+rfc = "RFC 9147, section 4.1"
+tests = ["refusals::dtls13::nothing_in_plaintext_counts_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''epoch == 0
+            && self.peer_encryption_enabled
+            && matches!(
+                record.record().content_type,
+                ContentType::Ack | ContentType::Alert
+            )'''
+broken = '{ epoch == 0 && self.peer_encryption_enabled && record.record().content_type == ContentType::Ack }'
+
+[[check]]
+name = "13-ciphertext-before-keys"
+what = "Ciphertext from before there are keys is not kept"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["lib::dtls13::engine::tests::premature_datagram_recycles_its_pooled_buffer"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''!self.peer_encryption_enabled
+                && Dtls13Record::is_ciphertext_header(incoming.first().buffer()[0])'''
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn discard_undecryptable(&mut self) {'
+code = 'Dtls13Record::is_ciphertext_header(record.buffer()[0])'
+broken = 'false'
+
+[[check]]
+name = "13-data-before-finished"
+what = "Data waits until Finished was checked"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::a_server_gives_no_data_to_its_application_before_finished"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn poll_app_data'
+code = '!self.release_app_data'
+broken = 'false'
+
+[[check]]
+name = "13-message-end"
+what = "A message has nothing behind its end"
+rfc = "RFC 8446, section 6.2"
+tests = [
+  "refusals::dtls13::a_client_refuses_a_wrong_finished",
+  "refusals::dtls13::a_server_refuses_a_wrong_finished",
+]
+
+[[check.places]]
+file = "src/dtls13/message/handshake.rs"
+code = '!rest.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-message-type"
+what = "Only a message of the type that comes next is read"
+rfc = "RFC 8446, section 4"
+tests = ["refusals::dtls13::neither_side_connects_when_a_message_is_left_out"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'first.header.msg_type != wanted'
+broken = 'false'
+
+[[check]]
+name = "13-message-number"
+what = "Only the next message is read"
+rfc = "RFC 9147, section 5.2"
+tests = ["refusals::dtls13::neither_side_connects_when_a_number_is_left_out"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'first.header.message_seq != expected_seq'
+broken = 'false'
+
+[[check]]
+name = "13-data-after-close"
+what = "Nothing is taken after close_notify"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::nothing_counts_after_close_notify"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'record.record().sequence > cn_seq'
+broken = '{ let _ = cn_seq; false }'
+
+[[check]]
+name = "13-fatal-alert"
+what = "A fatal alert of the peer ends the session"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::a_fatal_alert_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'fragment.get(1).copied()'
+broken = 'fragment.get(1).map(|description| if *description == 0 { 0 } else { 90 })'
+
+[[check]]
+name = "13-renegotiation"
+what = "A new handshake after the first is refused"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::dtls13::another_handshake_is_refused"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''self.release_app_data
+            && handshake.header.message_seq >= self.peer_handshake_seq_no
+            && handshake.header.msg_type != MessageType::KeyUpdate
+            && !is_session_ticket'''
+broken = 'false'
+
+[[check]]
+name = "13-renegotiation/session-ticket"
+what = "A server takes a NewSessionTicket"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::dtls13::a_server_takes_no_session_ticket"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '''self.is_client
+            && handshake.header.msg_type == MessageType::NewSessionTicket'''
+broken = 'handshake.header.msg_type == MessageType::NewSessionTicket'
+
+[[check]]
+name = "13-ack"
+what = "An ACK is only for the records in it"
+rfc = "RFC 9147, section 7"
+tests = ["dtls13::rcgen::retransmit::dtls13_recovers_from_losing_any_server_flight_datagram"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'entry.epoch as u64 == ack_epoch && entry.was_sent_as(ack_seq)'
+broken = '{ let _ = (ack_epoch, ack_seq); true }'
+
+# Limits
+
+[[check]]
+name = "12-decrypt-failures"
+what = "The rest of a datagram with many forged records is dropped"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["cbc::a_datagram_with_wrong_records_is_not_read_to_its_end"]
+
+[[check.places]]
+file = "src/dtls12/incoming.rs"
+code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
+broken = 'false'
+
+[[check]]
+name = "12-decrypt-failures/one-more"
+what = "The limit is one too high"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["cbc::a_datagram_with_wrong_records_is_not_read_to_its_end"]
+
+[[check.places]]
+file = "src/dtls12/incoming.rs"
+code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
+broken = '*decrypt_failures > MAX_DECRYPT_FAILURES'
+
+[[check]]
+name = "13-decrypt-failures"
+what = "The rest of a datagram with many forged records is dropped"
+rfc = "RFC 9147, section 4.5.2"
+tests = ["refusals::dtls13::a_datagram_with_wrong_records_is_not_read_to_its_end"]
+
+[[check.places]]
+file = "src/dtls13/incoming.rs"
+code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
+broken = 'false'
+
+[[check]]
+name = "13-decrypt-failures/one-more"
+what = "The limit is one too high"
+rfc = "RFC 9147, section 4.5.2"
+tests = ["refusals::dtls13::a_datagram_with_wrong_records_is_not_read_to_its_end"]
+
+[[check.places]]
+file = "src/dtls13/incoming.rs"
+code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
+broken = '*decrypt_failures > MAX_DECRYPT_FAILURES'
+
+[[check]]
+name = "12-handshake-records"
+what = "A datagram of the handshake has a limit of records"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["client_hello::a_handshake_takes_no_packet_with_more_records_than_it_may_have"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'count_records(packet) > self.config.max_handshake_records()'
+broken = 'false'
+
+[[check]]
+name = "12-handshake-records/one-more"
+what = "The limit is one too high"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["client_hello::a_handshake_takes_no_packet_with_more_records_than_it_may_have"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'count_records(packet) > self.config.max_handshake_records()'
+broken = 'count_records(packet) > self.config.max_handshake_records().saturating_add(1)'
+
+[[check]]
+name = "12-handshake-bytes"
+what = "A handshake has a limit of bytes"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["client_hello::a_handshake_takes_no_more_bytes_than_it_may_have"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'handshake_bytes > self.config.max_handshake_bytes()'
+broken = 'false'
+
+[[check]]
+name = "12-queue-bytes"
+what = "What waits before there are keys has a limit"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["held_memory::forged_datagrams_hold_no_more_than_the_limit"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'queued + incoming.memory() <= self.config.max_queue_rx_bytes()'
+broken = '{ let _ = queued; true }'
+
+[[check]]
+name = "13-queue-bytes"
+what = "What waits before there are keys has a limit"
+rfc = "RFC 9147, section 5.5"
+tests = ["held_memory::forged_datagrams_hold_no_more_than_the_limit"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn make_room'
+code = 'self.config.max_queue_rx_bytes()'
+broken = 'usize::MAX'
+
+[[check]]
+name = "12-messages-ahead"
+what = "A message far ahead of the next is dropped"
+rfc = "RFC 6347, section 4.2.2"
+tests = ["lib::dtls12::engine::tests::fragment_too_far_ahead_is_not_queued"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD'
+broken = 'false'
+
+[[check]]
+name = "12-messages-ahead/one-more"
+what = "The limit is one too high"
+rfc = "RFC 6347, section 4.2.2"
+tests = ["lib::dtls12::engine::tests::fragment_too_far_ahead_is_not_queued"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD'
+broken = 'seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD + 1'
+
+[[check]]
+name = "13-messages-ahead"
+what = "A message far ahead of the next is dropped"
+rfc = "RFC 9147, section 5.2"
+tests = ["lib::dtls13::engine::tests::fragment_too_far_ahead_is_not_queued"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.release_app_data && seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD'
+broken = '{ let _ = seq_ahead; false }'
+
+[[check]]
+name = "13-messages-ahead/one-more"
+what = "The limit is one too high"
+rfc = "RFC 9147, section 5.2"
+tests = ["lib::dtls13::engine::tests::fragment_too_far_ahead_is_not_queued"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.release_app_data && seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD'
+broken = '!self.release_app_data && seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD + 1'
+
+[[check]]
+name = "12-fragment-bounds"
+what = "A fragment is inside its message"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["timing::server_clock_start_depends_on_fragment_structure_not_body_validity"]
+
+[[check.places]]
+file = "src/dtls12/message/handshake.rs"
+code = 'fragment_end > header.length'
+broken = 'false'
+
+[[check]]
+name = "13-fragment-bounds"
+what = "A fragment is inside its message"
+rfc = "RFC 9147, section 5.5"
+tests = ["timing::server_clock_start_depends_on_fragment_structure_not_body_validity"]
+
+[[check.places]]
+file = "src/dtls13/message/handshake.rs"
+code = 'fragment_end > header.length'
+broken = 'false'
+
+[[check]]
+name = "back-off"
+what = "The time between retransmissions grows"
+rfc = "RFC 6347, section 4.2.4.1"
+tests = [
+  "dtls12::retransmit::dtls12_retransmit_exponential_backoff",
+  "dtls13::rcgen::retransmit::dtls13_retransmit_exponential_backoff",
+]
+
+[[check.places]]
+file = "src/timer.rs"
+code = 'self.rto = self.rto.saturating_mul(2);'
+broken = '{}'

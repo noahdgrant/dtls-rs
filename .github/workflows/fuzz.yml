@@ -1,6 +1,6 @@
 name: Fuzz
 
-# By hand only while the repository is private, where minutes are limited.
+# By hand only: a minute for each target.
 on:
   workflow_dispatch:
 

@@ -1,7 +1,7 @@
 name: Check
 
-# The repository is private, so its minutes are limited, and each job counts as a whole minute at
-# least. So there is one job. The runs on main also fill the cache that pull requests start from.
+# One job, as its steps share what they build. The runs on main also fill the cache that pull
+# requests start from.
 on:
   pull_request:
   push:

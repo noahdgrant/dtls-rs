@@ -19,6 +19,8 @@ aws_lc_rs_without_rustcrypto() {
 }
 
 run cargo fmt --all --check
+# Breaking them takes longer: .github/workflows/break-checks.yml does that.
+run scripts/break-checks.py --applies
 run cargo clippy --locked --all-targets -- -D warnings
 run cargo clippy --locked --all-targets --features cbc -- -D warnings
 # Without rcgen, and without a provider but the application's own.
@@ -28,6 +30,8 @@ done
 # Each provider has every test that it can run. One run is without cbc, as some code is only for that.
 run cargo test --locked --no-default-features --features rust-crypto,rcgen,cbc
 run cargo test --locked --no-default-features --features aws-lc-rs,rcgen
+# That each test of tests/checks.toml is one of those. The two runs have built what this needs.
+run scripts/break-checks.py --tests
 RUSTDOCFLAGS="-D warnings" run cargo doc --locked --no-deps --features cbc
 run aws_lc_rs_without_rustcrypto
 

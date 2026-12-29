@@ -37,6 +37,8 @@ The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 agai
 - In DTLS 1.2, a client that puts several messages into a record does not get the last flight of the server, and sends its own again.
 - In DTLS 1.3, a client acknowledges an earlier transmission of the ServerHello.
 
+Peers made for the tests send wrong messages, which it has to refuse, and a script breaks each security check in turn to see that a test fails.
+
 ## What does not
 
 - Connection ID (RFC 9146), session resumption and renegotiation.
