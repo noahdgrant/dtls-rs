@@ -6,6 +6,7 @@ use core::time::Duration;
 
 use arrayvec::ArrayVec;
 
+use super::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
 use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
@@ -48,11 +49,6 @@ const FIRST_DATA_EPOCH: u16 = 3;
 // Alerts of RFC 8446, section 6, that do not end the connection at once.
 const CLOSE_NOTIFY: u8 = 0;
 const USER_CANCELED: u8 = 90;
-// And some that do.
-const UNEXPECTED_MESSAGE: u8 = 10;
-const BAD_RECORD_MAC: u8 = 20;
-const RECORD_OVERFLOW: u8 = 22;
-const INTERNAL_ERROR: u8 = 80;
 
 /// What the keys of an epoch may be used for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -474,13 +470,7 @@ impl Engine {
                 Ok(Next::Record(record)) => break record,
                 // It counts as one that was lost (RFC 9147, section 4.5.2), also if it has waited.
                 Ok(Next::Refused(_)) => {}
-                Err(error) => {
-                    let description = match error {
-                        Error::SecurityError(SecurityError::RecordOverflow) => RECORD_OVERFLOW,
-                        _ => BAD_RECORD_MAC,
-                    };
-                    return Err(self.end_session(description, error));
-                }
+                Err(error) => return Err(error),
                 Ok(Next::End) => {
                     if let Some(early) = records.take_early() {
                         self.keep_waiting(early);
@@ -505,8 +495,9 @@ impl Engine {
         match record.kind {
             _ if is_after_close => {}
             _ if is_empty && number.epoch > 0 => {
-                let error = Error::UnexpectedMessage(UnexpectedMessageError::EmptyRecord);
-                return Err(self.end_session(UNEXPECTED_MESSAGE, error));
+                return Err(Error::UnexpectedMessage(
+                    UnexpectedMessageError::EmptyRecord,
+                ));
             }
             ContentType::Alert => self.take_alert(number, content)?,
             ContentType::Ack => self.process_ack(number.epoch, content)?,
@@ -531,7 +522,7 @@ impl Engine {
 
     /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
     /// The first error does so, and nothing after it takes its alert away.
-    fn end_session(&mut self, description: u8, error: Error) -> Error {
+    pub fn end_session(&mut self, description: u8, error: Error) -> Error {
         if self.has_ended {
             return error;
         }
@@ -548,6 +539,37 @@ impl Engine {
             debug!("No alert for the end of the session: {}", error);
         }
         error
+    }
+
+    /// End the session for this error, with the alert that belongs to it. The peer that ended the session
+    /// itself gets none, and neither does one that is silent.
+    pub fn fail(&mut self, error: Error) -> Error {
+        let goes_on = match error {
+            // DTLS 1.2 has the hello then.
+            Error::Dtls12Fallback => true,
+            // After the handshake there will be room again. A KeyUpdate comes later, as it is kept.
+            Error::TransmitQueueFull => self.release_app_data,
+            _ => false,
+        };
+        if goes_on {
+            return error;
+        }
+        match failure::alert(&error) {
+            Some(description) => self.end_session(description, error),
+            None => {
+                self.abort();
+                error
+            }
+        }
+    }
+
+    /// The key exchange cannot go on. A share that is no key is the fault of the peer (RFC 8446, sections
+    /// 4.2.8 and 6), and the same error is of its certificate elsewhere.
+    pub fn refuse_key_share(&mut self, error: CryptoError) -> Error {
+        match error {
+            CryptoError::InvalidPublicKey(_) => self.end_session(ILLEGAL_PARAMETER, error.into()),
+            _ => error.into(),
+        }
     }
 
     /// Keep these records of a datagram until their keys are there, in place of what waits already.
@@ -939,9 +961,12 @@ impl Engine {
         let handshake = match handshake {
             Ok(handshake) => handshake,
             Err(_) if self.peer_encryption_enabled => {
-                return Err(Error::UnexpectedMessage(
-                    UnexpectedMessageError::MalformedHandshake,
-                ));
+                let error = Error::UnexpectedMessage(UnexpectedMessageError::MalformedHandshake);
+                // RFC 8446, section 4.6.3: it can be read, and asks for something that there is not.
+                if wanted == MessageType::KeyUpdate && message.body.len() == 1 {
+                    return Err(self.end_session(ILLEGAL_PARAMETER, error));
+                }
+                return Err(error);
             }
             Err(error) => {
                 debug!("Discarding {msg_type:?}: {error:?}");
@@ -1216,11 +1241,12 @@ impl Engine {
         self.create_ack(epoch, save_fragment, &mut entries)
     }
 
-    /// Of those with keys.
+    /// Of those with keys, or the one in plaintext if there are none yet.
     fn newest_send_epoch(&self) -> u16 {
         match self.app_send_secret {
             Some(_) => self.app_send_epoch,
-            None => HANDSHAKE_EPOCH,
+            None if self.records.is_sending(HANDSHAKE_EPOCH) => HANDSHAKE_EPOCH,
+            None => 0,
         }
     }
 

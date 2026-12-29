@@ -31,6 +31,7 @@ pub mod message;
 
 mod client;
 mod engine;
+mod failure;
 mod queue;
 mod server;
 

@@ -1,0 +1,213 @@
+//! Which alert tells the peer why a session ends (RFC 8446, section 6.2).
+
+use crate::{CertificateError, CryptoError, Error, SecurityError, UnexpectedMessageError};
+
+const UNEXPECTED_MESSAGE: u8 = 10;
+const BAD_RECORD_MAC: u8 = 20;
+const RECORD_OVERFLOW: u8 = 22;
+const HANDSHAKE_FAILURE: u8 = 40;
+const BAD_CERTIFICATE: u8 = 42;
+const UNSUPPORTED_CERTIFICATE: u8 = 43;
+pub const ILLEGAL_PARAMETER: u8 = 47;
+const DECODE_ERROR: u8 = 50;
+const DECRYPT_ERROR: u8 = 51;
+const PROTOCOL_VERSION: u8 = 70;
+pub const INTERNAL_ERROR: u8 = 80;
+pub const MISSING_EXTENSION: u8 = 109;
+const UNSUPPORTED_EXTENSION: u8 = 110;
+const CERTIFICATE_REQUIRED: u8 = 116;
+
+/// The alert for an error. `None` if there is nothing to tell: the peer has ended the session itself, or
+/// is silent.
+///
+/// It goes by the error alone. Where one stands for two causes, the place that finds it ends the session
+/// itself, with the alert for that cause. No `match` here has a default, so that a new error needs an
+/// alert before it compiles.
+pub fn alert(error: &Error) -> Option<u8> {
+    let alert = match error {
+        Error::UnexpectedMessage(error) => of_message(error),
+        Error::CryptoError(error) => of_crypto(error),
+        Error::CertificateError(error) => of_certificate(error),
+        Error::SecurityError(error) => return of_security(error),
+        Error::Timeout(_) => return None,
+        // The server is one of DTLS 1.2 (RFC 8446, appendix D.1).
+        Error::IncompleteServerHello => PROTOCOL_VERSION,
+        // RFC 8446, section 4.1.2
+        Error::RenegotiationAttempt => UNEXPECTED_MESSAGE,
+        Error::InvalidState(_)
+        | Error::PskError(_)
+        | Error::TransmitQueueFull
+        | Error::RecordTooLarge
+        | Error::TransmitHistoryFull
+        | Error::ConfigError(_)
+        | Error::ConnectionClosed
+        | Error::TooManyClientHelloFragments
+        | Error::Dtls12Fallback => INTERNAL_ERROR,
+    };
+    Some(alert)
+}
+
+fn of_message(error: &UnexpectedMessageError) -> u8 {
+    use UnexpectedMessageError::*;
+    match error {
+        HandshakeOutOfOrder | EmptyRecord => UNEXPECTED_MESSAGE,
+        MalformedHandshake
+        | CertificateRequestContextTruncated
+        | CertificateRequestExtensionsTruncated => DECODE_ERROR,
+        ContradictingFragments => ILLEGAL_PARAMETER,
+        // It is our limit, and the message can be right.
+        MessageTooLarge => INTERNAL_ERROR,
+        // Only of DTLS 1.2
+        UnrecognizedAutoServerResponse
+        | ServerKeyExchangeWithoutSignature
+        | PskServerKeyExchangeInEcdhePath
+        | EcdheServerKeyExchangeInPskPath
+        | PskClientKeyExchangeInEcdhePath
+        | EcdheClientKeyExchangeInPskPath
+        | ServerKeyExchangeNotEcdhePsk
+        | ClientKeyExchangeNotEcdhePsk => UNEXPECTED_MESSAGE,
+    }
+}
+
+fn of_crypto(error: &CryptoError) -> u8 {
+    use CryptoError::*;
+    match error {
+        // RFC 8446, section 4.4.3
+        SignatureVerificationFailed { .. } | InvalidSignatureFormat => DECRYPT_ERROR,
+        // The certificate of the peer is damaged.
+        CertificateParseFailed
+        | MissingEcCurveParameter
+        | InvalidEcCurveParameter
+        | InvalidSubjectPublicKey
+        | InvalidPublicKey(_) => BAD_CERTIFICATE,
+        UnsupportedPublicKeyAlgorithm | UnsupportedEcCurve => UNSUPPORTED_CERTIFICATE,
+        // A retry asks for a group that we do not have (RFC 8446, section 4.2.8), or the peer signed in a
+        // way that we did not offer (section 4.4.3).
+        KeyExchangeGroupNotFound(_)
+        | UnsupportedSignatureVerification { .. }
+        | SignatureAlgorithmNotOfferedByClient
+        | SignatureAlgorithmNotRequested
+        | SignatureAlgorithmMismatch { .. } => ILLEGAL_PARAMETER,
+        // Our own faults
+        NoSupportedKeyExchangeGroups
+        | NoDtls12KeyExchangeGroupsConfigured
+        | SendSequenceNumberExhausted { .. }
+        | NoEpochLeft
+        | SendKeysNotAvailable { .. }
+        | KeyExchangeNotInitialized
+        | UnsupportedKeyExchangeGroup(_)
+        | UnsupportedEcdheNamedGroup(_)
+        | UnsupportedCipherSuite(_)
+        | UnsupportedHash(_)
+        | UnsupportedHmacHash(_)
+        | UnsupportedSignatureAlgorithm(_)
+        | UnsupportedSignaturePair { .. }
+        | InvalidPrivateKey
+        | SigningKeyHashMismatch { .. }
+        | UnsupportedSigningKeyScheme(_)
+        | SigningKeyUnsupportedHash { .. }
+        | InvalidAesGcmKeySize { .. }
+        | InvalidChacha20Poly1305KeySize { .. }
+        | InvalidAes128Ccm8KeySize { .. }
+        | InvalidNonce
+        | CiphertextTooShort { .. }
+        | HkdfOutputTooLong
+        | HkdfLabelTooLong
+        | HkdfContextTooLong
+        | HkdfOutputLengthTooLarge
+        | InvalidVerifyDataLength
+        | VerifyDataTooLong
+        | MasterSecretTooLong
+        | KeyingMaterialTooLong
+        | PreMasterSecretNotAvailable
+        | MasterSecretNotAvailable
+        | ClientRandomNotAvailable
+        | ServerRandomNotAvailable
+        | UnsupportedDtls12RecordIvLen { .. }
+        | NoPrivateKeyConfigured
+        | PskNotSet
+        | ExporterMasterSecretNotDerived
+        | OperationFailed(_) => INTERNAL_ERROR,
+    }
+}
+
+fn of_certificate(error: &CertificateError) -> u8 {
+    use CertificateError::*;
+    match error {
+        // RFC 8446, section 4.4.2.4
+        NoServerCertificateReceived => DECODE_ERROR,
+        NoClientCertificateReceived => CERTIFICATE_REQUIRED,
+        // It can be read, and its value is wrong (RFC 8446, sections 4.4.2 and 6).
+        ServerCertificateContextMustBeEmpty | ClientCertificateContextMustBeEmpty => {
+            ILLEGAL_PARAMETER
+        }
+        ParseFailed
+        | MissingEcCurveParameter
+        | InvalidEcCurveParameter
+        | InvalidSubjectPublicKey => BAD_CERTIFICATE,
+        // RFC 7250, section 4.2
+        UnsupportedEcCurve | NoCommonCertificateType => UNSUPPORTED_CERTIFICATE,
+        CertificateTypeNotOffered => ILLEGAL_PARAMETER,
+        PeerRejected(rejected) => rejected.alert(),
+        NoClientCertificateForVerification
+        | NoServerCertificateForVerification
+        | UnsupportedHashAlgorithm(_)
+        | NoCredentials
+        | PrivateKeyMismatch => INTERNAL_ERROR,
+    }
+}
+
+fn of_security(error: &SecurityError) -> Option<u8> {
+    use SecurityError::*;
+    let alert = match error {
+        // RFC 8446, section 6.2: nothing follows the alert of the peer.
+        FatalAlert { .. } => return None,
+        UnexpectedSecondHelloRetryRequest => UNEXPECTED_MESSAGE, // RFC 8446, section 4.1.4
+        AuthenticationFailureLimit => BAD_RECORD_MAC,            // RFC 9147, section 4.5.3
+        RecordOverflow => RECORD_OVERFLOW,                       // RFC 8446, section 5.2
+        // RFC 8446, section 4.1.1
+        NoMutuallyAcceptableCipherSuite
+        | NoCommonCipherSuite
+        | NoCommonKeyExchangeGroup
+        | UnsupportedKeyExchangeAlgorithm
+        | ExtendedMasterSecretNotNegotiated => HANDSHAKE_FAILURE,
+        // RFC 8446, sections 4.1.2 to 4.1.4, 4.2.8 and 4.4.3, RFC 9147, sections 5.1 and 5.3, and RFC 5764,
+        // section 4.1.1
+        UnsupportedServerCompression(_)
+        | UnsupportedClientCompression
+        | ServerSelectedUnknownCipherSuite
+        | ServerSelectedIncompatibleCipherSuite(_)
+        | ServerSelectedDisallowedCipherSuite(_)
+        | ServerSelectedDisallowedDtls13CipherSuite(_)
+        | ServerSelectedDisallowedSrtpProfile(_)
+        | ClientHelloMustOfferNullCompression
+        | InvalidCookieInClientHello
+        | InvalidLegacyCookieInClientHello
+        | CannotSendSecondHelloRetryRequest
+        | HrrSelectedDisallowedCipherSuite
+        | CipherSuiteChangedAfterRetry(_)
+        | ServerHelloCompressionMustBeNull
+        | ServerKeyShareGroupMismatch { .. }
+        | SignatureSchemeNotOffered(_)
+        | SignatureAlgorithmMismatch { .. }
+        | UnsupportedSignatureScheme(_)
+        | SignatureSchemeCertificateCurveMismatch { .. } => ILLEGAL_PARAMETER,
+        MalformedServerName => DECODE_ERROR,
+        // RFC 8446, sections 4.4.3 and 4.4.4. None of ours is too large to be right.
+        ServerFinishedVerificationFailed | ClientFinishedVerificationFailed | SignatureTooLarge => {
+            DECRYPT_ERROR
+        }
+        // RFC 8446, appendix D
+        UnsupportedServerVersion(_)
+        | UnsupportedClientVersion(_)
+        | ClientHelloLegacyVersionNotDtls12
+        | ServerHelloLegacyVersionNotDtls12
+        | ClientHelloMissingDtls13SupportedVersions
+        | HrrDidNotSelectDtls13
+        | ServerDidNotNegotiateDtls13 => PROTOCOL_VERSION,
+        ServerMissingKeyShare => MISSING_EXTENSION, // RFC 8446, section 9.2
+        UnexpectedUseSrtpExtension => UNSUPPORTED_EXTENSION, // RFC 8446, section 4.2
+        EncryptionLimit => INTERNAL_ERROR,
+    };
+    Some(alert)
+}

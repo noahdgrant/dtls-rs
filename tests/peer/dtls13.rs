@@ -214,6 +214,8 @@ pub struct Session {
     /// The epoch, the sequence number, the type and the content of each protected record that was
     /// read.
     opened: Vec<(u16, u64, u8, Vec<u8>)>,
+    /// The epoch and the content of each alert of dtls-rs that was read, also of those in plaintext.
+    pub alerts: Vec<(u16, Vec<u8>)>,
     /// What protects what we send, and what dtls-rs sends, in the epochs so far.
     ours: Vec<Protection>,
     theirs: Vec<Protection>,
@@ -236,6 +238,7 @@ impl Session {
             arrived: Vec::new(),
             seq: [0; 8],
             opened: Vec::new(),
+            alerts: Vec::new(),
             ours: Vec::new(),
             theirs: Vec::new(),
         }
@@ -538,14 +541,18 @@ impl Session {
             let mut arrived = self.arrived.iter();
             let at = arrived.position(|one| !is_protected(one) || self.theirs(one).is_some())?;
             let record = self.arrived.remove(at);
-            let (content_type, content) = match self.theirs(&record) {
+            let (epoch, content_type, content) = match self.theirs(&record) {
                 Some(keys) if is_protected(&record) => {
                     let (seq, kind, content) = keys.open(&record).expect("a record of dtls-rs");
-                    self.opened.push((keys.epoch, seq, kind, content.clone()));
-                    (kind, content)
+                    let epoch = keys.epoch;
+                    self.opened.push((epoch, seq, kind, content.clone()));
+                    (epoch, kind, content)
                 }
-                _ => (record[0], record[RECORD_HEADER..].to_vec()),
+                _ => (0, record[0], record[RECORD_HEADER..].to_vec()),
             };
+            if content_type == ALERT {
+                self.alerts.push((epoch, content.clone()));
+            }
             if content_type == HANDSHAKE {
                 self.messages.add(&content);
             }

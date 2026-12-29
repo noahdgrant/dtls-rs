@@ -45,6 +45,7 @@ use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
 use crate::dtls13::engine::Engine;
+use crate::dtls13::failure::MISSING_EXTENSION;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::CompressionMethod;
 use crate::dtls13::message::ContentType;
@@ -253,6 +254,7 @@ impl Server {
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         let result = self.take_packet(packet);
+        let result = result.map_err(|error| self.engine.fail(error));
         self.close_if_ended();
         result
     }
@@ -345,6 +347,7 @@ impl Server {
     /// Handle a timeout event.
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         let result = self.take_timeout(now);
+        let result = result.map_err(|error| self.engine.fail(error));
         self.close_if_ended();
         result
     }
@@ -605,9 +608,12 @@ impl State {
             .add_to_transcript(MessageType::ClientHello, &server.defragment_buffer);
         if retry_cookie.is_some() || retry_group.is_some() {
             if server.hello_retry {
-                return Err(Error::SecurityError(
-                    crate::SecurityError::CannotSendSecondHelloRetryRequest,
-                )
+                let error = crate::SecurityError::CannotSendSecondHelloRetryRequest.into();
+                return Err(match client_hello.key_share() {
+                    Some(_) => error,
+                    // RFC 8446, section 9.2
+                    None => server.engine.end_session(MISSING_EXTENSION, error),
+                }
                 .into());
             }
             send_hello_retry_request(
@@ -620,9 +626,13 @@ impl State {
         }
 
         let Some(entry) = matching_entry else {
-            return Err(
-                Error::SecurityError(crate::SecurityError::NoCommonKeyExchangeGroup).into(),
-            );
+            let error = crate::SecurityError::NoCommonKeyExchangeGroup.into();
+            return Err(match client_hello.supported_groups() {
+                Some(_) => error,
+                // RFC 8446, section 9.2
+                None => server.engine.end_session(MISSING_EXTENSION, error),
+            }
+            .into());
         };
         let selected_group = entry.group;
         let peer_key_range = entry.key_exchange_range.clone();
@@ -640,7 +650,7 @@ impl State {
             let mut secret = server.engine.pop_buffer();
             kx_group
                 .complete_exchange(peer_pub_key, &mut server.extension_data, &mut secret)
-                .map_err(Error::CryptoError)?;
+                .map_err(|error| server.engine.refuse_key_share(error))?;
             secret
         } else {
             let kx_buf = server.engine.pop_buffer();
@@ -664,7 +674,7 @@ impl State {
             let mut secret = server.engine.pop_buffer();
             key_exchange
                 .complete(peer_pub_key, &mut secret)
-                .map_err(Error::CryptoError)?;
+                .map_err(|error| server.engine.refuse_key_share(error))?;
             secret
         };
         let pub_key_start = 0;
@@ -908,16 +918,6 @@ impl State {
         };
 
         if certificate.certificate_list.is_empty() {
-            server.engine.abort();
-            // Server Finished was already sent, so the client now reads epoch 3.
-            let epoch = server.engine.app_send_epoch();
-            server
-                .engine
-                .create_record(ContentType::Alert, epoch, false, |body| {
-                    body.push(2); // legacy level (ignored in DTLS 1.3)
-                    body.push(116); // certificate_required
-                })?;
-            server.state = State::Closed;
             return Err(Error::CertificateError(
                 crate::CertificateError::NoClientCertificateReceived,
             )

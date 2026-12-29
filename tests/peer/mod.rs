@@ -15,7 +15,7 @@ pub mod dtls12;
 pub mod dtls13;
 
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dtls::{Dtls, Error, Output};
 use openssl::asn1::Asn1Time;
@@ -114,6 +114,11 @@ impl Subject {
     pub fn send(&mut self, data: &[u8]) {
         self.dtls.send_application_data(data).expect("send data");
         self.poll();
+    }
+
+    /// How long it wants to be left alone.
+    pub fn rests_for(&self) -> Duration {
+        self.timeout.saturating_duration_since(self.now)
     }
 
     /// Let the time pass that it waits for.
@@ -328,7 +333,7 @@ impl Identity {
         Identity::with_curve(Nid::SECP384R1)
     }
 
-    fn with_curve(curve: Nid) -> Self {
+    pub fn with_curve(curve: Nid) -> Self {
         let group = EcGroup::from_curve_name(curve).expect("a curve");
         let key = EcKey::generate(&group).expect("make a key");
         let key = PKey::from_ec_key(key).expect("a private key");
