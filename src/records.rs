@@ -935,6 +935,7 @@ mod tests {
     use std::vec;
 
     use super::*;
+    use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
     use crate::types::{Dtls13CipherSuite, HashAlgorithm};
     use crate::{Config, CryptoOperation};
 
@@ -1017,8 +1018,10 @@ mod tests {
 
     fn suites_13() -> Vec<&'static dyn SupportedDtls13CipherSuite> {
         let config = Config::default();
-        let suites = config.crypto_provider().dtls13_cipher_suites;
-        suites.iter().copied().chain([&Ccm8 as _]).collect()
+        let provider = config.crypto_provider();
+        let ccm_8 = Ccm8::cipher_of(provider).map(|_| &Ccm8 as _);
+        let suites = provider.dtls13_cipher_suites.iter().copied();
+        suites.chain(ccm_8).collect()
     }
 
     fn form_13(suite: &'static dyn SupportedDtls13CipherSuite, key: u8) -> Aead13 {
@@ -1028,11 +1031,17 @@ mod tests {
         Aead13::new(suite, cipher.expect("a cipher"), [9; 12], number_key)
     }
 
-    /// TLS_AES_128_CCM_8_SHA256. Its tag is shorter than what hides the number.
+    /// TLS_AES_128_CCM_8_SHA256, with the cipher of DTLS 1.2, which aws-lc-rs does not have. Its tag is
+    /// shorter than what hides the number.
     #[derive(Debug)]
     struct Ccm8;
 
     impl Ccm8 {
+        fn cipher_of(provider: &CryptoProvider) -> Option<&'static dyn SupportedDtls12CipherSuite> {
+            let mut suites = provider.cipher_suites.iter().copied();
+            suites.find(|s| s.suite() == Dtls12CipherSuite::PSK_AES128_CCM_8)
+        }
+
         /// Both hide the number with AES-128.
         fn gcm() -> &'static dyn SupportedDtls13CipherSuite {
             static GCM: OnceLock<&dyn SupportedDtls13CipherSuite> = OnceLock::new();
@@ -1068,9 +1077,8 @@ mod tests {
 
         fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError> {
             let config = Config::default();
-            let mut suites = config.crypto_provider().cipher_suites.iter();
-            let ccm = suites.find(|s| s.suite() == Dtls12CipherSuite::PSK_AES128_CCM_8);
-            ccm.expect("AES-128-CCM-8").create_cipher(key)
+            let ccm_8 = Self::cipher_of(config.crypto_provider());
+            ccm_8.expect("AES-128-CCM-8").create_cipher(key)
         }
 
         fn encrypt_sn(&self, key: &[u8], sample: &[u8; 16]) -> [u8; 16] {
