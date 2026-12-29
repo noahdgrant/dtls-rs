@@ -130,6 +130,9 @@ pub struct Engine {
     /// The most bytes of a datagram with it.
     flight_mtu: usize,
 
+    /// The rest of it goes once the queue has room.
+    waits_for_room: bool,
+
     /// When the last flight of a server goes. This wakes nobody.
     last_flight_ends: Timeout,
 
@@ -217,6 +220,7 @@ impl Engine {
             flight: Flight::default(),
             resends: 0,
             flight_mtu,
+            waits_for_room: false,
             last_flight_ends: Timeout::Disabled,
             timers,
             flight_dupe_timeout: Timeout::Disabled,
@@ -707,6 +711,10 @@ impl Engine {
     }
 
     fn poll_timeout(&self, now: Instant) -> Instant {
+        if self.waits_for_room && self.flight.is_due() {
+            // The queue is empty now.
+            return now;
+        }
         [self.flight_dupe_timeout, self.decrypt_error_timeout]
             .into_iter()
             .fold(
@@ -819,14 +827,15 @@ impl Engine {
     /// cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
         let waiting = self.queue_tx.len();
-        let result = self.make_datagrams();
+        let mut result = self.make_datagrams();
         if result == Err(Error::TransmitQueueFull) && self.flight_mtu < self.config.mtu() {
             // It has more of the smaller datagrams than may wait.
             self.flight_mtu = self.config.mtu();
             self.queue_tx.truncate(waiting);
             self.flight.send_again();
-            return self.make_datagrams();
+            result = self.make_datagrams();
         }
+        self.waits_for_room = result == Err(Error::TransmitQueueFull);
         result
     }
 
