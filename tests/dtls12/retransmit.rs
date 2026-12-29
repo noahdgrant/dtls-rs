@@ -983,6 +983,7 @@ fn dtls12_retransmit_exponential_backoff() {
             .flight_start_rto(Duration::from_secs(1))
             .flight_retries(4)
             .handshake_timeout(Duration::from_secs(120))
+            .dangerously_set_rng_seed(42)
             .build()
             .expect("Failed to build config"),
     );
@@ -1048,6 +1049,16 @@ fn dtls12_retransmit_exponential_backoff() {
             "Backoff intervals should increase: {:?} should be > {:?}",
             pair[1],
             pair[0]
+        );
+    }
+
+    // The first interval is after one retransmission, and the clock went 1 ms past each timeout.
+    for (attempt, interval) in intervals.iter().enumerate() {
+        let interval = *interval - Duration::from_millis(1);
+        let nominal = Duration::from_secs(2 << attempt);
+        assert!(
+            interval >= nominal.mul_f64(0.75) && interval <= nominal.mul_f64(1.25),
+            "Interval {attempt} ({interval:?}) must be within +/-25% of {nominal:?}"
         );
     }
 }
