@@ -84,3 +84,10 @@ path = "fuzz_targets/fuzz_client_hello.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_reassembly"
+path = "fuzz_targets/fuzz_reassembly.rs"
+test = false
+doc = false
+bench = false

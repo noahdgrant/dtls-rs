@@ -71,6 +71,10 @@ pub enum UnexpectedMessageError {
     UnrecognizedAutoServerResponse,
     /// A record from a handshake epoch remained when entering application data.
     UnexpectedEpoch,
+    /// Two fragments of a protected handshake message did not agree.
+    ContradictingFragments,
+    /// A protected handshake message does not fit in `max_queue_rx_bytes`.
+    MessageTooLarge,
     /// A DTLS 1.2 `ServerKeyExchange` omitted its required signature.
     ServerKeyExchangeWithoutSignature,
     /// A PSK `ServerKeyExchange` was received while processing an ECDHE suite.
@@ -836,6 +840,12 @@ impl fmt::Display for UnexpectedMessageError {
                     f,
                     "pending record in unexpected epoch at handshake completion"
                 )
+            }
+            Self::ContradictingFragments => {
+                write!(f, "fragments of a protected handshake message contradict")
+            }
+            Self::MessageTooLarge => {
+                write!(f, "a protected handshake message is larger than the limit")
             }
             Self::ServerKeyExchangeWithoutSignature => {
                 write!(f, "ServerKeyExchange without signature")
