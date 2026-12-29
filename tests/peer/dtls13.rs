@@ -1,10 +1,20 @@
-//! DTLS 1.3 (RFC 9147 and 8446) with certificates, and without early data or key updates.
+//! DTLS 1.3 (RFC 9147 and 8446) with certificates, and without early data.
 
-use openssl::symm::Cipher;
+use std::cell::Cell;
+
+use openssl::cipher::Cipher;
 
 use super::*;
 
 pub const AES_128_GCM_SHA256: u16 = 0x1301;
+pub const AES_256_GCM_SHA384: u16 = 0x1302;
+pub const CHACHA20_POLY1305_SHA256: u16 = 0x1303;
+/// Every one of them, with its hash.
+pub const SUITES: [u16; 3] = [
+    AES_128_GCM_SHA256,
+    AES_256_GCM_SHA384,
+    CHACHA20_POLY1305_SHA256,
+];
 pub const ACK: u8 = 26;
 
 /// The random of a ServerHello that is a HelloRetryRequest (RFC 8446, section 4.1.3).
@@ -17,38 +27,90 @@ pub const RETRY: [u8; 32] = [
 pub const HANDSHAKE_EPOCH: u16 = 2;
 pub const DATA_EPOCH: u16 = 3;
 
-/// The unified header with 16 bits of sequence number and a length (RFC 9147, section 4).
+/// The unified header that we send: with 16 bits of sequence number and a length (RFC 9147,
+/// section 4).
 const UNIFIED_HEADER: usize = 5;
+const HAS_16_BITS: u8 = 0x08;
+const HAS_LENGTH: u8 = 0x04;
+
+const TAG: usize = 16;
+
+/// What a cipher suite is made of: the cipher, the one for sequence numbers, and the hash. The key
+/// of both ciphers has the same length.
+struct Suite {
+    cipher: &'static CipherRef,
+    mask: &'static CipherRef,
+    hash: Hash,
+}
+
+impl Suite {
+    fn of(suite: u16) -> Self {
+        let (cipher, mask, hash) = match suite {
+            AES_128_GCM_SHA256 => (Cipher::aes_128_gcm(), Cipher::aes_128_ecb(), Hash::Sha256),
+            AES_256_GCM_SHA384 => (Cipher::aes_256_gcm(), Cipher::aes_256_ecb(), Hash::Sha384),
+            CHACHA20_POLY1305_SHA256 => (
+                Cipher::chacha20_poly1305(),
+                Cipher::chacha20(),
+                Hash::Sha256,
+            ),
+            _ => panic!("this peer does not have {suite:04x}"),
+        };
+        Suite { cipher, mask, hash }
+    }
+}
 
 /// What protects the records of one direction, in one epoch.
 #[derive(Clone)]
 pub struct Protection {
-    epoch: u16,
+    pub epoch: u16,
+    suite: u16,
     secret: Vec<u8>,
     key: Vec<u8>,
     iv: Vec<u8>,
     /// The key for the sequence number.
     sn: Vec<u8>,
+    /// The number of the next record that is opened, for one that only shows a part of its own.
+    next: Cell<u64>,
 }
 
 impl Protection {
-    fn new(epoch: u16, secret: Vec<u8>) -> Self {
+    fn new(suite: u16, epoch: u16, secret: Vec<u8>) -> Self {
+        let Suite { cipher, hash, .. } = Suite::of(suite);
+        let expand = |label, len| expand(hash, &secret, label, &[], len);
         Protection {
             epoch,
-            key: expand(&secret, b"key", &[], 16),
-            iv: expand(&secret, b"iv", &[], 12),
-            sn: expand(&secret, b"sn", &[], 16),
+            suite,
+            key: expand(b"key", cipher.key_length()),
+            iv: expand(b"iv", 12),
+            sn: expand(b"sn", cipher.key_length()),
+            next: Cell::new(0),
             secret,
         }
     }
 
+    /// That of the epoch after a KeyUpdate (RFC 8446, section 7.2).
+    fn updated(&self) -> Self {
+        let hash = Suite::of(self.suite).hash;
+        let secret = expand(hash, &self.secret, b"traffic upd", &[], hash.len());
+        Protection::new(self.suite, self.epoch + 1, secret)
+    }
+
     pub fn seal(&self, content_type: u8, seq: u64, content: &[u8]) -> Vec<u8> {
-        let inner = [content, &[content_type]].concat();
-        let mut record = vec![0x2c | (self.epoch & 3) as u8];
+        self.seal_inner(seq, &[content, &[content_type]].concat())
+    }
+
+    /// Seal content that has its type behind it, and then any number of zeros.
+    pub fn seal_inner(&self, seq: u64, inner: &[u8]) -> Vec<u8> {
+        let mut record = vec![0x20 | HAS_16_BITS | HAS_LENGTH | (self.epoch & 3) as u8];
         record.extend((seq as u16).to_be_bytes());
         record.extend(((inner.len() + TAG) as u16).to_be_bytes());
         let nonce = nonce(&self.iv, seq);
-        let sealed = seal(Cipher::aes_128_gcm(), &self.key, &nonce, &record, &inner);
+        let sealed = seal(
+            Suite::of(self.suite).cipher,
+            TAG,
+            [&self.key, &nonce, &record],
+            inner,
+        );
         record.extend(sealed);
         self.mask(&mut record);
         record
@@ -58,11 +120,23 @@ impl Protection {
     pub fn open(&self, record: &[u8]) -> Option<(u64, u8, Vec<u8>)> {
         let mut record = record.to_vec();
         self.mask(&mut record);
-        // No session here has more records than fit in 16 bits.
-        let seq = u64::from(u16::from_be_bytes([record[1], record[2]]));
-        let (header, sealed) = record.split_at(UNIFIED_HEADER);
+        let (bits, shown) = match record[0] & HAS_16_BITS {
+            0 => (8, u64::from(record[1])),
+            _ => (16, u64::from(u16::from_be_bytes([record[1], record[2]]))),
+        };
+        // The nearest one (RFC 9147, section 4.2.2). Those before this are never as far back.
+        let (next, span) = (self.next.get(), 1 << bits);
+        let mut seq = next / span * span + shown;
+        if seq > next + span / 2 && seq >= span {
+            seq -= span;
+        } else if seq + span / 2 < next {
+            seq += span;
+        }
+        let (header, sealed) = record.split_at(header_len(&record));
         let nonce = nonce(&self.iv, seq);
-        let mut content = open(Cipher::aes_128_gcm(), &self.key, &nonce, header, sealed)?;
+        let cipher = Suite::of(self.suite).cipher;
+        let mut content = open(cipher, TAG, [&self.key, &nonce, header], sealed)?;
+        self.next.set(next.max(seq + 1));
         while content.last() == Some(&0) {
             content.pop();
         }
@@ -72,22 +146,47 @@ impl Protection {
 
     /// Hide or show the sequence number (RFC 9147, section 4.2.3).
     fn mask(&self, record: &mut [u8]) {
-        let sample = &record[UNIFIED_HEADER..][..16];
-        let mask = symm::encrypt(Cipher::aes_128_ecb(), &self.sn, None, sample).expect("mask");
+        let sample = &record[header_len(record)..][..16];
+        let cipher = Suite::of(self.suite).mask;
+        let mut mask = Vec::new();
+        let mut encrypt = || {
+            let mut context = CipherCtx::new()?;
+            // The sample is what AES encrypts, and the counter and the nonce of ChaCha20.
+            let (iv, input) = match cipher.iv_length() {
+                0 => (None, sample),
+                _ => (Some(sample), &[0; 16][..]),
+            };
+            context.encrypt_init(Some(cipher), Some(&self.sn), iv)?;
+            context.cipher_update_vec(input, &mut mask)
+        };
+        encrypt().expect("mask");
         record[1] ^= mask[0];
-        record[2] ^= mask[1];
+        if record[0] & HAS_16_BITS != 0 {
+            record[2] ^= mask[1];
+        }
     }
+}
+
+/// Length of a unified header.
+fn header_len(record: &[u8]) -> usize {
+    let seq = 1 + usize::from(record[0] & HAS_16_BITS != 0);
+    let len = 2 * usize::from(record[0] & HAS_LENGTH != 0);
+    1 + seq + len
 }
 
 pub fn records(packets: &[Vec<u8>]) -> Vec<Vec<u8>> {
     let mut records = Vec::new();
     for mut packet in packets.iter().map(Vec::as_slice) {
         while !packet.is_empty() {
-            let (header, at) = match is_protected(packet) {
-                true => (UNIFIED_HEADER, 3),
-                false => (RECORD_HEADER, 11),
+            let header = match is_protected(packet) {
+                true => header_len(packet),
+                false => RECORD_HEADER,
             };
-            let len = usize::from(u16::from_be_bytes([packet[at], packet[at + 1]]));
+            let len = match is_protected(packet) && packet[0] & HAS_LENGTH == 0 {
+                // Without a length it is the rest of the datagram.
+                true => packet.len() - header,
+                false => usize::from(u16::from_be_bytes([packet[header - 2], packet[header - 1]])),
+            };
             records.push(take(&mut packet, header + len).to_vec());
         }
     }
@@ -106,18 +205,22 @@ pub struct Session {
     /// What it signs, and Finished, go by the hash of this.
     transcript: Vec<u8>,
     message_seq: u16,
+    messages: Messages,
+    /// Records of dtls-rs that were not read yet.
+    arrived: Vec<Vec<u8>>,
     /// The next one in each epoch.
-    pub seq: [u64; 4],
-    /// All records of dtls-rs.
-    pub received: Vec<Vec<u8>>,
+    pub seq: [u64; 8],
+    /// The epoch, the sequence number, the type and the content of each protected record that was
+    /// read.
+    opened: Vec<(u16, u64, u8, Vec<u8>)>,
     /// What protects what we send, and what dtls-rs sends, in the epochs so far.
     ours: Vec<Protection>,
     theirs: Vec<Protection>,
 }
 
 /// An honest peer with a certificate.
-pub fn peer() -> Peer {
-    Peer::new(AES_128_GCM_SHA256)
+pub fn peer(suite: u16) -> Peer {
+    Peer::new(suite)
 }
 
 impl Session {
@@ -128,8 +231,10 @@ impl Session {
             is_client,
             transcript: Vec::new(),
             message_seq: 0,
-            seq: [0; 4],
-            received: Vec::new(),
+            messages: Messages::default(),
+            arrived: Vec::new(),
+            seq: [0; 8],
+            opened: Vec::new(),
             ours: Vec::new(),
             theirs: Vec::new(),
         }
@@ -153,10 +258,7 @@ impl Session {
     fn run_client(&mut self) -> Option<()> {
         let ours = KeyExchange::new();
         self.send_client_hello(&ours, None);
-
-        // The keys for the rest of its flight come from the first message.
-        let mut records = records(&self.subject.take());
-        let mut hello = self.read_server_hello(&mut records)?;
+        let mut hello = self.read_server_hello()?;
         if hello.random == RETRY {
             let mut cookie = hello
                 .extension(COOKIE)
@@ -165,32 +267,32 @@ impl Session {
                 (self.peer.alter)(Part::Cookie, cookie);
             }
             self.send_client_hello(&ours, cookie.as_deref());
-            records = self::records(&self.subject.take());
-            hello = self.read_server_hello(&mut records)?;
+            hello = self.read_server_hello()?;
         }
         let share = hello.extension(KEY_SHARE)?;
         let handshake_secret = self.derive_handshake_keys(&ours.agree(&share[4..]));
 
         let mut is_asked = false;
         let mut certificate = Vec::new();
-        for record in &records {
+        loop {
             // The hash before a message is what that message goes by.
-            for (kind, message) in self.open_messages(record) {
-                let body = &message[MESSAGE_HEADER..];
-                match kind {
-                    CERTIFICATE_REQUEST => is_asked = true,
-                    CERTIFICATE => {
-                        let mut list = take_with_len::<3>(&mut &body[1..]);
-                        certificate = take_with_len::<3>(&mut list).to_vec();
-                    }
-                    CERTIFICATE_VERIFY => {
-                        let signed = self.signed(b"TLS 1.3, server CertificateVerify");
-                        assert!(is_signed(&certificate, &signed, body));
-                    }
-                    FINISHED => assert_eq!(body, self.verify_data(&self.theirs[0])),
-                    _ => {}
+            let (kind, body) = self.next()?;
+            match kind {
+                CERTIFICATE_REQUEST => is_asked = true,
+                CERTIFICATE => {
+                    let mut list = take_with_len::<3>(&mut &body[1..]);
+                    certificate = take_with_len::<3>(&mut list).to_vec();
                 }
-                self.count(&message);
+                CERTIFICATE_VERIFY => {
+                    let signed = self.signed(b"TLS 1.3, server CertificateVerify");
+                    assert!(is_signed(&certificate, &signed, &body));
+                }
+                FINISHED => assert_eq!(body, self.verify_data(&self.theirs[0])),
+                _ => {}
+            }
+            self.count(kind, &body);
+            if kind == FINISHED {
+                break;
             }
         }
         let data_keys = self.data_keys(&handshake_secret);
@@ -200,20 +302,17 @@ impl Session {
         }
         self.send(FINISHED, self.verify_data(&self.ours[0]));
         self.set_data_keys(data_keys);
-        self.read_all();
         Some(())
     }
 
     fn send_client_hello(&mut self, ours: &KeyExchange, cookie: Option<&[u8]>) {
         let peer = &self.peer;
+        let schemes = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
         let share = [&SECP256R1.to_be_bytes()[..], &with_len::<2>(&ours.public())].concat();
         let mut extensions = vec![
             (SUPPORTED_VERSIONS, with_len::<1>(&DTLS_1_3.to_be_bytes())),
             (SUPPORTED_GROUPS, with_len::<2>(&SECP256R1.to_be_bytes())),
-            (
-                SIGNATURE_ALGORITHMS,
-                with_len::<2>(&ECDSA_SECP256R1_SHA256.to_be_bytes()),
-            ),
+            (SIGNATURE_ALGORITHMS, list(&schemes)),
             (KEY_SHARE, with_len::<2>(&share)),
         ];
         extensions.extend(cookie.map(|cookie| (COOKIE, with_len::<2>(cookie))));
@@ -226,25 +325,25 @@ impl Session {
         self.send(CLIENT_HELLO, hello);
     }
 
-    /// Take the ServerHello, or the HelloRetryRequest, from the front of a flight.
-    fn read_server_hello(&mut self, records: &mut Vec<Vec<u8>>) -> Option<Hello> {
-        if records.is_empty() {
-            return None;
-        }
-        let (first_hello, len) = (hash(&self.transcript), self.transcript.len());
-        let hello = self.read(&records.remove(0));
-        let hello = Hello::parse(find(&hello, SERVER_HELLO)?, false);
+    /// The ServerHello, or the HelloRetryRequest.
+    fn read_server_hello(&mut self) -> Option<Hello> {
+        let (kind, body) = self.next()?;
+        assert_eq!(kind, SERVER_HELLO);
+        let hello = Hello::parse(&body, false);
         if hello.random == RETRY {
             // RFC 8446, section 4.4.1: the hash stands in for the first ClientHello.
-            let retry = self.transcript.split_off(len);
-            self.transcript = [&[254][..], &with_len::<3>(&first_hello), &retry].concat();
+            let first_hello = self.hash().of(&self.transcript);
+            self.transcript = [&[254][..], &with_len::<3>(&first_hello)].concat();
         }
+        self.count(kind, &body);
         Some(hello)
     }
 
     fn run_server(&mut self) -> Option<()> {
-        let flight = self.read_all();
-        let hello = Hello::parse(find(&flight, CLIENT_HELLO)?, true);
+        let (kind, body) = self.next()?;
+        assert_eq!(kind, CLIENT_HELLO);
+        let hello = Hello::parse(&body, true);
+        self.count(kind, &body);
         let ours = KeyExchange::new();
         let peer = &self.peer;
         let share = [&SECP256R1.to_be_bytes()[..], &with_len::<2>(&ours.public())].concat();
@@ -270,9 +369,8 @@ impl Session {
         let data_keys = self.data_keys(&handshake_secret);
 
         let verify_data = self.verify_data(&self.theirs[0]);
-        let flight = self.read_all();
         self.set_data_keys(data_keys);
-        assert_eq!(find(&flight, FINISHED)?, verify_data);
+        assert_eq!(self.next()?, (FINISHED, verify_data));
         Some(())
     }
 
@@ -294,9 +392,9 @@ impl Session {
             self.subject.give(datagram);
         }
         (self.peer.alter)(Part::Message(kind), &mut body);
+        self.count(kind, &body);
         let message = message(kind, self.message_seq, &body);
         self.message_seq += 1;
-        self.count(&message);
         let epoch = match kind {
             CLIENT_HELLO | SERVER_HELLO => 0,
             _ => HANDSHAKE_EPOCH,
@@ -304,10 +402,20 @@ impl Session {
         self.give(HANDSHAKE, epoch, &message);
     }
 
+    /// Change our keys (RFC 9147, section 8), without asking dtls-rs to change its own.
+    pub fn update_keys(&mut self) {
+        let keys = self.ours.last().expect("keys");
+        let (epoch, updated) = (keys.epoch, keys.updated());
+        let message = message(KEY_UPDATE, self.message_seq, &[0]);
+        self.message_seq += 1;
+        self.give(HANDSHAKE, epoch, &message);
+        self.ours.push(updated);
+    }
+
     /// The transcript has the header of TLS 1.3 (RFC 9147, section 5.2).
-    fn count(&mut self, message: &[u8]) {
-        self.transcript.extend(&message[..4]);
-        self.transcript.extend(&message[MESSAGE_HEADER..]);
+    fn count(&mut self, kind: u8, body: &[u8]) {
+        self.transcript.push(kind);
+        self.transcript.extend(with_len::<3>(body));
     }
 
     /// Give dtls-rs the next record of an epoch.
@@ -333,70 +441,66 @@ impl Session {
 
     /// The epoch, the sequence number, the type and the content of each protected record of
     /// dtls-rs so far.
-    pub fn opened(&mut self) -> Vec<(u16, u64, u8, Vec<u8>)> {
-        self.received.extend(records(&self.subject.take()));
-        let sealed = self.received.iter().filter(|record| is_protected(record));
-        sealed.map(|record| self.open(record)).collect()
-    }
-
-    fn open(&self, record: &[u8]) -> (u16, u64, u8, Vec<u8>) {
-        let mut theirs = self.theirs.iter();
-        let keys = theirs.find(|keys| keys.epoch as u8 & 3 == record[0] & 3);
-        let keys = keys.expect("keys");
-        let (seq, content_type, content) = keys.open(record).expect("a record of dtls-rs");
-        (keys.epoch, seq, content_type, content)
-    }
-
-    /// The handshake messages of all records that dtls-rs sent, which then count.
-    fn read_all(&mut self) -> Vec<(u8, Vec<u8>)> {
-        let records = records(&self.subject.take());
-        records
-            .iter()
-            .flat_map(|record| self.read(record))
-            .collect()
-    }
-
-    fn read(&mut self, record: &[u8]) -> Vec<(u8, Vec<u8>)> {
-        let messages = self.open_messages(record);
-        for (_, message) in &messages {
-            self.count(message);
+    pub fn opened(&mut self) -> &[(u16, u64, u8, Vec<u8>)] {
+        while let Some((kind, body)) = self.next() {
+            self.count(kind, &body);
         }
-        let bodies = messages.into_iter();
-        bodies
-            .map(|(kind, message)| (kind, message[MESSAGE_HEADER..].to_vec()))
-            .collect()
+        &self.opened
     }
 
-    fn open_messages(&mut self, record: &[u8]) -> Vec<(u8, Vec<u8>)> {
-        self.received.push(record.to_vec());
-        let (content_type, content) = match is_protected(record) {
-            true => {
-                let (_, _, content_type, content) = self.open(record);
-                (content_type, content)
+    /// The next handshake message of dtls-rs, or nothing if it sent no more.
+    fn next(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            if let Some(next) = self.messages.next() {
+                return Some(next);
             }
-            false => (record[0], record[RECORD_HEADER..].to_vec()),
-        };
-        match content_type {
-            HANDSHAKE => messages(&content),
-            _ => Vec::new(),
+            self.arrived.extend(records(&self.subject.take()));
+            // One of keys that are still to come waits for them.
+            let mut arrived = self.arrived.iter();
+            let at = arrived.position(|one| !is_protected(one) || self.theirs(one).is_some())?;
+            let record = self.arrived.remove(at);
+            let (content_type, content) = match self.theirs(&record) {
+                Some(keys) if is_protected(&record) => {
+                    let (seq, kind, content) = keys.open(&record).expect("a record of dtls-rs");
+                    self.opened.push((keys.epoch, seq, kind, content.clone()));
+                    (kind, content)
+                }
+                _ => (record[0], record[RECORD_HEADER..].to_vec()),
+            };
+            if content_type == HANDSHAKE {
+                self.messages.add(&content);
+            }
         }
+    }
+
+    /// What protects a record of dtls-rs.
+    fn theirs(&self, record: &[u8]) -> Option<&Protection> {
+        let mut theirs = self.theirs.iter();
+        theirs.find(|keys| keys.epoch as u8 & 3 == record[0] & 3)
     }
 
     /// What the signature of CertificateVerify is of (RFC 8446, section 4.4.3).
     fn signed(&self, context: &[u8]) -> Vec<u8> {
-        [&[0x20; 64], context, &[0], &hash(&self.transcript)].concat()
+        let hash = self.hash().of(&self.transcript);
+        [&[0x20; 64], context, &[0], &hash].concat()
+    }
+
+    fn hash(&self) -> Hash {
+        Suite::of(self.peer.suite).hash
     }
 
     fn verify_data(&self, keys: &Protection) -> Vec<u8> {
-        let key = expand(&keys.secret, b"finished", &[], 32);
-        hmac(&key, &[&hash(&self.transcript)])
+        let hash = self.hash();
+        let key = expand(hash, &keys.secret, b"finished", &[], hash.len());
+        hash.mac(&key, &[&hash.of(&self.transcript)])
     }
 
     /// The keys of epoch 2 (RFC 8446, section 7.1). Gives the handshake secret.
     fn derive_handshake_keys(&mut self, shared: &[u8]) -> Vec<u8> {
-        let early = hmac(&[0; 32], &[&[0; 32]]);
-        let derived = expand(&early, b"derived", &hash(&[]), 32);
-        let secret = hmac(&derived, &[shared]);
+        let hash = self.hash();
+        let zeros = vec![0; hash.len()];
+        let early = hash.mac(&zeros, &[&zeros]);
+        let secret = hash.mac(&self.derived(&early), &[shared]);
         let [ours, theirs] = self.traffic(HANDSHAKE_EPOCH, &secret, b"hs traffic");
         self.ours.push(ours);
         self.theirs.push(theirs);
@@ -405,9 +509,14 @@ impl Session {
 
     /// The keys of epoch 3, once the transcript has the Finished of the server.
     fn data_keys(&self, handshake_secret: &[u8]) -> [Protection; 2] {
-        let derived = expand(handshake_secret, b"derived", &hash(&[]), 32);
-        let master = hmac(&derived, &[&[0; 32]]);
+        let hash = self.hash();
+        let master = hash.mac(&self.derived(handshake_secret), &[&vec![0; hash.len()]]);
         self.traffic(DATA_EPOCH, &master, b"ap traffic")
+    }
+
+    fn derived(&self, secret: &[u8]) -> Vec<u8> {
+        let hash = self.hash();
+        expand(hash, secret, b"derived", &hash.of(&[]), hash.len())
     }
 
     fn set_data_keys(&mut self, [ours, theirs]: [Protection; 2]) {
@@ -417,10 +526,12 @@ impl Session {
 
     /// What protects what we send, and what dtls-rs sends.
     fn traffic(&self, epoch: u16, secret: &[u8], label: &[u8]) -> [Protection; 2] {
-        let transcript = hash(&self.transcript);
+        let (suite, hash) = (self.peer.suite, self.hash());
+        let transcript = hash.of(&self.transcript);
         let mut both = [b"c ", b"s "].map(|side| {
             let label = [&side[..], label].concat();
-            Protection::new(epoch, expand(secret, &label, &transcript, 32))
+            let secret = expand(hash, secret, &label, &transcript, hash.len());
+            Protection::new(suite, epoch, secret)
         });
         if !self.is_client {
             both.reverse();
@@ -429,13 +540,8 @@ impl Session {
     }
 }
 
-fn find(flight: &[(u8, Vec<u8>)], kind: u8) -> Option<&[u8]> {
-    let mut messages = flight.iter();
-    Some(&messages.find(|(other, _)| *other == kind)?.1)
-}
-
 /// HKDF-Expand-Label (RFC 8446, section 7.1, and RFC 9147, section 5.9), for up to one hash.
-fn expand(secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
+fn expand(hash: Hash, secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
     let label = with_len::<1>(&[b"dtls13", label].concat());
     let info = [
         &(len as u16).to_be_bytes()[..],
@@ -443,7 +549,7 @@ fn expand(secret: &[u8], label: &[u8], context: &[u8], len: usize) -> Vec<u8> {
         &with_len::<1>(context),
         &[1],
     ];
-    let mut out = hmac(secret, &info);
+    let mut out = hash.mac(secret, &info);
     out.truncate(len);
     out
 }

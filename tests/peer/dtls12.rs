@@ -1,19 +1,71 @@
 //! DTLS 1.2 (RFC 5246 and 6347) with extended master secret (RFC 7627).
 
-use openssl::symm::Cipher;
+use openssl::cipher::Cipher;
 
 use super::*;
 
+pub const PSK_AES128_CCM_8: u16 = 0xc0a8;
 pub const ECDHE_ECDSA_AES128_GCM_SHA256: u16 = 0xc02b;
+pub const ECDHE_ECDSA_AES256_GCM_SHA384: u16 = 0xc02c;
+pub const ECDHE_ECDSA_CHACHA20_POLY1305_SHA256: u16 = 0xcca9;
 pub const ECDHE_PSK_CHACHA20_POLY1305_SHA256: u16 = 0xccac;
 
-const EXPLICIT_NONCE: usize = 8;
+/// The label of Finished, for each side.
+const CLIENT_FINISHED: &[u8] = b"client finished";
+const SERVER_FINISHED: &[u8] = b"server finished";
+
 const VERIFY_DATA: usize = 12;
+
+/// What a cipher suite is made of. Those with an explicit nonce have 4 other bytes in it.
+#[derive(Clone, Copy)]
+struct Suite {
+    cipher: &'static CipherRef,
+    key_len: usize,
+    explicit_nonce: usize,
+    tag_len: usize,
+    hash: Hash,
+    has_ecdhe: bool,
+}
+
+impl Suite {
+    fn of(suite: u16) -> Self {
+        let gcm = Suite {
+            cipher: Cipher::aes_128_gcm(),
+            key_len: 16,
+            explicit_nonce: 8,
+            tag_len: 16,
+            hash: Hash::Sha256,
+            has_ecdhe: true,
+        };
+        match suite {
+            PSK_AES128_CCM_8 => Suite {
+                cipher: Cipher::aes_128_ccm(),
+                tag_len: 8,
+                has_ecdhe: false,
+                ..gcm
+            },
+            ECDHE_ECDSA_AES128_GCM_SHA256 => gcm,
+            ECDHE_ECDSA_AES256_GCM_SHA384 => Suite {
+                cipher: Cipher::aes_256_gcm(),
+                key_len: 32,
+                hash: Hash::Sha384,
+                ..gcm
+            },
+            ECDHE_ECDSA_CHACHA20_POLY1305_SHA256 | ECDHE_PSK_CHACHA20_POLY1305_SHA256 => Suite {
+                cipher: Cipher::chacha20_poly1305(),
+                key_len: 32,
+                explicit_nonce: 0,
+                ..gcm
+            },
+            _ => panic!("this peer does not have {suite:04x}"),
+        }
+    }
+}
 
 /// What protects the records of one direction, in epoch 1.
 #[derive(Clone)]
 pub struct Protection {
-    suite: u16,
+    suite: Suite,
     key: Vec<u8>,
     iv: Vec<u8>,
 }
@@ -27,40 +79,36 @@ impl Protection {
     pub fn seal_in(&self, epoch: u16, content_type: u8, seq: u64, content: &[u8]) -> Vec<u8> {
         let header = header(epoch, content_type, seq, content.len());
         let mut fragment = Vec::new();
-        let nonce = match self.explicit_nonce() {
+        let nonce = match self.suite.explicit_nonce {
             0 => nonce(&self.iv, u64::from(epoch) << 48 | seq),
             _ => {
                 fragment.extend(seq.to_be_bytes());
                 [&self.iv[..], &fragment].concat()
             }
         };
-        fragment.extend(seal(self.cipher(), &self.key, &nonce, &header, content));
+        let Suite {
+            cipher, tag_len, ..
+        } = self.suite;
+        let with = [&self.key[..], &nonce, &header];
+        fragment.extend(seal(cipher, tag_len, with, content));
         record(content_type, epoch, seq, &fragment)
     }
 
     pub fn open(&self, record: &[u8]) -> Option<Vec<u8>> {
+        let Suite {
+            cipher,
+            tag_len,
+            explicit_nonce,
+            ..
+        } = self.suite;
         let seq = seq(record);
-        let (explicit, sealed) = record[RECORD_HEADER..].split_at_checked(self.explicit_nonce())?;
-        let header = header(1, record[0], seq, sealed.len().checked_sub(TAG)?);
-        let nonce = match self.explicit_nonce() {
+        let (explicit, sealed) = record[RECORD_HEADER..].split_at_checked(explicit_nonce)?;
+        let header = header(1, record[0], seq, sealed.len().checked_sub(tag_len)?);
+        let nonce = match explicit_nonce {
             0 => nonce(&self.iv, 1 << 48 | seq),
             _ => [&self.iv[..], explicit].concat(),
         };
-        open(self.cipher(), &self.key, &nonce, &header, sealed)
-    }
-
-    fn cipher(&self) -> Cipher {
-        match self.explicit_nonce() {
-            0 => Cipher::chacha20_poly1305(),
-            _ => Cipher::aes_128_gcm(),
-        }
-    }
-
-    fn explicit_nonce(&self) -> usize {
-        match self.suite {
-            ECDHE_PSK_CHACHA20_POLY1305_SHA256 => 0,
-            _ => EXPLICIT_NONCE,
-        }
+        open(cipher, tag_len, [&self.key, &nonce, &header], sealed)
     }
 }
 
@@ -93,20 +141,19 @@ pub struct Session {
     is_client: bool,
     transcript: Vec<u8>,
     message_seq: u16,
+    messages: Messages,
+    /// Records of dtls-rs that were not read yet.
+    arrived: Vec<Vec<u8>>,
     /// The next one in each epoch.
     pub seq: [u64; 2],
-    /// All records of dtls-rs.
+    /// The records of dtls-rs that were read.
     pub received: Vec<Vec<u8>>,
     /// What protects what we send, and what dtls-rs sends.
     keys: Option<[Protection; 2]>,
 }
 
-/// An honest peer with a certificate, or with a pre-shared key.
-pub fn peer(psk: Option<(&[u8], &[u8])>) -> Peer {
-    let suite = match psk {
-        Some(_) => ECDHE_PSK_CHACHA20_POLY1305_SHA256,
-        None => ECDHE_ECDSA_AES128_GCM_SHA256,
-    };
+/// An honest peer. Its cipher suite says whether it has a certificate or a pre-shared key.
+pub fn peer(suite: u16, psk: Option<(&[u8], &[u8])>) -> Peer {
     let mut peer = Peer::new(suite);
     peer.psk = psk.map(|(identity, key)| (identity.to_vec(), key.to_vec()));
     peer
@@ -120,14 +167,16 @@ impl Session {
             is_client,
             transcript: Vec::new(),
             message_seq: 0,
+            messages: Messages::default(),
+            arrived: Vec::new(),
             seq: [0; 2],
             received: Vec::new(),
             keys: None,
         }
     }
 
-    /// The handshake of a client with the server that is tested, as far as it gets. The server does
-    /// not ask for a cookie.
+    /// The handshake of a client with the server that is tested, as far as it gets. It gives a
+    /// cookie back once.
     pub fn connect(peer: Peer, server: Subject) -> Self {
         let mut session = Session::new(peer, server, true);
         // It stops where dtls-rs no longer answers, as after a message that it refuses.
@@ -143,68 +192,100 @@ impl Session {
     }
 
     fn run_client(&mut self) -> Option<()> {
-        let peer = &self.peer;
-        let extensions = peer.extensions(&[
-            (EXTENDED_MASTER_SECRET, vec![]),
-            (SUPPORTED_GROUPS, with_len::<2>(&SECP256R1.to_be_bytes())),
-            (
-                SIGNATURE_ALGORITHMS,
-                with_len::<2>(&ECDSA_SECP256R1_SHA256.to_be_bytes()),
-            ),
-        ]);
-        let mut hello = peer.version.to_be_bytes().to_vec();
-        hello.extend(peer.random);
-        hello.extend([0, 0]); // no session ID, no cookie
-        hello.extend(with_len::<2>(&peer.suite.to_be_bytes()));
-        hello.extend([1, peer.compression]);
-        hello.extend(extensions);
-        self.send(CLIENT_HELLO, hello);
-
-        let flight = self.receive();
-        find(&flight, SERVER_HELLO_DONE)?;
-        let hello = Hello::parse(find(&flight, SERVER_HELLO)?, false);
-        let mut key_exchange = find(&flight, SERVER_KEY_EXCHANGE)?;
-        if self.peer.psk.is_some() {
-            take_with_len::<2>(&mut key_exchange); // the hint
+        self.send_client_hello(&[]);
+        let suite = Suite::of(self.peer.suite);
+        let mut has_cookie = false;
+        let mut their_random = Vec::new();
+        let mut certificate = Vec::new();
+        let mut their_share = Vec::new();
+        let mut is_asked = false;
+        loop {
+            let (kind, body) = self.next()?;
+            let mut rest = &body[..];
+            match kind {
+                HELLO_VERIFY_REQUEST if !has_cookie => {
+                    has_cookie = true;
+                    take(&mut rest, 2); // the version
+                    let mut cookie = take_with_len::<1>(&mut rest).to_vec();
+                    (self.peer.alter)(Part::Cookie, &mut cookie);
+                    // RFC 6347, section 4.2.1: neither this nor the first ClientHello counts.
+                    self.transcript.clear();
+                    self.send_client_hello(&cookie);
+                }
+                HELLO_VERIFY_REQUEST => return None,
+                SERVER_HELLO => their_random = Hello::parse(rest, false).random,
+                CERTIFICATE => {
+                    let mut list = take_with_len::<3>(&mut rest);
+                    certificate = take_with_len::<3>(&mut list).to_vec();
+                }
+                SERVER_KEY_EXCHANGE => {
+                    if self.peer.psk.is_some() {
+                        take_with_len::<2>(&mut rest); // the hint
+                    }
+                    if suite.has_ecdhe {
+                        let len = 4 + usize::from(rest[3]);
+                        let params = take(&mut rest, len);
+                        if self.peer.psk.is_none() {
+                            let signed = [&self.peer.random, &their_random[..], params].concat();
+                            assert!(is_signed(&certificate, &signed, rest));
+                        }
+                        their_share = params[4..].to_vec();
+                    }
+                }
+                CERTIFICATE_REQUEST => is_asked = true,
+                SERVER_HELLO_DONE => break,
+                _ => panic!("message {kind} from a server"),
+            }
         }
-        let (params, signature) = key_exchange.split_at(4 + usize::from(key_exchange[3]));
-        if self.peer.psk.is_none() {
-            let mut certificates = find(&flight, CERTIFICATE)?;
-            let certificate = take_with_len::<3>(&mut take_with_len::<3>(&mut certificates));
-            let signed = [&self.peer.random, &hello.random[..], params].concat();
-            assert!(is_signed(certificate, &signed, signature));
-        }
 
-        let is_asked = find(&flight, CERTIFICATE_REQUEST).is_some();
         if is_asked {
             let certificate = with_len::<3>(&self.peer.identity.certificate);
             self.send(CERTIFICATE, with_len::<3>(&certificate));
         }
-        let ours = KeyExchange::new();
-        let secret = ours.agree(&params[4..]);
         let mut body = match &self.peer.psk {
             Some((identity, _)) => with_len::<2>(identity),
             None => Vec::new(),
         };
-        body.extend(with_len::<1>(&ours.public()));
+        let mut secret = Vec::new();
+        if suite.has_ecdhe {
+            let ours = KeyExchange::new();
+            secret = ours.agree(&their_share);
+            body.extend(with_len::<1>(&ours.public()));
+        }
         self.send(CLIENT_KEY_EXCHANGE, body);
         let master = self.master_secret(&secret);
         if is_asked {
             let signature = self.peer.sign(self.transcript.clone());
             self.send(CERTIFICATE_VERIFY, signature);
         }
-        self.derive_keys(&master, &hello.random);
+        self.derive_keys(&master, &their_random);
         self.finish(&master);
+        self.read_finished(&master)
+    }
 
-        let verify_data = self.verify_data(&master, b"server finished");
-        let flight = self.receive();
-        assert_eq!(find(&flight, FINISHED)?, verify_data);
-        Some(())
+    fn send_client_hello(&mut self, cookie: &[u8]) {
+        let peer = &self.peer;
+        let schemes = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
+        let extensions = peer.extensions(&[
+            (EXTENDED_MASTER_SECRET, vec![]),
+            (SUPPORTED_GROUPS, with_len::<2>(&SECP256R1.to_be_bytes())),
+            (SIGNATURE_ALGORITHMS, list(&schemes)),
+        ]);
+        let mut hello = peer.version.to_be_bytes().to_vec();
+        hello.extend(peer.random);
+        hello.push(0); // no session ID
+        hello.extend(with_len::<1>(cookie));
+        hello.extend(with_len::<2>(&peer.suite.to_be_bytes()));
+        hello.extend([1, peer.compression]);
+        hello.extend(extensions);
+        self.send(CLIENT_HELLO, hello);
     }
 
     fn run_server(&mut self) -> Option<()> {
-        let flight = self.receive();
-        let hello = Hello::parse(find(&flight, CLIENT_HELLO)?, true);
+        let (kind, body) = self.next()?;
+        assert_eq!(kind, CLIENT_HELLO);
+        let hello = Hello::parse(&body, true);
+        let suite = Suite::of(self.peer.suite);
         let peer = &self.peer;
         let extensions = peer.extensions(&[
             (EXTENDED_MASTER_SECRET, vec![]),
@@ -222,45 +303,65 @@ impl Session {
         let mut params = vec![3]; // a named curve
         params.extend(SECP256R1.to_be_bytes());
         params.extend(with_len::<1>(&ours.public()));
-        if self.peer.psk.is_some() {
-            // Without a hint.
-            self.send(SERVER_KEY_EXCHANGE, [&[0, 0], &params[..]].concat());
-        } else {
+        if self.peer.psk.is_none() {
             let certificate = with_len::<3>(&self.peer.identity.certificate);
             self.send(CERTIFICATE, with_len::<3>(&certificate));
             let signed = [&hello.random, &self.peer.random[..], &params].concat();
             params.extend(self.peer.sign(signed));
             self.send(SERVER_KEY_EXCHANGE, params);
+        } else if suite.has_ecdhe {
+            // Without a hint. If there is no ECDHE either, this message is left out.
+            self.send(SERVER_KEY_EXCHANGE, [&[0, 0], &params[..]].concat());
+        }
+        if !self.peer.requested.is_empty() {
+            // Of the type ecdsa_sign, and from any issuer.
+            let requested = [&[1, 64], &list(&self.peer.requested)[..], &[0, 0]];
+            self.send(CERTIFICATE_REQUEST, requested.concat());
         }
         self.send(SERVER_HELLO_DONE, Vec::new());
 
-        // Its Finished needs the keys of the message before.
-        let packets = self.subject.take();
-        let mut key_exchange = None;
-        for record in records(&packets) {
-            if record[3..5] == [0, 0] && record[0] == HANDSHAKE {
-                for (kind, message) in messages(&record[RECORD_HEADER..]) {
-                    self.transcript.extend(&message);
-                    if kind == CLIENT_KEY_EXCHANGE {
-                        key_exchange = Some(message[MESSAGE_HEADER..].to_vec());
-                    }
+        let mut certificate = None;
+        let key_exchange = loop {
+            let (kind, body) = self.next()?;
+            match kind {
+                CERTIFICATE => {
+                    let mut list = take_with_len::<3>(&mut &body[..]);
+                    certificate = Some(take_with_len::<3>(&mut list).to_vec());
                 }
+                CLIENT_KEY_EXCHANGE => break body,
+                _ => panic!("message {kind} from a client"),
             }
-        }
-        let key_exchange = key_exchange?;
+        };
         let mut key_exchange = &key_exchange[..];
         if let Some((identity, _)) = &self.peer.psk {
             assert_eq!(take_with_len::<2>(&mut key_exchange), identity);
         }
-        let secret = ours.agree(take_with_len::<1>(&mut key_exchange));
+        let mut secret = Vec::new();
+        if suite.has_ecdhe {
+            secret = ours.agree(take_with_len::<1>(&mut key_exchange));
+        }
         let master = self.master_secret(&secret);
         self.derive_keys(&master, &hello.random);
-
-        let verify_data = self.verify_data(&master, b"client finished");
-        self.subject.packets = packets;
-        let flight = self.receive_protected();
-        assert_eq!(find(&flight, FINISHED)?, verify_data);
+        if let Some(certificate) = certificate {
+            let signed = self.transcript.clone();
+            let (kind, signature) = self.next()?;
+            if kind != CERTIFICATE_VERIFY {
+                return None;
+            }
+            assert!(is_signed(&certificate, &signed, &signature));
+        }
+        self.read_finished(&master)?;
         self.finish(&master);
+        Some(())
+    }
+
+    fn read_finished(&mut self, master: &[u8]) -> Option<()> {
+        let label = match self.is_client {
+            true => SERVER_FINISHED,
+            false => CLIENT_FINISHED,
+        };
+        let verify_data = self.verify_data(master, label);
+        assert_eq!(self.next()?, (FINISHED, verify_data));
         Some(())
     }
 
@@ -302,6 +403,7 @@ impl Session {
 
     /// The content of each record of dtls-rs in epoch 1, so far.
     pub fn opened(&mut self) -> Vec<Vec<u8>> {
+        self.received.append(&mut self.arrived);
         self.received.extend(records(&self.subject.take()));
         let theirs = &self.keys.as_ref().expect("keys")[1];
         let sealed = self.received.iter().filter(|record| record[4] == 1);
@@ -310,56 +412,59 @@ impl Session {
             .collect()
     }
 
-    /// The handshake messages that dtls-rs sent, which it did not send before.
-    fn receive(&mut self) -> Vec<(u8, Vec<u8>)> {
-        self.read(false)
-    }
-
-    /// The same, without those in plaintext, which are in the transcript already.
-    fn receive_protected(&mut self) -> Vec<(u8, Vec<u8>)> {
-        self.read(true)
-    }
-
-    fn read(&mut self, only_protected: bool) -> Vec<(u8, Vec<u8>)> {
-        let mut flight = Vec::new();
-        for record in records(&self.subject.take()) {
-            let is_protected = record[3..5] != [0, 0];
-            if record[0] == HANDSHAKE && (is_protected || !only_protected) {
-                let content = match &self.keys {
-                    Some([_, theirs]) if is_protected => theirs.open(&record).expect("its record"),
-                    _ => record[RECORD_HEADER..].to_vec(),
-                };
-                for (kind, message) in messages(&content) {
-                    self.transcript.extend(&message);
-                    flight.push((kind, message[MESSAGE_HEADER..].to_vec()));
+    /// The next handshake message of dtls-rs, which then counts, or nothing if it sent no more.
+    fn next(&mut self) -> Option<(u8, Vec<u8>)> {
+        loop {
+            let seq = self.messages.next;
+            if let Some((kind, body)) = self.messages.next() {
+                self.transcript.extend(message(kind, seq, &body));
+                return Some((kind, body));
+            }
+            self.arrived.extend(records(&self.subject.take()));
+            let mut arrived = self.arrived.iter();
+            let at = arrived.position(|record| record[4] == 0 || self.keys.is_some())?;
+            let record = self.arrived.remove(at);
+            if record[0] == HANDSHAKE {
+                match &self.keys {
+                    Some([_, theirs]) if record[4] == 1 => {
+                        let content = theirs.open(&record).expect("a record of dtls-rs");
+                        self.messages.add(&content);
+                    }
+                    _ => self.messages.add(&record[RECORD_HEADER..]),
                 }
             }
             self.received.push(record);
         }
-        flight
     }
 
     fn master_secret(&self, shared: &[u8]) -> Vec<u8> {
+        let hash = self.hash();
         let secret = match &self.peer.psk {
+            // RFC 4279, section 2: without ECDHE it is as many zeros as the key has bytes.
+            Some((_, key)) if shared.is_empty() => {
+                [with_len::<2>(&vec![0; key.len()]), with_len::<2>(key)].concat()
+            }
             // RFC 5489, section 2.
             Some((_, key)) => [with_len::<2>(shared), with_len::<2>(key)].concat(),
             None => shared.to_vec(),
         };
-        let session_hash = hash(&self.transcript);
-        prf(&secret, b"extended master secret", &session_hash, 48)
+        let session_hash = hash.of(&self.transcript);
+        prf(hash, &secret, b"extended master secret", &session_hash, 48)
+    }
+
+    fn hash(&self) -> Hash {
+        Suite::of(self.peer.suite).hash
     }
 
     fn derive_keys(&mut self, master: &[u8], their_random: &[u8]) {
-        let suite = self.peer.suite;
-        let (key_len, iv_len) = match suite {
-            ECDHE_PSK_CHACHA20_POLY1305_SHA256 => (32, 12),
-            _ => (16, 4),
-        };
+        let suite = Suite::of(self.peer.suite);
+        let (key_len, iv_len) = (suite.key_len, 12 - suite.explicit_nonce);
         let randoms = match self.is_client {
             true => [their_random, &self.peer.random].concat(),
             false => [&self.peer.random, their_random].concat(),
         };
-        let block = prf(master, b"key expansion", &randoms, 2 * (key_len + iv_len));
+        let len = 2 * (key_len + iv_len);
+        let block = prf(suite.hash, master, b"key expansion", &randoms, len);
         let mut block = &block[..];
         let keys = [take(&mut block, key_len), take(&mut block, key_len)];
         let ivs = [take(&mut block, iv_len), take(&mut block, iv_len)];
@@ -375,13 +480,14 @@ impl Session {
     }
 
     fn verify_data(&self, master: &[u8], label: &[u8]) -> Vec<u8> {
-        prf(master, label, &hash(&self.transcript), VERIFY_DATA)
+        let hash = self.hash();
+        prf(hash, master, label, &hash.of(&self.transcript), VERIFY_DATA)
     }
 
     fn finish(&mut self, master: &[u8]) {
-        let label: &[u8] = match self.is_client {
-            true => b"client finished",
-            false => b"server finished",
+        let label = match self.is_client {
+            true => CLIENT_FINISHED,
+            false => SERVER_FINISHED,
         };
         let mut change = vec![1];
         for datagram in self.peer.forged_before(Part::ChangeCipherSpec) {
@@ -393,18 +499,13 @@ impl Session {
     }
 }
 
-fn find(flight: &[(u8, Vec<u8>)], kind: u8) -> Option<&[u8]> {
-    let mut messages = flight.iter();
-    Some(&messages.find(|(other, _)| *other == kind)?.1)
-}
-
 /// The PRF of TLS 1.2 (RFC 5246, section 5).
-fn prf(secret: &[u8], label: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
+fn prf(hash: Hash, secret: &[u8], label: &[u8], seed: &[u8], len: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut a = hmac(secret, &[label, seed]);
+    let mut a = hash.mac(secret, &[label, seed]);
     while out.len() < len {
-        out.extend(hmac(secret, &[&a, label, seed]));
-        a = hmac(secret, &[&a]);
+        out.extend(hash.mac(secret, &[&a, label, seed]));
+        a = hash.mac(secret, &[&a]);
     }
     out.truncate(len);
     out

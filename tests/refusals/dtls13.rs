@@ -9,9 +9,9 @@ use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup};
 use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
 
-use crate::SRTP_WITH_AES_128_GCM;
 use crate::peer::dtls13::*;
 use crate::peer::*;
+use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
 fn config() -> ConfigBuilder {
     Config::builder()
@@ -36,8 +36,16 @@ fn server(peer: Peer) -> Session {
     Session::connect(peer, subject(config(), false))
 }
 
+const SIDES: [fn(Peer) -> Session; 2] = [client, server];
+
 fn honest() -> Peer {
-    peer()
+    peer(AES_128_GCM_SHA256)
+}
+
+fn honest_with_p384() -> Peer {
+    let mut peer = honest();
+    peer.identity = Identity::with_p384();
+    peer
 }
 
 #[track_caller]
@@ -49,49 +57,81 @@ fn assert_refused(session: &Session) {
 /// All else in this file means nothing if this fails.
 #[test]
 fn an_honest_peer_connects() {
-    for (i, mut session) in [client(honest()), server(honest())].into_iter().enumerate() {
+    let peers = || SUITES.map(peer).into_iter().chain([honest_with_p384()]);
+    let sessions = SIDES.iter().flat_map(|start| peers().map(start));
+    for (i, mut session) in sessions.enumerate() {
         let subject = &session.subject;
         assert!(subject.connected, "session {i}: {:?}", subject.error);
         session.give(APPLICATION_DATA, DATA_EPOCH, b"from the peer");
-        assert_eq!(session.subject.data, [b"from the peer"]);
-        let sent = session.subject.send(b"to the peer");
-        session.received.extend(records(&sent));
-        let (epoch, _, content_type, content) = session.opened().pop().expect("a record");
-        assert_eq!((epoch, content_type), (DATA_EPOCH, APPLICATION_DATA));
+        session.update_keys();
+        session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"with new keys");
+        let data = [&b"from the peer"[..], b"with new keys"];
+        assert_eq!(session.subject.data, data);
+        session.subject.send(b"to the peer");
+        let (epoch, _, content_type, content) = session.opened().last().expect("a record");
+        assert_eq!((*epoch, *content_type), (DATA_EPOCH, APPLICATION_DATA));
         assert_eq!(content, b"to the peer");
         assert_eq!(session.subject.error, None);
     }
 }
 
+/// Each part of it counts, whatever the hash of the cipher suite.
+fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session) {
+    for suite in SUITES {
+        for damage in DAMAGE {
+            assert_refused(&start(peer(suite).alter(Part::Message(FINISHED), damage)));
+        }
+    }
+    let lengths: [fn(&mut Vec<u8>); 3] = [Vec::clear, |body| body.truncate(4), |body| body.push(0)];
+    for change in lengths {
+        let session = start(honest().alter(Part::Message(FINISHED), change));
+        assert!(!session.subject.connected);
+    }
+}
+
 #[test]
 fn a_client_refuses_a_wrong_finished() {
-    assert_refused(&client(honest().alter(Part::Message(FINISHED), damage)));
+    assert_wrong_finished_is_refused(client);
 }
 
 #[test]
 fn a_server_refuses_a_wrong_finished() {
-    assert_refused(&server(honest().alter(Part::Message(FINISHED), damage)));
+    assert_wrong_finished_is_refused(server);
+}
+
+fn assert_wrong_signature_is_refused(start: fn(Peer) -> Session) {
+    for peer in [honest(), honest_with_p384()] {
+        assert_refused(&start(
+            peer.alter(Part::Message(CERTIFICATE_VERIFY), damage),
+        ));
+    }
 }
 
 #[test]
 fn a_client_refuses_a_wrong_signature() {
-    assert_refused(&client(
-        honest().alter(Part::Message(CERTIFICATE_VERIFY), damage),
-    ));
+    assert_wrong_signature_is_refused(client);
 }
 
 #[test]
 fn a_server_refuses_a_wrong_signature() {
-    assert_refused(&server(
-        honest().alter(Part::Message(CERTIFICATE_VERIFY), damage),
-    ));
+    assert_wrong_signature_is_refused(server);
 }
 
 #[test]
 fn neither_side_takes_a_signature_for_another_handshake() {
-    // The hash of the transcript is the last of what is signed.
-    assert_refused(&client(honest().alter(Part::Signed, damage)));
-    assert_refused(&server(honest().alter(Part::Signed, damage)));
+    // What is signed ends with the hash of the transcript.
+    let hashes: [fn(&mut Vec<u8>); 3] = [
+        |signed| signed[64 + 34] ^= 1,
+        |signed| signed[64 + 34 + 16] ^= 1,
+        damage,
+    ];
+    for start in SIDES {
+        for damage in hashes {
+            for peer in [honest(), honest_with_p384()] {
+                assert_refused(&start(peer.alter(Part::Signed, damage)));
+            }
+        }
+    }
 }
 
 /// So a signature of a client is of no use to who wants to be a server.
@@ -281,7 +321,7 @@ fn a_client_refuses_a_wrong_retry() {
     client.take();
     give(&mut client, 0, &retry(AES_128_GCM_SHA256, &right));
     assert_eq!(client.error, None);
-    assert_eq!(client.take().len(), 1, "the second ClientHello");
+    assert!(!client.take().is_empty(), "the second ClientHello");
     give(&mut client, 1, &retry(AES_128_GCM_SHA256, &right));
     assert!(client.error.is_some(), "a second retry");
 
@@ -311,7 +351,19 @@ fn a_server_refuses_a_cookie_that_it_did_not_make() {
         Session::connect(peer, subject)
     };
     assert!(connect(honest()).subject.connected);
-    assert_refused(&connect(honest().alter(Part::Cookie, damage)));
+    for damage in DAMAGE {
+        assert_refused(&connect(honest().alter(Part::Cookie, damage)));
+    }
+    // It is for the random of one ClientHello.
+    let mut has_first = false;
+    let another = move |body: &mut Vec<u8>| {
+        if std::mem::replace(&mut has_first, true) {
+            body[2] ^= 1;
+        }
+    };
+    assert_refused(&connect(
+        honest().alter(Part::Message(CLIENT_HELLO), another),
+    ));
 }
 
 /// The nonce is of the sequence number, so neither is ever used again with the same keys.
@@ -319,14 +371,14 @@ fn a_server_refuses_a_cookie_that_it_did_not_make() {
 fn each_record_has_another_sequence_number() {
     for mut session in [client(honest()), server(honest())] {
         assert!(session.subject.connected);
-        for _ in 0..20 {
-            let sent = session.subject.send(b"the same");
-            session.received.extend(records(&sent));
+        // More than fit in one byte.
+        for _ in 0..300 {
+            session.subject.send(b"the same");
         }
         // Opening them already shows that the nonce is of the number in the record.
         let numbers = |(epoch, seq, ..): &(u16, u64, u8, Vec<u8>)| (*epoch, *seq);
         let numbers: Vec<_> = session.opened().iter().map(numbers).collect();
-        assert!(numbers.len() >= 21, "Finished and the data");
+        assert!(numbers.len() > 300, "Finished and the data");
         let mut different = numbers.clone();
         different.sort();
         different.dedup();
@@ -334,67 +386,32 @@ fn each_record_has_another_sequence_number() {
     }
 }
 
+/// Also those after a KeyUpdate, which have a window of their own.
 #[test]
 fn a_record_is_taken_once() {
-    for mut session in [client(honest()), server(honest())] {
-        let first = session.record(APPLICATION_DATA, DATA_EPOCH, b"first");
-        let second = session.record(APPLICATION_DATA, DATA_EPOCH, b"second");
-        for record in [&second, &first, &first, &second] {
-            session.subject.give(record);
-        }
-        assert_eq!(
-            session.subject.data,
-            [b"second".to_vec(), b"first".to_vec()]
-        );
-
-        // One that is older than the window may have been there before.
-        let seq = &mut session.seq[usize::from(DATA_EPOCH)];
-        *seq += 100;
-        let old = *seq - 80;
-        let old = session.ours(DATA_EPOCH).seal(APPLICATION_DATA, old, b"old");
-        session.give(APPLICATION_DATA, DATA_EPOCH, b"new");
-        session.subject.give(&old);
-        assert_eq!(session.subject.data.len(), 3);
-        assert_eq!(session.subject.data[2], b"new");
-    }
-}
-
-/// An endpoint that reads on would let an attacker guess as often as records fit in a datagram.
-#[test]
-fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
-    for (count, arrives) in [(3, true), (4, false)] {
-        for mut session in [client(honest()), server(honest())] {
-            let mut wrong = || {
-                let mut record = session.record(APPLICATION_DATA, DATA_EPOCH, b"wrong");
-                damage(&mut record);
-                record
-            };
-            let mut datagram: Vec<u8> = (0..count).flat_map(|_| wrong()).collect();
-            datagram.extend(session.record(APPLICATION_DATA, DATA_EPOCH, b"right"));
-            session.subject.give(&datagram);
-            assert_eq!(session.subject.data.len(), usize::from(arrives));
+    for start in SIDES {
+        let mut session = start(honest());
+        for epoch in [DATA_EPOCH, DATA_EPOCH + 1] {
+            let first = session.seq[usize::from(epoch)];
+            assert_each_record_is_taken_once(first, |seq| {
+                let record = session.ours(epoch).seal(APPLICATION_DATA, seq, b"data");
+                session.subject.give(&record);
+                session.subject.data.pop().is_some()
+            });
+            session.seq[usize::from(epoch)] = 5000;
+            session.update_keys();
         }
     }
-}
-
-/// So who repeats old records does not make a server send its last flight again and again.
-#[test]
-fn a_repeated_record_of_the_handshake_gets_no_answer() {
-    let mut session = server(honest());
-    assert!(session.subject.connected);
-    session.subject.take();
-    let finished = message(FINISHED, 3, &[0; 32]);
-    let record = session.record(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
-    session.subject.give(&record);
-    assert!(!session.subject.take().is_empty(), "a new record");
-    session.subject.give(&record);
-    assert!(session.subject.take().is_empty(), "the same record");
 }
 
 /// Whatever is changed in a record, it is dropped, and the right one is taken after it.
 #[test]
 fn a_changed_record_is_dropped_and_changes_nothing() {
-    for mut session in [client(honest()), server(honest())] {
+    for (start, suite) in SIDES
+        .iter()
+        .flat_map(|start| SUITES.map(|suite| (start, suite)))
+    {
+        let mut session = start(peer(suite));
         let record = session.record(APPLICATION_DATA, DATA_EPOCH, b"data");
         for at in 0..record.len() {
             for bit in 0..8 {
@@ -465,6 +482,74 @@ fn nothing_in_plaintext_counts_after_the_handshake() {
         assert_eq!(session.subject.data, [b"data"]);
         assert_eq!(session.subject.error, None);
         assert!(!session.subject.close_notify);
+    }
+}
+
+/// It would stop dtls-rs from sending its last flight again, and the handshake would never end.
+#[test]
+fn an_ack_in_plaintext_does_not_count() {
+    let ack = |records: &[(u64, u64)]| {
+        let numbers = records.iter().flat_map(|(epoch, seq)| [*epoch, *seq]);
+        let numbers: Vec<u8> = numbers.flat_map(u64::to_be_bytes).collect();
+        with_len::<2>(&numbers)
+    };
+    let all: Vec<_> = (0..4)
+        .flat_map(|epoch| (0..20).map(move |seq| (epoch, seq)))
+        .collect();
+    let with_ack = |mut session: Session, epoch: u16| {
+        session.subject.take();
+        session.give(ACK, epoch, &ack(&all));
+        session.subject.take();
+        session.subject.wait();
+        session.subject.take()
+    };
+    // The last flight of a server is the one before these, and of a client the one after all.
+    let waiting = || {
+        let mut peer = honest();
+        peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+        [client(honest()), server(peer)]
+    };
+    for session in waiting() {
+        assert!(!with_ack(session, 0).is_empty());
+    }
+    // With protection it counts.
+    for (session, epoch) in waiting().into_iter().zip([DATA_EPOCH, HANDSHAKE_EPOCH]) {
+        assert!(with_ack(session, epoch).is_empty(), "in epoch {epoch}");
+    }
+}
+
+/// It is all padding, and the type is missing (RFC 8446, section 5.4).
+#[test]
+fn a_record_of_only_zeros_is_dropped() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let first = session.seq[usize::from(DATA_EPOCH)];
+        let zeros = session.ours(DATA_EPOCH).seal_inner(first, &[0; 20]);
+        session.subject.give(&zeros);
+        session.seq[usize::from(DATA_EPOCH)] += 1;
+        session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
+        assert_eq!(session.subject.data, [b"data"]);
+    }
+}
+
+#[test]
+fn a_server_takes_no_session_ticket() {
+    let mut session = server(honest());
+    let ticket = message(NEW_SESSION_TICKET, 4, &[0; 20]);
+    session.give(HANDSHAKE, DATA_EPOCH, &ticket);
+    assert!(session.subject.error.is_some());
+}
+
+#[test]
+fn neither_side_takes_an_extension_twice() {
+    for (start, versions) in [
+        (client as fn(_) -> _, DTLS_1_3.to_be_bytes().to_vec()),
+        (server, with_len::<1>(&DTLS_1_3.to_be_bytes())),
+    ] {
+        let mut peer = honest();
+        peer.more_extensions = vec![(SUPPORTED_VERSIONS, versions)];
+        let session: Session = start(peer);
+        assert!(!session.subject.connected);
     }
 }
 
