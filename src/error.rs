@@ -135,8 +135,6 @@ pub enum InvalidStateError {
     NoCurrentAppRecvKeysForKeyUpdate,
     /// Exported keying material was requested before the exporter secret was derived.
     ExporterMasterSecretNotDerived,
-    /// Extended master secret was negotiated, but the session hash was not captured.
-    ExtendedMasterSecretSessionHashMissing,
     /// The peer made us send so many handshake messages that no number is left for the next one.
     NoHandshakeNumberLeft,
     /// A verified ClientHello was given to what is not a new DTLS 1.2 server, or was not taken by it
@@ -182,6 +180,8 @@ pub enum CryptoError {
     UnsupportedSignatureAlgorithm(SignatureAlgorithm),
     /// No locally supported signature algorithm was offered by the peer.
     SignatureAlgorithmNotOfferedByClient,
+    /// The client signed with an algorithm that was not in our CertificateRequest.
+    SignatureAlgorithmNotRequested,
     /// The signature algorithm did not match the expected algorithm.
     SignatureAlgorithmMismatch {
         /// The signature algorithm expected for this operation.
@@ -912,12 +912,6 @@ impl fmt::Display for InvalidStateError {
             Self::ExporterMasterSecretNotDerived => {
                 write!(f, "exporter master secret not yet derived")
             }
-            Self::ExtendedMasterSecretSessionHashMissing => {
-                write!(
-                    f,
-                    "extended master secret negotiated but session hash not captured"
-                )
-            }
             Self::NoHandshakeNumberLeft => {
                 write!(f, "no number is left for another handshake message")
             }
@@ -964,6 +958,12 @@ impl fmt::Display for CryptoError {
             }
             Self::SignatureAlgorithmNotOfferedByClient => {
                 write!(f, "signature algorithm not offered by client")
+            }
+            Self::SignatureAlgorithmNotRequested => {
+                write!(
+                    f,
+                    "the client signed with an algorithm that was not requested"
+                )
             }
             Self::SignatureAlgorithmMismatch { expected, actual } => {
                 write!(

@@ -28,6 +28,21 @@ pub struct Header {
     pub fragment_length: u32,
 }
 
+impl Header {
+    pub fn to_bytes(self) -> [u8; Handshake::HEADER_LEN] {
+        let [_, length @ ..] = self.length.to_be_bytes();
+        let [_, offset @ ..] = self.fragment_offset.to_be_bytes();
+        let [_, fragment @ ..] = self.fragment_length.to_be_bytes();
+        let mut out = [0; Handshake::HEADER_LEN];
+        out[0] = self.msg_type.as_u8();
+        out[1..4].copy_from_slice(&length);
+        out[4..6].copy_from_slice(&self.message_seq.to_be_bytes());
+        out[6..9].copy_from_slice(&offset);
+        out[9..].copy_from_slice(&fragment);
+        out
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Handshake {
     pub header: Header,
@@ -103,11 +118,7 @@ impl Handshake {
     }
 
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
-        output.push(self.header.msg_type.as_u8());
-        output.extend_from_slice(&self.header.length.to_be_bytes()[1..]);
-        output.extend_from_slice(&self.header.message_seq.to_be_bytes());
-        output.extend_from_slice(&self.header.fragment_offset.to_be_bytes()[1..]);
-        output.extend_from_slice(&self.header.fragment_length.to_be_bytes()[1..]);
+        output.extend_from_slice(&self.header.to_bytes());
         self.body.serialize(source_buf, output);
     }
 

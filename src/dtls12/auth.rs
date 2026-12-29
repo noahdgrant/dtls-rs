@@ -74,6 +74,7 @@ pub fn proof_alert(error: &CryptoError, has_raw_public_key: bool) -> u8 {
         }
         // The peer signed in a way that we did not offer.
         CryptoError::SignatureAlgorithmNotOfferedByClient
+        | CryptoError::SignatureAlgorithmNotRequested
         | CryptoError::SignatureAlgorithmMismatch { .. }
         | CryptoError::UnsupportedHash(_)
         | CryptoError::UnsupportedSignatureAlgorithm(_)

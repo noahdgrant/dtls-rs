@@ -2,16 +2,19 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dtls::crypto::{CryptoProvider, Digest, HashAlgorithm, HashContext, HashProvider};
+use dtls::crypto::{Buf, CryptoProvider, Digest, HashAlgorithm, HashContext, HashProvider};
 use dtls::{Config, ConfigError, CryptoProviderValidationError, Error};
 
 const SHA256: HashAlgorithm = HashAlgorithm::SHA256;
 const SHA384: HashAlgorithm = HashAlgorithm::SHA384;
 
-/// Hashes as the default provider does, and counts how often.
+/// Hashes as the default provider does, and counts how often something needs the result, and how many
+/// hashes there are at a time.
 #[derive(Debug)]
 pub struct CountingHashes {
     count: AtomicUsize,
+    running: AtomicUsize,
+    most_running: AtomicUsize,
 }
 
 impl CountingHashes {
@@ -19,13 +22,15 @@ impl CountingHashes {
     pub fn new() -> &'static Self {
         Box::leak(Box::new(CountingHashes {
             count: AtomicUsize::new(0),
+            running: AtomicUsize::new(0),
+            most_running: AtomicUsize::new(0),
         }))
     }
 
     /// The default provider, but for this.
     pub fn provider(&'static self) -> CryptoProvider {
         CryptoProvider {
-            hash_provider: self,
+            hash_provider: Box::leak(Box::new(self)),
             ..Config::default().crypto_provider().clone()
         }
     }
@@ -33,13 +38,50 @@ impl CountingHashes {
     pub fn count(&self) -> usize {
         self.count.load(Ordering::Relaxed)
     }
+
+    pub fn running(&self) -> usize {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    /// The most since this was called last.
+    pub fn most_running(&self) -> usize {
+        self.most_running.swap(self.running(), Ordering::Relaxed)
+    }
 }
 
-impl HashProvider for CountingHashes {
+#[derive(Debug)]
+struct Counted {
+    hash: Box<dyn HashContext>,
+    counting: &'static CountingHashes,
+}
+
+impl HashContext for Counted {
+    fn update(&mut self, data: &[u8]) {
+        self.hash.update(data);
+    }
+
+    fn clone_and_finalize(&self, out: &mut Buf) {
+        self.counting.count.fetch_add(1, Ordering::Relaxed);
+        self.hash.clone_and_finalize(out);
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.counting.running.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl HashProvider for &'static CountingHashes {
     fn create_hash(&self, algorithm: HashAlgorithm) -> Option<Box<dyn HashContext>> {
-        self.count.fetch_add(1, Ordering::Relaxed);
         let provider = Config::default().crypto_provider().hash_provider;
-        provider.create_hash(algorithm)
+        let hash = provider.create_hash(algorithm)?;
+        let running = self.running.fetch_add(1, Ordering::Relaxed) + 1;
+        self.most_running.fetch_max(running, Ordering::Relaxed);
+        Some(Box::new(Counted {
+            hash,
+            counting: self,
+        }))
     }
 }
 

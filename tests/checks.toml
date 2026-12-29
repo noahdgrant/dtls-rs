@@ -422,13 +422,8 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = '''client.engine.crypto_context().verify_signature(
-            &signed_data,
-            &temp_signed,
-            signature_bytes,
-            cert_der,
-        )'''
-broken = '{ let _ = (cert_der, &temp_signed); Ok::<(), crate::CryptoError>(()) }'
+code = 'crypto.verify_signature(&digest, signature_bytes, signature, cert_der)'
+broken = '{ let _ = (cert_der, crypto, signature, digest); Ok::<(), crate::CryptoError>(()) }'
 
 [[check]]
 name = "12-client-signature/last-of-chain"
@@ -438,18 +433,8 @@ tests = ["refusals::dtls12::neither_side_takes_a_signature_by_another_certificat
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = '''client.engine.crypto_context().verify_signature(
-            &signed_data,
-            &temp_signed,
-            signature_bytes,
-            cert_der,
-        )'''
-broken = '''client.engine.crypto_context().verify_signature(
-            &signed_data,
-            &temp_signed,
-            signature_bytes,
-            client.server_certificates.last().unwrap_or(cert_der),
-        )'''
+code = 'crypto.verify_signature(&digest, signature_bytes, signature, cert_der)'
+broken = 'crypto.verify_signature(&digest, signature_bytes, signature, client.server_certificates.last().unwrap_or(cert_der))'
 
 [[check]]
 name = "12-client-signature-randoms"
@@ -488,12 +473,15 @@ broken = 'false'
 name = "12-client-own-signature"
 what = "The client does not sign with a hash that the server did not ask for"
 rfc = "RFC 5246, section 7.4.8"
-tests = ["refusals::dtls12::a_client_does_not_sign_with_what_was_not_requested"]
+tests = [
+  "refusals::dtls12::a_client_does_not_sign_with_what_was_not_requested",
+  "refusals::dtls12::the_hash_of_a_signature_is_not_that_of_the_suite_or_the_curve",
+]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = '!cr.supports_hash_algorithm(hash_algorithm)'
-broken = 'false'
+code = 'cr.supports_hash_algorithm(*hash)'
+broken = '{ let _ = hash; true }'
 
 [[check]]
 name = "12-server-signature"
@@ -506,8 +494,8 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = '''&server.client_certificates[0],
-        );
+after = '''Err(crate::CryptoError::UnsupportedHash(hash))
+        };
         if let Err(error) = '''
 code = 'verified'
 broken = 'Ok(())'
@@ -531,8 +519,97 @@ tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = '&server.engine.transcript()[..signed_len]'
-broken = '&server.engine.transcript()[..0]'
+code = 'server.engine.transcript_digests().collect()'
+broken = 'server.engine.transcript_digests().filter_map(|d| server.engine.config().crypto_provider().digest(d.algorithm(), &[]).ok()).collect()'
+
+[[check]]
+name = "12-server-signature-listed"
+what = "A server only takes a signature algorithm that it listed"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::a_server_refuses_a_signature_algorithm_that_it_did_not_list"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!requested.contains(&signature_algorithm)'
+broken = '{ let _ = requested; false }'
+
+[[check]]
+name = "12-server-signature-computed-once"
+what = "The server hashes the messages for CertificateVerify once, when it has come"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::the_hash_of_what_a_client_signs_is_computed_once"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn await_certificate_verify'
+code = '!server.engine.has_awaited_handshake()'
+broken = 'false'
+
+[[check]]
+name = "12-client-signature-hash"
+what = "A client signs with the hash that goes with its key, if the server lists it"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::a_client_signs_with_the_hash_of_its_curve_if_the_server_lists_it"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'usable.contains(&own)'
+broken = 'false'
+
+[[check]]
+name = "12-transcript-end"
+what = "After the handshake nothing is kept of its messages"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::the_messages_are_hashed_only_for_as_long_as_somebody_needs_it"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.transcript.keep(&[]);'
+broken = '{}'
+
+[[check]]
+name = "12-transcript-signature-end"
+what = "The hash for a signature of the client stops when the server knows that signature"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::the_hash_for_a_signature_stops_when_nobody_needs_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.keep_transcript(None);'
+broken = '{}'
+
+[[check]]
+name = "12-transcript-signature-end/client"
+what = "The client goes on with it after its own signature"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::the_hash_for_a_signature_stops_when_nobody_needs_it"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.engine.keep_transcript(None);'
+broken = '{}'
+
+[[check]]
+name = "12-transcript-signature-end/not-asked"
+what = "The client goes on with it when the server has not asked for a signature"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::the_hash_for_a_signature_stops_when_nobody_needs_it"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.engine.keep_transcript(client.certificate_verify);'
+broken = '{}'
+
+[[check]]
+name = "12-hybrid-hello-transcript"
+what = "The hello of a client that finds out the version is in the transcript"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["auto::handshake::auto_client_and_dtls12_server_have_the_same_messages_with_each_hash"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.transcript.add(message);'
+broken = '{}'
 
 [[check]]
 name = "12-server-no-certificate"
@@ -631,8 +708,8 @@ tests = ["refusals::dtls12::a_server_signs_with_a_hash_that_its_provider_has"]
 
 [[check.places]]
 file = "src/dtls12/context.rs"
-code = 'self.provider().has_hash(*h)'
-broken = '{ let _ = h; true }'
+code = 'self.signature_algorithms()'
+broken = 'SignatureAndHashAlgorithmVec::from(*SignatureAndHashAlgorithm::supported())'
 
 [[check]]
 name = "suite-hash"
@@ -3819,12 +3896,15 @@ broken = '{}'
 name = "12-hello-transcript"
 what = "The transcript begins with the last ClientHello"
 rfc = "RFC 6347, section 4.2.1"
-tests = ["client_hello::a_session_starts_with_a_verified_hello"]
+tests = [
+  "client_hello::a_session_starts_with_a_verified_hello",
+  "auto::handshake::auto_client_and_dtls12_server_have_the_same_messages_with_each_hash",
+]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = '''pub fn create_client_hello<F>'''
-code = 'self.transcript.clear();'
+code = 'self.transcript = Transcript::new();'
 broken = '{}'
 
 [[check]]
@@ -3931,6 +4011,7 @@ tests = ["refusals::dtls12::the_finished_to_expect_is_computed_once_when_finishe
 
 [[check.places]]
 file = "src/dtls12/server.rs"
+after = 'fn await_finished'
 code = '!server.engine.has_awaited_handshake()'
 broken = 'false'
 

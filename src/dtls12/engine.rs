@@ -2,20 +2,24 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use core::time::Duration;
 
+use arrayvec::ArrayVec;
+
 use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool};
 use crate::client_hello::refuse_version;
+use crate::crypto::Digest;
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
-use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion};
 use crate::dtls12::message::{ContentType, Dtls12CipherSuite, Handshake};
+use crate::dtls12::message::{HashAlgorithm, Header, MessageType, ProtocolVersion};
 use crate::flight::Flight;
 use crate::reassembly::{Fragment, Reassembly, Seen};
 use crate::records::{Datagram, HEADER_LEN, Next, Protection, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
+use crate::transcript::Transcript;
 use crate::types::Sequence;
 use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
 
@@ -114,10 +118,8 @@ pub struct Engine {
     /// Next handshake message sequence number for sending
     next_handshake_seq_no: u16,
 
-    /// Handshakes collected for hash computation.
-    ///
-    /// NB: pub(crate) because we need to sign it in client.rs
-    pub(crate) transcript: Buf,
+    /// The handshake messages of both sides, for Finished and CertificateVerify.
+    transcript: Transcript,
 
     /// Our last flight, to send it again.
     flight: Flight,
@@ -186,8 +188,7 @@ impl Engine {
         let timers = HandshakeTimers::new(&config, &mut rng);
 
         let crypto_context = CryptoContext::new(auth, Arc::clone(&config));
-        let mut buffers_free = BufferPool::new(config.max_queue_rx_bytes());
-        let transcript = buffers_free.pop();
+        let buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
         let flight_mtu = config.mtu();
 
@@ -212,7 +213,7 @@ impl Engine {
             peer_encryption_enabled: false,
             is_client: false,
             next_handshake_seq_no: 0,
-            transcript,
+            transcript: Transcript::new(),
             flight: Flight::default(),
             resends: 0,
             flight_mtu,
@@ -240,7 +241,7 @@ impl Engine {
     /// Restore an already emitted hybrid ClientHello and its outstanding timers.
     pub fn inject_hybrid_client_hello(&mut self, message: &[u8], timers: HandshakeTimers) {
         self.timers = timers;
-        self.transcript.extend_from_slice(message);
+        self.transcript.add(message);
         let hello = MessageType::ClientHello.as_u8();
         self.flight
             .push(0, hello, 0, &message[Handshake::HEADER_LEN..]);
@@ -913,13 +914,8 @@ impl Engine {
 
         *body = self.handshakes.accept().body;
         // As if it had come in one fragment (RFC 6347, section 4.2.6).
-        self.transcript
-            .reserve_exact(Handshake::HEADER_LEN + body.len());
-        let whole = Handshake {
-            header: handshake.header,
-            body: Body::Fragment(0..body.len()),
-        };
-        whole.serialize(body, &mut self.transcript);
+        self.transcript.add(&handshake.header.to_bytes());
+        self.transcript.add(body);
         Ok(Some(handshake))
     }
 
@@ -986,7 +982,7 @@ impl Engine {
     where
         F: FnOnce(&mut Buf, &mut Self) -> Result<(), Error>,
     {
-        self.transcript.clear();
+        self.transcript = Transcript::new();
         self.hello_from = self.records.next_plain().sequence_number;
         self.handshakes.start_at(self.next_handshake_seq_no);
         self.create_handshake(MessageType::ClientHello, f)
@@ -1006,20 +1002,15 @@ impl Engine {
         ))?;
         let length = body.len() as u32;
         // As if it went in one fragment (RFC 6347, section 4.2.6).
-        let whole = Handshake {
-            header: Header {
-                msg_type,
-                length,
-                message_seq,
-                fragment_offset: 0,
-                fragment_length: length,
-            },
-            body: Body::Fragment(0..body.len()),
+        let header = Header {
+            msg_type,
+            length,
+            message_seq,
+            fragment_offset: 0,
+            fragment_length: length,
         };
-        // A peer may have made the transcript large, so do not let it double.
-        self.transcript
-            .reserve_exact(Handshake::HEADER_LEN + body.len());
-        whole.serialize(&body, &mut self.transcript);
+        self.transcript.add(&header.to_bytes());
+        self.transcript.add(&body);
 
         self.flight
             .push(msg_type.epoch(), msg_type.as_u8(), message_seq, &body);
@@ -1029,6 +1020,8 @@ impl Engine {
 
     /// The handshake is over: release application data from the incoming queue
     pub fn release_application_data(&mut self) {
+        // Finished was the last that needed it.
+        self.transcript.keep(&[]);
         self.records.read_only_alerts_in_plaintext();
         self.release_app_data = true;
     }
@@ -1122,21 +1115,38 @@ impl Engine {
     ///   ClientHello (seq=1)  ------>  (with cookie)
     ///                    <------  ServerHello (seq=1)
     pub fn reset_server_for_hello_verify_request(&mut self) {
-        self.transcript.clear();
+        self.transcript = Transcript::new();
         // Note: Don't clear the flight here - the HelloVerifyRequest should
         // still be resendable via timeout until we receive the valid ClientHello with cookie.
         // The flight_begin(4) call when processing the cookie-bearing ClientHello will
         // clear the old flight.
     }
 
-    pub fn transcript_hash(&self, algorithm: HashAlgorithm, out: &mut Buf) {
-        let mut hash = self.crypto_context.create_hash(algorithm);
-        hash.update(&self.transcript);
-        hash.clone_and_finalize(out);
+    /// The cipher suite is known, and so are the hashes that a CertificateVerify can have. From now on
+    /// only the state of these hashes is kept, and no message.
+    pub fn run_transcript(&mut self, signed: impl IntoIterator<Item = HashAlgorithm>) {
+        let suite = self.cipher_suite.map(|suite| suite.hash_algorithm());
+        let provider = self.config.crypto_provider().hash_provider;
+        self.transcript
+            .run(suite.into_iter().chain(signed), provider);
     }
 
-    pub fn transcript(&self) -> &[u8] {
-        &self.transcript
+    /// Of the hashes that a CertificateVerify could have, only this one is still needed, if any.
+    pub fn keep_transcript(&mut self, signed: Option<HashAlgorithm>) {
+        let suite = self.cipher_suite.map(|suite| suite.hash_algorithm());
+        let needed: ArrayVec<_, 2> = suite.into_iter().chain(signed).collect();
+        self.transcript.keep(&needed);
+    }
+
+    /// Each hash of all messages so far.
+    pub fn transcript_digests(&self) -> impl Iterator<Item = Digest> {
+        self.transcript.digests()
+    }
+
+    /// The hash of all messages so far.
+    pub fn transcript_digest(&self, algorithm: HashAlgorithm) -> Result<Digest, CryptoError> {
+        let digest = self.transcript.digest(algorithm);
+        digest.ok_or(CryptoError::UnsupportedHash(algorithm))
     }
 
     pub fn set_cipher_suite(&mut self, cipher_suite: Dtls12CipherSuite) {
@@ -1175,17 +1185,14 @@ impl Engine {
                 crate::InvalidStateError::NoCipherSuiteSelected,
             ));
         };
-        let algorithm = suite.hash_algorithm();
-        let mut handshake_hash = self.buffers_free.pop();
-        self.transcript_hash(algorithm, &mut handshake_hash);
-
         let suite_hash = suite.hash_algorithm();
+        let digest = self.transcript_digest(suite_hash)?;
         let mut out = self.buffers_free.pop();
         let mut scratch = self.buffers_free.pop();
         let verify_data_vec = self
             .crypto_context()
             .generate_verify_data(
-                &handshake_hash,
+                digest.as_ref(),
                 is_client,
                 suite_hash,
                 &mut out,
@@ -1202,7 +1209,6 @@ impl Engine {
         let mut verify_data = [0u8; 12];
         verify_data.copy_from_slice(&verify_data_vec);
 
-        self.buffers_free.push(handshake_hash);
         self.buffers_free.push(out);
         self.buffers_free.push(scratch);
 
@@ -1490,12 +1496,13 @@ mod tests {
         let wrong = record(ContentType::Handshake, &message(done, 0, &[1, 2]));
         give(&mut engine, &wrong);
         assert!(engine.next_handshake(done, &mut body) == Ok(None));
-        assert!(engine.transcript().is_empty());
+        assert!(matches!(&engine.transcript, Transcript::Text(text) if text.is_empty()));
 
         give(&mut engine, &duplicate_handshake(0));
         let taken = engine.next_handshake(done, &mut body).expect("read it");
         assert_eq!(taken.expect("the message").header.message_seq, 0);
-        assert_eq!(engine.transcript(), message(done, 0, &[]));
+        let whole = message(done, 0, &[]);
+        assert!(matches!(&engine.transcript, Transcript::Text(text) if **text == whole[..]));
     }
 
     #[test]
