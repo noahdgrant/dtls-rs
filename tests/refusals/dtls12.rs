@@ -999,6 +999,28 @@ fn a_server_that_ends_before_its_finished_says_so_in_plaintext() {
     }
 }
 
+/// The client can only read the answer once it has the Finished of the server. A handshake that ends is
+/// no data that waits (RFC 5246, section 7.2.1).
+#[test]
+fn a_server_sends_its_finished_before_it_answers_close_notify() {
+    for suite in suites() {
+        for close in [Close::BeforeFinished, Close::AfterFinished] {
+            let mut peer = honest_with(suite);
+            peer.close = Some(close);
+            let mut session = server(peer);
+            assert!(session.subject.close_notify, "{suite:04x}, {close:?}");
+            let opened = session.opened();
+            let kinds: Vec<_> = opened.iter().map(|content| content[0]).collect();
+            assert_eq!(kinds, [FINISHED, 1], "{suite:04x}, {close:?}");
+            let last = session.received.iter().rposition(|record| record[4] == 0);
+            assert_eq!(
+                session.received[last.expect("a record")][0],
+                CHANGE_CIPHER_SPEC
+            );
+        }
+    }
+}
+
 /// RFC 6347, section 4.1: data is only in records of an epoch with keys.
 #[test]
 fn data_in_plaintext_is_dropped_during_the_handshake() {

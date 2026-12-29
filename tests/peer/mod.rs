@@ -162,6 +162,13 @@ pub enum Part {
     Cookie,
 }
 
+/// Where the alert `close_notify` is, in the same datagram.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Close {
+    BeforeFinished,
+    AfterFinished,
+}
+
 type Alter = Box<dyn FnMut(Part, &mut Vec<u8>)>;
 
 /// What a peer is like, whatever its role and version. Honest, unless a test changes something.
@@ -191,6 +198,8 @@ pub struct Peer {
     pub data_before_finished: Option<Vec<u8>>,
     /// Datagrams that somebody else sends, each just before this part.
     pub forged: Vec<(Part, Vec<u8>)>,
+    /// Whether it closes the session with its Finished, in DTLS 1.2.
+    pub close: Option<Close>,
     pub alter: Alter,
 }
 
@@ -212,6 +221,7 @@ impl Peer {
             in_parts: false,
             data_before_finished: None,
             forged: Vec::new(),
+            close: None,
             alter: Box::new(|_, _| {}),
         }
     }

@@ -461,6 +461,10 @@ impl ConfigBuilder {
     ///
     /// The largest size UDP packets we will produce.
     /// Defaults to 1150.
+    ///
+    /// In DTLS 1.2, a flight of the handshake that has gone again twice without an answer goes in
+    /// datagrams of at most 508 bytes (RFC 6347, section 4.1.1.1). It does not if they would be more than
+    /// [`max_queue_tx`](Self::max_queue_tx), and a ClientHello never does.
     pub fn mtu(mut self, mtu: usize) -> Self {
         self.mtu = mtu;
         self

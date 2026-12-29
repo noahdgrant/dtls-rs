@@ -33,6 +33,21 @@ const BAD_RECORD_MAC: u8 = 20;
 /// The flight of a server that is only a HelloVerifyRequest.
 const VERIFY_REQUEST_FLIGHT: u8 = 2;
 
+/// The last flight with a ClientHello.
+const LAST_HELLO_FLIGHT: u8 = 3;
+
+/// How often a flight goes again in datagrams of the MTU, before it goes in smaller ones (RFC 6347,
+/// section 4.1.1.1).
+const RESENDS_WITH_MTU: u32 = 2;
+
+/// The size of the smaller ones. Every host takes an IPv4 packet of 576 bytes (RFC 791, section 3.1).
+/// Of these, the IP header takes up to 60 and that of UDP takes 8.
+const SMALL_DATAGRAM: usize = 508;
+
+/// How long a server answers a Finished that comes again: twice the maximum segment lifetime of TCP
+/// (RFC 6347, section 4.2.4), which is 2 minutes (RFC 793, section 3.3).
+const LAST_FLIGHT_TIME: Duration = Duration::from_secs(2 * 2 * 60);
+
 // Using debug_ignore_primary since CryptoContext doesn't implement Debug
 pub struct Engine {
     config: Arc<Config>,
@@ -107,6 +122,15 @@ pub struct Engine {
     /// Our last flight, to send it again.
     flight: Flight,
 
+    /// How often it has gone again.
+    resends: u32,
+
+    /// The most bytes of a datagram with it.
+    flight_mtu: usize,
+
+    /// When the last flight of a server goes. This wakes nobody.
+    last_flight_ends: Timeout,
+
     timers: HandshakeTimers,
 
     /// Cooldown for duplicate-triggered resends of the current flight.
@@ -116,17 +140,6 @@ pub struct Engine {
 
     /// Whether we are ready to release application data from poll_output.
     release_app_data: bool,
-
-    /// Whether we have confirmation that the peer completed the handshake, i.e.
-    /// that the peer received our final flight. Once set, a repeated Finished no
-    /// longer asks for that flight.
-    ///
-    /// This is set from two signals, each meaningful for one role:
-    /// - the client stops its resend timer when it completes, which means the
-    ///   server received our final flight (the client confirms at completion);
-    /// - receiving authenticated application data, which means the peer is past
-    ///   its handshake (the server's only proof the client received flight 6).
-    peer_handshake_confirmed: bool,
 
     /// Whether a close_notify alert has been received from the peer.
     close_notify_received: bool,
@@ -176,6 +189,7 @@ impl Engine {
         let mut buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let transcript = buffers_free.pop();
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
+        let flight_mtu = config.mtu();
 
         Self {
             config,
@@ -200,10 +214,12 @@ impl Engine {
             next_handshake_seq_no: 0,
             transcript,
             flight: Flight::default(),
+            resends: 0,
+            flight_mtu,
+            last_flight_ends: Timeout::Disabled,
             timers,
             flight_dupe_timeout: Timeout::Disabled,
             release_app_data: false,
-            peer_handshake_confirmed: false,
             close_notify_received: false,
             close_notify_reported: false,
             alerts: AlertQueue::default(),
@@ -353,8 +369,9 @@ impl Engine {
             }
             ContentType::ApplicationData => {
                 // The peer only sends data once it has our last flight.
-                self.peer_handshake_confirmed = true;
-                self.flight_dupe_timeout = Timeout::Disabled;
+                if self.release_app_data {
+                    self.end_last_flight();
+                }
 
                 let has_room = self.app_data.len() < self.config.max_queue_rx();
                 if has_room && !self.close_notify_received {
@@ -549,7 +566,7 @@ impl Engine {
         // After the handshake only the peer itself can ask for our last flight, as long as it may not
         // have it (RFC 6347, section 4.2.4).
         let may_ask = !self.release_app_data || epoch > 0 && msg_type == MessageType::Finished;
-        fragment.offset == 0 && ends_flight && may_ask && !self.peer_handshake_confirmed
+        fragment.offset == 0 && ends_flight && may_ask
     }
 
     /// True if the current flight goes again because the peer has not answered it in time.
@@ -558,6 +575,11 @@ impl Engine {
             && now >= deadline
         {
             self.flight_dupe_timeout = Timeout::Disabled;
+        }
+        if let Timeout::Armed(deadline) = self.last_flight_ends
+            && now >= deadline
+        {
+            self.end_last_flight();
         }
         let is_late = self
             .timers
@@ -700,6 +722,8 @@ impl Engine {
         self.timers.begin_flight(&mut self.rng);
         self.flight.clear();
         self.flight_no = flight_no;
+        self.resends = 0;
+        self.flight_mtu = self.config.mtu();
         self.flight_dupe_timeout = Timeout::Disabled;
         // A server that has looked for a key only gets to its next flight with the right Finished, and no
         // record after that can be a wrong one.
@@ -713,20 +737,25 @@ impl Engine {
         self.flight.clear();
     }
 
-    pub fn flight_stop_resend_timers(&mut self) {
+    /// The handshake is over, so nothing goes again by itself.
+    ///
+    /// The last flight is that of the server. A client has got it, so it does not need its own any more.
+    /// A server does not know whether the client has it.
+    pub fn flight_stop_resend_timers(&mut self, now: Instant) {
         debug!("Stop connect and flight timeouts");
         self.timers.stop();
-
-        // The client stops its resend timer only once it has received the
-        // server's final flight, which proves the server received the client's
-        // final flight — so the peer is confirmed. The server, by contrast,
-        // stops its timer right after sending flight 6, before the client has
-        // confirmed anything, so it must NOT confirm here (it relies on later
-        // authenticated application data instead).
         if self.is_client {
-            self.peer_handshake_confirmed = true;
-            self.flight_dupe_timeout = Timeout::Disabled;
+            self.end_last_flight();
+        } else {
+            self.last_flight_ends = Timeout::Armed(deadline(now, LAST_FLIGHT_TIME));
         }
+    }
+
+    /// The peer has our last flight, as it has sent what comes after it, or it had the time to ask.
+    fn end_last_flight(&mut self) {
+        self.flight.clear();
+        self.flight_dupe_timeout = Timeout::Disabled;
+        self.last_flight_ends = Timeout::Disabled;
     }
 
     fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
@@ -762,6 +791,12 @@ impl Engine {
             // What is still there is of the same flight.
             self.queue_tx.clear();
         }
+        // A server that keeps nothing before it has checked the cookie cannot put a ClientHello together,
+        // so that is never cut smaller. A HelloVerifyRequest is small.
+        if self.resends == RESENDS_WITH_MTU && self.flight_no > LAST_HELLO_FLIGHT {
+            self.flight_mtu = self.config.mtu().min(SMALL_DATAGRAM);
+        }
+        self.resends = self.resends.saturating_add(1);
         let has_gone = !self.flight.is_due();
         self.flight.send_again();
         loop {
@@ -782,6 +817,19 @@ impl Engine {
     /// The states call this once they wait for the peer. It is not left to [`Self::poll_output`], as that
     /// cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
+        let waiting = self.queue_tx.len();
+        let result = self.make_datagrams();
+        if result == Err(Error::TransmitQueueFull) && self.flight_mtu < self.config.mtu() {
+            // It has more of the smaller datagrams than may wait.
+            self.flight_mtu = self.config.mtu();
+            self.queue_tx.truncate(waiting);
+            self.flight.send_again();
+            return self.make_datagrams();
+        }
+        result
+    }
+
+    fn make_datagrams(&mut self) -> Result<(), Error> {
         // The last datagram may have room for more.
         let mut last = self.queue_tx.pop_back();
         while self.flight.is_due() {
@@ -790,7 +838,7 @@ impl Engine {
                 None if self.queue_tx.len() < self.config.max_queue_tx() => self.buffers_free.pop(),
                 None => return Err(self.transmit_queue_full()),
             };
-            let mtu = self.config.mtu();
+            let mtu = self.flight_mtu;
             let records = &mut self.records;
             let filled = self.flight.fill(records, mtu, &mut self.rng, &mut datagram);
             if !datagram.is_empty() {
@@ -1010,20 +1058,22 @@ impl Engine {
         !self.queue_tx.is_empty() || self.close_notify_pending()
     }
 
-    /// Discard all pending outgoing data.
+    /// Discard the data that waits to go out (RFC 5246, section 7.2.1).
     ///
-    /// RFC 5246 §7.2.1: on receiving close_notify, discard any pending writes.
-    pub fn discard_pending_writes(&mut self) {
+    /// The last flight is no such data. It goes again, if the peer may not have it.
+    pub fn discard_pending_writes(&mut self) -> Result<(), Error> {
+        if self.queue_tx.is_empty() {
+            return Ok(());
+        }
         self.queue_tx.clear();
-        self.flight.mark_sent();
+        self.flight_resend("close_notify")
     }
 
     /// Abort the connection: flush all queued output, retransmission state, and
     /// disable timers so that no further packets are emitted.
     pub fn abort(&mut self) {
         self.queue_tx.clear();
-        self.flight.clear();
-        self.flight_dupe_timeout = Timeout::Disabled;
+        self.end_last_flight();
         self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
     }
@@ -1335,7 +1385,7 @@ mod tests {
     fn final_flight_duplicates_back_off_without_periodic_retransmissions() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
-        engine.flight_stop_resend_timers();
+        engine.flight_stop_resend_timers(now);
         engine.release_application_data();
         poll_packets(&mut engine, now);
 
@@ -1368,7 +1418,7 @@ mod tests {
     fn only_a_protected_finished_asks_for_the_last_flight() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
-        engine.flight_stop_resend_timers();
+        engine.flight_stop_resend_timers(now);
         engine.release_application_data();
         let finished = message(MessageType::Finished, 2, &[0; 12]);
         give(&mut engine, &record(ContentType::Handshake, &finished));
@@ -1517,11 +1567,29 @@ mod tests {
         assert_eq!(send(), Err(Error::InvalidState(error)));
     }
 
+    /// RFC 6347, section 4.1.1.1. A ClientHello stays as it is, or a server that keeps nothing before the
+    /// cookie could not read it.
+    #[test]
+    fn a_flight_is_cut_smaller_after_two_resends_but_no_hello() {
+        const WHOLE: usize = 13 + 12 + 900;
+        for (flight_no, smaller) in [(1, WHOLE), (3, WHOLE), (4, 508), (5, 508)] {
+            let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+            engine.flight_begin(flight_no);
+            engine.flight.push(0, 1, 0, &[7; 900]);
+            engine.send_flight().expect("send it");
+            for largest in [WHOLE, WHOLE, WHOLE, smaller, smaller] {
+                let sizes = engine.queue_tx.iter().map(|datagram| datagram.len());
+                assert_eq!(sizes.max(), Some(largest), "{flight_no}");
+                engine.flight_resend("test").expect("send it again");
+            }
+        }
+    }
+
     #[test]
     fn duplicate_cooldown_starts_when_resend_is_emitted() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
-        engine.flight_stop_resend_timers();
+        engine.flight_stop_resend_timers(now);
         engine.release_application_data();
         repeat_finished(&mut engine);
         assert!(matches!(

@@ -1252,6 +1252,83 @@ fn a_chain_that_is_too_long_to_send_ends_the_handshake() {
     assert_eq!(outcome.server_error, Some(Error::TransmitQueueFull));
 }
 
+/// A handshake over a link that loses what `is_lost` says, with whether it is from the server.
+fn handshake_with_loss(
+    client: &mut Dtls,
+    server: &mut Dtls,
+    mut is_lost: impl FnMut(bool, &[u8]) -> bool,
+) -> Outcome {
+    let mut outcome = Outcome::default();
+    let mut now = Instant::now();
+    while !outcome.is_connected() {
+        outcome.client_error = client.handle_timeout(now).err();
+        outcome.server_error = server.handle_timeout(now).err();
+        if outcome.client_error.is_some() || outcome.server_error.is_some() {
+            break;
+        }
+        let from_client = drain_outputs(client);
+        let from_server = drain_outputs(server);
+        let next = [from_client.timeout, from_server.timeout];
+        let from_client = keep(&mut outcome.client, from_client);
+        let from_server = keep(&mut outcome.server, from_server);
+        if from_client.is_empty() && from_server.is_empty() {
+            now = next.into_iter().flatten().min().expect("a timer");
+        }
+        for packet in from_client.iter().filter(|packet| !is_lost(false, packet)) {
+            server.handle_packet(packet).expect("the server takes it");
+        }
+        for packet in from_server.iter().filter(|packet| !is_lost(true, packet)) {
+            client.handle_packet(packet).expect("the client takes it");
+        }
+    }
+    outcome
+}
+
+/// RFC 6347, section 4.1.1.1.
+#[test]
+fn chains_get_through_a_link_for_small_datagrams() {
+    let (client, server) = (Identity::new(), Identity::new());
+    let chain = intermediates(2, 900);
+    let (mut client_end, _) =
+        endpoint_with_chain(&client, &client.certificate, &chain, &server, true);
+    let (mut server_end, _) =
+        endpoint_with_chain(&server, &server.certificate, &chain, &client, false);
+    let mut lost = [0, 0];
+    let outcome = handshake_with_loss(&mut client_end, &mut server_end, |from_server, packet| {
+        lost[usize::from(from_server)] += u32::from(packet.len() > 508);
+        packet.len() > 508
+    });
+    assert!(outcome.is_connected(), "{outcome:?}");
+    assert!(lost[0] > 0 && lost[1] > 0, "{lost:?}");
+    // The size of what comes after the handshake is not changed.
+    let long = [b'x'; 1000];
+    server_end.send_application_data(&long).expect("send");
+    let outcome = handshake(&mut client_end, &mut server_end);
+    assert_eq!(outcome.client.app_data, [long]);
+}
+
+#[test]
+fn a_flight_with_too_many_small_datagrams_keeps_its_size() {
+    let (client, server) = (Identity::new(), Identity::new());
+    let chain = intermediates(3, 2000);
+    let (mut server_end, _) =
+        endpoint_with_chain(&server, &server.certificate, &chain, &client, false);
+    let (credentials, _) = client.credentials(&[X509], &server);
+    let mut client_end = endpoint(credentials, true);
+    // The flight begins with a ServerHello. It gets through when it comes for the fourth time.
+    let mut flights = 0;
+    let mut largest = 0;
+    let outcome = handshake_with_loss(&mut client_end, &mut server_end, |from_server, packet| {
+        flights += u32::from(from_server && packet[0] == 22 && packet[13] == 2);
+        if flights == 4 {
+            largest = largest.max(packet.len());
+        }
+        from_server && (1..4).contains(&flights)
+    });
+    assert!(outcome.is_connected(), "{outcome:?}");
+    assert!(largest > 508, "{largest}");
+}
+
 /// OpenSSL checks our chain against the authority alone, and we get its chain.
 #[test]
 fn chains_work_with_openssl_in_both_roles() {
