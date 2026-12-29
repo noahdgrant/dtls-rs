@@ -356,6 +356,30 @@ fn an_unknown_identity_and_a_wrong_key_get_the_same_alert_at_the_same_time() {
     }
 }
 
+/// The Finished comes before the keys of the server, and cannot be read with them. The client sends it again.
+#[test]
+fn a_datagram_that_waited_and_cannot_be_read_counts_as_lost() {
+    for &suite in PSK_SUITES {
+        let start = Instant::now();
+        let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, start);
+        let flight = last_flight(&mut client, &mut server);
+        let (plain, finished) = split_finished(&flight);
+        let mut damaged = finished.to_vec();
+        *damaged.last_mut().expect("a byte") ^= 1;
+        server.handle_packet(&damaged).unwrap();
+        server.handle_packet(plain).unwrap();
+        for steps in 1..5 {
+            assert!(drain_outputs(&mut server).packets.is_empty());
+            server
+                .handle_timeout(start + REFUSAL_DELAY * steps)
+                .unwrap();
+        }
+        assert!(drain_outputs(&mut server).packets.is_empty());
+        server.handle_packet(finished).unwrap();
+        assert!(drain_outputs(&mut server).connected);
+    }
+}
+
 /// What takes the server long before it gets the Finished does not show, if it is less than a step.
 #[test]
 fn the_time_of_the_alert_counts_from_the_key_exchange() {

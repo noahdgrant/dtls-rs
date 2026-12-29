@@ -1451,6 +1451,17 @@ code = 'return Ok(Next::TooEarly);'
 broken = '{ datagram.at += head.len; continue; }'
 
 [[check]]
+name = "12-waited-datagram-as-lost"
+what = "A datagram that waited and cannot be read counts as one that was lost"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["dtls12::psk::a_datagram_that_waited_and_cannot_be_read_counts_as_lost"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'datagram.has_waited = true;'
+broken = '{}'
+
+[[check]]
 name = "12-protected-handshake-opaque"
 what = "Nothing in ciphertext is read before it is authenticated"
 rfc = "RFC 6347, section 4.1.2.1"

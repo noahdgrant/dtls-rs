@@ -310,16 +310,21 @@ impl Engine {
             return None;
         }
         let waiting = self.waiting.take()?;
-        Some(self.datagram(&waiting))
+        let mut datagram = self.datagram(&waiting);
+        datagram.has_waited = true;
+        Some(datagram)
     }
 
     /// Take the next record of a datagram. False if there is none.
     ///
     /// The states have to run after each record, as it can lead to the keys of the next.
     pub fn take_record(&mut self, datagram: &mut Datagram, now: Instant) -> Result<bool, Error> {
+        let has_waited = datagram.has_waited;
         let record = loop {
             match self.records.next(datagram) {
                 Ok(Next::Record(record)) => break record,
+                // One that has waited and cannot be read counts as one that was lost.
+                Ok(Next::Refused(_)) if has_waited => {}
                 Ok(Next::Refused(kind)) => self.note_refused_record(kind),
                 Ok(Next::TooEarly) => {
                     self.keep_waiting(datagram.rest());
