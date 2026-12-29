@@ -1041,8 +1041,8 @@ rfc = "RFC 6347, section 4.1.2.6"
 tests = ["refusals::dtls12::a_record_is_taken_once"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.replay.check(seq.sequence_number)'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
 broken = 'true'
 
 [[check]]
@@ -1052,9 +1052,9 @@ rfc = "RFC 6347, section 4.1.2.6"
 tests = ["refusals::dtls12::a_changed_record_is_dropped_and_changes_nothing"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = '!decrypt.replay_check(sequence)'
-broken = '{ let fresh = decrypt.replay_check(sequence); decrypt.replay_update(sequence); !fresh }'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
+broken = '{ let is_new = self.window.check(sequence_number); self.window.update(sequence_number); is_new }'
 
 [[check]]
 name = "replay-window"
@@ -1161,20 +1161,56 @@ rfc = "RFC 6347, section 4.1"
 tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.sequence_epoch_n.sequence_number += 1;'
+file = "src/records.rs"
+code = 'sending.next += 1;'
 broken = '{}'
 
 [[check]]
+name = "12-last-number"
+what = "No record follows the last sequence number"
+rfc = "RFC 6347, section 4.1"
+tests = ["client_hello::nothing_follows_the_last_record_number"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'sending.next > MAX_NUMBER'
+broken = 'false'
+
+[[check]]
+name = "12-answer-number"
+what = "The answer to a ClientHello has the number of the ClientHello"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "client_hello::the_server_hello_has_the_numbers_of_the_hello",
+  "client_hello::each_answer_to_a_hello_has_the_number_of_the_hello",
+]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'plain.next = number;'
+broken = '{ let _ = number; }'
+
+[[check]]
+name = "12-plaintext-number"
+what = "A number in plaintext keeps no other record out"
+rfc = "RFC 6347, section 4.1.2.6"
+tests = ["refusals::dtls12::a_plaintext_record_with_the_highest_number_changes_nothing"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.epoch != 0'
+broken = 'true'
+
+[[check]]
 name = "12-explicit-nonce"
-what = "A nonce is never used again with the same key"
+what = "The nonce of a record is its epoch and number"
 rfc = "RFC 5288, section 3"
 tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
-code = 'self.rng.random()?'
+file = "src/records.rs"
+after = 'so no two have one nonce (RFC 5288, section 3).'
+code = 'packed(number)'
 broken = '[7; 8]'
 
 [[check]]
@@ -1184,10 +1220,10 @@ rfc = "RFC 5288, section 3"
 tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
-code = 'self.rng.random()?'
-broken = '[0, 0, 0, 0, 0, 0, 0, sequence.sequence_number as u8]'
+file = "src/records.rs"
+after = 'so no two have one nonce (RFC 5288, section 3).'
+code = 'packed(number)'
+broken = '[0, 0, 0, 0, 0, 0, 0, number.sequence_number as u8]'
 
 [[check]]
 name = "12-nonce"
@@ -1196,10 +1232,9 @@ rfc = "RFC 7905, section 2"
 tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
-code = 'Nonce::xor(iv.as_12_bytes(), seq64)'
-broken = 'Nonce::xor(iv.as_12_bytes(), 0)'
+file = "src/records.rs"
+code = 'Nonce::xor(self.iv.as_12_bytes(), u64::from_be_bytes(explicit))'
+broken = 'Nonce::xor(self.iv.as_12_bytes(), 0)'
 
 [[check]]
 name = "12-nonce/repeats"
@@ -1208,10 +1243,9 @@ rfc = "RFC 7905, section 2"
 tests = ["refusals::dtls12::each_record_has_another_nonce_and_sequence_number"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-after = 'let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];'
-code = 'Nonce::xor(iv.as_12_bytes(), seq64)'
-broken = 'Nonce::xor(iv.as_12_bytes(), seq64 & !0xff00)'
+file = "src/records.rs"
+code = 'Nonce::xor(self.iv.as_12_bytes(), u64::from_be_bytes(explicit))'
+broken = 'Nonce::xor(self.iv.as_12_bytes(), u64::from_be_bytes(explicit) & !0xff00)'
 
 [[check]]
 name = "12-cbc-iv"
@@ -1220,9 +1254,9 @@ rfc = "RFC 5246, section 6.2.3.2"
 tests = ["cbc::records_have_new_ivs_and_the_length_they_should"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
+file = "src/records.rs"
 after = '// The IV must be one that nobody can foresee'
-code = 'self.rng.random()?'
+code = 'rng.random()?'
 broken = '[7; 16]'
 
 [[check]]
@@ -1244,21 +1278,79 @@ rfc = "RFC 6347, section 4.1"
 tests = ["refusals::dtls12::a_record_of_an_epoch_that_does_not_exist_is_dropped"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = 'sequence.epoch > 1'
+file = "src/records.rs"
+code = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch)'
+broken = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch.min(1))'
+
+[[check]]
+name = "12-version"
+what = "A protected record has the version of the session"
+rfc = "RFC 6347, section 4.1"
+tests = ["refusals::dtls12::a_protected_record_of_another_version_is_dropped"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'record[1..3] == [0xfe, 0xfd]'
+broken = 'true'
+
+[[check]]
+name = "12-most-content"
+what = "A record with more than 2^14 bytes is dropped"
+rfc = "RFC 5246, section 6.2.1"
+tests = ["refusals::dtls12::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'content.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check]]
+name = "12-most-content/sent"
+what = "More than 2^14 bytes are not sent in a record"
+rfc = "RFC 5246, section 6.2.1"
+tests = ["refusals::dtls12::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check.places]]
+file = "src/records.rs"
+code = 'len_of(content) > MAX_CONTENT'
+broken = 'false'
+
+[[check]]
+name = "12-most-content/queued"
+what = "Nor are they kept to be sent later"
+rfc = "RFC 5246, section 6.2.1"
+tests = ["refusals::dtls12::too_much_data_for_a_record_is_refused_before_there_is_a_session"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'data.len() > MAX_CONTENT'
 broken = 'false'
 
 [[check]]
 name = "12-plaintext-data"
 what = "Data is never taken without protection"
 rfc = "RFC 6347, section 4.1"
-tests = ["refusals::dtls12::nothing_in_plaintext_counts_after_the_handshake"]
+tests = ["refusals::dtls12::data_in_plaintext_is_dropped_during_the_handshake"]
 
 [[check.places]]
-file = "src/dtls12/message/record.rs"
-after = '// the epoch-0 content types this implementation supports.'
-code = 'epoch == 0'
-broken = 'false'
+file = "src/records.rs"
+code = '(is_known && version_fits)'
+broken = 'version_fits'
 
 [[check]]
 name = "12-plaintext-handshake"
@@ -1335,14 +1427,14 @@ broken = 'true'
 
 [[check]]
 name = "12-ciphertext-before-keys"
-what = "Ciphertext from before there are keys is not kept"
+what = "What comes before its keys waits for them"
 rfc = "RFC 6347, section 4.1"
-tests = ["premature_records::dtls12_premature_short_copy_does_not_block_retransmission"]
+tests = ["premature_records::dtls12_last_flight_completes_in_another_order"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = '!decrypt.is_peer_encryption_enabled()'
-broken = 'false'
+file = "src/records.rs"
+code = 'return Ok(Next::TooEarly);'
+broken = '{ datagram.at += head.len; continue; }'
 
 [[check]]
 name = "12-protected-handshake-opaque"
@@ -1351,9 +1443,9 @@ rfc = "RFC 6347, section 4.1.2.1"
 tests = ["premature_records::dtls12_pre_encryption_handshake_ciphertext_cannot_advance_the_handshake"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = 'sequence.epoch == 0'
-broken = 'sequence.epoch == 0 || !decrypt.is_peer_encryption_enabled()'
+file = "src/records.rs"
+code = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch)'
+broken = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch || head.epoch > self.newest)'
 
 [[check]]
 name = "12-renegotiation"
@@ -1447,8 +1539,8 @@ rfc = "RFC 5246, section 6.2.3.3"
 tests = ["dtls12::edge::dtls12_short_encrypted_records_do_not_panic"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = '(dtls.length as usize) < decrypt.min_protected_fragment_len()'
+file = "src/records.rs"
+code = 'record.len() < start + self.tag_len'
 broken = 'false'
 
 # CBC
@@ -2665,9 +2757,9 @@ rfc = "RFC 6347, section 4.1.2.7"
 tests = ["cbc::a_datagram_with_wrong_records_is_not_read_to_its_end"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = 'self.decrypt_failures < MAX_DECRYPT_FAILURES'
-broken = 'true'
+file = "src/records.rs"
+code = 'datagram.refused >= MAX_REFUSED'
+broken = 'false'
 
 [[check]]
 name = "12-decrypt-failures/one-more"
@@ -2676,9 +2768,42 @@ rfc = "RFC 6347, section 4.1.2.7"
 tests = ["cbc::a_datagram_with_wrong_records_is_not_read_to_its_end"]
 
 [[check.places]]
-file = "src/dtls12/incoming.rs"
-code = 'self.decrypt_failures < MAX_DECRYPT_FAILURES'
-broken = 'self.decrypt_failures <= MAX_DECRYPT_FAILURES'
+file = "src/records.rs"
+code = 'datagram.refused >= MAX_REFUSED'
+broken = 'datagram.refused > MAX_REFUSED'
+
+[[check]]
+name = "12-session-failures"
+what = "A session ends after too many forged records"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::the_session_ends_after_too_many_forged_records"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'reading.refused > reading.limit'
+broken = 'false'
+
+[[check]]
+name = "12-session-failures/one-less"
+what = "The limit is one too low"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::the_session_ends_after_too_many_forged_records"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'reading.refused > reading.limit'
+broken = 'reading.refused >= reading.limit'
+
+[[check]]
+name = "12-waiting-bytes"
+what = "What waits for its keys has the room that the messages leave"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["held_memory::ciphertext_that_waits_holds_no_more_than_the_limit"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'used + waiting.memory() <= self.config.max_queue_rx_bytes()'
+broken = '{ let _ = (used, waiting); true }'
 
 [[check]]
 name = "13-decrypt-failures"
@@ -2957,6 +3082,11 @@ tests = ["dtls12::retransmit::dtls12_only_a_repeated_finished_before_peer_confir
 file = "src/dtls12/engine.rs"
 code = 'epoch > 0 && msg_type == MessageType::Finished'
 broken = 'true'
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.has_only_alerts && record[0] != ContentType::Alert.as_u8()'
+broken = 'false'
 
 [[check]]
 name = "12-last-flight/confirmed"

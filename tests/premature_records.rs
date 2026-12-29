@@ -114,8 +114,8 @@ fn assert_pre_encryption_records_need_no_queue_slot(dtls13: bool, capacity: usiz
         .expect("discard premature record");
     drain(&mut server, &mut observed);
 
-    // Both duplicate and distinct premature records are dropped. Neither can
-    // consume a queue slot or cause the duplicate-epoch-1 panic.
+    // Both duplicate and distinct premature records are dropped, or only the last
+    // of them waits. Neither can consume a queue slot or cause a panic.
     for sequence in [0x1234, 0x1235, 0x1234] {
         server
             .handle_packet(&pre_encryption_record(dtls13, epoch, sequence))
@@ -195,8 +195,17 @@ fn dtls13_premature_corrupted_copy_does_not_block_retransmission() {
     );
 }
 
-#[test]
-fn dtls12_premature_short_copy_does_not_block_retransmission() {
+/// The records of the last flight of a DTLS 1.2 client, which its server awaits.
+struct LastFlight {
+    now: Instant,
+    client: Dtls,
+    server: Dtls,
+    client_out: Observed,
+    server_out: Observed,
+    records: Vec<Vec<u8>>,
+}
+
+fn dtls12_last_flight() -> LastFlight {
     let now = Instant::now();
     let config = Arc::new(
         Config::builder()
@@ -219,39 +228,85 @@ fn dtls12_premature_short_copy_does_not_block_retransmission() {
     drain(&mut client, &mut client_out);
     deliver_packets(&mut client_out, &mut server, &mut server_out);
     deliver_packets(&mut server_out, &mut client, &mut client_out);
-
-    let flight = split_records(&std::mem::take(&mut client_out.packets), false);
-    let finished = flight
-        .iter()
-        .find(|record| record[0] == 22 && record[3..5] == [0, 1])
-        .expect("client emits epoch-1 Finished");
-    // A too-short protected record is discarded without a fatal authentication
-    // error. It cannot establish the identity of the genuine Finished before CCS.
-    let mut short_copy = finished[..13].to_vec();
-    short_copy[0] = 23;
-    short_copy[11..13].copy_from_slice(&2u16.to_be_bytes());
-    short_copy.extend_from_slice(&[0xaa, 0xbb]);
-    server
-        .handle_packet(&short_copy)
-        .expect("discard premature short copy");
-    drain(&mut server, &mut server_out);
-    server
-        .handle_packet(finished)
-        .expect("discard premature clean Finished");
-    drain(&mut server, &mut server_out);
-    // CCS enables decryption, but the prematurely received Finished was dropped.
-    for record in flight.iter().filter(|record| record[3..5] == [0, 0]) {
-        server.handle_packet(record).expect("receive clean flight");
-        drain(&mut server, &mut server_out);
-    }
-    assert!(!server_out.connected, "early Finished was discarded");
-    retry_handshake(
+    let records = split_records(&std::mem::take(&mut client_out.packets), false);
+    LastFlight {
         now,
-        &mut client,
-        &mut server,
-        &mut client_out,
-        &mut server_out,
+        client,
+        server,
+        client_out,
+        server_out,
+        records,
+    }
+}
+
+impl LastFlight {
+    fn give(&mut self, datagram: &[u8]) {
+        self.server.handle_packet(datagram).expect("a datagram");
+        drain(&mut self.server, &mut self.server_out);
+    }
+}
+
+/// RFC 6347, section 4.1: only the newest datagram waits for its keys, so a short
+/// copy takes the place of Finished, but not that of a Finished after it.
+#[test]
+fn dtls12_premature_short_copy_does_not_block_retransmission() {
+    for short_copy_last in [false, true] {
+        let mut flight = dtls12_last_flight();
+        let records = flight.records.clone();
+        let is_protected = |record: &&Vec<u8>| record[3..5] == [0, 1];
+        let finished = records.iter().find(is_protected).expect("Finished");
+        // It is too short for what protects it.
+        let mut short_copy = finished[..13].to_vec();
+        short_copy[0] = 23;
+        short_copy[11..13].copy_from_slice(&2u16.to_be_bytes());
+        short_copy.extend_from_slice(&[0xaa, 0xbb]);
+
+        let mut early = [&short_copy, finished];
+        if short_copy_last {
+            early.reverse();
+        }
+        for datagram in early {
+            flight.give(datagram);
+            assert!(flight.server_out.packets.is_empty());
+        }
+        for record in records.iter().filter(|record| !is_protected(record)) {
+            flight.give(record);
+        }
+        assert_eq!(flight.server_out.connected, !short_copy_last);
+        if short_copy_last {
+            retry_handshake(
+                flight.now,
+                &mut flight.client,
+                &mut flight.server,
+                &mut flight.client_out,
+                &mut flight.server_out,
+            );
+        }
+    }
+}
+
+/// RFC 6347, section 4.1: records of the next epoch can come before what gives their keys.
+#[test]
+fn dtls12_last_flight_completes_in_another_order() {
+    let mut flight = dtls12_last_flight();
+    let records = flight.records.clone();
+    let at = records.iter().position(|record| record[0] == 20);
+    let (before, last) = records.split_at(at.expect("a ChangeCipherSpec"));
+    assert_eq!(last.len(), 2, "it and Finished");
+    flight.give(&last.concat());
+    assert!(!flight.server_out.connected);
+    // Without the keys and Finished none of these leads to an end.
+    for record in before {
+        assert!(!flight.server_out.connected);
+        flight.give(record);
+    }
+    assert!(flight.server_out.connected);
+    deliver_packets(
+        &mut flight.server_out,
+        &mut flight.client,
+        &mut flight.client_out,
     );
+    assert!(flight.client_out.connected);
 }
 
 #[test]
@@ -370,7 +425,7 @@ fn dtls12_pre_encryption_ciphertext_cannot_substitute_for_plaintext_ccs() {
         .expect("server emits protected Finished");
 
     // This is an undecryptable future-epoch control record, not a legitimate
-    // epoch-0 CCS. It must not make buffered Finished eligible for processing.
+    // epoch-0 CCS. It must not make a waiting Finished eligible for processing.
     let mut opaque = ccs.clone();
     opaque[3..5].copy_from_slice(&1u16.to_be_bytes());
     client
@@ -379,26 +434,26 @@ fn dtls12_pre_encryption_ciphertext_cannot_substitute_for_plaintext_ccs() {
     drain(&mut client, &mut client_out);
     client
         .handle_packet(finished)
-        .expect("discard premature Finished");
+        .expect("receive premature Finished");
     drain(&mut client, &mut client_out);
     assert!(
         !client_out.connected,
         "unauthenticated epoch-1 CCS must not enable peer encryption"
     );
 
+    // Nor does it when it comes after it. It is too short to be a record of these keys.
+    client.handle_packet(&opaque).expect("discard future CCS");
+    client
+        .handle_packet(finished)
+        .expect("receive premature Finished");
+    drain(&mut client, &mut client_out);
+    assert!(!client_out.connected);
+
     client.handle_packet(ccs).expect("receive genuine CCS");
     drain(&mut client, &mut client_out);
     assert!(
-        !client_out.connected,
-        "CCS cannot release a discarded Finished"
-    );
-    client
-        .handle_packet(finished)
-        .expect("receive retransmitted Finished");
-    drain(&mut client, &mut client_out);
-    assert!(
         client_out.connected,
-        "authenticated Finished completes the handshake"
+        "the Finished that waited completes the handshake"
     );
 }
 

@@ -203,6 +203,11 @@ impl Reassembly {
         }
     }
 
+    /// The memory that what waits takes, in bytes.
+    pub fn memory(&self) -> usize {
+        self.parts.iter().map(Part::cost).sum()
+    }
+
     /// Where the message with this number is, or where it would be.
     fn position(&self, seq: u16) -> usize {
         self.parts.partition_point(|part| part.message.seq < seq)

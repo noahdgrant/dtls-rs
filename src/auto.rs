@@ -33,7 +33,6 @@ use crate::buffer::Buf;
 use crate::crypto::ActiveKeyExchange;
 use crate::dtls12::message::Cookie;
 use crate::dtls12::message::SupportedGroupsExtension as Dtls12SupportedGroups;
-use crate::dtls12::message::{ContentType, DTLSRecord};
 use crate::dtls13::message::KeyShareClientHello;
 use crate::dtls13::message::KeyShareEntry;
 use crate::dtls13::message::Random;
@@ -41,9 +40,10 @@ use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::{Extension, ExtensionType};
+use crate::records::first_plain;
 use crate::sync::Arc;
 use crate::timer::HandshakeTimers;
-use crate::types::NamedGroup;
+use crate::types::{ContentType, NamedGroup};
 use crate::{Config, CryptoError, DtlsCertificate, Error, Output, SeededRng, TimeoutError};
 // Extension type constants
 const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
@@ -483,9 +483,8 @@ pub(crate) enum DetectedVersion {
 
 /// The alert in plaintext that a datagram begins with, and what is after it.
 pub(crate) fn split_alert(packet: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (rest, record) = DTLSRecord::parse(packet, 0, 0).ok()?;
-    let is_alert = record.content_type == ContentType::Alert && record.sequence.epoch == 0;
-    is_alert.then(|| (record.fragment(packet), rest))
+    let (record, len) = first_plain(packet)?;
+    (record.kind == ContentType::Alert).then_some((record.content, &packet[len..]))
 }
 
 /// Detect DTLS version from a server response (ServerHello or HelloVerifyRequest).

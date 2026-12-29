@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use dtls::crypto::Dtls12CipherSuite;
-use dtls::{Config, ConfigBuilder, Dtls, Error, HelloVerdict, InvalidStateError};
+use dtls::{Config, ConfigBuilder, CryptoError, Dtls, Error, HelloVerdict, InvalidStateError};
 use dtls::{Output, ProtocolVersion, PskResolver, SecurityError};
 use dtls::{VerifiedClientHello, verify_client_hello};
 
@@ -221,14 +221,54 @@ fn a_session_starts_with_a_verified_hello() {
 fn the_server_hello_has_the_numbers_of_the_hello() {
     let now = Instant::now();
     let (_, [_, mut second]) = hellos(now);
-    second[5..11].copy_from_slice(&[0xff; 6]);
+    second[5..11].copy_from_slice(&[0xff, 0xff, 0xff, 0xff, 0, 0]);
     second[13 + 5] = 3;
     let mut server = new(server_config(), now);
     let hello = verified(verify(&second));
     server.handle_client_hello(&hello, now).expect("start");
     let answer = drain(&mut server).0.remove(0);
-    assert_eq!(answer[5..11], [0xff; 6]);
+    assert_eq!(answer[5..11], [0xff, 0xff, 0xff, 0xff, 0, 0]);
     assert_eq!((answer[13], &answer[17..19]), (2, &[0, 3][..]));
+}
+
+/// RFC 6347, section 4.1: numbers do not begin again, so no record follows the last one.
+#[test]
+fn nothing_follows_the_last_record_number() {
+    let now = Instant::now();
+    let (_, [_, mut second]) = hellos(now);
+    second[5..11].copy_from_slice(&[0xff; 6]);
+    let mut server = new(server_config(), now);
+    let hello = verified(verify(&second));
+    let exhausted = CryptoError::SendSequenceNumberExhausted { epoch: 0 };
+    assert_eq!(
+        server.handle_client_hello(&hello, now),
+        Err(exhausted.into())
+    );
+    let packets = drain(&mut server).0;
+    let numbers: Vec<_> = packets.iter().map(|packet| &packet[5..11]).collect();
+    assert_eq!(numbers, [[0xff; 6]]);
+}
+
+/// RFC 6347, section 4.2.1: also the answers of a server that asks for the cookie itself.
+#[test]
+fn each_answer_to_a_hello_has_the_number_of_the_hello() {
+    let now = Instant::now();
+    let mut client = new_client(now);
+    let mut server = new(server_config(), now);
+    let mut hello = drain(&mut client).0.remove(0);
+    // Also one that comes again gets an answer with its own number.
+    for number in [7, 9] {
+        hello[10] = number;
+        server.handle_packet(&hello).expect("a hello");
+        let answer = drain(&mut server).0.remove(0);
+        assert_eq!((answer[10], answer[13]), (number, 3));
+        client.handle_packet(&answer).expect("a cookie");
+    }
+    let mut second = drain(&mut client).0.remove(0);
+    second[10] = 20;
+    server.handle_packet(&second).expect("a hello");
+    let answer = drain(&mut server).0.remove(0);
+    assert_eq!((answer[10], answer[13]), (20, 2));
 }
 
 #[test]

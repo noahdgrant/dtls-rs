@@ -3,8 +3,6 @@
 //! [`Records::next`] gives one record of a datagram after the other, and [`Records::seal`] makes one.
 //! What is in a record, and what the handshake is at, is for others to know.
 
-#![allow(dead_code)]
-
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ops::Range;

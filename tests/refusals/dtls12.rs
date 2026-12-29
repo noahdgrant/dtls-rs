@@ -8,7 +8,7 @@ use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
 use dtls::{
     CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
-    SrtpProfile,
+    SecurityError, SrtpProfile,
 };
 
 use crate::hashes::CountingHashes;
@@ -445,7 +445,8 @@ fn neither_side_takes_an_extension_twice() {
     }
 }
 
-/// AES-GCM shows the key of its MAC when a nonce is used again (RFC 5288, section 3).
+/// AES-GCM shows the key of its MAC when a nonce is used again. So the nonce is the epoch and the number
+/// (RFC 5288, section 3, and RFC 6655, section 3), or made from them (RFC 7905, section 2).
 #[test]
 fn each_record_has_another_nonce_and_sequence_number() {
     let ways = SIDES
@@ -463,7 +464,7 @@ fn each_record_has_another_nonce_and_sequence_number() {
         let mut protected = session.received.clone();
         protected.retain(|record| record[4] == 1);
         assert!(protected.len() > 300, "Finished and the data");
-        // The epoch and the number, and for some the nonce behind the header.
+        // The epoch and the number, and for some the same behind the header, as the nonce.
         let has_nonce = ![
             ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
             ECDHE_PSK_CHACHA20_POLY1305_SHA256,
@@ -472,10 +473,9 @@ fn each_record_has_another_nonce_and_sequence_number() {
         let places = [3..11, RECORD_HEADER..RECORD_HEADER + 8];
         for place in places.into_iter().take(1 + usize::from(has_nonce)) {
             let of = |record: &Vec<u8>| record[place.clone()].to_vec();
-            let mut different: Vec<_> = protected.iter().map(of).collect();
-            different.sort();
-            different.dedup();
-            assert_eq!(different.len(), protected.len());
+            let numbers: Vec<_> = protected.iter().map(of).collect();
+            let expected = (0..protected.len() as u64).map(|seq| (1 << 48 | seq).to_be_bytes());
+            assert_eq!(numbers, expected.collect::<Vec<_>>());
         }
     }
 }
@@ -639,7 +639,7 @@ fn a_verify_request_after_the_server_hello_changes_nothing() {
     }
 }
 
-/// Nobody can tell who sent it. It is not kept, so it takes no place that ChangeCipherSpec needs.
+/// Nobody can tell who sent it. Only the newest is kept, so it takes no place that ChangeCipherSpec needs.
 #[test]
 fn ciphertext_from_before_there_are_keys_does_no_harm() {
     let forged = |seq| record(HANDSHAKE, 1, seq, &[seq as u8; 40]);
@@ -804,6 +804,11 @@ fn a_record_of_an_epoch_that_does_not_exist_is_dropped() {
             let record = keys.seal_in(epoch, APPLICATION_DATA, 9, b"data");
             session.subject.give(&record);
             assert!(session.subject.data.is_empty(), "epoch {epoch}");
+            // Nor is it read as one of the epoch that there is.
+            let mut record = session.ours().seal(APPLICATION_DATA, 9, b"data");
+            record[3..5].copy_from_slice(&epoch.to_be_bytes());
+            session.subject.give(&record);
+            assert!(session.subject.data.is_empty(), "epoch {epoch}");
         }
     }
 }
@@ -844,6 +849,141 @@ fn a_changed_record_is_dropped_and_changes_nothing() {
         session.subject.give(&record);
         assert_eq!(session.subject.data, [b"data"]);
         assert!(!session.subject.close_notify);
+    }
+}
+
+/// RFC 5246, section 6.2.1.
+#[test]
+fn a_record_has_at_most_2_14_bytes_of_content() {
+    let most = vec![b'x'; 1 << 14];
+    let more = vec![b'x'; most.len() + 1];
+    for start in SIDES {
+        for suite in suites() {
+            let mut session = start(honest_with(suite));
+            session.give(APPLICATION_DATA, 1, &more);
+            assert!(session.subject.data.is_empty(), "{suite:04x}");
+            assert_eq!(session.subject.error, None);
+            session.give(APPLICATION_DATA, 1, &most);
+            assert_eq!(session.subject.data, [&most[..]]);
+
+            let sent = session.subject.dtls.send_application_data(&more);
+            assert_eq!(sent, Err(Error::RecordTooLarge));
+            session.subject.send(&most);
+            let opened = session.opened();
+            assert_eq!(opened.last(), Some(&most), "{suite:04x}");
+            assert!(!opened.contains(&more));
+        }
+    }
+}
+
+/// It is not sent later either.
+#[test]
+fn too_much_data_for_a_record_is_refused_before_there_is_a_session() {
+    for is_client in [true, false] {
+        let mut subject = with_psk(config(), is_client);
+        let more = vec![b'x'; (1 << 14) + 1];
+        let sent = subject.dtls.send_application_data(&more);
+        assert_eq!(sent, Err(Error::RecordTooLarge));
+        assert!(subject.dtls.send_application_data(&more[1..]).is_ok());
+    }
+}
+
+/// RFC 6347, section 4.1: the version is that of the session. What is authenticated has the right one, so
+/// the header is compared. That is no failure to authenticate.
+#[test]
+fn a_protected_record_of_another_version_is_dropped() {
+    let config = || config().authentication_failure_limit(0);
+    for is_client in [true, false] {
+        for suite in suites() {
+            let peer = honest_with(suite);
+            let subject = new(&peer, config(), is_client);
+            let mut session = match is_client {
+                true => Session::accept(peer, subject),
+                false => Session::connect(peer, subject),
+            };
+            let record = session.record(APPLICATION_DATA, 1, b"data");
+            for version in [[0xfe, 0xff], [0xfe, 0xfc], [0x03, 0x03]] {
+                let mut other = record.clone();
+                other[1..3].copy_from_slice(&version);
+                session.subject.give(&other);
+                assert!(session.subject.data.is_empty(), "{version:x?}");
+                assert_eq!(session.subject.error, None);
+            }
+            session.subject.give(&record);
+            assert_eq!(session.subject.data, [b"data"]);
+        }
+    }
+}
+
+/// Nothing vouches for a number in plaintext, so none keeps out those that are lower.
+#[test]
+fn a_plaintext_record_with_the_highest_number_changes_nothing() {
+    const LAST: u64 = (1 << 48) - 1;
+    let forged = record(ALERT, 0, LAST, &[1, 90]);
+    for (start, first) in [
+        (client as fn(Peer) -> Session, SERVER_HELLO),
+        (server, CLIENT_HELLO),
+    ] {
+        let mut peer = honest();
+        peer.forged = vec![(Part::Message(first), forged.clone())];
+        assert_connected(&mut start(peer));
+    }
+}
+
+/// RFC 6347, section 4.1.2.7: the session ends when more records than the limit do not authenticate, and
+/// the peer is told.
+#[test]
+fn the_session_ends_after_too_many_forged_records() {
+    const LIMIT: usize = 5;
+    let config = || config().authentication_failure_limit(LIMIT as u64);
+    for is_client in [true, false] {
+        for suite in suites() {
+            let peer = honest_with(suite);
+            let subject = new(&peer, config(), is_client);
+            let mut session = match is_client {
+                true => Session::accept(peer, subject),
+                false => Session::connect(peer, subject),
+            };
+            let mut forged = session.record(APPLICATION_DATA, 1, b"data");
+            damage(&mut forged);
+            let repeated = session.record(APPLICATION_DATA, 1, b"first");
+            session.subject.give(&repeated);
+            // Neither of these counts: it came before, or nothing protects it.
+            let mut changed = repeated.clone();
+            damage(&mut changed);
+            for _ in 0..2 * LIMIT {
+                session.subject.give(&changed);
+                session.subject.give(&record(HANDSHAKE, 0, 90, &[0; 40]));
+            }
+            // Those that authenticate do not set the number back.
+            for _ in 0..LIMIT {
+                session.subject.give(&forged);
+                session.give(APPLICATION_DATA, 1, b"good");
+            }
+            assert_eq!(session.subject.data.len(), 1 + LIMIT, "{suite:04x}");
+            assert_eq!(session.subject.error, None);
+
+            session.subject.give(&forged);
+            let error = SecurityError::AuthenticationFailureLimit;
+            assert_eq!(session.subject.error, Some(error.into()));
+            let bad_record_mac = [2, 20];
+            assert_eq!(session.opened().last(), Some(&bad_record_mac.to_vec()));
+            session.give(APPLICATION_DATA, 1, b"late");
+            assert_eq!(session.subject.data.len(), 1 + LIMIT);
+            let sent = session.subject.dtls.send_application_data(b"late");
+            assert_eq!(sent, Err(Error::ConnectionClosed));
+        }
+    }
+}
+
+/// RFC 6347, section 4.1: data is only in records of an epoch with keys.
+#[test]
+fn data_in_plaintext_is_dropped_during_the_handshake() {
+    for start in SIDES {
+        let mut peer = honest();
+        let data = record(APPLICATION_DATA, 0, 90, b"plaintext");
+        peer.forged = vec![(Part::ChangeCipherSpec, data)];
+        assert_connected(&mut start(peer));
     }
 }
 

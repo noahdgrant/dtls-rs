@@ -37,9 +37,11 @@ use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{DigitallySigned, SelectedTypes};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
+use crate::records::{Datagram, MAX_CONTENT};
 use crate::timer::HandshakeTimers;
 use crate::{
-    Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output, SeededRng,
+    Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output, SecurityError,
+    SeededRng,
 };
 
 /// DTLS client
@@ -228,10 +230,23 @@ impl Client {
         let Some(mut datagram) = self.engine.begin_datagram(packet) else {
             return Ok(());
         };
-        while self.engine.take_record(&mut datagram, self.last_now)? {
-            self.make_progress()?;
+        loop {
+            while self.take_record(&mut datagram)? {
+                self.make_progress()?;
+            }
+            match self.engine.next_datagram(datagram) {
+                Some(waiting) => datagram = waiting,
+                None => return Ok(()),
+            }
         }
-        Ok(())
+    }
+
+    fn take_record(&mut self, datagram: &mut Datagram) -> Result<bool, Error> {
+        let result = self.engine.take_record(datagram, self.last_now);
+        if let Err(Error::SecurityError(SecurityError::AuthenticationFailureLimit)) = result {
+            self.state = State::Closed;
+        }
+        result
     }
 
     /// What the verifier calls the peer, once the peer has proved who it is.
@@ -285,6 +300,10 @@ impl Client {
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed {
             return Err(Error::ConnectionClosed);
+        }
+
+        if data.len() > MAX_CONTENT {
+            return Err(Error::RecordTooLarge);
         }
 
         if self.state != State::AwaitApplicationData {
@@ -1184,7 +1203,7 @@ impl State {
             .map_err(Error::CryptoError)?;
 
         // Derive the encryption/decryption keys
-        client
+        let keys = client
             .engine
             .crypto_context_mut()
             .derive_keys(
@@ -1195,6 +1214,8 @@ impl State {
                 &mut scratch,
             )
             .map_err(Error::CryptoError)?;
+
+        client.engine.set_keys(keys);
 
         client.engine.push_buffer(out);
         client.engine.push_buffer(scratch);

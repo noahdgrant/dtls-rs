@@ -302,15 +302,6 @@ pub enum CryptoError {
     ClientRandomNotAvailable,
     /// The server random is not available.
     ServerRandomNotAvailable,
-    /// The client cipher has not been initialized.
-    ClientCipherNotInitialized,
-    /// The server cipher has not been initialized.
-    ServerCipherNotInitialized,
-    /// A write IV is not available for the requested side.
-    WriteIvNotAvailable {
-        /// Whether the missing write IV is for the client side.
-        is_client: bool,
-    },
     /// The DTLS 1.2 record IV length is unsupported for the selected suite.
     UnsupportedDtls12RecordIvLen {
         /// The unsupported record IV length.
@@ -1054,12 +1045,6 @@ impl fmt::Display for CryptoError {
             Self::MasterSecretNotAvailable => write!(f, "master secret not available"),
             Self::ClientRandomNotAvailable => write!(f, "client random not available"),
             Self::ServerRandomNotAvailable => write!(f, "server random not available"),
-            Self::ClientCipherNotInitialized => write!(f, "client cipher not initialized"),
-            Self::ServerCipherNotInitialized => write!(f, "server cipher not initialized"),
-            Self::WriteIvNotAvailable { is_client } => {
-                let side = if *is_client { "client" } else { "server" };
-                write!(f, "{side} write IV not available")
-            }
             Self::UnsupportedDtls12RecordIvLen { len, suite } => {
                 write!(f, "unsupported DTLS 1.2 record_iv_len={len} for {suite:?}")
             }

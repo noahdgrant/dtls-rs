@@ -30,7 +30,6 @@ mod auth;
 mod client;
 mod context;
 mod engine;
-pub mod incoming;
 pub mod message;
 mod queue;
 mod server;
