@@ -141,8 +141,19 @@ fn dtls13_pre_encryption_duplicate_at_queue_capacity_is_dropped() {
     assert_pre_encryption_records_need_no_queue_slot(true, 1);
 }
 
-#[test]
-fn dtls13_premature_corrupted_copy_does_not_block_retransmission() {
+/// A client of DTLS 1.3 that has sent its hello, the server, and the answer in records: the ServerHello,
+/// and what is protected.
+struct FirstFlight {
+    now: Instant,
+    client: Dtls,
+    server: Dtls,
+    client_out: Observed,
+    server_out: Observed,
+    hello: Vec<u8>,
+    ciphertext: Vec<Vec<u8>>,
+}
+
+fn dtls13_first_flight() -> FirstFlight {
     let now = Instant::now();
     let config = Arc::new(
         Config::builder()
@@ -171,28 +182,80 @@ fn dtls13_premature_corrupted_copy_does_not_block_retransmission() {
             .into_iter()
             .partition(|record| record[0] & 0xe0 == 0x20);
     assert!(!plaintext.is_empty(), "server emits ServerHello");
-    assert!(!ciphertext.is_empty(), "server emits encrypted handshake");
-
-    // A damaged copy arrives before the ServerHello needed to derive keys.
-    // Clean ciphertext also arrives before ServerHello and must be retransmitted.
-    let mut corrupted = ciphertext[0].clone();
-    *corrupted.last_mut().expect("ciphertext has tag") ^= 0x55;
-    client
-        .handle_packet(&corrupted)
-        .expect("discard premature damaged copy");
-    drain(&mut client, &mut client_out);
-    for record in ciphertext.iter().chain(&plaintext) {
-        client.handle_packet(record).expect("receive clean flight");
-        drain(&mut client, &mut client_out);
-    }
-    assert!(!client_out.connected, "early ciphertext was discarded");
-    retry_handshake(
+    assert!(ciphertext.len() > 1, "server emits encrypted handshake");
+    FirstFlight {
         now,
-        &mut client,
-        &mut server,
-        &mut client_out,
-        &mut server_out,
-    );
+        client,
+        server,
+        client_out,
+        server_out,
+        hello: plaintext.concat(),
+        ciphertext,
+    }
+}
+
+impl FirstFlight {
+    fn give(&mut self, datagram: &[u8]) {
+        self.client.handle_packet(datagram).expect("receive packet");
+        drain(&mut self.client, &mut self.client_out);
+    }
+
+    /// Whether both have connected once what the client has sent has come, and no time has passed.
+    fn completes_at_once(&mut self) -> bool {
+        deliver_packets(&mut self.client_out, &mut self.server, &mut self.server_out);
+        deliver_packets(&mut self.server_out, &mut self.client, &mut self.client_out);
+        self.client_out.connected && self.server_out.connected
+    }
+
+    fn completes_with_time(mut self) {
+        retry_handshake(
+            self.now,
+            &mut self.client,
+            &mut self.server,
+            &mut self.client_out,
+            &mut self.server_out,
+        );
+    }
+}
+
+/// RFC 9147, section 4.2.1: it can be kept until its keys are there.
+#[test]
+fn dtls13_flight_from_before_the_server_hello_waits_for_it() {
+    let mut flight = dtls13_first_flight();
+    flight.give(&flight.ciphertext.concat());
+    assert!(!flight.client_out.connected);
+    flight.give(&flight.hello.clone());
+    assert!(flight.client_out.connected);
+    assert!(flight.completes_at_once());
+}
+
+/// Only the newest datagram waits, and the server sends the others again.
+#[test]
+fn dtls13_premature_corrupted_copy_does_not_block_retransmission() {
+    for forged_is_last in [false, true] {
+        let mut flight = dtls13_first_flight();
+        let mut corrupted = flight.ciphertext[0].clone();
+        *corrupted.last_mut().expect("ciphertext has tag") ^= 0x55;
+        let mut early = flight.ciphertext.clone();
+        early.insert(if forged_is_last { early.len() } else { 0 }, corrupted);
+        for record in &early {
+            flight.give(record);
+        }
+        flight.give(&flight.hello.clone());
+        assert!(!flight.completes_at_once(), "one datagram waits, not all");
+        flight.completes_with_time();
+    }
+}
+
+/// The same if all that waits is a forged datagram that has taken the place of the whole flight.
+#[test]
+fn dtls13_forged_datagram_in_place_of_the_flight_only_costs_time() {
+    let mut flight = dtls13_first_flight();
+    flight.give(&flight.ciphertext.concat());
+    flight.give(&pre_encryption_record(true, 2, 0));
+    flight.give(&flight.hello.clone());
+    assert!(!flight.completes_at_once());
+    flight.completes_with_time();
 }
 
 /// The records of the last flight of a DTLS 1.2 client, which its server awaits.

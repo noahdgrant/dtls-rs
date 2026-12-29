@@ -1141,8 +1141,8 @@ impl Dtls {
     /// buffered internally and returns `Ok(data.len())`. An empty slice also
     /// returns `Ok(0)` on success; this does not indicate handshake readiness.
     ///
-    /// In DTLS 1.2, `data` goes in one record, which can have 2^14 bytes (RFC 5246, section 6.2.1).
-    /// For more the error is [`Error::RecordTooLarge`]: nothing was sent, and the session goes on.
+    /// `data` goes in one record, which can have 2^14 bytes (RFC 5246, section 6.2.1, and RFC 8446,
+    /// section 5.1). For more the error is [`Error::RecordTooLarge`]: nothing was sent, and the session goes on.
     /// After any other error there may be an alert for the peer, so poll until [`Output::Timeout`]
     /// before you drop this.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {

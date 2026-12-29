@@ -216,7 +216,7 @@ struct Parsed<'a> {
 
 /// Read the first record of a datagram, if it has all of a ClientHello and nothing else.
 fn parse(datagram: &[u8]) -> Option<Parsed<'_>> {
-    let (record, len) = first_plain(datagram)?;
+    let (record, len) = first_plain(datagram, ProtocolVersion::DTLS1_2)?;
     if record.kind != ContentType::Handshake {
         return None;
     }

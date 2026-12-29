@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
-    FatalAlert, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
+    FatalAlert, RecordOverflow, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
-use dtls::UnexpectedMessageError::MalformedHandshake;
+use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup};
 use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
@@ -783,15 +783,20 @@ fn nothing_in_plaintext_counts_after_the_handshake() {
     let server = Session::connect(honest(), subject(config(), false));
     for mut session in [client, server] {
         let finished = message(FINISHED, 5, &[0; 32]);
+        // One that comes again asks for the last flight.
+        let repeated = message(FINISHED, 1, &[0; 32]);
+        session.subject.take();
         for (content_type, content) in [
             (APPLICATION_DATA, &b"plaintext"[..]),
             (ALERT, &[2, 40]),
             (ALERT, &[1, 0]),
             (HANDSHAKE, &finished),
+            (HANDSHAKE, &repeated),
             (CHANGE_CIPHER_SPEC, &[1]),
         ] {
             session.subject.give(&record(content_type, 0, 90, content));
         }
+        assert!(session.subject.take().is_empty());
         session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
         assert_eq!(session.subject.data, [b"data"]);
         assert_eq!(session.subject.error, None);
@@ -937,7 +942,6 @@ fn a_record_is_acknowledged_if_all_of_it_was_kept() {
         (&ticket(next + 9), false),
         (&far, false),
         (&cut, false),
-        (&[], false),
         (&ticket(next), true),
         // They came before.
         (&ticket(next), true),
@@ -1005,22 +1009,79 @@ fn a_ticket_from_before_a_key_update_is_still_there_after_it() {
     assert_eq!(session.subject.error, None);
 }
 
-/// RFC 9147, section 6.1: messages of epoch 3 come after the handshake. If one overtakes the Finished, it
-/// has to come again, so it is not acknowledged.
-#[test]
-fn a_key_update_from_before_finished_has_to_come_again() {
+/// A server whose client has sent this KeyUpdate before its Finished.
+fn server_with_an_early_key_update() -> Session {
     let mut peer = honest();
     peer.without_messages = vec![FINISHED];
     let mut session = server(peer);
     let update = message(KEY_UPDATE, session.message_seq + 1, &[0]);
     session.give(HANDSHAKE, DATA_EPOCH, &update);
+    assert_eq!(session.subject.error, None);
+    assert!(session.subject.take().is_empty(), "no answer to it yet");
+    session
+}
+
+const EARLY_KEY_UPDATE: (u64, u64) = (DATA_EPOCH as u64, 0);
+/// Certificate, CertificateVerify and Finished of a client.
+const FLIGHT_OF_CLIENT: [(u64, u64); 3] = [(2, 0), (2, 1), (2, 2)];
+
+/// RFC 9147, section 6.1: messages of epoch 3 come after the handshake. If one overtakes the Finished, it
+/// waits for it, and is only acknowledged then.
+#[test]
+fn a_key_update_from_before_finished_waits_for_it() {
+    for is_ack_lost in [false, true] {
+        let mut session = server_with_an_early_key_update();
+        let finished = message(FINISHED, session.message_seq, &session.finished_of_client());
+        session.finish();
+        assert!(session.subject.connected);
+        if is_ack_lost {
+            // The client sends its Finished again, as nobody has acknowledged it.
+            assert!(!session.subject.take().is_empty());
+            session.give(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
+            assert_eq!(acknowledged(&mut session), FLIGHT_OF_CLIENT);
+        } else {
+            let expected = [&FLIGHT_OF_CLIENT[..], &[EARLY_KEY_UPDATE]].concat();
+            assert_eq!(acknowledged(&mut session), expected);
+        }
+
+        session.has_updated_keys();
+        session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"data");
+        session.update_keys();
+        session.give(APPLICATION_DATA, DATA_EPOCH + 2, b"more");
+        assert_eq!(session.subject.data, [&b"data"[..], b"more"]);
+        session.subject.send(b"to the client");
+        let last = session.opened().last().expect("a record");
+        assert_eq!(last.3, b"to the client");
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// Only the newest of what comes too early waits. What it takes the place of has to come again, so it is
+/// not acknowledged.
+#[test]
+fn a_key_update_that_lost_its_place_has_to_come_again() {
+    let mut session = server_with_an_early_key_update();
+    session.give(APPLICATION_DATA, DATA_EPOCH, b"early");
     session.finish();
     assert!(session.subject.connected);
-    let early = (u64::from(DATA_EPOCH), 0);
-    assert!(!acknowledged(&mut session).contains(&early));
+    assert_eq!(acknowledged(&mut session), FLIGHT_OF_CLIENT);
+    assert_eq!(session.subject.data, [b"early"]);
     session.update_keys();
     session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"data");
-    assert_eq!(session.subject.data, [b"data"]);
+    assert_eq!(session.subject.data, [&b"early"[..], b"data"]);
+    assert_eq!(session.subject.error, None);
+}
+
+/// RFC 9147, section 4.2.1: it waits for the keys.
+#[test]
+fn a_client_reads_data_from_before_finished_once_that_has_come() {
+    let mut peer = honest();
+    peer.data_before_finished = Some(b"early".to_vec());
+    let mut session = client(peer);
+    assert!(session.subject.connected);
+    assert_eq!(session.subject.data, [b"early"]);
+    session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
+    assert_eq!(session.subject.data, [&b"early"[..], b"data"]);
 }
 
 /// RFC 9147, section 6.1: only epoch 2 has messages of the handshake, and nothing of it counts later.
@@ -1079,18 +1140,113 @@ fn an_ack_for_the_last_flight_is_protected() {
     }
 }
 
-/// It is all padding, and the type is missing (RFC 8446, section 5.4).
+/// The last record of dtls-rs is this alert, and the session is over.
+#[track_caller]
+fn assert_ended_with(session: &mut Session, error: Error, description: u8) {
+    assert_eq!(session.subject.error, Some(error));
+    let last = session.opened().last().expect("an alert");
+    assert_eq!((last.0, last.2), (DATA_EPOCH, ALERT));
+    assert_eq!(last.3, [2, description]);
+    session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
+    assert!(session.subject.data.is_empty());
+    let sent = session.subject.dtls.send_application_data(b"data");
+    assert_eq!(sent, Err(Error::ConnectionClosed));
+}
+
+/// RFC 8446, sections 5.1 and 5.4: a record with no type, and an alert or a handshake record with nothing
+/// in it. Data can be empty.
 #[test]
-fn a_record_of_only_zeros_is_dropped() {
+fn a_record_that_must_not_be_empty_ends_the_session() {
+    const UNEXPECTED_MESSAGE: u8 = 10;
     for start in SIDES {
-        let mut session = start(honest());
-        let first = session.seq[usize::from(DATA_EPOCH)];
-        let zeros = session.ours(DATA_EPOCH).seal_inner(first, &[0; 20]);
-        session.subject.give(&zeros);
-        session.seq[usize::from(DATA_EPOCH)] += 1;
-        session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
-        assert_eq!(session.subject.data, [b"data"]);
+        for inner in [&[0; 20][..], &[ALERT, 0, 0], &[HANDSHAKE]] {
+            let mut session = start(honest());
+            session.give(APPLICATION_DATA, DATA_EPOCH, b"");
+            assert_eq!(session.subject.data.pop().as_deref(), Some(&b""[..]));
+            let seq = session.seq[usize::from(DATA_EPOCH)];
+            session.seq[usize::from(DATA_EPOCH)] += 1;
+            let empty = session.ours(DATA_EPOCH).seal_inner(seq, inner);
+            session.subject.give(&empty);
+            let error = Error::UnexpectedMessage(EmptyRecord);
+            assert_ended_with(&mut session, error, UNEXPECTED_MESSAGE);
+        }
     }
+}
+
+/// Anyone can send one in plaintext.
+#[test]
+fn an_empty_record_in_plaintext_is_dropped() {
+    for (start, kind) in [(client as fn(_) -> _, SERVER_HELLO), (server, CLIENT_HELLO)] {
+        let mut peer = honest();
+        peer.forged = [0, ALERT, HANDSHAKE]
+            .map(|content_type| (Part::Message(kind), record(content_type, 0, 90, &[])))
+            .to_vec();
+        let session: Session = start(peer);
+        assert!(session.subject.connected);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 8446, sections 5.1 to 5.4: with its type and padding it has one byte more.
+#[test]
+fn a_record_has_at_most_2_14_bytes_of_content() {
+    let most = vec![b'x'; 1 << 14];
+    let more = vec![b'x'; most.len() + 1];
+    let mut padded = vec![0; most.len() + 2];
+    padded[..2].copy_from_slice(&[b'x', APPLICATION_DATA]);
+    const RECORD_OVERFLOW: u8 = 22;
+    for start in SIDES {
+        for suite in SUITES {
+            for too_long in [&padded[..], &[&more[..], &[APPLICATION_DATA]].concat()] {
+                let mut session = start(peer(suite));
+                session.give(APPLICATION_DATA, DATA_EPOCH, &most);
+                assert_eq!(session.subject.data.pop().as_ref(), Some(&most));
+
+                let sent = session.subject.dtls.send_application_data(&more);
+                assert_eq!(sent, Err(Error::RecordTooLarge));
+                session.subject.send(&most);
+                assert_eq!(session.opened().last().expect("a record").3, most);
+
+                let seq = session.seq[usize::from(DATA_EPOCH)];
+                session.seq[usize::from(DATA_EPOCH)] += 1;
+                let record = session.ours(DATA_EPOCH).seal_inner(seq, too_long);
+                session.subject.give(&record);
+                let error = Error::SecurityError(RecordOverflow);
+                assert_ended_with(&mut session, error, RECORD_OVERFLOW);
+            }
+        }
+    }
+}
+
+/// It is not sent later either.
+#[test]
+fn too_much_data_for_a_record_is_refused_before_there_is_a_session() {
+    for is_client in [true, false] {
+        let mut subject = subject(config(), is_client);
+        let more = vec![b'x'; (1 << 14) + 1];
+        let sent = subject.dtls.send_application_data(&more);
+        assert_eq!(sent, Err(Error::RecordTooLarge));
+        assert!(subject.dtls.send_application_data(&more[1..]).is_ok());
+    }
+}
+
+/// RFC 9147, section 6.1: a client repeats its last flight there, and can say that it has failed. All else
+/// belongs in later epochs. That an ACK there is for no KeyUpdate has a test of its own.
+#[test]
+fn only_an_alert_of_the_epoch_of_the_handshake_counts_after_it() {
+    let mut session = server(honest());
+    let update = message(KEY_UPDATE, session.message_seq, &[0]);
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &update);
+    session.give(APPLICATION_DATA, HANDSHAKE_EPOCH, b"no data");
+    assert_eq!(acknowledged(&mut session), FLIGHT_OF_CLIENT);
+    session.update_keys();
+    session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"data");
+    assert_eq!(session.subject.data, [b"data"]);
+    assert_eq!(session.subject.error, None);
+
+    session.give(ALERT, HANDSHAKE_EPOCH, &[2, 40]);
+    let alert = FatalAlert { description: 40 };
+    assert_eq!(session.subject.error, Some(Error::SecurityError(alert)));
 }
 
 #[test]

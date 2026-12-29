@@ -83,10 +83,6 @@ pub enum Refused {
     /// Its form shows that it is none, so no cipher has seen it.
     Malformed,
     /// It authenticates, and has more than a record of DTLS 1.3 may have.
-    #[cfg_attr(
-        not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-        expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-    )]
     TooLong,
 }
 
@@ -205,16 +201,14 @@ impl Records {
     }
 
     /// Send nothing more in this epoch.
-    #[cfg_attr(
-        not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-        expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-    )]
     pub fn stop_sending(&mut self, epoch: u16) {
         self.send.retain(|e| e.epoch != epoch);
     }
 
+    /// It has to be later than all that were read before.
     pub fn start_reading(&mut self, epoch: RecvEpoch) {
-        self.newest = self.newest.max(epoch.epoch);
+        debug_assert!(epoch.epoch > self.newest);
+        self.newest = epoch.epoch;
         self.recv.push(epoch);
     }
 
@@ -481,11 +475,12 @@ fn number_len(flags: u8) -> usize {
     if flags & HAS_16_BIT_NUMBER != 0 { 2 } else { 1 }
 }
 
-/// The first record of a datagram, if it is one of epoch 0, and how long it is.
-pub fn first_plain(datagram: &[u8]) -> Option<(PlainRecord<'_>, usize)> {
+/// The first record of a datagram, if it is one of epoch 0 in this version, and how long it is.
+pub fn first_plain(datagram: &[u8], version: ProtocolVersion) -> Option<(PlainRecord<'_>, usize)> {
     let head = Head::read(datagram).filter(|head| head.epoch == 0)?;
     let record = &datagram[..head.len];
-    let kind = plain_kind(record)?;
+    let is_13 = version == ProtocolVersion::DTLS1_3;
+    let kind = Plain { is_13 }.kind(record)?;
     let plain = PlainRecord {
         kind,
         number: number_of(record),
@@ -788,10 +783,6 @@ impl Protection for Cbc12 {
 }
 
 /// A suite of DTLS 1.3 (RFC 9147, section 4).
-#[cfg_attr(
-    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-)]
 pub struct Aead13 {
     suite: &'static dyn SupportedDtls13CipherSuite,
     cipher: Box<dyn Cipher>,
@@ -800,10 +791,6 @@ pub struct Aead13 {
     number_key: Buf,
 }
 
-#[cfg_attr(
-    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-)]
 impl Aead13 {
     /// How much of the ciphertext the mask of a number comes from. No record has less.
     const SAMPLE_LEN: usize = 16;
@@ -925,10 +912,6 @@ impl Protection for Aead13 {
 
 /// The number that is nearest to `expected`, of those that end in these bits (RFC 9147, section 4.2.2).
 /// `None` if it is none that a record can have.
-#[cfg_attr(
-    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-)]
 fn nearest(expected: u64, low: u64, bits: u32) -> Option<u64> {
     let window = 1 << bits;
     let same_window = expected & !(window - 1) | low;
@@ -1480,7 +1463,8 @@ mod tests {
             record[0] = kind;
             let is_taken = (20..=22).contains(&kind);
             assert_eq!(read(&mut records_12(), &record).len(), is_taken.into());
-            assert_eq!(first_plain(&record).is_some(), is_taken);
+            let first = first_plain(&record, ProtocolVersion::DTLS1_2);
+            assert_eq!(first.is_some(), is_taken);
         }
     }
 
@@ -1532,13 +1516,19 @@ mod tests {
     fn the_first_record_of_a_datagram_is_read_without_keys() {
         let hello = plain(HANDSHAKE, 0, 9, b"hello");
         let packet = [&hello[..], &plain(HANDSHAKE, 1, 0, b"more")].concat();
-        let (first, len) = first_plain(&packet).expect("a record");
-        assert_eq!((first.kind, first.number), (HANDSHAKE, 9));
-        assert_eq!((first.content, len), (&b"hello"[..], hello.len()));
-        assert!(first_plain(&packet[len..]).is_none());
-        assert!(first_plain(&hello[..len - 1]).is_none());
+        let mut of_version_3 = hello.clone();
+        of_version_3[1..3].copy_from_slice(&[3, 3]);
         let too_large = plain(HANDSHAKE, 0, 9, &vec![0; MAX_CONTENT + 1]);
-        assert!(first_plain(&too_large).is_none());
+        for version in [ProtocolVersion::DTLS1_2, ProtocolVersion::DTLS1_3] {
+            let (first, len) = first_plain(&packet, version).expect("a record");
+            assert_eq!((first.kind, first.number), (HANDSHAKE, 9));
+            assert_eq!((first.content, len), (&b"hello"[..], hello.len()));
+            for none in [&packet[len..], &hello[..len - 1], &too_large] {
+                assert!(first_plain(none, version).is_none());
+            }
+            let is_13 = version == ProtocolVersion::DTLS1_3;
+            assert_eq!(first_plain(&of_version_3, version).is_some(), is_13);
+        }
     }
 
     /// A record of DTLS 1.3 with any header and padding, in epoch `flags & 3`.
