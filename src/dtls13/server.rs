@@ -389,7 +389,7 @@ impl Server {
         let epoch = self.engine.app_send_epoch();
         let sent = self
             .engine
-            .create_record(ContentType::ApplicationData, epoch, false, |body| {
+            .create_record(ContentType::ApplicationData, epoch, |body| {
                 body.extend_from_slice(data);
             });
         self.close_if_ended();
@@ -408,7 +408,7 @@ impl Server {
         }
         let epoch = self.engine.app_send_epoch();
         self.engine
-            .create_record(ContentType::Alert, epoch, false, |body| {
+            .create_record(ContentType::Alert, epoch, |body| {
                 body.push(1); // level: legacy (ignored in DTLS 1.3)
                 body.push(0); // description: close_notify
             })?;
@@ -421,7 +421,14 @@ impl Server {
         Ok(())
     }
 
+    /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), InternalError> {
+        self.run_states()?;
+        self.engine.send_flight()?;
+        Ok(())
+    }
+
+    fn run_states(&mut self) -> Result<(), InternalError> {
         loop {
             let prev_state = self.state;
 
@@ -913,7 +920,7 @@ impl State {
             let epoch = server.engine.app_send_epoch();
             server
                 .engine
-                .create_record(ContentType::Alert, epoch, false, |body| {
+                .create_record(ContentType::Alert, epoch, |body| {
                     body.push(2); // legacy level (ignored in DTLS 1.3)
                     body.push(116); // certificate_required
                 })?;
@@ -954,9 +961,6 @@ impl State {
                 .rev()
                 .map(LocalEvent::PeerCert),
         );
-
-        // Client's Certificate means our flight was received; stop retransmitting
-        server.engine.flight_stop_resend_timers();
 
         Ok(Self::AwaitCertificateVerify)
     }
@@ -1093,9 +1097,6 @@ impl State {
         // ACK the client's epoch-2 flight so it stops retransmitting
         server.engine.send_ack_retransmittable()?;
 
-        // Stop flight timers - handshake complete
-        server.engine.flight_stop_resend_timers();
-
         // Emit Connected event
         server.local_events.push_back(LocalEvent::Connected);
 
@@ -1136,14 +1137,11 @@ impl State {
                 server.queued_data.len()
             );
             for data in server.queued_data.drain(..) {
-                server.engine.create_record(
-                    ContentType::ApplicationData,
-                    epoch,
-                    false,
-                    |body| {
+                server
+                    .engine
+                    .create_record(ContentType::ApplicationData, epoch, |body| {
                         body.extend_from_slice(&data);
-                    },
-                )?;
+                    })?;
             }
         }
 

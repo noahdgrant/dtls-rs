@@ -3371,20 +3371,8 @@ tests = [
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'fn can_update_keys('
-code = '!self.has_unacknowledged_flight()'
+code = 'self.flight.is_empty()'
 broken = 'true'
-
-[[check]]
-name = "13-one-key-update/server"
-what = "A server waits for an ACK of its flight after the Finished of the client"
-rfc = "RFC 9147, section 7.1"
-tests = ["refusals::dtls13::a_server_updates_its_keys_after_finished"]
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-after = 'pub fn send_ack_retransmittable('
-code = 'self.flight_clear_resends();'
-broken = '{}'
 
 [[check]]
 name = "13-one-key-update/answer"
@@ -3609,7 +3597,7 @@ broken = '!self.config.ignore_unprotected_alerts()'
 name = "13-plaintext-ack"
 what = "An ACK in plaintext does nothing"
 rfc = "RFC 9147, section 7.2"
-tests = ["refusals::dtls13::an_ack_in_plaintext_does_not_stand_in_for_an_answer"]
+tests = ["refusals::dtls13::an_ack_in_plaintext_acknowledges_no_server_hello"]
 
 [[check.places]]
 file = "src/records.rs"
@@ -3753,9 +3741,9 @@ rfc = "RFC 9147, section 7"
 tests = ["dtls13::rcgen::retransmit::dtls13_recovers_from_losing_any_server_flight_datagram"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'entry.epoch as u64 == ack_epoch && entry.was_sent_as(ack_seq)'
-broken = '{ let _ = (ack_epoch, ack_seq); true }'
+file = "src/flight.rs"
+code = 'u64::from(sent.0.epoch) == epoch && sent.0.sequence_number == number'
+broken = '{ let _ = (sent, epoch, number); true }'
 
 # Limits
 
@@ -3763,16 +3751,11 @@ broken = '{ let _ = (ack_epoch, ack_seq); true }'
 name = "13-ack-length"
 what = "An ACK is as long as it says, and has whole record numbers"
 rfc = "RFC 9147, section 7"
-tests = ["changed_messages::certificates_in_dtls_13"]
+tests = ["lib::dtls13::engine::tests::malformed_ack_record_number_vector_is_ignored"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'entries_data.len() != record_numbers_len || !record_numbers_len.is_multiple_of(16)'
-broken = 'false'
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'offset + 16 > entries_data.len()'
+code = 'numbers.len() != len || !numbers.len().is_multiple_of(16)'
 broken = 'false'
 
 [[check]]
@@ -4629,6 +4612,139 @@ code = 'self.peer_encryption_enabled'
 broken = 'true'
 
 [[check]]
+name = "13-flight-acknowledged"
+what = "What the peer has acknowledged does not go again"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::flight::tests::what_is_acknowledged_does_not_go_again"]
+
+[[check.places]]
+file = "src/flight.rs"
+after = 'fn lacking(&self, mut from: u32)'
+code = 'from.max(range.end)'
+broken = 'from'
+
+[[check]]
+name = "13-flight-acknowledged/lost"
+what = "An ACK for a part of a message counts for all of it"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::flight::tests::what_is_acknowledged_does_not_go_again"]
+
+[[check.places]]
+file = "src/flight.rs"
+after = 'pub fn acknowledge('
+code = 'item.acknowledge(piece.range.clone())'
+broken = 'item.acknowledge(0..item.len())'
+
+[[check]]
+name = "13-flight-memory"
+what = "The records of a flight are remembered after it has ended"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::dtls13::engine::tests::a_flight_that_goes_often_can_be_acknowledged"]
+
+[[check.places]]
+file = "src/flight.rs"
+after = 'Forget all, and give the memory back.'
+code = 'self.0 = Vec::new();'
+broken = '{}'
+
+[[check]]
+name = "13-flight-any-ack"
+what = "Only an ACK for one of the newest records counts"
+rfc = "RFC 9147, section 7.2"
+tests = [
+  "lib::dtls13::engine::tests::a_flight_that_goes_often_can_be_acknowledged",
+  "dtls13::ack::an_ack_counts_for_the_first_transmission_of_a_long_flight",
+]
+
+[[check.places]]
+file = "src/flight.rs"
+code = 'self.0.push((number, piece));'
+broken = '{ self.0.drain(..self.0.len().saturating_sub(63)); self.0.push((number, piece)); }'
+
+[[check]]
+name = "13-flight-server-hello"
+what = "An ACK with keys is also for the ServerHello"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::dtls13::engine::tests::an_ack_with_keys_is_also_for_the_server_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.flight.acknowledge_epoch(0);'
+broken = '{}'
+
+[[check]]
+name = "13-flight-answered"
+what = "The answer of a client ends the flight of the server"
+rfc = "RFC 9147, section 7.1"
+tests = [
+  "refusals::dtls13::a_server_repeats_its_flight_until_the_client_answers",
+  "refusals::dtls13::a_server_updates_its_keys_after_finished",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.is_client && epoch == HANDSHAKE_EPOCH && !self.release_app_data'
+broken = 'false'
+
+[[check]]
+name = "13-flight-answered/epoch"
+what = "A part of a hello in plaintext ends the flight of the server"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_part_of_a_hello_does_not_end_the_retry"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.is_client && epoch == HANDSHAKE_EPOCH && !self.release_app_data'
+broken = '!self.is_client && !self.release_app_data'
+
+[[check]]
+name = "13-flight-rest"
+what = "A resend begins anew before all of the flight has gone"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["dtls13::rcgen::retransmit::dtls13_a_flight_can_be_longer_than_the_queue"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'What had no room goes first.'
+code = '!self.flight.is_due()'
+broken = 'true'
+
+[[check]]
+name = "13-flight-new-datagram"
+what = "A resend goes in a datagram that still waits"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["lib::dtls13::engine::tests::a_resend_begins_a_datagram"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn flight_resend('
+code = 'self.seal_current_datagram();'
+broken = '{}'
+
+[[check]]
+name = "13-flight-before-data"
+what = "Data goes before a KeyUpdate that had no room"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["dtls13::rcgen::key_update::dtls13_a_key_update_without_room_goes_before_data"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn create_record<F>('
+code = 'self.send_flight()?;'
+broken = '{}'
+
+[[check]]
+name = "13-saved-ack"
+what = "An ACK that had no room does not come again"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["lib::dtls13::engine::tests::a_saved_ack_without_room_is_not_lost"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.saved_ack = Some((epoch, ack));'
+broken = '{ if sent.is_ok() { self.saved_ack = Some((epoch, ack)); } }'
+
+[[check]]
 name = "13-ack-epoch"
 what = "An ACK does not count for a record of a higher epoch"
 rfc = "RFC 9147, section 7"
@@ -4647,8 +4763,8 @@ tests = ["refusals::dtls13::a_key_update_waits_until_its_record_is_acknowledged"
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.flight_saved_records.iter().all(|e| e.acked)'
-broken = 'true'
+code = '!self.flight.is_acknowledged()'
+broken = 'false'
 
 [[check]]
 name = "13-ack-kept"

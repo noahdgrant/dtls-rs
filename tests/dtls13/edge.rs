@@ -1880,7 +1880,7 @@ fn dtls13_half_closed_local_no_retransmit() {
     }
 
     // handle_timeout → make_progress → creates KeyUpdate, arms flight timer.
-    // This puts KeyUpdate records into flight_saved_records for retransmission.
+    // The KeyUpdate goes again until its ACK comes.
     now += Duration::from_millis(10);
     client.handle_timeout(now).expect("client timeout");
     let client_out = drain_outputs(&mut client);

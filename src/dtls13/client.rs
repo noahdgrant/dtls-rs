@@ -334,7 +334,7 @@ impl Client {
         let epoch = self.engine.app_send_epoch();
         let sent = self
             .engine
-            .create_record(ContentType::ApplicationData, epoch, false, |body| {
+            .create_record(ContentType::ApplicationData, epoch, |body| {
                 body.extend_from_slice(data);
             });
         self.close_if_ended();
@@ -353,7 +353,7 @@ impl Client {
         }
         let epoch = self.engine.app_send_epoch();
         self.engine
-            .create_record(ContentType::Alert, epoch, false, |body| {
+            .create_record(ContentType::Alert, epoch, |body| {
                 body.push(1); // level: legacy (ignored in DTLS 1.3)
                 body.push(0); // description: close_notify
             })?;
@@ -366,7 +366,14 @@ impl Client {
         Ok(())
     }
 
+    /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), InternalError> {
+        self.run_states()?;
+        self.engine.send_flight()?;
+        Ok(())
+    }
+
+    fn run_states(&mut self) -> Result<(), InternalError> {
         loop {
             let prev_state = self.state;
 
@@ -1026,7 +1033,7 @@ impl State {
         debug!("Sending Certificate");
 
         // Start a new flight for the client's Certificate/CertificateVerify/Finished.
-        // This clears the old ClientHello flight from flight_saved_records.
+        // This clears the old ClientHello flight.
         client.engine.flight_begin(5);
 
         let has_cert = !client.engine.certificate_der().is_empty();
@@ -1154,14 +1161,11 @@ impl State {
                 client.queued_data.len()
             );
             for data in client.queued_data.drain(..) {
-                client.engine.create_record(
-                    ContentType::ApplicationData,
-                    epoch,
-                    false,
-                    |body| {
+                client
+                    .engine
+                    .create_record(ContentType::ApplicationData, epoch, |body| {
                         body.extend_from_slice(&data);
-                    },
-                )?;
+                    })?;
             }
         }
 
@@ -1726,7 +1730,7 @@ mod tests {
             ] {
                 if same_record {
                     server
-                        .create_record(ContentType::Handshake, 3, false, |fragment| {
+                        .create_record(ContentType::Handshake, 3, |fragment| {
                             for &(seq, msg_type, body) in messages {
                                 let packet = epoch0_handshake_packet(msg_type, seq, body);
                                 fragment.extend_from_slice(&packet[13..]);
@@ -1737,7 +1741,7 @@ mod tests {
                     for &(seq, msg_type, body) in messages {
                         let packet = epoch0_handshake_packet(msg_type, seq, body);
                         server
-                            .create_record(ContentType::Handshake, 3, false, |fragment| {
+                            .create_record(ContentType::Handshake, 3, |fragment| {
                                 fragment.extend_from_slice(&packet[13..]);
                             })
                             .expect("send post-handshake message");
@@ -1814,7 +1818,7 @@ mod tests {
             ] {
                 let packet = epoch0_handshake_packet(msg_type, seq, body);
                 server
-                    .create_record(ContentType::Handshake, 3, false, |fragment| {
+                    .create_record(ContentType::Handshake, 3, |fragment| {
                         fragment.extend_from_slice(&packet[13..]);
                     })
                     .expect("send post-handshake message");
@@ -1844,7 +1848,7 @@ mod tests {
             }
             assert!(client.engine.is_reading(4));
             server
-                .create_record(ContentType::ApplicationData, 3, false, |body| {
+                .create_record(ContentType::ApplicationData, 3, |body| {
                     body.extend_from_slice(b"after tickets");
                 })
                 .expect("send application data");

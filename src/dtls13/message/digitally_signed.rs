@@ -1,3 +1,4 @@
+#[cfg(test)]
 use crate::buffer::Buf;
 use crate::types::SignatureScheme;
 use core::ops::Range;
@@ -35,6 +36,7 @@ impl DigitallySigned {
         ))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         output.extend_from_slice(&self.scheme.as_u16().to_be_bytes());
         let signature = self.signature(buf);

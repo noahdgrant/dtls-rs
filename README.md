@@ -30,8 +30,6 @@ Your application decides whether to trust a certificate or a raw public key. Thi
 
 The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 against mbedTLS too. They do so over a link that loses, repeats, delays and reorders datagrams as well.
 
-**A handshake of DTLS 1.3 can hang**, until it times out, when a client acknowledges an earlier transmission of the ServerHello. The tests named `known_failure_…` show it.
-
 Peers made for the tests send wrong messages, which it has to refuse, and a script breaks each security check in turn to see that a test fails.
 
 ## What does not
