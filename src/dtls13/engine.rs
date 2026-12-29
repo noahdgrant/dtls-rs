@@ -2650,6 +2650,8 @@ mod tests {
         engine.create_key_update(request).expect("the last one");
         assert!(engine.key_update_in_flight);
         assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
+        engine.process_ack(3, &ack_for(&[(3, 0)])).expect("an ACK");
+        assert!(!engine.key_update_in_flight);
 
         engine.create_key_update(request).expect("none is made");
         assert!(engine_packets(&mut engine, Instant::now()).is_empty());
