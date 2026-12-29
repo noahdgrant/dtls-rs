@@ -1,8 +1,12 @@
 //! The alert that tells a peer why its handshake fails (RFC 8446, section 6.2).
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use dtls::CryptoError;
 use dtls::UnexpectedMessageError::HandshakeOutOfOrder;
+use dtls::crypto::{Buf, CryptoProvider, Digest, HashAlgorithm, KeyProvider};
+use dtls::crypto::{SignatureAlgorithm, SigningKey};
 use openssl::nid::Nid;
 
 use super::*;
@@ -15,6 +19,7 @@ const ILLEGAL_PARAMETER: u8 = 47;
 const DECODE_ERROR: u8 = 50;
 const DECRYPT_ERROR: u8 = 51;
 const PROTOCOL_VERSION: u8 = 70;
+const INTERNAL_ERROR: u8 = 80;
 const MISSING_EXTENSION: u8 = 109;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 const CERTIFICATE_REQUIRED: u8 = 116;
@@ -98,7 +103,21 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
         body[at + 5] += 1;
     };
     let hello = Part::Message(SERVER_HELLO);
+    // As a server of DTLS 1.2 answers.
+    let suite_of_12 =
+        |body: &mut Vec<u8>| body[RANDOM_END + 1..][..2].copy_from_slice(&[0xc0, 0x2b]);
+    let without_extensions = |body: &mut Vec<u8>| body.truncate(RANDOM_END + 4);
     for (peer, alert, why) in [
+        (
+            without(SUPPORTED_VERSIONS).alter(hello, suite_of_12),
+            PROTOCOL_VERSION,
+            "no version, and a suite of DTLS 1.2",
+        ),
+        (
+            honest().alter(hello, without_extensions),
+            PROTOCOL_VERSION,
+            "no extensions",
+        ),
         (old, PROTOCOL_VERSION, "DTLS 1.0"),
         (without(SUPPORTED_VERSIONS), PROTOCOL_VERSION, "no version"),
         (
@@ -208,6 +227,11 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
             without(&[SUPPORTED_VERSIONS]),
             PROTOCOL_VERSION,
             "no version",
+        ),
+        (
+            without(&[SUPPORTED_VERSIONS]).alter(hello, legacy_cookie),
+            PROTOCOL_VERSION,
+            "no version, and a cookie of DTLS 1.2",
         ),
         (
             honest().alter(hello, legacy_cookie),
@@ -353,6 +377,129 @@ fn a_wrong_message_after_the_handshake_ends_the_session() {
     }
 }
 
+/// RFC 9147, section 5.5: the fragments of a message agree about its length. One that is larger than we
+/// take is our limit, and no fault of the peer.
+#[test]
+fn a_message_that_cannot_be_put_together_ends_the_session() {
+    let part = |seq, len: u32| {
+        let mut part = message(KEY_UPDATE, seq, &[0]);
+        part[1..4].copy_from_slice(&len.to_be_bytes()[1..]);
+        part
+    };
+    for start in SIDES {
+        for (lens, alert) in [
+            (&[2, 3][..], ILLEGAL_PARAMETER),
+            (&[0xff_ffff], INTERNAL_ERROR),
+        ] {
+            let mut session = start(honest());
+            for len in lens {
+                assert_eq!(session.subject.error, None);
+                let part = part(session.message_seq, *len);
+                session.give(HANDSHAKE, DATA_EPOCH, &part);
+            }
+            assert_told(session, DATA_EPOCH, alert, "");
+        }
+    }
+}
+
+/// The keys of the default provider, which stop to sign once they are told to.
+#[derive(Debug, Default)]
+struct Keys {
+    refuse: AtomicBool,
+}
+
+#[derive(Debug)]
+struct Key(Box<dyn SigningKey>, &'static Keys);
+
+impl KeyProvider for &'static Keys {
+    fn load_private_key(&self, der: &[u8]) -> Result<Box<dyn SigningKey>, CryptoError> {
+        let config = Config::default();
+        let key = config
+            .crypto_provider()
+            .key_provider
+            .load_private_key(der)?;
+        Ok(Box::new(Key(key, self)))
+    }
+}
+
+impl SigningKey for Key {
+    fn sign_digest(&mut self, digest: &Digest, out: &mut Buf) -> Result<(), CryptoError> {
+        if self.1.refuse.load(Ordering::Relaxed) {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        self.0.sign_digest(digest, out)
+    }
+
+    fn algorithm(&self) -> SignatureAlgorithm {
+        self.0.algorithm()
+    }
+
+    fn hash_algorithm(&self) -> HashAlgorithm {
+        self.0.hash_algorithm()
+    }
+
+    fn supported_hash_algorithms(&self) -> &[HashAlgorithm] {
+        self.0.supported_hash_algorithms()
+    }
+}
+
+/// One that cannot sign what it sends in the handshake.
+fn without_signature(is_client: bool) -> Subject {
+    let keys: &'static Keys = Box::leak(Box::default());
+    let provider = CryptoProvider {
+        key_provider: Box::leak(Box::new(keys)),
+        ..Config::default().crypto_provider().clone()
+    };
+    let subject = subject(config().with_crypto_provider(provider), is_client);
+    // The keys are tested before.
+    keys.refuse.store(true, Ordering::Relaxed);
+    subject
+}
+
+/// RFC 8446, sections 2 and 4.4.4: the server reads the keys of the handshake until it has the Finished
+/// of the client.
+#[test]
+fn a_server_can_read_why_a_client_has_no_proof() {
+    let mut peer = honest();
+    peer.requested = vec![ECDSA_SECP256R1_SHA256];
+    let session = Session::accept(peer, without_signature(true));
+    assert_told(session, HANDSHAKE_EPOCH, INTERNAL_ERROR, "");
+
+    let (mut client, mut server) = (without_signature(true), subject(config(), false));
+    pass_both_ways(&mut client, &mut server);
+    let alert = FatalAlert {
+        description: INTERNAL_ERROR,
+    };
+    assert_eq!(server.error, Some(alert.into()));
+}
+
+/// RFC 8446, section 2: a client has no keys before it has the ServerHello, which goes with the proof.
+#[test]
+fn a_client_can_read_why_a_server_has_no_proof() {
+    let (mut client, mut server) = (subject(config(), true), without_signature(false));
+    let sent = pass_both_ways(&mut client, &mut server);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0][0], ALERT);
+    assert_eq!(sent[0][RECORD_HEADER..], [2, INTERNAL_ERROR]);
+    let error = CryptoError::InvalidPrivateKey;
+    assert_eq!(server.error, Some(error.into()));
+}
+
+/// Deliver what each sends, until nothing comes. What the server sent is returned.
+fn pass_both_ways(client: &mut Subject, server: &mut Subject) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    loop {
+        let hellos = client.take();
+        hellos.iter().for_each(|datagram| server.give(datagram));
+        let answers = server.take();
+        answers.iter().for_each(|datagram| client.give(datagram));
+        if hellos.is_empty() && answers.is_empty() {
+            return all;
+        }
+        all.extend(answers);
+    }
+}
+
 /// RFC 8446, section 6.2: both sides forget the session at once, and nothing answers the alert.
 #[test]
 fn a_fatal_alert_gets_no_answer_and_closes_the_session() {
@@ -470,8 +617,15 @@ fn a_session_that_gives_up_waiting_is_closed_and_rests() {
         peer.without_messages = vec![kind];
         start(peer).subject
     };
+    let auto = {
+        let config = Arc::new(config().build().expect("config"));
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let now = Instant::now();
+        Subject::new(Dtls::new_auto(config, certificate, now), true, now)
+    };
     for (mut subject, why) in [
         (subject(config(), true), "a hello without an answer"),
+        (auto, "a hello of both versions without an answer"),
         (without(FINISHED, client), "no Finished of a server"),
         (without(FINISHED, server), "no Finished of a client"),
         (client(honest_without_ack()).subject, "no ACK for Finished"),

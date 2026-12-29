@@ -2934,16 +2934,83 @@ broken = 'error'
 name = "13-alert/plaintext"
 what = "There is no alert before there are keys"
 rfc = "RFC 8446, section 6.2"
-tests = [
-  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello",
-  "refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello",
-]
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'fn newest_send_epoch('
 code = 'self.records.is_sending(HANDSHAKE_EPOCH)'
 broken = 'true'
+
+[[check]]
+name = "13-alert/client-epoch"
+what = "A client that has not sent its Finished tells the server under keys that it does not read yet"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::alerts::a_server_can_read_why_a_client_has_no_proof"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.is_client && !self.release_app_data'
+broken = 'false'
+
+[[check]]
+name = "13-alert/server-epoch"
+what = "A server that has sent no ServerHello tells the client under keys that it does not have"
+rfc = "RFC 8446, section 2"
+tests = ["refusals::dtls13::alerts::a_client_can_read_why_a_server_has_no_proof"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'so the client has no keys.'
+code = '!self.is_client'
+broken = 'false'
+
+[[check]]
+name = "13-alert/timeout-of-both-versions"
+what = "A client of both versions goes on after it has given up waiting"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::alerts::a_session_that_gives_up_waiting_is_closed_and_rests"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.close()?;'
+broken = '{}'
+
+[[check]]
+name = "13-alert/no-extensions"
+what = "A ServerHello without extensions gets another alert"
+rfc = "RFC 8446, appendix D.1"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'Error::IncompleteServerHello =>'
+code = 'PROTOCOL_VERSION'
+broken = 'DECODE_ERROR'
+
+[[check]]
+name = "13-alert/contradiction"
+what = "Fragments that do not agree get another alert"
+rfc = "RFC 9147, section 5.5"
+tests = ["refusals::dtls13::alerts::a_message_that_cannot_be_put_together_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'ContradictingFragments =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "13-alert/too-large"
+what = "A message that is too large for us gets another alert"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::a_message_that_cannot_be_put_together_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'MessageTooLarge =>'
+code = 'INTERNAL_ERROR'
+broken = 'ILLEGAL_PARAMETER'
 
 [[check]]
 name = "13-alert/answers-an-alert"

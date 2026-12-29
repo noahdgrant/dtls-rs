@@ -642,6 +642,12 @@ impl State {
             )
             .into());
         }
+        // Before anything that a server of DTLS 1.2 may choose (RFC 8446, appendix D.1).
+        if server_hello.extensions.is_none() {
+            return Err(Error::IncompleteServerHello.into());
+        }
+        let error = SecurityError::ServerDidNotNegotiateDtls13;
+        check_version(client, server_hello, error)?;
 
         // Validate legacy_compression_method (must be null)
         if server_hello.legacy_compression_method != CompressionMethod::Null {
@@ -686,11 +692,6 @@ impl State {
             .add_to_transcript(MessageType::ServerHello, &client.defragment_buffer);
         client.session_id = Some(server_hello.legacy_session_id);
 
-        if server_hello.extensions.is_none() {
-            return Err(Error::IncompleteServerHello.into());
-        }
-        let error = SecurityError::ServerDidNotNegotiateDtls13;
-        check_version(client, server_hello, error)?;
         let key_share = server_hello.key_share().ok_or(Error::SecurityError(
             crate::SecurityError::ServerMissingKeyShare,
         ))?;

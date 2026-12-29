@@ -530,7 +530,7 @@ impl Engine {
         if self.has_closed {
             return error;
         }
-        let epoch = self.newest_send_epoch();
+        let epoch = self.alert_epoch();
         let told = self.create_record(ContentType::Alert, epoch, false, |body| {
             body.push(2); // legacy level (ignored in DTLS 1.3)
             body.push(description);
@@ -1239,6 +1239,17 @@ impl Engine {
         let epoch = self.newest_send_epoch();
 
         self.create_ack(epoch, save_fragment, &mut entries)
+    }
+
+    /// The newest epoch that the peer can read (RFC 8446, section 2).
+    fn alert_epoch(&self) -> u16 {
+        match self.app_send_secret {
+            // The server reads this one until it has our Finished.
+            Some(_) if self.is_client && !self.release_app_data => HANDSHAKE_EPOCH,
+            // Our flight is not whole. None of it has gone, so the client has no keys.
+            None if !self.is_client => 0,
+            _ => self.newest_send_epoch(),
+        }
     }
 
     /// Of those with keys, or the one in plaintext if there are none yet.

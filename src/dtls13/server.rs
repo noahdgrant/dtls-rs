@@ -502,13 +502,6 @@ impl State {
             unreachable!()
         };
 
-        if !client_hello.legacy_cookie.is_empty() {
-            return Err(Error::SecurityError(
-                crate::SecurityError::InvalidLegacyCookieInClientHello,
-            )
-            .into());
-        }
-
         // Validate legacy_version
         if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
             // The DTLS 1.2 server tells a client that has nothing we have.
@@ -517,6 +510,27 @@ impl State {
             }
             return Err(Error::SecurityError(
                 crate::SecurityError::ClientHelloLegacyVersionNotDtls12,
+            )
+            .into());
+        }
+
+        // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2).
+        let supported_versions_ok = client_hello
+            .supported_versions()
+            .is_some_and(|sv| sv.versions.contains(&ProtocolVersion::DTLS1_3));
+        if !supported_versions_ok {
+            if server.auto_mode && !server.hello_retry {
+                return Err((Error::Dtls12Fallback).into());
+            }
+            return Err(Error::SecurityError(
+                crate::SecurityError::ClientHelloMissingDtls13SupportedVersions,
+            )
+            .into());
+        }
+
+        if !client_hello.legacy_cookie.is_empty() {
+            return Err(Error::SecurityError(
+                crate::SecurityError::InvalidLegacyCookieInClientHello,
             )
             .into());
         }
@@ -532,9 +546,6 @@ impl State {
             .into());
         }
 
-        let supported_versions_ok = client_hello
-            .supported_versions()
-            .is_some_and(|sv| sv.versions.contains(&ProtocolVersion::DTLS1_3));
         let key_shares = client_hello
             .key_share()
             .map(|ks| ks.entries.as_slice())
@@ -555,16 +566,6 @@ impl State {
                     Error::SecurityError(crate::SecurityError::InvalidCookieInClientHello)
                 })?);
             }
-        }
-
-        if !supported_versions_ok {
-            if server.auto_mode && !server.hello_retry {
-                return Err((Error::Dtls12Fallback).into());
-            }
-            return Err(Error::SecurityError(
-                crate::SecurityError::ClientHelloMissingDtls13SupportedVersions,
-            )
-            .into());
         }
 
         // Select cipher suite: first from client's list that is in our provider
