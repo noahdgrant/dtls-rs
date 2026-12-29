@@ -1298,12 +1298,10 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    // Low limit to trigger KeyUpdate quickly. The seed sets how many there are: the keys of four
-    // epochs are kept, and with some seeds the last is the fifth.
+    // Low limit to trigger KeyUpdate quickly.
     let config = Arc::new(
         Config::builder()
             .aead_encryption_limit(5)
-            .dangerously_set_rng_seed(0)
             .build()
             .expect("build config"),
     );
@@ -1333,9 +1331,14 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let server_out = drain_outputs(&mut server);
     deliver_packets(&server_out.packets, &mut client);
 
-    // Send enough messages to trigger at least one KeyUpdate (limit=5).
+    // Send messages until one comes under the keys of the next epoch (limit=5).
     let mut server_received = 0;
-    for i in 0..12 {
+    let mut sent = 0;
+    let mut has_new_keys = false;
+    while !has_new_keys {
+        assert!(sent < 12, "a KeyUpdate");
+        let i = sent;
+        sent += 1;
         let msg = format!("msg-{}", i);
         client
             .send_application_data(msg.as_bytes())
@@ -1346,6 +1349,8 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
         for _ in 0..3 {
             client.handle_timeout(now).expect("client timeout");
             let client_out = drain_outputs(&mut client);
+            // The low bits of the epoch are in the first byte.
+            has_new_keys |= client_out.packets.iter().any(|packet| packet[0] & 3 != 3);
             deliver_packets(&client_out.packets, &mut server);
 
             server.handle_timeout(now).expect("server timeout");
@@ -1357,7 +1362,7 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     }
 
     assert_eq!(
-        server_received, 12,
+        server_received, sent,
         "All regular messages should be received"
     );
 
