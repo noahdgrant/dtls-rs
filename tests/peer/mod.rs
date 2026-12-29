@@ -194,6 +194,8 @@ pub struct Peer {
     pub gap_before: Option<u8>,
     /// Whether each message comes in three parts. The last one comes before the one in the middle.
     pub in_parts: bool,
+    /// Data that a server of DTLS 1.3 sends just before its Finished.
+    pub data_before_finished: Option<Vec<u8>>,
     /// Datagrams that somebody else sends, each just before this part.
     pub forged: Vec<(Part, Vec<u8>)>,
     /// Whether it closes the session with its Finished, in DTLS 1.2.
@@ -217,6 +219,7 @@ impl Peer {
             without_messages: Vec::new(),
             gap_before: None,
             in_parts: false,
+            data_before_finished: None,
             forged: Vec::new(),
             close: None,
             alter: Box::new(|_, _| {}),

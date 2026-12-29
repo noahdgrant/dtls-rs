@@ -27,7 +27,6 @@
 // [] = encrypted with application keys (epoch 3)
 // *  = optional (client auth)
 
-pub mod incoming;
 pub mod message;
 
 mod client;

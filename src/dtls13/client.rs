@@ -34,7 +34,6 @@ use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls13::Server;
 use crate::dtls13::engine::Engine;
-use crate::dtls13::incoming::Datagram;
 use crate::dtls13::message::Asn1Cert;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::Certificate;
@@ -59,6 +58,7 @@ use crate::dtls13::message::SignatureScheme;
 use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::SupportedVersionsClientHello;
 use crate::dtls13::message::UseSrtpExtension;
+use crate::records::MAX_CONTENT;
 use crate::timer::HandshakeTimers;
 use crate::{Error, InternalError, KeyingMaterial, Output};
 
@@ -245,17 +245,40 @@ impl Client {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
-        let mut datagram = Datagram::new(packet);
-        while self.engine.take_record(&mut datagram, self.last_now)? {
-            if let Some(error) = self
-                .make_progress()
-                .err()
-                .and_then(InternalError::into_public_error)
-            {
-                return Err(error);
+        let result = self.take_packet(packet);
+        self.close_if_ended();
+        result
+    }
+
+    fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        if self.state == State::Closed {
+            return Ok(());
+        }
+
+        let mut datagram = self.engine.datagram(packet);
+        loop {
+            while self.engine.take_record(&mut datagram, self.last_now)? {
+                if let Some(error) = self
+                    .make_progress()
+                    .err()
+                    .and_then(InternalError::into_public_error)
+                {
+                    return Err(error);
+                }
+            }
+            match self.engine.next_datagram(datagram) {
+                Some(waiting) => datagram = waiting,
+                None => break,
             }
         }
         Ok(())
+    }
+
+    /// Nothing counts any more once the engine has ended the session.
+    fn close_if_ended(&mut self) {
+        if self.engine.has_ended() {
+            self.state = State::Closed;
+        }
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -280,6 +303,12 @@ impl Client {
 
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        let result = self.take_timeout(now);
+        self.close_if_ended();
+        result
+    }
+
+    fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         if self.random.is_none() {
             self.random = Some(self.engine.random()?);
@@ -302,20 +331,20 @@ impl Client {
             return Err(Error::ConnectionClosed);
         }
 
+        if data.len() > MAX_CONTENT {
+            return Err(Error::RecordTooLarge);
+        }
+
         if self.state != State::AwaitApplicationData {
             self.queued_data.push(data.to_buf());
             return Ok(());
         }
 
         let epoch = self.engine.app_send_epoch();
-        self.engine.create_ciphertext_record(
-            ContentType::ApplicationData,
-            epoch,
-            false,
-            |body| {
+        self.engine
+            .create_record(ContentType::ApplicationData, epoch, false, |body| {
                 body.extend_from_slice(data);
-            },
-        )?;
+            })?;
 
         Ok(())
     }
@@ -332,7 +361,7 @@ impl Client {
         }
         let epoch = self.engine.app_send_epoch();
         self.engine
-            .create_ciphertext_record(ContentType::Alert, epoch, false, |body| {
+            .create_record(ContentType::Alert, epoch, false, |body| {
                 body.push(1); // level: legacy (ignored in DTLS 1.3)
                 body.push(0); // description: close_notify
             })?;
@@ -606,7 +635,6 @@ impl State {
             client
                 .engine
                 .replace_transcript_with_message_hash(transcript_len_before);
-            client.engine.reset_for_hello_retry();
             client.hello_retry = true;
 
             // Per RFC 9846 Section 4.2.2: a retry may replace key_share only when HRR
@@ -1125,7 +1153,7 @@ impl State {
                 client.queued_data.len()
             );
             for data in client.queued_data.drain(..) {
-                client.engine.create_ciphertext_record(
+                client.engine.create_record(
                     ContentType::ApplicationData,
                     epoch,
                     false,
@@ -1660,7 +1688,7 @@ mod tests {
             ] {
                 if same_record {
                     server
-                        .create_ciphertext_record(ContentType::Handshake, 3, false, |fragment| {
+                        .create_record(ContentType::Handshake, 3, false, |fragment| {
                             for &(seq, msg_type, body) in messages {
                                 let packet = epoch0_handshake_packet(msg_type, seq, body);
                                 fragment.extend_from_slice(&packet[13..]);
@@ -1671,14 +1699,9 @@ mod tests {
                     for &(seq, msg_type, body) in messages {
                         let packet = epoch0_handshake_packet(msg_type, seq, body);
                         server
-                            .create_ciphertext_record(
-                                ContentType::Handshake,
-                                3,
-                                false,
-                                |fragment| {
-                                    fragment.extend_from_slice(&packet[13..]);
-                                },
-                            )
+                            .create_record(ContentType::Handshake, 3, false, |fragment| {
+                                fragment.extend_from_slice(&packet[13..]);
+                            })
                             .expect("send post-handshake message");
                     }
                 }
@@ -1702,9 +1725,8 @@ mod tests {
                 }
                 assert_eq!(packets, 1, "messages must share one datagram");
             }
-            assert_eq!(
-                crate::dtls13::incoming::RecordHandler::resolve_epoch(&client.engine, 0),
-                4,
+            assert!(
+                client.engine.is_reading(4),
                 "the fresh ticket must advance the sequence so KeyUpdate can be processed"
             );
         }
@@ -1754,7 +1776,7 @@ mod tests {
             ] {
                 let packet = epoch0_handshake_packet(msg_type, seq, body);
                 server
-                    .create_ciphertext_record(ContentType::Handshake, 3, false, |fragment| {
+                    .create_record(ContentType::Handshake, 3, false, |fragment| {
                         fragment.extend_from_slice(&packet[13..]);
                     })
                     .expect("send post-handshake message");
@@ -1782,12 +1804,9 @@ mod tests {
                     assert_eq!(acks, 1, "ACK each ticket, including retransmissions");
                 }
             }
-            assert_eq!(
-                crate::dtls13::incoming::RecordHandler::resolve_epoch(&client.engine, 0),
-                4
-            );
+            assert!(client.engine.is_reading(4));
             server
-                .create_ciphertext_record(ContentType::ApplicationData, 3, false, |body| {
+                .create_record(ContentType::ApplicationData, 3, false, |body| {
                     body.extend_from_slice(b"after tickets");
                 })
                 .expect("send application data");

@@ -9,8 +9,10 @@ use dtls::Dtls;
 
 use crate::common::*;
 
+/// RFC 6347, section 4.1.1: a datagram can have several records, and nothing says in which order. Here
+/// Finished is before the ChangeCipherSpec, and that before the messages that it follows.
 #[test]
-fn dtls12_discards_scrambled_datagram_and_accepts_clean_retransmission() {
+fn dtls12_a_flight_in_one_datagram_counts_in_any_order() {
     use dtls::{Config, DtlsCertificate};
 
     use crate::ossl_helper::{DtlsCertOptions, OsslDtlsCert};
@@ -82,30 +84,24 @@ fn dtls12_discards_scrambled_datagram_and_accepts_clean_retransmission() {
         .collect();
     server
         .handle_packet(&scrambled)
-        .expect("silently discard scrambled datagram");
-    let discarded = drain_outputs(&mut server);
-    assert!(discarded.packets.is_empty());
-    assert!(!discarded.connected);
+        .expect("receive the flight");
+    let lost = drain_outputs(&mut server);
+    assert!(lost.connected);
+    assert!(!lost.packets.is_empty(), "the last flight");
 
     client
         .handle_timeout(deadline)
-        .expect("retransmit clean final flight");
+        .expect("send the flight again, as there was no answer");
     let retry = drain_outputs(&mut client);
     assert!(!retry.packets.is_empty());
     let mut final_flight = Vec::new();
-    let mut server_connected = false;
     for packet in &retry.packets {
-        server
-            .handle_packet(packet)
-            .expect("accept clean retransmission");
+        server.handle_packet(packet).expect("receive it again");
         let output = drain_outputs(&mut server);
-        server_connected |= output.connected;
+        assert!(!output.connected, "only once");
         final_flight.extend(output.packets);
     }
-    assert!(
-        server_connected,
-        "scrambled copy must not poison the receive queue"
-    );
+    assert!(!final_flight.is_empty(), "the last flight again");
     let mut client_connected = false;
     for packet in &final_flight {
         client
@@ -114,6 +110,15 @@ fn dtls12_discards_scrambled_datagram_and_accepts_clean_retransmission() {
         client_connected |= drain_outputs(&mut client).connected;
     }
     assert!(client_connected);
+
+    client.send_application_data(b"once").expect("send data");
+    let data = drain_outputs(&mut client).packets.concat();
+    for packet in [&data, &scrambled, &data] {
+        server.handle_packet(packet).expect("receive data");
+    }
+    let output = drain_outputs(&mut server);
+    assert_eq!(output.app_data, [b"once"]);
+    assert!(!output.connected);
 }
 
 #[test]

@@ -376,6 +376,17 @@ impl Session {
             self.send(CERTIFICATE_REQUEST, request);
         }
         self.send_certificate(b"TLS 1.3, server CertificateVerify");
+        if let Some(data) = self.peer.data_before_finished.take() {
+            // The keys are of a transcript with Finished.
+            let before = self.transcript.clone();
+            self.count(FINISHED, &self.verify_data(&self.ours[0]));
+            let [ours, _] = self.data_keys(&handshake_secret);
+            self.transcript = before;
+            let seq = self.seq[usize::from(DATA_EPOCH)];
+            self.seq[usize::from(DATA_EPOCH)] += 1;
+            self.subject.give(&ours.seal(APPLICATION_DATA, seq, &data));
+            assert!(self.subject.data.is_empty(), "before Finished");
+        }
         self.send(FINISHED, self.verify_data(&self.ours[0]));
         let data_keys = self.data_keys(&handshake_secret);
 
@@ -437,6 +448,17 @@ impl Session {
     pub fn finish(&mut self) {
         self.peer.without_messages.clear();
         self.send(FINISHED, self.verify_data(&self.ours[0]));
+    }
+
+    pub fn finished_of_client(&self) -> Vec<u8> {
+        self.verify_data(&self.ours[0])
+    }
+
+    /// Go on with the next keys, after a KeyUpdate that the test has sent.
+    pub fn has_updated_keys(&mut self) {
+        let updated = self.ours.last().expect("keys").updated();
+        self.message_seq += 1;
+        self.ours.push(updated);
     }
 
     /// Change our keys (RFC 9147, section 8), without asking dtls-rs to change its own.

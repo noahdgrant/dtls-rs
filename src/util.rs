@@ -1,5 +1,5 @@
 use arrayvec::ArrayVec;
-use nom::error::{ErrorKind, ParseError, make_error};
+use nom::error::{ErrorKind, ParseError};
 use nom::{Err, IResult, Input, Parser};
 
 /// A combinator that parses items using the provided parser but only collects
@@ -96,24 +96,5 @@ where
         } else {
             Ok((i, acc))
         }
-    }
-}
-
-pub fn be_u48<I, E: ParseError<I>>(input: I) -> IResult<I, u64, E>
-where
-    I: Input<Item = u8>,
-{
-    let bound: usize = 6;
-
-    if input.input_len() < bound {
-        Err(Err::Error(make_error(input, ErrorKind::Eof)))
-    } else {
-        let mut res = 0u64;
-
-        for byte in input.iter_elements().take(bound) {
-            res = (res << 8) + byte as u64;
-        }
-
-        Ok((input.take_from(bound), res))
     }
 }

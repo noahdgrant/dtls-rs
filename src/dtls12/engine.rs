@@ -64,7 +64,7 @@ pub struct Engine {
     /// What reads the records of the peer once its ChangeCipherSpec has come.
     peer_epoch: Option<RecvEpoch>,
 
-    /// The newest datagram with records whose keys are not there yet, from the first of these on.
+    /// The records of the newest datagram whose keys were not there yet.
     waiting: Option<Buf>,
 
     /// The record number of the last ClientHello that has come, or of its last fragment.
@@ -331,11 +331,12 @@ impl Engine {
                 // One that has waited and cannot be read counts as one that was lost.
                 Ok(Next::Refused(_)) if has_waited => {}
                 Ok(Next::Refused(kind)) => self.note_refused_record(kind),
-                Ok(Next::TooEarly) => {
-                    self.keep_waiting(datagram.rest());
+                Ok(Next::End) => {
+                    if let Some(early) = datagram.take_early() {
+                        self.keep_waiting(early);
+                    }
                     return Ok(false);
                 }
-                Ok(Next::End) => return Ok(false),
                 Err(error) => {
                     self.end_after_forged_records();
                     return Err(error);
@@ -385,12 +386,9 @@ impl Engine {
         Ok(true)
     }
 
-    /// Keep the rest of a datagram until its keys are there, in place of what waits already.
-    fn keep_waiting(&mut self, rest: &[u8]) {
-        let mut waiting = Buf::new();
-        waiting.reserve_exact(rest.len());
-        waiting.extend_from_slice(rest);
-        self.waiting = Some(waiting);
+    /// Keep these records of a datagram until their keys are there, in place of what waits already.
+    fn keep_waiting(&mut self, early: Buf) {
+        self.waiting = Some(early);
         self.limit_waiting();
     }
 
@@ -1146,7 +1144,7 @@ impl Engine {
     }
 
     /// Protect what we send in epoch 1. Read that of the peer after its ChangeCipherSpec.
-    pub fn set_keys(&mut self, [client, server]: [Box<dyn Protection>; 2]) {
+    pub fn set_keys(&mut self, [client, server]: [Box<dyn Protection>; 2]) -> Result<(), Error> {
         let (ours, theirs) = match self.is_client {
             true => (client, server),
             false => (server, client),
@@ -1156,8 +1154,9 @@ impl Engine {
             Some(suite) => failure_limit(suite),
             None => 0,
         });
-        self.records.start_sending(SendEpoch::new(1, ours));
+        self.records.start_sending(SendEpoch::new(1, ours))?;
         self.peer_epoch = Some(RecvEpoch::new(1, limit, theirs));
+        Ok(())
     }
 
     /// Decrypt what comes in epoch 1, and take no handshake message of epoch 0 from now on.

@@ -1078,7 +1078,7 @@ impl State {
             )
             .map_err(Error::CryptoError)?;
 
-        server.engine.set_keys(keys);
+        server.engine.set_keys(keys)?;
 
         server.engine.push_buffer(out);
         server.engine.push_buffer(scratch);

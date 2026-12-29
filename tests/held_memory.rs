@@ -57,10 +57,16 @@ impl Endpoint {
         )
     }
 
-    /// Only DTLS 1.2 keeps what comes before its keys.
-    fn is_12(self) -> bool {
-        let others = [Endpoint::Client13, Endpoint::Server13, Endpoint::AutoServer];
-        !others.contains(&self)
+    /// A record that comes before its keys.
+    fn early_record(self, seq: u32, ciphertext: &[u8]) -> Vec<u8> {
+        match self {
+            Endpoint::Client13 | Endpoint::Server13 | Endpoint::AutoServer => {
+                let number = (seq as u16).to_be_bytes();
+                let len = (ciphertext.len() as u16).to_be_bytes();
+                [&[0x2e][..], &number, &len, ciphertext].concat()
+            }
+            _ => record(HANDSHAKE, 1, seq, ciphertext),
+        }
     }
 
     /// Only the RustCrypto provider has the suite that those with a pre-shared key use here.
@@ -432,7 +438,7 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
 /// What waits for its keys has the room that the messages leave.
 #[test]
 fn ciphertext_that_waits_holds_no_more_than_the_limit() {
-    for endpoint in endpoints().filter(|e| e.is_12()) {
+    for endpoint in endpoints() {
         let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
         let mut dtls = waiting(endpoint, config);
         // Up to a part of the limit it is kept, whatever has come before.
@@ -440,11 +446,13 @@ fn ciphertext_that_waits_holds_no_more_than_the_limit() {
         let datagrams = (0..200).map(|i| {
             let ciphertext = vec![7; sizes[i as usize % sizes.len()]];
             let piece = (SHAPES_THAT_FIT[0].1)(i / 4);
-            [piece, record(HANDSHAKE, 1, i, &ciphertext)].concat()
+            [piece, endpoint.early_record(i, &ciphertext)].concat()
         });
         let most = most_held(&mut dtls, datagrams);
-        // The buffers to be used again have the same limit.
-        let bound = 2 * SMALL_LIMIT + 1024;
+        // The buffers to be used again have the same limit, and so has what an auto server keeps for a
+        // DTLS 1.2 server.
+        let limits = 2 + usize::from(endpoint == Endpoint::AutoServer);
+        let bound = limits * SMALL_LIMIT + 1024;
         assert!(most.kept <= bound, "{endpoint:?}: {most:?}, not {bound}");
         assert!(most.kept > SMALL_LIMIT / 4, "{endpoint:?}: {most:?}");
     }

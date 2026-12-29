@@ -27,6 +27,9 @@ pub const MAX_CONTENT: usize = 1 << 14;
 /// The last number that a record can have.
 const MAX_NUMBER: u64 = (1 << 48) - 1;
 
+/// The last epoch that there can be. The one after it stands for records of no epoch.
+pub const LAST_EPOCH: u16 = u16::MAX - 1;
+
 // The bits of the first byte of a protected record of DTLS 1.3 (RFC 9147, section 4).
 const FIXED_BITS: u8 = 0b1110_0000;
 const PROTECTED_13: u8 = 0b0010_0000;
@@ -83,10 +86,6 @@ pub enum Refused {
     /// Its form shows that it is none, so no cipher has seen it.
     Malformed,
     /// It authenticates, and has more than a record of DTLS 1.3 may have.
-    #[cfg_attr(
-        not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-        expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-    )]
     TooLong,
 }
 
@@ -114,6 +113,8 @@ pub struct RecvEpoch {
 /// The epochs that we send in and read, with their keys.
 pub struct Records {
     send: Vec<SendEpoch>,
+    /// The last epoch that we have begun to send in.
+    newest_sent: u16,
     recv: Vec<RecvEpoch>,
     /// The last epoch that we have begun to read.
     newest: u16,
@@ -128,6 +129,8 @@ pub struct Datagram {
     bytes: Buf,
     at: usize,
     refused: u8,
+    /// The records whose keys are not there yet.
+    early: Buf,
     /// Whether it came before its keys.
     pub has_waited: bool,
 }
@@ -147,9 +150,7 @@ pub enum Next<'a> {
     /// A record that does not authenticate. Its header, which anyone can have made, says what it is. In
     /// DTLS 1.3 that is hidden.
     Refused(Option<ContentType>),
-    /// The rest begins with a record whose keys are not there yet. See [`Datagram::rest`].
-    TooEarly,
-    /// There is no more to read.
+    /// There is no more to read. Some records may have come too early: see [`Datagram::take_early`].
     End,
 }
 
@@ -176,6 +177,7 @@ impl Records {
         Records {
             send: alloc::vec![SendEpoch::new(0, Box::new(Plain { is_13 }))],
             recv: alloc::vec![RecvEpoch::new(0, u64::MAX, Box::new(Plain { is_13 }))],
+            newest_sent: 0,
             newest: 0,
             // DTLS 1.2 has no renegotiation here, so no epoch follows the first that has keys.
             last_of_handshake: if is_13 { 3 } else { 1 },
@@ -200,21 +202,28 @@ impl Records {
         }
     }
 
-    pub fn start_sending(&mut self, epoch: SendEpoch) {
+    /// It is an error if this is not a new epoch after all others that we have sent in, as each has other
+    /// keys (RFC 9147, sections 4.2.1 and 8).
+    pub fn start_sending(&mut self, epoch: SendEpoch) -> Result<(), Error> {
+        if !(self.newest_sent + 1..=LAST_EPOCH).contains(&epoch.epoch) {
+            return Err(CryptoError::NoEpochLeft.into());
+        }
+        self.newest_sent = epoch.epoch;
         self.send.push(epoch);
+        Ok(())
     }
 
     /// Send nothing more in this epoch.
-    #[cfg_attr(
-        not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-        expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-    )]
     pub fn stop_sending(&mut self, epoch: u16) {
         self.send.retain(|e| e.epoch != epoch);
     }
 
+    /// Nothing is read of one that is not after all that were read before.
     pub fn start_reading(&mut self, epoch: RecvEpoch) {
-        self.newest = self.newest.max(epoch.epoch);
+        if !(self.newest + 1..=LAST_EPOCH).contains(&epoch.epoch) {
+            return;
+        }
+        self.newest = epoch.epoch;
         self.recv.push(epoch);
     }
 
@@ -278,7 +287,8 @@ impl Records {
     /// Read the next record of a datagram.
     ///
     /// One that is repeated, too large, of an epoch that is over, or not of the form it should have is
-    /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). It is
+    /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). So do
+    /// those after one that is too early, as records of a datagram can be of several epochs. It is
     /// an error if more records of an epoch than its limit do not authenticate, or if one of DTLS 1.3 does
     /// and is too large.
     pub fn next<'a>(&mut self, datagram: &'a mut Datagram) -> Result<Next<'a>, Error> {
@@ -298,7 +308,7 @@ impl Records {
             let mut newest_first = self.recv.iter_mut().rev();
             let Some(reading) = newest_first.find(|e| head.is_of(e.epoch)) else {
                 if head.epoch > self.newest && head.epoch <= self.last_of_handshake {
-                    return Ok(Next::TooEarly);
+                    datagram.keep_early(head.len);
                 }
                 datagram.at += head.len;
                 continue;
@@ -404,13 +414,31 @@ impl Datagram {
             bytes,
             at: 0,
             refused: 0,
+            early: Buf::new(),
             has_waited: false,
         }
     }
 
     /// The records that were not read.
-    pub fn rest(&self) -> &[u8] {
+    fn rest(&self) -> &[u8] {
         &self.bytes[self.at..]
+    }
+
+    /// Keep the next record, which has this length.
+    fn keep_early(&mut self, len: usize) {
+        if self.early.is_empty() {
+            // Once, however many follow.
+            self.early.reserve_exact(self.bytes.len() - self.at);
+        }
+        let record = &self.bytes[self.at..self.at + len];
+        self.early.extend_from_slice(record);
+    }
+
+    /// The records whose keys were not there yet, as a datagram of its own.
+    pub fn take_early(&mut self) -> Option<Buf> {
+        let mut early = core::mem::take(&mut self.early);
+        early.shrink_to_fit();
+        (!early.is_empty()).then_some(early)
     }
 
     pub fn into_buffer(self) -> Buf {
@@ -437,7 +465,7 @@ impl Head {
         if flags & FIXED_BITS != PROTECTED_13 {
             // Only epoch 0 has this form, so the others are dropped as if they were over.
             let head = Head::read(bytes)?;
-            let epoch = if head.epoch == 0 { 0 } else { u16::MAX };
+            let epoch = if head.epoch == 0 { 0 } else { LAST_EPOCH + 1 };
             return Some(Head { epoch, ..head });
         }
         // We never ask for a Connection ID, so nobody can tell how long this one is.
@@ -481,11 +509,12 @@ fn number_len(flags: u8) -> usize {
     if flags & HAS_16_BIT_NUMBER != 0 { 2 } else { 1 }
 }
 
-/// The first record of a datagram, if it is one of epoch 0, and how long it is.
-pub fn first_plain(datagram: &[u8]) -> Option<(PlainRecord<'_>, usize)> {
+/// The first record of a datagram, if it is one of epoch 0 in this version, and how long it is.
+pub fn first_plain(datagram: &[u8], version: ProtocolVersion) -> Option<(PlainRecord<'_>, usize)> {
     let head = Head::read(datagram).filter(|head| head.epoch == 0)?;
     let record = &datagram[..head.len];
-    let kind = plain_kind(record)?;
+    let is_13 = version == ProtocolVersion::DTLS1_3;
+    let kind = Plain { is_13 }.kind(record)?;
     let plain = PlainRecord {
         kind,
         number: number_of(record),
@@ -570,6 +599,11 @@ impl Protection for Plain {
         _rng: &mut SeededRng,
         out: &mut Buf,
     ) -> Result<(), Error> {
+        // Data is always protected (RFC 9147, section 4.1, and RFC 6347, section 4.1).
+        if kind == ContentType::ApplicationData {
+            let epoch = number.epoch;
+            return Err(CryptoError::SendKeysNotAvailable { epoch }.into());
+        }
         push_header(kind, ProtocolVersion::DTLS1_2, number, len_of(content), out);
         content
             .iter()
@@ -788,10 +822,6 @@ impl Protection for Cbc12 {
 }
 
 /// A suite of DTLS 1.3 (RFC 9147, section 4).
-#[cfg_attr(
-    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-)]
 pub struct Aead13 {
     suite: &'static dyn SupportedDtls13CipherSuite,
     cipher: Box<dyn Cipher>,
@@ -800,10 +830,6 @@ pub struct Aead13 {
     number_key: Buf,
 }
 
-#[cfg_attr(
-    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-)]
 impl Aead13 {
     /// How much of the ciphertext the mask of a number comes from. No record has less.
     const SAMPLE_LEN: usize = 16;
@@ -925,10 +951,6 @@ impl Protection for Aead13 {
 
 /// The number that is nearest to `expected`, of those that end in these bits (RFC 9147, section 4.2.2).
 /// `None` if it is none that a record can have.
-#[cfg_attr(
-    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
-    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
-)]
 fn nearest(expected: u64, low: u64, bits: u32) -> Option<u64> {
     let window = 1 << bits;
     let same_window = expected & !(window - 1) | low;
@@ -986,7 +1008,9 @@ mod tests {
     ) -> (String, Records, Records) {
         let (mut sender, mut reader) = (records(), records());
         let epoch = first_keys(&sender);
-        sender.start_sending(SendEpoch::new(epoch, new()));
+        sender
+            .start_sending(SendEpoch::new(epoch, new()))
+            .expect("a new epoch");
         reader.start_reading(RecvEpoch::new(epoch, u64::MAX, new()));
         (name, sender, reader)
     }
@@ -1110,6 +1134,13 @@ mod tests {
         seal_as(sender, first_keys(sender), DATA, content)
     }
 
+    /// Whether a datagram of one record waits for its keys.
+    fn is_early(reader: &mut Records, record: &[u8]) -> bool {
+        let mut datagram = datagram(record);
+        while !matches!(reader.next(&mut datagram), Ok(Next::End)) {}
+        datagram.take_early().is_some()
+    }
+
     fn datagram(bytes: &[u8]) -> Datagram {
         let mut buffer = Buf::new();
         buffer.extend_from_slice(bytes);
@@ -1128,7 +1159,7 @@ mod tests {
                     record.content.to_vec(),
                 )),
                 Next::Refused(_) => {}
-                Next::TooEarly | Next::End => return records,
+                Next::End => return records,
             }
         }
     }
@@ -1265,7 +1296,9 @@ mod tests {
         let suite = Dtls12CipherSuite::PSK_AES128_CCM_8;
         let form = Aead12::new(suite, Box::new(FailingCipher), &[9; 4], 8, 8);
         let mut sender = records_12();
-        sender.start_sending(SendEpoch::new(1, Box::new(form.expect("lengths that fit"))));
+        sender
+            .start_sending(SendEpoch::new(1, Box::new(form.expect("lengths that fit"))))
+            .expect("a new epoch");
         for used in 1..=3 {
             let mut out = Buf::new();
             let sealed = sender.seal(1, DATA, &[b"x"], &mut rng(), &mut out);
@@ -1298,6 +1331,44 @@ mod tests {
         }
     }
 
+    /// RFC 9147, sections 4.2.1 and 8: an epoch is never there twice.
+    #[test]
+    fn epochs_do_not_start_again() {
+        let suite = suites_13()[0];
+        let form = || Box::new(form_13(suite, 7));
+        let (mut sender, mut reader) = (records_13(), records_13());
+        for (newest, others) in [
+            (5, [0, 4, 5, LAST_EPOCH + 1]),
+            (LAST_EPOCH, [0, 5, LAST_EPOCH, LAST_EPOCH + 1]),
+        ] {
+            let started = sender.start_sending(SendEpoch::new(newest, form()));
+            assert_eq!(started, Ok(()));
+            reader.start_reading(RecvEpoch::new(newest, u64::MAX, form()));
+            assert!(reader.is_reading(newest));
+            // Not even once it is over.
+            sender.stop_sending(newest);
+            reader.stop_reading(newest);
+            for epoch in others {
+                let started = sender.start_sending(SendEpoch::new(epoch, form()));
+                assert_eq!(started, Err(CryptoError::NoEpochLeft.into()), "{epoch}");
+                reader.start_reading(RecvEpoch::new(epoch, u64::MAX, form()));
+            }
+            assert_eq!((sender.send.len(), reader.recv.len()), (1, 1));
+        }
+    }
+
+    /// RFC 9147, section 4.1, and RFC 6347, section 4.1.
+    #[test]
+    fn data_is_only_sent_with_keys() {
+        for (name, mut sender, _) in pairs() {
+            let mut out = Buf::new();
+            let sealed = sender.seal(0, DATA, &[b"data"], &mut rng(), &mut out);
+            let expected = CryptoError::SendKeysNotAvailable { epoch: 0 };
+            assert_eq!(sealed, Err(expected.into()), "{name}");
+            assert!(out.is_empty());
+        }
+    }
+
     #[test]
     fn a_datagram_waits_for_its_keys() {
         for (name, mut sender, mut reader) in pairs() {
@@ -1305,22 +1376,31 @@ mod tests {
             reader.newest = 0;
             let first = seal_as(&mut sender, 0, HANDSHAKE, b"key exchange");
             let second = seal(&mut sender, b"finished");
-            let mut waiting = datagram(&[first, second.clone()].concat());
-            let next = reader.next(&mut waiting);
-            assert!(matches!(next, Ok(Next::Record(_))), "{name}");
+            let third = seal(&mut sender, b"data");
+            // Those with keys are read, wherever they are.
+            let packet = [&second[..], &first, &third, &first].concat();
+            let mut whole = datagram(&packet);
             for _ in 0..2 {
-                assert!(matches!(reader.next(&mut waiting), Ok(Next::TooEarly)));
-                assert_eq!(waiting.rest(), second);
+                let next = reader.next(&mut whole);
+                let Ok(Next::Record(record)) = next else {
+                    panic!("{name}: {next:?}");
+                };
+                assert_eq!(record.content, b"key exchange", "{name}");
             }
+            assert!(matches!(reader.next(&mut whole), Ok(Next::End)), "{name}");
+            let early = whole.take_early().expect("two records");
+            assert_eq!(early[..], [&second[..], &third].concat());
+            assert!(whole.take_early().is_none());
+
             reader.start_reading(keys);
-            let next = reader.next(&mut waiting);
-            assert!(matches!(next, Ok(Next::Record(record)) if record.content == b"finished"));
-            assert!(matches!(reader.next(&mut waiting), Ok(Next::End)));
+            let contents = read(&mut reader, &early).into_iter().map(|record| record.2);
+            let expected = [&b"finished"[..], b"data"];
+            assert_eq!(contents.collect::<Vec<_>>(), expected, "{name}");
 
             // An epoch that is over does not wait.
             reader.stop_reading(first_keys(&sender));
             assert!(!reader.is_reading(first_keys(&sender)));
-            assert!(matches!(reader.next(&mut datagram(&second)), Ok(Next::End)));
+            assert!(!is_early(&mut reader, &second));
         }
     }
 
@@ -1480,7 +1560,8 @@ mod tests {
             record[0] = kind;
             let is_taken = (20..=22).contains(&kind);
             assert_eq!(read(&mut records_12(), &record).len(), is_taken.into());
-            assert_eq!(first_plain(&record).is_some(), is_taken);
+            let first = first_plain(&record, ProtocolVersion::DTLS1_2);
+            assert_eq!(first.is_some(), is_taken);
         }
     }
 
@@ -1532,13 +1613,19 @@ mod tests {
     fn the_first_record_of_a_datagram_is_read_without_keys() {
         let hello = plain(HANDSHAKE, 0, 9, b"hello");
         let packet = [&hello[..], &plain(HANDSHAKE, 1, 0, b"more")].concat();
-        let (first, len) = first_plain(&packet).expect("a record");
-        assert_eq!((first.kind, first.number), (HANDSHAKE, 9));
-        assert_eq!((first.content, len), (&b"hello"[..], hello.len()));
-        assert!(first_plain(&packet[len..]).is_none());
-        assert!(first_plain(&hello[..len - 1]).is_none());
+        let mut of_version_3 = hello.clone();
+        of_version_3[1..3].copy_from_slice(&[3, 3]);
         let too_large = plain(HANDSHAKE, 0, 9, &vec![0; MAX_CONTENT + 1]);
-        assert!(first_plain(&too_large).is_none());
+        for version in [ProtocolVersion::DTLS1_2, ProtocolVersion::DTLS1_3] {
+            let (first, len) = first_plain(&packet, version).expect("a record");
+            assert_eq!((first.kind, first.number), (HANDSHAKE, 9));
+            assert_eq!((first.content, len), (&b"hello"[..], hello.len()));
+            for none in [&packet[len..], &hello[..len - 1], &too_large] {
+                assert!(first_plain(none, version).is_none());
+            }
+            let is_13 = version == ProtocolVersion::DTLS1_3;
+            assert_eq!(first_plain(&of_version_3, version).is_some(), is_13);
+        }
     }
 
     /// A record of DTLS 1.3 with any header and padding, in epoch `flags & 3`.
@@ -1716,7 +1803,9 @@ mod tests {
             let mut suites = suites_13().into_iter();
             let form = suites.find(|s| s.suite() == suite).expect("the suite");
             let mut sender = records_13();
-            sender.start_sending(SendEpoch::new(3, Box::new(form_13(form, 7))));
+            sender
+                .start_sending(SendEpoch::new(3, Box::new(form_13(form, 7))))
+                .expect("a new epoch");
             sender.send[1].next = 1;
             let record = seal_as(&mut sender, 3, DATA, b"hello");
             let hex: String = record.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1810,7 +1899,9 @@ mod tests {
         let form = |epoch: u16| Box::new(form_13(suite, epoch as u8));
         let mut old = Vec::new();
         for epoch in 2..=9 {
-            sender.start_sending(SendEpoch::new(epoch, form(epoch)));
+            sender
+                .start_sending(SendEpoch::new(epoch, form(epoch)))
+                .expect("a new epoch");
             reader.start_reading(RecvEpoch::new(epoch, 9, form(epoch)));
             old.push(seal_as(&mut sender, epoch, DATA, b"late"));
             let record = seal_as(&mut sender, epoch, DATA, b"x");
@@ -1840,7 +1931,11 @@ mod tests {
         let suite = suites_13()[0];
         let form = |epoch: u16| Box::new(form_13(suite, epoch as u8));
         let mut sender = records_13();
-        (2..=6).for_each(|epoch| sender.start_sending(SendEpoch::new(epoch, form(epoch))));
+        (2..=6).for_each(|epoch| {
+            sender
+                .start_sending(SendEpoch::new(epoch, form(epoch)))
+                .expect("a new epoch")
+        });
         let packets = [2, 3, 4, 5, 6].map(|epoch| seal_as(&mut sender, epoch, DATA, b"x"));
         let mut reader = records_13();
         for (begun, waiting) in [
@@ -1854,15 +1949,12 @@ mod tests {
             }
             let waits = packets
                 .each_ref()
-                .map(|packet| matches!(reader.next(&mut datagram(packet)), Ok(Next::TooEarly)));
+                .map(|packet| is_early(&mut reader, packet));
             assert_eq!(waits, waiting, "in epoch {begun}");
         }
         // Those before the last that has begun do not wait either.
         reader.stop_reading(2);
-        assert!(matches!(
-            reader.next(&mut datagram(&packets[0])),
-            Ok(Next::End)
-        ));
+        assert!(!is_early(&mut reader, &packets[0]));
     }
 
     /// RFC 9147, section 4.1.
@@ -1885,6 +1977,7 @@ mod tests {
                 let packet = [&good[..], &bad, &after].concat();
                 let expected = [(0, 1, vec![1]), (0, 2, vec![2, 40])];
                 assert_eq!(read(&mut reader, &packet), expected, "{name}, {bad:?}");
+                assert!(!is_early(&mut reader, &bad), "{name}, {bad:?}");
             }
         }
     }

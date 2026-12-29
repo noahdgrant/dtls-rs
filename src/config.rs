@@ -488,8 +488,8 @@ impl ConfigBuilder {
     /// buffer, up to the last byte that has come: a single fragment from its end
     /// reserves all of it, within this limit.
     ///
-    /// In DTLS 1.2 the newest packet with records that came before their keys waits
-    /// for them, if what waits has room for it within this limit.
+    /// The newest packet with records that came before their keys waits for them, if
+    /// what waits has room for it within this limit.
     ///
     /// The buffers that wait to be reused have the same limit, and so have the
     /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.

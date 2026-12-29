@@ -1447,8 +1447,8 @@ tests = ["premature_records::dtls12_last_flight_completes_in_another_order"]
 
 [[check.places]]
 file = "src/records.rs"
-code = 'return Ok(Next::TooEarly);'
-broken = '{ datagram.at += head.len; continue; }'
+code = 'datagram.keep_early(head.len);'
+broken = '{}'
 
 [[check]]
 name = "12-waited-datagram-as-lost"
@@ -2435,7 +2435,7 @@ tests = ["lib::records::tests::only_a_record_of_dtls_13_that_cannot_be_read_is_d
 
 [[check.places]]
 file = "src/records.rs"
-code = 'if head.epoch == 0 { 0 } else { u16::MAX }'
+code = 'if head.epoch == 0 { 0 } else { LAST_EPOCH + 1 }'
 broken = 'head.epoch'
 
 [[check]]
@@ -2527,15 +2527,63 @@ code = 'text.len() > MAX_CONTENT + 1'
 broken = 'text.iter().rposition(|byte| *byte != 0) > Some(MAX_CONTENT)'
 
 [[check]]
+name = "13-most-content/alert"
+what = "The peer is not told"
+rfc = "RFC 8446, section 5.2"
+tests = ["refusals::dtls13::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.end_session(description, error)'
+broken = 'error'
+
+[[check]]
+name = "13-most-content/sent"
+what = "More than 2^14 bytes are not sent in a record"
+rfc = "RFC 8446, section 5.1"
+tests = ["refusals::dtls13::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check.places]]
+file = "src/records.rs"
+code = 'len_of(content) > MAX_CONTENT'
+broken = 'false'
+
+[[check]]
+name = "13-most-content/queued"
+what = "Nor are they kept to be sent later"
+rfc = "RFC 8446, section 5.1"
+tests = ["refusals::dtls13::too_much_data_for_a_record_is_refused_before_there_is_a_session"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'data.len() > MAX_CONTENT'
+broken = 'false'
+
+[[check]]
 name = "13-replay-handshake"
 what = "A record of the handshake is taken once"
 rfc = "RFC 9147, section 4.5.1"
 tests = ["refusals::dtls13::a_repeated_record_of_the_handshake_gets_no_answer"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.hs_replay.check(seq.sequence_number)'
-broken = 'true'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
+broken = '{ self.epoch == 2 || self.window.check(sequence_number) }'
 
 [[check]]
 name = "13-replay"
@@ -2544,9 +2592,9 @@ rfc = "RFC 9147, section 4.5.1"
 tests = ["refusals::dtls13::a_record_is_taken_once"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'entry.replay.check(seq.sequence_number)'
-broken = '{ let _ = entry; true }'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
+broken = '{ self.epoch > 2 || self.window.check(sequence_number) }'
 
 [[check]]
 name = "13-replay/after-key-update"
@@ -2555,9 +2603,9 @@ rfc = "RFC 9147, section 4.5.1"
 tests = ["refusals::dtls13::a_record_is_taken_once"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'entry.replay.check(seq.sequence_number)'
-broken = '{ entry.epoch > 3 || entry.replay.check(seq.sequence_number) }'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
+broken = '{ self.epoch > 3 || self.window.check(sequence_number) }'
 
 [[check]]
 name = "13-replay/older-epoch"
@@ -2566,9 +2614,15 @@ rfc = "RFC 9147, section 4.5.1"
 tests = ["refusals::dtls13::a_record_of_the_epoch_before_a_key_update_is_taken_once"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'entry.replay.check(seq.sequence_number)'
-broken = '{ self.app_recv_keys.last().is_some_and(|newest| newest.epoch != seq.epoch) || entry.replay.check(seq.sequence_number) }'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
+broken = '{ self.epoch > 2 && self.limit == 0 || self.window.check(sequence_number) }'
+
+[[check.places]]
+file = "src/records.rs"
+after = 'pub fn start_reading('
+code = 'self.recv.push(epoch);'
+broken = '{ for older in &mut self.recv { older.limit = 0; } self.recv.push(epoch); }'
 
 [[check]]
 name = "13-replay/forgets"
@@ -2577,10 +2631,10 @@ rfc = "RFC 9147, section 4.5.1"
 tests = ["refusals::dtls13::a_record_of_the_epoch_before_a_key_update_is_taken_once"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-after = 'pub fn update_recv_keys('
-code = 'self.derive_epoch_keys(&next_secret)?'
-broken = '{ let keys = self.derive_epoch_keys(&next_secret)?; for entry in &mut self.app_recv_keys { entry.replay = ReplayWindow::new(); } keys }'
+file = "src/records.rs"
+after = 'pub fn start_reading('
+code = 'self.recv.push(epoch);'
+broken = '{ for older in &mut self.recv { older.window = ReplayWindow::new(); } self.recv.push(epoch); }'
 
 [[check]]
 name = "13-replay-before-authentication"
@@ -2589,9 +2643,9 @@ rfc = "RFC 9147, section 4.5.1"
 tests = ["refusals::dtls13::a_changed_record_is_dropped_and_changes_nothing"]
 
 [[check.places]]
-file = "src/dtls13/incoming.rs"
-code = '!decrypt.replay_check(sequence)'
-broken = '{ let fresh = decrypt.replay_check(sequence); decrypt.replay_update(sequence); !fresh }'
+file = "src/records.rs"
+code = 'self.window.check(sequence_number)'
+broken = '{ let is_new = self.window.check(sequence_number); self.window.update(sequence_number); is_new }'
 
 [[check]]
 name = "13-nonce"
@@ -2600,9 +2654,10 @@ rfc = "RFC 8446, section 5.3"
 tests = ["refusals::dtls13::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'Nonce::xor(&keys.iv, seq)'
-broken = 'Nonce::xor(&keys.iv, 0)'
+file = "src/records.rs"
+after = '// No two records have one number, so no two have one nonce (RFC 8446, section 5.3).'
+code = 'Nonce::xor(&self.iv, number.sequence_number)'
+broken = 'Nonce::xor(&self.iv, 0)'
 
 [[check]]
 name = "13-nonce/repeats"
@@ -2611,20 +2666,89 @@ rfc = "RFC 8446, section 5.3"
 tests = ["refusals::dtls13::each_record_has_another_sequence_number"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'Nonce::xor(&keys.iv, seq)'
-broken = 'Nonce::xor(&keys.iv, seq & 0xff)'
+file = "src/records.rs"
+after = '// No two records have one number, so no two have one nonce (RFC 8446, section 5.3).'
+code = 'Nonce::xor(&self.iv, number.sequence_number)'
+broken = 'Nonce::xor(&self.iv, number.sequence_number & 0xff)'
 
 [[check]]
 name = "13-inner-type"
-what = "A record of only zeros is dropped"
+what = "A record of only zeros ends the session"
 rfc = "RFC 8446, section 5.4"
-tests = ["refusals::dtls13::a_record_of_only_zeros_is_dropped"]
+tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
 
 [[check.places]]
-file = "src/dtls13/incoming.rs"
-code = 'recover_inner_content_type(content.as_ref())?'
-broken = 'recover_inner_content_type(content.as_ref()).unwrap_or((ContentType::ApplicationData, 0))'
+file = "src/dtls13/engine.rs"
+code = 'record.kind.as_u8() == 0'
+broken = 'false'
+
+[[check]]
+name = "13-empty-record"
+what = "An empty alert or handshake record ends the session"
+rfc = "RFC 8446, section 5.4"
+tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'must_have_content && content.is_empty()'
+broken = '{ let _ = must_have_content; false }'
+
+[[check]]
+name = "13-empty-record/goes-on"
+what = "The session goes on after the alert"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn end_session('
+code = 'self.abort();'
+broken = '{}'
+
+[[check]]
+name = "13-empty-record/after-close"
+what = "An alert follows close_notify"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::no_alert_follows_close_notify"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn end_session('
+code = 'self.has_closed'
+broken = 'false'
+
+[[check]]
+name = "13-empty-record/ack"
+what = "ACKs follow the alert"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::nothing_is_sent_after_the_end_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.has_ended'
+broken = 'true'
+
+[[check]]
+name = "13-empty-record/plaintext"
+what = "So does one that is not protected"
+rfc = "RFC 9147, section 4.5.2"
+tests = ["refusals::dtls13::an_empty_record_in_plaintext_is_dropped"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'is_empty && number.epoch > 0'
+broken = 'is_empty'
+
+[[check]]
+name = "13-empty-record/alert"
+what = "The peer is not told"
+rfc = "RFC 8446, section 6"
+tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.end_session(UNEXPECTED_MESSAGE, error)'
+broken = 'error'
 
 [[check]]
 name = "13-number-mask-counter"
@@ -2644,9 +2768,9 @@ rfc = "RFC 9147, section 4.2.1"
 tests = ["refusals::dtls13::each_record_has_another_sequence_number"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.hs_send_seq += 1;'
-broken = '{}'
+file = "src/records.rs"
+code = 'sending.next += 1;'
+broken = '{ if epoch != 2 { sending.next += 1; } }'
 
 [[check]]
 name = "13-sequence-number"
@@ -2655,52 +2779,134 @@ rfc = "RFC 9147, section 4.2.1"
 tests = ["refusals::dtls13::each_record_has_another_sequence_number"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.app_send_seq += 1;'
-broken = '{}'
+file = "src/records.rs"
+code = 'sending.next += 1;'
+broken = '{ if epoch < 3 { sending.next += 1; } }'
 
 [[check]]
 name = "13-sequence-limit"
 what = "The sequence number does not go on after its last value"
 rfc = "RFC 9147, section 4.2"
-tests = ["lib::dtls13::engine::tests::epoch_0_sequence_number_rejects_overflow"]
+tests = ["lib::records::tests::numbers_that_are_set_and_that_run_out"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.sequence_epoch_0.sequence_number >= MAX_SEQUENCE_NUMBER'
+file = "src/records.rs"
+code = 'sending.next > MAX_NUMBER'
 broken = 'false'
 
 [[check]]
-name = "13-sequence-limit/previous-keys"
-what = "It goes on with the keys from before a KeyUpdate"
-rfc = "RFC 9147, section 4.2"
-tests = ["lib::dtls13::engine::tests::protected_sequence_numbers_reject_overflow"]
+name = "13-old-keys"
+what = "A peer cannot make us keep the keys of all its epochs"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::keys_from_before_key_updates_go"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.prev_app_send_seq >= MAX_SEQUENCE_NUMBER'
+code = 'self.records.stop_reading(epoch - RECV_EPOCHS);'
+broken = '{}'
+
+[[check]]
+name = "13-old-keys/sending"
+what = "The keys that we have replaced can still be used"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::keys_from_before_key_updates_go"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.stop_sending(self.app_send_epoch);'
+broken = '{}'
+
+[[check]]
+name = "13-old-epoch/client"
+what = "A client goes on to read the epoch of the handshake"
+rfc = "RFC 9147, section 6.1"
+tests = ["refusals::dtls13::a_client_reads_nothing_of_the_epoch_of_the_handshake_after_it"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.stop_reading(HANDSHAKE_EPOCH);'
+broken = '{}'
+
+[[check]]
+name = "13-last-epoch"
+what = "The epoch does not start again"
+rfc = "RFC 9147, sections 4.2.1 and 8"
+tests = [
+  "lib::dtls13::engine::tests::there_is_no_key_update_after_the_last_epoch",
+  "lib::dtls13::engine::tests::a_key_update_of_the_peer_after_the_last_epoch_ends_the_session",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '*next <= LAST_EPOCH'
+broken = 'true'
+
+[[check]]
+name = "13-last-epoch/sending"
+what = "Keys can be used for an epoch from before"
+rfc = "RFC 9147, sections 4.2.1 and 8"
+tests = ["lib::records::tests::epochs_do_not_start_again"]
+
+[[check.places]]
+file = "src/records.rs"
+code = '!(self.newest_sent + 1..=LAST_EPOCH).contains(&epoch.epoch)'
 broken = 'false'
 
 [[check]]
-name = "13-sequence-limit/data"
-what = "It goes on with the keys of the data"
-rfc = "RFC 9147, section 4.2"
-tests = ["lib::dtls13::engine::tests::protected_sequence_numbers_reject_overflow"]
+name = "13-last-epoch/reading"
+what = "An epoch from before is read with other keys"
+rfc = "RFC 9147, sections 4.2.1 and 8"
+tests = ["lib::records::tests::epochs_do_not_start_again"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.app_send_seq >= MAX_SEQUENCE_NUMBER'
+file = "src/records.rs"
+code = '!(self.newest + 1..=LAST_EPOCH).contains(&epoch.epoch)'
 broken = 'false'
 
 [[check]]
-name = "13-sequence-limit/handshake"
-what = "It goes on with the keys of the handshake"
-rfc = "RFC 9147, section 4.2"
-tests = ["lib::dtls13::engine::tests::protected_sequence_numbers_reject_overflow"]
+name = "13-last-epoch/goes-on"
+what = "The session goes on when the peer has other keys"
+rfc = "RFC 9147, section 8"
+tests = [
+  "lib::dtls13::engine::tests::a_key_update_of_the_peer_after_the_last_epoch_ends_the_session",
+]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.hs_send_seq >= MAX_SEQUENCE_NUMBER'
+code = 'self.end_session(INTERNAL_ERROR, error)'
+broken = 'error'
+
+[[check]]
+name = "13-last-message-number"
+what = "The number of a message does not start again"
+rfc = "RFC 9147, section 5.2"
+tests = ["lib::dtls13::engine::tests::the_numbers_of_messages_do_not_start_again"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'number.checked_add(1)'
+broken = 'Some(number.wrapping_add(1))'
+
+[[check]]
+name = "13-last-message-number/key-update"
+what = "A KeyUpdate without a number is an error"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::the_numbers_of_messages_do_not_start_again"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.next_handshake_seq_no == u16::MAX'
+broken = 'false'
+
+[[check]]
+name = "data-with-keys"
+what = "Data is only sent with keys"
+rfc = "RFC 9147, section 4.1, and RFC 6347, section 4.1"
+tests = ["lib::records::tests::data_is_only_sent_with_keys"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'kind == ContentType::ApplicationData'
 broken = 'false'
 
 [[check]]
@@ -2732,16 +2938,30 @@ rfc = "RFC 9147, section 4.1"
 tests = ["refusals::dtls13::nothing_in_plaintext_counts_after_the_handshake"]
 
 [[check.places]]
-file = "src/dtls13/message/record.rs"
-after = '''// plaintext content types in DTLS 1.3. Reject all others.
-        match '''
-code = 'content_type'
-broken = 'ContentType::Alert'
+file = "src/records.rs"
+code = 'matches!(kind, ContentType::Alert | ContentType::Handshake).then_some(kind)'
+broken = 'Some(kind)'
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.has_only_alerts && record[0] != ContentType::Alert.as_u8()'
+broken = 'false'
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'sequence.epoch >= FIRST_DATA_EPOCH'
+code = 'number.epoch >= FIRST_DATA_EPOCH'
 broken = 'true'
+
+[[check]]
+name = "13-plaintext-after-handshake"
+what = "After the handshake, only alerts are read in plaintext"
+rfc = "RFC 9147, section 4.1"
+tests = ["refusals::dtls13::nothing_in_plaintext_counts_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.read_only_alerts_in_plaintext();'
+broken = '{}'
 
 [[check]]
 name = "13-plaintext-handshake"
@@ -2772,10 +2992,9 @@ rfc = "RFC 9147, section 7.2"
 tests = ["refusals::dtls13::an_ack_in_plaintext_does_not_stand_in_for_an_answer"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-after = 'fn process_ack'
-code = 'epoch == 0'
-broken = 'false'
+file = "src/records.rs"
+code = 'matches!(kind, ContentType::Alert | ContentType::Handshake).then_some(kind)'
+broken = 'matches!(kind, ContentType::Alert | ContentType::Handshake | ContentType::Ack).then_some(kind)'
 
 [[check]]
 name = "13-plaintext-alert/in-handshake"
@@ -2790,14 +3009,28 @@ broken = '!self.peer_encryption_enabled'
 
 [[check]]
 name = "13-ciphertext-before-keys"
-what = "Ciphertext from before there are keys is not kept"
+what = "The newest datagram from before its keys waits for them"
 rfc = "RFC 9147, section 4.2.1"
-tests = ["refusals::dtls13::ciphertext_from_before_there_are_keys_does_no_harm"]
+tests = ["premature_records::dtls13_flight_from_before_the_server_hello_waits_for_it"]
 
 [[check.places]]
-file = "src/dtls13/incoming.rs"
-code = 'is_protected && !decrypt.is_peer_encryption_enabled()'
-broken = 'false'
+file = "src/dtls13/engine.rs"
+code = 'self.keep_waiting(early);'
+broken = 'drop(early);'
+
+[[check]]
+name = "13-ciphertext-before-keys/holds-back"
+what = "What follows it in its datagram waits too"
+rfc = "RFC 9147, section 4.3"
+tests = [
+  "refusals::dtls13::a_record_that_is_too_early_holds_back_no_other",
+  "dtls12::reorder::dtls12_a_flight_in_one_datagram_counts_in_any_order",
+]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'datagram.keep_early(head.len);'
+broken = '{ datagram.keep_early(datagram.rest().len()); return Ok(Next::End); }'
 
 [[check]]
 name = "13-data-before-finished"
@@ -2807,9 +3040,8 @@ tests = ["refusals::dtls13::a_server_gives_no_data_to_its_application_before_fin
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'fn poll_app_data'
-code = '!self.release_app_data'
-broken = 'false'
+code = 'self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
+broken = 'self.start_reading(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
 
 [[check]]
 name = "13-message-end"
@@ -2856,7 +3088,7 @@ tests = ["refusals::dtls13::nothing_counts_after_close_notify"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'sequence > close_notify'
+code = 'number > close_notify'
 broken = '{ let _ = close_notify; false }'
 
 [[check]]
@@ -3231,15 +3463,50 @@ code = 'self.handshakes.memory()'
 broken = '0'
 
 [[check]]
+name = "13-waiting-bytes"
+what = "What waits for its keys has the room that the messages leave"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["held_memory::ciphertext_that_waits_holds_no_more_than_the_limit"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'used + waiting.memory() <= self.config.max_queue_rx_bytes()'
+broken = '{ let _ = (used, waiting); true }'
+
+[[check]]
+name = "13-waiting-bytes/before-messages"
+what = "It makes way for the messages that come after it"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["lib::dtls13::engine::tests::what_waits_for_its_keys_makes_way_for_messages"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.take_fragments(number, content, owed, now)?;'
+code = 'self.limit_waiting();'
+broken = '{}'
+
+[[check]]
+name = "13-waiting-bytes/without-messages"
+what = "The messages count"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["lib::dtls13::engine::tests::what_waits_for_its_keys_makes_way_for_messages"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn limit_waiting(&mut self) {'
+code = 'self.handshakes.memory()'
+broken = '0'
+
+[[check]]
 name = "13-decrypt-failures"
 what = "The rest of a datagram with many forged records is dropped"
 rfc = "RFC 9147, section 4.5.2"
 tests = ["refusals::dtls13::a_datagram_with_wrong_records_is_not_read_to_its_end"]
 
 [[check.places]]
-file = "src/dtls13/incoming.rs"
-code = 'self.decrypt_failures < MAX_DECRYPT_FAILURES'
-broken = 'true'
+file = "src/records.rs"
+code = 'datagram.refused >= MAX_REFUSED'
+broken = 'false'
 
 [[check]]
 name = "13-decrypt-failures/one-more"
@@ -3248,9 +3515,9 @@ rfc = "RFC 9147, section 4.5.2"
 tests = ["refusals::dtls13::a_datagram_with_wrong_records_is_not_read_to_its_end"]
 
 [[check.places]]
-file = "src/dtls13/incoming.rs"
-code = 'self.decrypt_failures < MAX_DECRYPT_FAILURES'
-broken = 'self.decrypt_failures <= MAX_DECRYPT_FAILURES'
+file = "src/records.rs"
+code = 'datagram.refused >= MAX_REFUSED'
+broken = 'datagram.refused > MAX_REFUSED'
 
 [[check]]
 name = "12-handshake-bytes"
@@ -3761,14 +4028,17 @@ broken = '!is_awaiting_ack'
 
 [[check]]
 name = "13-early-key-update"
-what = "A message of epoch 3 that overtakes the Finished is not acknowledged"
+what = "A message of epoch 3 that overtakes the Finished is not acknowledged before it was read"
 rfc = "RFC 9147, section 6.1"
-tests = ["refusals::dtls13::a_key_update_from_before_finished_has_to_come_again"]
+tests = [
+  "refusals::dtls13::a_key_update_from_before_finished_waits_for_it",
+  "refusals::dtls13::a_key_update_that_lost_its_place_has_to_come_again",
+]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'epoch >= FIRST_DATA_EPOCH && !self.release_app_data'
-broken = 'false'
+code = 'self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
+broken = 'self.start_reading(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
 
 [[check]]
 name = "13-handshake-epoch-data"
@@ -3778,7 +4048,7 @@ tests = ["refusals::dtls13::data_with_the_keys_of_the_handshake_is_dropped"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'sequence.epoch >= FIRST_DATA_EPOCH'
+code = 'number.epoch >= FIRST_DATA_EPOCH'
 broken = 'true'
 
 [[check]]

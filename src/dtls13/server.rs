@@ -44,7 +44,6 @@ use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
 use crate::dtls13::engine::Engine;
-use crate::dtls13::incoming::Datagram;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::CompressionMethod;
 use crate::dtls13::message::ContentType;
@@ -67,6 +66,7 @@ use crate::dtls13::message::SignatureScheme;
 use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
+use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
 use crate::{Config, DtlsCertificate, Error, InternalError, Output};
@@ -256,6 +256,12 @@ impl Server {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        let result = self.take_packet(packet);
+        self.close_if_ended();
+        result
+    }
+
+    fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed {
             return Ok(());
         }
@@ -267,14 +273,20 @@ impl Server {
             self.retain_hello(packet);
         }
 
-        let mut datagram = Datagram::new(packet);
-        while self.engine.take_record(&mut datagram, self.last_now)? {
-            if let Some(error) = self
-                .make_progress()
-                .err()
-                .and_then(InternalError::into_public_error)
-            {
-                return Err(error);
+        let mut datagram = self.engine.datagram(packet);
+        loop {
+            while self.engine.take_record(&mut datagram, self.last_now)? {
+                if let Some(error) = self
+                    .make_progress()
+                    .err()
+                    .and_then(InternalError::into_public_error)
+                {
+                    return Err(error);
+                }
+            }
+            match self.engine.next_datagram(datagram) {
+                Some(waiting) => datagram = waiting,
+                None => break,
             }
         }
 
@@ -310,6 +322,13 @@ impl Server {
         }
     }
 
+    /// Nothing counts any more once the engine has ended the session.
+    fn close_if_ended(&mut self) {
+        if self.engine.has_ended() {
+            self.state = State::Closed;
+        }
+    }
+
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
         self.engine.poll_alert()
     }
@@ -329,6 +348,12 @@ impl Server {
 
     /// Handle a timeout event.
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        let result = self.take_timeout(now);
+        self.close_if_ended();
+        result
+    }
+
+    fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;
@@ -356,20 +381,20 @@ impl Server {
             return Err(Error::ConnectionClosed);
         }
 
+        if data.len() > MAX_CONTENT {
+            return Err(Error::RecordTooLarge);
+        }
+
         if self.state != State::AwaitApplicationData {
             self.queued_data.push(data.to_buf());
             return Ok(());
         }
 
         let epoch = self.engine.app_send_epoch();
-        self.engine.create_ciphertext_record(
-            ContentType::ApplicationData,
-            epoch,
-            false,
-            |body| {
+        self.engine
+            .create_record(ContentType::ApplicationData, epoch, false, |body| {
                 body.extend_from_slice(data);
-            },
-        )?;
+            })?;
 
         Ok(())
     }
@@ -386,7 +411,7 @@ impl Server {
         }
         let epoch = self.engine.app_send_epoch();
         self.engine
-            .create_ciphertext_record(ContentType::Alert, epoch, false, |body| {
+            .create_record(ContentType::Alert, epoch, false, |body| {
                 body.push(1); // level: legacy (ignored in DTLS 1.3)
                 body.push(0); // description: close_notify
             })?;
@@ -882,7 +907,7 @@ impl State {
             let epoch = server.engine.app_send_epoch();
             server
                 .engine
-                .create_ciphertext_record(ContentType::Alert, epoch, false, |body| {
+                .create_record(ContentType::Alert, epoch, false, |body| {
                     body.push(2); // legacy level (ignored in DTLS 1.3)
                     body.push(116); // certificate_required
                 })?;
@@ -1104,7 +1129,7 @@ impl State {
                 server.queued_data.len()
             );
             for data in server.queued_data.drain(..) {
-                server.engine.create_ciphertext_record(
+                server.engine.create_record(
                     ContentType::ApplicationData,
                     epoch,
                     false,
@@ -1334,7 +1359,6 @@ fn send_hello_retry_request(
             Ok(())
         })?;
 
-    server.engine.reset_for_hello_retry();
     server.hello_retry = true;
     Ok(())
 }

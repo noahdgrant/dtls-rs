@@ -29,6 +29,10 @@ pub struct Handshake {
 }
 
 impl Handshake {
+    /// Handshake header length: type(1) + length(3) + message_seq(2) + fragment_offset(3) +
+    /// fragment_length(3)
+    pub const HEADER_LEN: usize = 12;
+
     #[cfg(test)]
     pub fn new(
         msg_type: MessageType,

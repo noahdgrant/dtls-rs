@@ -14,7 +14,6 @@ mod extensions;
 mod finished;
 mod handshake;
 mod id;
-mod record;
 mod server_hello;
 mod wrapped;
 
@@ -38,7 +37,6 @@ pub use extensions::use_srtp::{SrtpProfileId, UseSrtpExtension};
 pub use finished::Finished;
 pub use handshake::{Body, Handshake, Header, KeyUpdateRequest, MessageType};
 pub use id::{Cookie, SessionId};
-pub use record::Dtls13Record;
 pub use server_hello::{HRR_RANDOM, ServerHello};
 pub use wrapped::{Asn1Cert, DistinguishedName};
 

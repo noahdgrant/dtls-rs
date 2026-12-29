@@ -76,6 +76,9 @@ pub enum UnexpectedMessageError {
     HandshakeOutOfOrder,
     /// A protected handshake message could not be read.
     MalformedHandshake,
+    /// A protected record of DTLS 1.3 had no type, or was an alert or a part of the handshake with
+    /// nothing in it.
+    EmptyRecord,
     /// Two fragments of a protected handshake message did not agree.
     ContradictingFragments,
     /// A protected handshake message does not fit in `max_queue_rx_bytes`.
@@ -149,21 +152,16 @@ pub enum CryptoError {
     NoSupportedKeyExchangeGroups,
     /// DTLS 1.2 needs a key exchange group but none is configured.
     NoDtls12KeyExchangeGroupsConfigured,
-    /// The epoch 0 sequence number space has been exhausted.
-    Epoch0SequenceNumberExhausted,
     /// The send sequence number space for an epoch has been exhausted.
     SendSequenceNumberExhausted {
         /// The epoch whose send sequence number was exhausted.
         epoch: u16,
     },
+    /// The keys of a DTLS 1.3 session were changed so often that no epoch is left for the next ones.
+    NoEpochLeft,
     /// Send keys are not available for an epoch.
     SendKeysNotAvailable {
         /// The epoch whose send keys are unavailable.
-        epoch: u16,
-    },
-    /// Receive keys are not available for an epoch.
-    RecvKeysNotAvailable {
-        /// The epoch whose receive keys are unavailable.
         epoch: u16,
     },
     /// No provider key exchange group matches the negotiated group.
@@ -837,6 +835,7 @@ impl fmt::Display for UnexpectedMessageError {
             Self::MalformedHandshake => {
                 write!(f, "a protected handshake message could not be read")
             }
+            Self::EmptyRecord => write!(f, "a protected record had nothing in it"),
             Self::ContradictingFragments => {
                 write!(f, "fragments of a protected handshake message contradict")
             }
@@ -932,17 +931,12 @@ impl fmt::Display for CryptoError {
             Self::NoDtls12KeyExchangeGroupsConfigured => {
                 write!(f, "no DTLS 1.2 key exchange groups configured")
             }
-            Self::Epoch0SequenceNumberExhausted => {
-                write!(f, "epoch 0 sequence number exhausted")
-            }
             Self::SendSequenceNumberExhausted { epoch } => {
                 write!(f, "send sequence number exhausted for epoch {epoch}")
             }
+            Self::NoEpochLeft => write!(f, "no epoch is left for new keys"),
             Self::SendKeysNotAvailable { epoch } => {
                 write!(f, "send keys not available for epoch {epoch}")
-            }
-            Self::RecvKeysNotAvailable { epoch } => {
-                write!(f, "recv keys not available for epoch {epoch}")
             }
             Self::KeyExchangeGroupNotFound(group) => {
                 write!(f, "key exchange group not found: {group:?}")

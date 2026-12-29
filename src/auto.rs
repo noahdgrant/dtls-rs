@@ -43,7 +43,7 @@ use crate::dtls13::message::{Extension, ExtensionType};
 use crate::records::first_plain;
 use crate::sync::Arc;
 use crate::timer::HandshakeTimers;
-use crate::types::{ContentType, NamedGroup};
+use crate::types::{ContentType, NamedGroup, ProtocolVersion};
 use crate::{Config, CryptoError, DtlsCertificate, Error, Output, SeededRng, TimeoutError};
 // Extension type constants
 const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
@@ -483,7 +483,8 @@ pub(crate) enum DetectedVersion {
 
 /// The alert in plaintext that a datagram begins with, and what is after it.
 pub(crate) fn split_alert(packet: &[u8]) -> Option<(&[u8], &[u8])> {
-    let (record, len) = first_plain(packet)?;
+    // An alert of DTLS 1.2 is one of 1.3 too, which ignores the version.
+    let (record, len) = first_plain(packet, ProtocolVersion::DTLS1_3)?;
     (record.kind == ContentType::Alert).then_some((record.content, &packet[len..]))
 }
 
