@@ -51,7 +51,8 @@
 #define NO_PWDBASED
 
 #define HAVE_SYS_TIME_H
-#define SINGLE_THREADED
+/* The tests run in several threads, so SINGLE_THREADED is not here: it takes the locks away. */
+#define HAVE_GMTIME_R
 #define WOLFSSL_USER_IO
 #define NO_ERROR_QUEUE
 #define NO_SESSION_CACHE
