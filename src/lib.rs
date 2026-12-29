@@ -420,6 +420,8 @@ pub struct Dtls {
     early_alerts: AlertQueue,
 }
 
+// A session has one of these, so a box for the largest would save next to nothing.
+#[allow(clippy::large_enum_variant)]
 enum Inner {
     Client12(Client12),
     Server12(Server12),
