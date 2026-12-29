@@ -314,7 +314,7 @@ impl Client {
         // Use the engine's create_record to send application data
         // The encryption is now handled in the engine
         self.engine
-            .create_record(ContentType::ApplicationData, 1, false, |body| {
+            .create_record(ContentType::ApplicationData, 1, |body| {
                 body.extend_from_slice(data);
             })?;
 
@@ -331,16 +331,22 @@ impl Client {
             self.state = State::Closed;
             return Ok(());
         }
-        self.engine
-            .create_record(ContentType::Alert, 1, false, |body| {
-                body.push(1); // level: warning
-                body.push(0); // description: close_notify
-            })?;
+        self.engine.create_record(ContentType::Alert, 1, |body| {
+            body.push(1); // level: warning
+            body.push(0); // description: close_notify
+        })?;
         self.state = State::Closed;
         Ok(())
     }
 
+    /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), Error> {
+        let result = self.run_states();
+        let sent = self.engine.send_flight();
+        result.and(sent)
+    }
+
+    fn run_states(&mut self) -> Result<(), Error> {
         loop {
             let prev_state = self.state;
 
@@ -1143,12 +1149,7 @@ impl State {
 
         // Send change cipher spec
         trace!("Sending ChangeCipherSpec");
-        client
-            .engine
-            .create_record(ContentType::ChangeCipherSpec, 0, true, |body| {
-                // Change cipher spec is just a single byte with value 1
-                body.push(1);
-            })?;
+        client.engine.create_change_cipher_spec();
 
         Ok(Self::SendFinished)
     }
@@ -1384,12 +1385,10 @@ impl State {
             // RFC 5246 §7.2.1: respond with a reciprocal close_notify and
             // close down immediately, discarding any pending writes.
             client.engine.discard_pending_writes();
-            client
-                .engine
-                .create_record(ContentType::Alert, 1, false, |body| {
-                    body.push(1); // level: warning
-                    body.push(0); // description: close_notify
-                })?;
+            client.engine.create_record(ContentType::Alert, 1, |body| {
+                body.push(1); // level: warning
+                body.push(0); // description: close_notify
+            })?;
             return Ok(State::Closed);
         }
 
@@ -1401,7 +1400,7 @@ impl State {
             for data in client.queued_data.drain(..) {
                 client
                     .engine
-                    .create_record(ContentType::ApplicationData, 1, false, |body| {
+                    .create_record(ContentType::ApplicationData, 1, |body| {
                         body.extend_from_slice(&data);
                     })?;
             }

@@ -1,7 +1,5 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::vec::Vec;
-use core::mem;
 use core::time::Duration;
 
 use super::queue::QueueTx;
@@ -13,6 +11,7 @@ use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion};
 use crate::dtls12::message::{ContentType, Dtls12CipherSuite, Handshake};
+use crate::flight::Flight;
 use crate::reassembly::{Fragment, Reassembly, Seen};
 use crate::records::{Datagram, HEADER_LEN, Next, Protection, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
@@ -105,8 +104,8 @@ pub struct Engine {
     /// NB: pub(crate) because we need to sign it in client.rs
     pub(crate) transcript: Buf,
 
-    /// The records that have been sent in the current flight.
-    flight_saved_records: Vec<Entry>,
+    /// Our last flight, to send it again.
+    flight: Flight,
 
     timers: HandshakeTimers,
 
@@ -139,19 +138,12 @@ pub struct Engine {
     alerts: AlertQueue,
 
     /// When the ClientKeyExchange of a client with a pre-shared key came, before its key was looked
-    /// for. `None` in all other handshakes.
+    /// for. `None` in all other handshakes, and once its Finished is right.
     psk_lookup_began: Option<Instant>,
 
     /// When to send `decrypt_error` to a client with a pre-shared key. Unarmed
     /// once a Finished could not be decrypted, and armed when polled for output.
     decrypt_error_timeout: Timeout,
-}
-
-#[derive(Debug)]
-struct Entry {
-    content_type: ContentType,
-    epoch: u16,
-    fragment: Buf,
 }
 
 enum PollOutput<'a> {
@@ -207,7 +199,7 @@ impl Engine {
             is_client: false,
             next_handshake_seq_no: 0,
             transcript,
-            flight_saved_records: Vec::new(),
+            flight: Flight::default(),
             timers,
             flight_dupe_timeout: Timeout::Disabled,
             release_app_data: false,
@@ -230,16 +222,13 @@ impl Engine {
     }
 
     /// Restore an already emitted hybrid ClientHello and its outstanding timers.
-    pub fn inject_hybrid_client_hello(&mut self, fragment: &[u8], timers: HandshakeTimers) {
+    pub fn inject_hybrid_client_hello(&mut self, message: &[u8], timers: HandshakeTimers) {
         self.timers = timers;
-        self.transcript.extend_from_slice(fragment);
-        let mut saved_fragment = self.pop_buffer();
-        saved_fragment.extend_from_slice(fragment);
-        self.flight_saved_records.push(Entry {
-            content_type: ContentType::Handshake,
-            epoch: 0,
-            fragment: saved_fragment,
-        });
+        self.transcript.extend_from_slice(message);
+        let hello = MessageType::ClientHello.as_u8();
+        self.flight
+            .push(0, hello, 0, &message[Handshake::HEADER_LEN..]);
+        self.flight.mark_sent();
         self.next_handshake_seq_no = 1;
         // It was record 0.
         self.records.answer_as(1);
@@ -415,7 +404,7 @@ impl Engine {
         self.records.stop_reading(1);
         // A server that has not answered Finished yet sends in plaintext.
         let epoch = u16::from(self.is_client || self.release_app_data);
-        let told = self.create_record(ContentType::Alert, epoch, false, |body| {
+        let told = self.create_record(ContentType::Alert, epoch, |body| {
             body.push(2); // fatal
             body.push(BAD_RECORD_MAC);
         });
@@ -603,8 +592,8 @@ impl Engine {
         self.decrypt_error_timeout = Timeout::Disabled;
         // The client has answered our flight, so there is no use in sending that again.
         self.timers.stop_flight();
-        self.flight_clear_resends();
-        match self.create_record(ContentType::Alert, 0, false, |body| {
+        self.flight.clear();
+        match self.create_record(ContentType::Alert, 0, |body| {
             body.push(2); // fatal
             body.push(DECRYPT_ERROR);
         }) {
@@ -711,17 +700,19 @@ impl Engine {
     pub fn flight_begin(&mut self, flight_no: u8) {
         debug!("Begin flight {}", flight_no);
         self.timers.begin_flight(&mut self.rng);
-        self.flight_clear_resends();
+        self.flight.clear();
         self.flight_no = flight_no;
         self.flight_dupe_timeout = Timeout::Disabled;
-        // A server only gets to its next flight with the right Finished.
+        // A server that has looked for a key only gets to its next flight with the right Finished, and no
+        // record after that can be a wrong one.
+        self.psk_lookup_began = None;
         self.decrypt_error_timeout = Timeout::Disabled;
     }
 
     /// Send another flight in place of the current one, with its timer and what is left of its retries.
     pub fn flight_replace(&mut self) {
         self.queue_tx.clear();
-        self.flight_clear_resends();
+        self.flight.clear();
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
@@ -740,16 +731,10 @@ impl Engine {
         }
     }
 
-    fn flight_clear_resends(&mut self) {
-        for entry in self.flight_saved_records.drain(..) {
-            self.buffers_free.push(entry.fragment);
-        }
-    }
-
     fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
         // Rate-limit duplicate responses and avoid spending a retry when there
         // is no saved flight.
-        if self.flight_dupe_timeout != Timeout::Disabled || self.flight_saved_records.is_empty() {
+        if self.flight_dupe_timeout != Timeout::Disabled || self.flight.is_empty() {
             return Ok(());
         }
 
@@ -775,41 +760,57 @@ impl Engine {
             self.answer_client_hello();
         }
 
-        let replace_pending_handshake_output = !self.release_app_data;
-
-        if replace_pending_handshake_output {
+        if !self.release_app_data {
+            // What is still there is of the same flight.
             self.queue_tx.clear();
         }
-
-        // For lifetime issues, we take the entries out of self
-        let records = mem::take(&mut self.flight_saved_records);
-
-        let mut result = Ok(());
-        for (index, entry) in records.iter().enumerate() {
-            result = self.create_record_inner(
-                entry.content_type,
-                entry.epoch,
-                false,
-                replace_pending_handshake_output && index == 0,
-                |fragment| {
-                    fragment.extend_from_slice(&entry.fragment);
-                },
-            );
-            if let Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 })) =
-                result
-            {
-                // Like one that is lost. The next answer to a hello has the number of the hello.
-                result = Ok(());
-            }
-            if result.is_err() {
-                break;
+        let has_gone = !self.flight.is_due();
+        self.flight.send_again();
+        loop {
+            match self.send_flight() {
+                Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 }))
+                    if has_gone =>
+                {
+                    // Like one that is lost. The next answer to a hello has the number of the hello.
+                    self.flight.mark_lost(0);
+                }
+                result => return result,
             }
         }
+    }
 
-        // Put the entries back into self
-        self.flight_saved_records = records;
+    /// Make the datagrams with what is due of our flight.
+    ///
+    /// The states call this once they wait for the peer. It is not left to [`Self::poll_output`], as that
+    /// cannot return an error.
+    pub fn send_flight(&mut self) -> Result<(), Error> {
+        // The last datagram may have room for more.
+        let mut last = self.queue_tx.pop_back();
+        while self.flight.is_due() {
+            let mut datagram = match last.take() {
+                Some(last) => last,
+                None if self.queue_tx.len() < self.config.max_queue_tx() => self.buffers_free.pop(),
+                None => return Err(self.transmit_queue_full()),
+            };
+            let mtu = self.config.mtu();
+            let records = &mut self.records;
+            let filled = self.flight.fill(records, mtu, &mut self.rng, &mut datagram);
+            if !datagram.is_empty() {
+                self.queue_tx.push_back(datagram);
+            }
+            filled?;
+        }
+        self.queue_tx.extend(last);
+        Ok(())
+    }
 
-        result
+    fn transmit_queue_full(&self) -> Error {
+        warn!(
+            "Transmit queue full (max {}): {:?}",
+            self.config.max_queue_tx(),
+            self.queue_tx
+        );
+        Error::TransmitQueueFull
     }
 
     /// Whether the awaited handshake message is whole, whatever its type.
@@ -881,66 +882,28 @@ impl Engine {
         self.has_change_cipher_spec
     }
 
-    /// Create a DTLS record and serialize it into a buffer
+    /// Send a record that never goes again. It goes after our flight.
     pub fn create_record<F>(
         &mut self,
         content_type: ContentType,
         epoch: u16,
-        save_fragment: bool,
         f: F,
     ) -> Result<(), Error>
     where
         F: FnOnce(&mut Buf),
     {
-        self.create_record_inner(content_type, epoch, save_fragment, false, f)
-    }
+        self.send_flight()?;
 
-    fn create_record_inner<F>(
-        &mut self,
-        content_type: ContentType,
-        epoch: u16,
-        save_fragment: bool,
-        force_new_datagram: bool,
-        f: F,
-    ) -> Result<(), Error>
-    where
-        F: FnOnce(&mut Buf),
-    {
-        // Prepare the plaintext fragment
         let mut fragment = self.buffers_free.pop();
-
-        // Let the caller fill the fragment (plaintext)
         f(&mut fragment);
 
-        // Use this as a marker to know whether we are to record fragments for resends.
-        if save_fragment {
-            let mut clone = self.buffers_free.pop();
-            clone.extend_from_slice(&fragment);
-            // A reused buffer may be large, and this is kept for the whole flight.
-            clone.shrink_to_fit();
-            self.flight_saved_records.push(Entry {
-                content_type,
-                epoch,
-                fragment: clone,
-            });
-        }
-
-        // Decide whether to append to the existing last datagram or create a new one
-        let can_append = !force_new_datagram
-            && self.queue_tx.back().is_some_and(|datagram| {
-                let room = self.config.mtu().saturating_sub(datagram.len());
-                let most = self.records.max_content(epoch, room);
-                most.is_some_and(|most| fragment.len() <= most)
-            });
-
-        // If we cannot append, ensure we have space for a new datagram
+        let can_append = self.queue_tx.back().is_some_and(|datagram| {
+            let room = self.config.mtu().saturating_sub(datagram.len());
+            let most = self.records.max_content(epoch, room);
+            most.is_some_and(|most| fragment.len() <= most)
+        });
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
-            warn!(
-                "Transmit queue full (max {}): {:?}",
-                self.config.max_queue_tx(),
-                self.queue_tx
-            );
-            return Err(Error::TransmitQueueFull);
+            return Err(self.transmit_queue_full());
         }
 
         if can_append {
@@ -959,10 +922,14 @@ impl Engine {
             self.queue_tx.push_back(datagram);
         }
 
-        // Return the fragment buffer to the pool
         self.buffers_free.push(fragment);
 
         Ok(())
+    }
+
+    /// Add our ChangeCipherSpec to the flight.
+    pub fn create_change_cipher_spec(&mut self) {
+        self.flight.push_change_cipher_spec();
     }
 
     /// Create a ClientHello, with which the handshake begins anew.
@@ -979,114 +946,38 @@ impl Engine {
         self.create_handshake(MessageType::ClientHello, f)
     }
 
-    /// Create a handshake message and wrap it in a DTLS record
+    /// Add a handshake message to our flight and to the transcript.
     pub fn create_handshake<F>(&mut self, msg_type: MessageType, f: F) -> Result<(), Error>
     where
         F: FnOnce(&mut Buf, &mut Self) -> Result<(), Error>,
     {
-        // Get a buffer for the handshake body
-        let mut body_buffer = self.buffers_free.pop();
+        let mut body = self.buffers_free.pop();
+        f(&mut body, self)?;
 
-        // Let the callback fill the handshake body
-        f(&mut body_buffer, self)?;
-
-        // Create the handshake header with the next sequence number
-        let handshake_header = Header {
-            msg_type,
-            length: body_buffer.len() as u32,
-            message_seq: self.next_handshake_seq_no,
-            fragment_offset: 0,
-            fragment_length: body_buffer.len() as u32,
+        let message_seq = self.next_handshake_seq_no;
+        self.next_handshake_seq_no = message_seq.checked_add(1).ok_or(Error::InvalidState(
+            crate::InvalidStateError::NoHandshakeNumberLeft,
+        ))?;
+        let length = body.len() as u32;
+        // As if it went in one fragment (RFC 6347, section 4.2.6).
+        let whole = Handshake {
+            header: Header {
+                msg_type,
+                length,
+                message_seq,
+                fragment_offset: 0,
+                fragment_length: length,
+            },
+            body: Body::Fragment(0..body.len()),
         };
-
-        let mut buffer_full = self.buffers_free.pop();
-        {
-            let handshake = Handshake {
-                header: handshake_header,
-                body: Body::Fragment(0..body_buffer.len()),
-            };
-            // Serialize with body_buffer as source
-            handshake.serialize(&body_buffer, &mut buffer_full);
-        }
         // A peer may have made the transcript large, so do not let it double.
-        self.transcript.reserve_exact(buffer_full.len());
-        self.transcript.extend_from_slice(&buffer_full);
-        self.buffers_free.push(buffer_full);
+        self.transcript
+            .reserve_exact(Handshake::HEADER_LEN + body.len());
+        whole.serialize(&body, &mut self.transcript);
 
-        // Increment the sequence number for the next handshake message
-        self.next_handshake_seq_no =
-            self.next_handshake_seq_no
-                .checked_add(1)
-                .ok_or(Error::InvalidState(
-                    crate::InvalidStateError::NoHandshakeNumberLeft,
-                ))?;
-
-        // We want to pack as much as possible into the outgoing datagram and
-        // remain within the MTU. Fragment the handshake across records as needed.
-
-        let epoch = msg_type.epoch();
-        let total_len = body_buffer.len();
-        let mut offset: usize = 0;
-
-        // The most of a message that a record of at most this many bytes can have.
-        let mtu = self.config.mtu();
-        let most_in = |records: &Records, room| {
-            let most = records.max_content(epoch, room)?;
-            most.checked_sub(Handshake::HEADER_LEN)
-        };
-        let most_alone = most_in(&self.records, mtu)
-            .ok_or(Error::CryptoError(CryptoError::SendKeysNotAvailable {
-                epoch,
-            }))?
-            .max(1);
-
-        // At least one record must be created even if total_len == 0
-        loop {
-            let left = total_len - offset;
-            let room = self
-                .queue_tx
-                .back()
-                .map_or(0, |b| mtu.saturating_sub(b.len()));
-            let most_here = most_in(&self.records, room);
-            // A message that fits in a datagram of its own is not cut to fill up another one.
-            let is_cut_anyway = offset > 0 || total_len > most_alone;
-            let (starts_datagram, chunk_len) = match most_here {
-                Some(most) if left <= most => (false, left),
-                Some(most) if is_cut_anyway && most > 0 => (false, most),
-                _ => (true, left.min(most_alone)),
-            };
-
-            let frag_handshake = Handshake {
-                header: Header {
-                    msg_type,
-                    length: handshake_header.length,
-                    message_seq: handshake_header.message_seq,
-                    fragment_offset: offset as u32,
-                    fragment_length: chunk_len as u32,
-                },
-                body: Body::Fragment(offset..offset + chunk_len),
-            };
-
-            self.create_record_inner(
-                ContentType::Handshake,
-                epoch,
-                true,
-                starts_datagram,
-                |fragment| {
-                    // Serialize with body_buffer as source
-                    frag_handshake.serialize(&body_buffer, fragment);
-                },
-            )?;
-
-            offset += chunk_len;
-            if offset >= total_len {
-                break;
-            }
-        }
-
-        // Return the buffer
-        self.buffers_free.push(body_buffer);
-
+        self.flight
+            .push(msg_type.epoch(), msg_type.as_u8(), message_seq, &body);
+        self.buffers_free.push(body);
         Ok(())
     }
 
@@ -1126,13 +1017,14 @@ impl Engine {
     /// RFC 5246 §7.2.1: on receiving close_notify, discard any pending writes.
     pub fn discard_pending_writes(&mut self) {
         self.queue_tx.clear();
+        self.flight.mark_sent();
     }
 
     /// Abort the connection: flush all queued output, retransmission state, and
     /// disable timers so that no further packets are emitted.
     pub fn abort(&mut self) {
         self.queue_tx.clear();
-        self.flight_saved_records.clear();
+        self.flight.clear();
         self.flight_dupe_timeout = Timeout::Disabled;
         self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
@@ -1143,7 +1035,7 @@ impl Engine {
     /// Only before our ChangeCipherSpec, as the alert goes in epoch 0.
     pub fn abort_with_alert(&mut self, description: u8) -> Result<(), Error> {
         self.abort();
-        self.create_record(ContentType::Alert, 0, false, |body| {
+        self.create_record(ContentType::Alert, 0, |body| {
             body.push(2); // fatal
             body.push(description);
         })
@@ -1183,10 +1075,10 @@ impl Engine {
     ///                    <------  ServerHello (seq=1)
     pub fn reset_server_for_hello_verify_request(&mut self) {
         self.transcript.clear();
-        // Note: Don't clear flight_saved_records here - the HelloVerifyRequest should
+        // Note: Don't clear the flight here - the HelloVerifyRequest should
         // still be resendable via timeout until we receive the valid ClientHello with cookie.
         // The flight_begin(4) call when processing the cookie-bearing ClientHello will
-        // clear the old records.
+        // clear the old flight.
     }
 
     pub fn transcript_hash(&self, algorithm: HashAlgorithm, out: &mut Buf) {
@@ -1335,9 +1227,8 @@ mod tests {
         let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
         engine.continue_after_verify_requests(3);
         engine.flight_begin(4);
-        engine
-            .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
-            .expect("save a flight");
+        engine.create_change_cipher_spec();
+        engine.send_flight().expect("send a flight");
         assert_eq!(poll_packets(&mut engine, now).0, 1);
         engine.handle_timeout(now).expect("arm flight timer");
         assert_eq!(poll_packets(&mut engine, now).0, 0);
@@ -1365,27 +1256,6 @@ mod tests {
             assert_eq!(handshake.header.message_seq, seq);
             assert_eq!(poll_packets(&mut engine, now).0, 0);
         }
-    }
-
-    /// An engine whose next buffers are large, as a large datagram leaves them.
-    fn engine_with_large_free_buffers() -> Engine {
-        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        let mut buffers: Vec<Buf> = (0..4).map(|_| engine.pop_buffer()).collect();
-        for mut buffer in buffers.drain(..) {
-            buffer.extend_from_slice(&[0; 5000]);
-            engine.push_buffer(buffer);
-        }
-        engine
-    }
-
-    #[test]
-    fn saved_flight_does_not_keep_large_buffers() {
-        let mut engine = engine_with_large_free_buffers();
-        engine
-            .create_record(ContentType::Handshake, 0, true, |body| body.push(7))
-            .expect("save a record");
-        assert_eq!(engine.flight_saved_records.len(), 1);
-        assert!(engine.flight_saved_records[0].fragment.memory() < 500);
     }
 
     /// As the documentation of the configuration says.
@@ -1455,9 +1325,8 @@ mod tests {
         assert_eq!(poll_packets(&mut engine, deadline), (0, next_deadline));
 
         engine.flight_begin(6);
-        engine
-            .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
-            .expect("save new flight");
+        engine.create_change_cipher_spec();
+        engine.send_flight().expect("send another flight");
         assert_eq!(poll_packets(&mut engine, deadline).0, 1);
         give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, deadline).0, 1);
@@ -1684,9 +1553,8 @@ mod tests {
         );
         let mut engine = Engine::new(config, AuthMode::Psk);
         engine.flight_begin(1);
-        engine
-            .create_record(ContentType::Handshake, 0, true, |fragment| fragment.push(1))
-            .expect("queue original flight");
+        engine.create_change_cipher_spec();
+        engine.send_flight().expect("queue original flight");
         let mut buffer = [0; 64];
         assert!(matches!(
             engine.poll_output(&mut buffer, now),

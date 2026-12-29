@@ -142,6 +142,7 @@ enum State {
     AwaitFinished,
     SendChangeCipherSpec,
     SendFinished,
+    CompleteHandshake,
     AwaitApplicationData,
     Closed,
 }
@@ -344,7 +345,7 @@ impl Server {
         // Use the engine's create_record to send application data
         // The encryption is now handled in the engine
         self.engine
-            .create_record(ContentType::ApplicationData, 1, false, |body| {
+            .create_record(ContentType::ApplicationData, 1, |body| {
                 body.extend_from_slice(data);
             })?;
 
@@ -361,16 +362,22 @@ impl Server {
             self.state = State::Closed;
             return Ok(());
         }
-        self.engine
-            .create_record(ContentType::Alert, 1, false, |body| {
-                body.push(1); // level: warning
-                body.push(0); // description: close_notify
-            })?;
+        self.engine.create_record(ContentType::Alert, 1, |body| {
+            body.push(1); // level: warning
+            body.push(0); // description: close_notify
+        })?;
         self.state = State::Closed;
         Ok(())
     }
 
+    /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), Error> {
+        let result = self.run_states();
+        let sent = self.engine.send_flight();
+        result.and(sent)
+    }
+
+    fn run_states(&mut self) -> Result<(), Error> {
         loop {
             let prev_state = self.state;
 
@@ -405,6 +412,7 @@ impl State {
             State::AwaitFinished => "AwaitFinished",
             State::SendChangeCipherSpec => "SendChangeCipherSpec",
             State::SendFinished => "SendFinished",
+            State::CompleteHandshake => "CompleteHandshake",
             State::AwaitApplicationData => "AwaitApplicationData",
             State::Closed => "Closed",
         }
@@ -425,6 +433,7 @@ impl State {
             State::AwaitFinished => self.await_finished(server),
             State::SendChangeCipherSpec => self.send_change_cipher_spec(server),
             State::SendFinished => self.send_finished(server),
+            State::CompleteHandshake => self.complete_handshake(server),
             State::AwaitApplicationData => self.await_application_data(server),
             State::Closed => Ok(self),
         }
@@ -1257,11 +1266,7 @@ impl State {
         server.engine.flight_begin(6);
 
         // Send ChangeCipherSpec
-        server
-            .engine
-            .create_record(ContentType::ChangeCipherSpec, 0, true, |body| {
-                body.push(1);
-            })?;
+        server.engine.create_change_cipher_spec();
 
         Ok(Self::SendFinished)
     }
@@ -1278,6 +1283,14 @@ impl State {
                 body.extend_from_slice(&verify_data);
                 Ok(())
             })?;
+
+        Ok(Self::CompleteHandshake)
+    }
+
+    /// The handshake is over once the last flight is made. Until then an error of it comes back with each
+    /// call, and the time for the handshake runs on.
+    fn complete_handshake(self, server: &mut Server) -> Result<Self, InternalError> {
+        server.engine.send_flight()?;
 
         // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
         // If this flight need resending, it relies on the client to resend its last flight.
@@ -1327,12 +1340,10 @@ impl State {
             // RFC 5246 §7.2.1: respond with a reciprocal close_notify and
             // close down immediately, discarding any pending writes.
             server.engine.discard_pending_writes();
-            server
-                .engine
-                .create_record(ContentType::Alert, 1, false, |body| {
-                    body.push(1); // level: warning
-                    body.push(0); // description: close_notify
-                })?;
+            server.engine.create_record(ContentType::Alert, 1, |body| {
+                body.push(1); // level: warning
+                body.push(0); // description: close_notify
+            })?;
             return Ok(State::Closed);
         }
 
@@ -1345,7 +1356,7 @@ impl State {
             for data in server.queued_data.drain(..) {
                 server
                     .engine
-                    .create_record(ContentType::ApplicationData, 1, false, |body| {
+                    .create_record(ContentType::ApplicationData, 1, |body| {
                         body.extend_from_slice(&data);
                     })?;
             }

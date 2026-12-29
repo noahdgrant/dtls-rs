@@ -380,6 +380,7 @@ pub use crypto::{KeyingMaterial, SrtpProfile};
 
 mod timer;
 
+mod flight;
 mod reassembly;
 mod records;
 

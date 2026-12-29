@@ -426,3 +426,28 @@ fn dtls12_large_application_data() {
         "Server should receive the full 2000-byte payload intact"
     );
 }
+
+/// The peer only reads data once it has our Finished (RFC 6347, section 4.2.4).
+#[test]
+fn data_that_waited_goes_after_our_finished() {
+    let certificate =
+        || dtls::certificate::generate_self_signed_certificate().expect("certificate");
+    let now = Instant::now();
+    let mut client = Dtls::new_12(dtls12_config(), certificate(), now);
+    client.set_active(true);
+    let mut server = Dtls::new_12(dtls12_config(), certificate(), now);
+    server.set_active(false);
+    server.send_application_data(b"early").expect("wait");
+
+    let mut protected = Vec::new();
+    for _ in 0..8 {
+        client.handle_timeout(now).expect("client");
+        deliver_packets(&collect_packets(&mut client), &mut server);
+        server.handle_timeout(now).expect("server");
+        let packets = collect_packets(&mut server);
+        let records = collect_headers(&packets).into_iter();
+        protected.extend(records.filter(|r| r.epoch == 1).map(|r| (r.ctype, r.seq)));
+        deliver_packets(&packets, &mut client);
+    }
+    assert_eq!(protected, [(22, 0), (23, 1)]);
+}
