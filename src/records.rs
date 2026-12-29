@@ -200,7 +200,7 @@ impl Records {
 
     /// Send nothing more in this epoch.
     #[cfg_attr(
-        not(test),
+        not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
         expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
     )]
     pub fn stop_sending(&mut self, epoch: u16) {
@@ -780,7 +780,7 @@ impl Protection for Cbc12 {
 
 /// A suite of DTLS 1.3 (RFC 9147, section 4).
 #[cfg_attr(
-    not(test),
+    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
     expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
 )]
 pub struct Aead13 {
@@ -792,7 +792,7 @@ pub struct Aead13 {
 }
 
 #[cfg_attr(
-    not(test),
+    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
     expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
 )]
 impl Aead13 {
@@ -913,7 +913,7 @@ impl Protection for Aead13 {
 /// The number that is nearest to `expected`, of those that end in these bits (RFC 9147, section 4.2.2).
 /// `None` if it is none that a record can have.
 #[cfg_attr(
-    not(test),
+    not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
     expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
 )]
 fn nearest(expected: u64, low: u64, bits: u32) -> Option<u64> {
