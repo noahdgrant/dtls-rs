@@ -1742,6 +1742,10 @@ mod tests {
         }
     }
 
+    fn give(engine: &mut Engine, packet: &[u8]) {
+        engine.parse_packet(packet).expect("take or drop a packet");
+    }
+
     fn duplicate_handshake(seq: u16) -> Vec<u8> {
         let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 14, 0, 0, 0];
         packet.extend_from_slice(&seq.to_be_bytes());
@@ -1755,7 +1759,7 @@ mod tests {
             .build()
             .expect("valid config");
         let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 3;
+        engine.continue_after_verify_requests(3, 0);
         engine.flight_begin(4);
         engine
             .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
@@ -1770,16 +1774,12 @@ mod tests {
     fn ordered_datagrams_can_arrive_out_of_order() {
         let now = Instant::now();
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 2;
+        engine.continue_after_verify_requests(2, 0);
         let later = [duplicate_handshake(3), duplicate_handshake(4)].concat();
-        engine
-            .parse_packet(&later)
-            .expect("queue sequences 3 and 4 first");
+        give(&mut engine, &later);
         assert_eq!(poll_packets(&mut engine, now).0, 0);
         assert!(!engine.has_complete_handshake(MessageType::ServerHelloDone));
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("queue sequence 2 later");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, now).0, 0);
 
         let mut buffer = engine.pop_buffer();
@@ -1797,7 +1797,7 @@ mod tests {
     #[test]
     fn fragment_too_far_ahead_is_not_queued() {
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 2;
+        engine.continue_after_verify_requests(2, 0);
         let furthest = 2 + MAX_HANDSHAKE_SEQ_AHEAD;
 
         engine
@@ -1818,7 +1818,7 @@ mod tests {
             .build()
             .expect("valid config");
         let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 2;
+        engine.continue_after_verify_requests(2, 0);
         for seq in [4, 5] {
             engine
                 .parse_packet(&duplicate_handshake(seq))
@@ -2048,9 +2048,7 @@ mod tests {
         engine.handle_timeout(resend_at).expect("advance time");
         assert_eq!(poll_packets(&mut engine, resend_at).0, 0);
 
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("first duplicate");
+        give(&mut engine, &duplicate_handshake(1));
         let (packets, deadline) = poll_packets(&mut engine, resend_at);
         assert_eq!(packets, 1);
         assert_eq!(deadline, resend_at + engine.timers.rto());
@@ -2061,9 +2059,7 @@ mod tests {
         assert!(deadline > initial_deadline + Duration::from_secs(1));
 
         for seq in [1, 2, 1, 2] {
-            engine
-                .parse_packet(&duplicate_handshake(seq))
-                .expect("further duplicate");
+            give(&mut engine, &duplicate_handshake(seq));
             assert_eq!(poll_packets(&mut engine, resend_at), (0, deadline));
         }
         engine
@@ -2076,9 +2072,7 @@ mod tests {
         let (packets, next_deadline) = poll_packets(&mut engine, deadline);
         assert_eq!(packets, 1);
         assert!(next_deadline - deadline > deadline - resend_at);
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("duplicate after timer resend");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, deadline), (0, next_deadline));
 
         engine.flight_begin(6);
@@ -2086,9 +2080,7 @@ mod tests {
             .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
             .expect("save new flight");
         assert_eq!(poll_packets(&mut engine, deadline).0, 1);
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("new flight duplicate");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, deadline).0, 1);
     }
 
@@ -2099,9 +2091,7 @@ mod tests {
         engine.flight_stop_resend_timers();
         poll_packets(&mut engine, now);
 
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("first final-flight duplicate");
+        give(&mut engine, &duplicate_handshake(1));
         let (packets, deadline) = poll_packets(&mut engine, now);
         assert_eq!(packets, 1);
         assert_eq!(deadline, now + engine.timers.rto());
@@ -2110,16 +2100,12 @@ mod tests {
             .expect("final-flight cooldown remains armed");
         assert_eq!(poll_packets(&mut engine, now), (0, deadline));
         assert!(deadline < now + Duration::from_secs(10));
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("further final-flight duplicate");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, now), (0, deadline));
 
         engine.handle_timeout(deadline).expect("expire cooldown");
         assert_eq!(poll_packets(&mut engine, deadline).0, 0);
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("retry after cooldown");
+        give(&mut engine, &duplicate_handshake(2));
         let (packets, next_deadline) = poll_packets(&mut engine, deadline);
         assert_eq!(packets, 1);
         assert_eq!(next_deadline, deadline + engine.timers.rto());
@@ -2135,9 +2121,7 @@ mod tests {
         let now = Instant::now();
         let mut engine = resend_engine(now);
         engine.flight_stop_resend_timers();
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("queue final-flight resend");
+        give(&mut engine, &duplicate_handshake(1));
         assert!(matches!(
             engine.poll_output(&mut [], now),
             Output::BufferTooSmall { .. }
@@ -2151,9 +2135,7 @@ mod tests {
         let (packets, deadline) = poll_packets(&mut engine, emitted_at);
         assert_eq!(packets, 1);
         assert_eq!(deadline, emitted_at + engine.timers.rto());
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("suppress duplicate during cooldown");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, emitted_at), (0, deadline));
     }
 
