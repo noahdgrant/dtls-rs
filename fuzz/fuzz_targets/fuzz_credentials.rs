@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{CryptoProvider, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
+use dtls::crypto::{CryptoProvider, Digest, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, Credentials, CryptoError, Dtls};
 use dtls::{DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver};
 use libfuzzer_sys::fuzz_target;
@@ -108,9 +108,8 @@ impl SignatureVerifier for Gullible {
     fn verify_signature(
         &self,
         _cert_der: &[u8],
-        _data: &[u8],
+        _digest: &Digest,
         _signature: &[u8],
-        _hash_alg: HashAlgorithm,
         _sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Ok(())
@@ -119,9 +118,8 @@ impl SignatureVerifier for Gullible {
     fn verify_signature_with_public_key(
         &self,
         _public_key: &[u8],
-        _data: &[u8],
+        _digest: &Digest,
         _signature: &[u8],
-        _hash_alg: HashAlgorithm,
         _sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Ok(())
@@ -254,13 +252,16 @@ fn verify_forged(data: &[u8]) {
     let signature = &data[..data.len().min(72)];
     for hash in [HashAlgorithm::SHA256, HashAlgorithm::SHA384] {
         let ecdsa = SignatureAlgorithm::ECDSA;
+        let digest = &config
+            .crypto_provider()
+            .digest(hash, SECRET)
+            .expect("a hash");
         for key in [data, &key] {
-            let verified =
-                verifier.verify_signature_with_public_key(key, SECRET, signature, hash, ecdsa);
+            let verified = verifier.verify_signature_with_public_key(key, digest, signature, ecdsa);
             assert!(verified.is_err());
         }
         for certificate in [data, &certificate] {
-            let verified = verifier.verify_signature(certificate, SECRET, signature, hash, ecdsa);
+            let verified = verifier.verify_signature(certificate, digest, signature, ecdsa);
             assert!(verified.is_err());
         }
     }

@@ -2,7 +2,7 @@
 
 use dtls::Config;
 use dtls::crypto::{
-    Aad, Buf, Cipher, CryptoProvider, HashAlgorithm, Nonce, SignatureAlgorithm, TmpBuf,
+    Aad, Buf, Cipher, CryptoProvider, Digest, HashAlgorithm, Nonce, SignatureAlgorithm, TmpBuf,
 };
 use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
@@ -17,11 +17,12 @@ fn provider() -> CryptoProvider {
 /// For both curves, both hashes, certificates and raw public keys.
 #[test]
 fn a_wrong_signature_is_refused() {
-    let verifier = provider().signature_verification;
+    let provider = provider();
+    let verifier = provider.signature_verification;
     let content = b"what was signed".to_vec();
     for make in [Identity::new, Identity::with_p384] {
         let (signer, somebody_else) = (make(), make());
-        for (hash, digest) in [
+        for (hash, with) in [
             (HashAlgorithm::SHA256, MessageDigest::sha256()),
             (HashAlgorithm::SHA384, MessageDigest::sha384()),
         ] {
@@ -30,15 +31,16 @@ fn a_wrong_signature_is_refused() {
                 let key = PKey::private_key_from_pkcs8(&by.private_key).expect("a key");
                 let key = key.public_key_to_der().expect("a public key");
                 let certificate = &by.certificate;
+                let digest = &provider.digest(hash, content).expect("a hash");
                 let of_certificate =
-                    verifier.verify_signature(certificate, content, signature, hash, ecdsa);
-                let of_key = verifier
-                    .verify_signature_with_public_key(&key, content, signature, hash, ecdsa);
+                    verifier.verify_signature(certificate, digest, signature, ecdsa);
+                let of_key =
+                    verifier.verify_signature_with_public_key(&key, digest, signature, ecdsa);
                 assert_eq!(of_certificate.is_ok(), of_key.is_ok());
                 of_key.is_ok()
             };
             let key = PKey::private_key_from_pkcs8(&signer.private_key).expect("a key");
-            let mut sign = Signer::new(digest, &key).expect("signer");
+            let mut sign = Signer::new(with, &key).expect("signer");
             let signature = sign.sign_oneshot_to_vec(&content).expect("sign");
             assert!(is_right(&signer, &content, &signature));
             assert!(!is_right(&somebody_else, &content, &signature));
@@ -50,6 +52,32 @@ fn a_wrong_signature_is_refused() {
                 assert!(!is_right(&signer, &other_content, &signature));
                 assert!(!is_right(&signer, &content, &other_signature));
             }
+        }
+    }
+}
+
+/// Also when it is right. dtls-rs offers SHA-256 and SHA-384, and no other (RFC 5246, section 7.4.8).
+#[test]
+fn a_signature_with_a_hash_that_is_never_offered_is_refused() {
+    let verifier = provider().signature_verification;
+    let ecdsa = SignatureAlgorithm::ECDSA;
+    for signer in [Identity::new(), Identity::with_p384()] {
+        let key = PKey::private_key_from_pkcs8(&signer.private_key).expect("a key");
+        let public_key = key.public_key_to_der().expect("a public key");
+        for (hash, with) in [
+            (HashAlgorithm::SHA1, MessageDigest::sha1()),
+            (HashAlgorithm::SHA512, MessageDigest::sha512()),
+        ] {
+            let content = b"what was signed";
+            let mut sign = Signer::new(with, &key).expect("signer");
+            let signature = sign.sign_oneshot_to_vec(content).expect("sign");
+            let digest = openssl::hash::hash(with, content).expect("a hash");
+            let digest = &Digest::new(hash, &digest).expect("a digest");
+            let of_certificate =
+                verifier.verify_signature(&signer.certificate, digest, &signature, ecdsa);
+            let of_key =
+                verifier.verify_signature_with_public_key(&public_key, digest, &signature, ecdsa);
+            assert!(of_certificate.is_err() && of_key.is_err());
         }
     }
 }

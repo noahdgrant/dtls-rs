@@ -53,6 +53,7 @@ pub use server_hello::ServerHello;
 pub use server_key_exchange::{PskParams, ServerKeyExchange, ServerKeyExchangeParams};
 pub use wrapped::{Asn1Cert, DistinguishedName};
 
+use crate::crypto::CryptoProvider;
 use nom::IResult;
 use nom::number::complete::{be_u8, be_u16};
 
@@ -426,6 +427,12 @@ impl SignatureAndHashAlgorithm {
         ];
 
         SUPPORTED
+    }
+
+    /// Those of [`Self::supported`] whose hash the provider has.
+    pub fn supported_by(provider: &CryptoProvider) -> SignatureAndHashAlgorithmVec {
+        let supported = Self::supported().iter().copied();
+        supported.filter(|a| provider.has_hash(a.hash)).collect()
     }
 
     /// Returns true if this signature+hash combination is supported.

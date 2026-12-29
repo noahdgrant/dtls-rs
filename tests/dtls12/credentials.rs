@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use dtls::SecurityError;
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm};
+use dtls::crypto::{CryptoProvider, Digest, Dtls12CipherSuite};
 use dtls::crypto::{SignatureAlgorithm, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
 use dtls::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
@@ -116,9 +116,8 @@ impl SignatureVerifier for Gullible {
     fn verify_signature(
         &self,
         _cert_der: &[u8],
-        _data: &[u8],
+        _digest: &Digest,
         _signature: &[u8],
-        _hash_alg: HashAlgorithm,
         _sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Ok(())
@@ -127,9 +126,8 @@ impl SignatureVerifier for Gullible {
     fn verify_signature_with_public_key(
         &self,
         _public_key: &[u8],
-        _data: &[u8],
+        _digest: &Digest,
         _signature: &[u8],
-        _hash_alg: HashAlgorithm,
         _sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Ok(())

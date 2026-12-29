@@ -174,6 +174,8 @@ pub enum CryptoError {
     UnsupportedEcdheNamedGroup(NamedGroup),
     /// The requested DTLS 1.2 cipher suite is unsupported.
     UnsupportedCipherSuite(Dtls12CipherSuite),
+    /// The provider does not have this hash.
+    UnsupportedHash(HashAlgorithm),
     /// The requested HMAC hash algorithm is unsupported.
     UnsupportedHmacHash(HashAlgorithm),
     /// The requested signature algorithm is unsupported.
@@ -611,6 +613,8 @@ pub enum CryptoProviderValidationError {
     EcdhCipherSuitesWithoutKeyExchangeGroups,
     /// The provider has no DTLS 1.3 cipher suites.
     NoDtls13CipherSuites,
+    /// The provider does not have the hash of one of the cipher suites.
+    MissingHash(HashAlgorithm),
     /// No hash test vector exists for the hash algorithm.
     MissingHashTestVector(HashAlgorithm),
     /// The provider hash implementation returned an unexpected value.
@@ -951,6 +955,7 @@ impl fmt::Display for CryptoError {
             Self::UnsupportedCipherSuite(suite) => {
                 write!(f, "unsupported cipher suite: {suite:?}")
             }
+            Self::UnsupportedHash(hash) => write!(f, "unsupported hash algorithm: {hash:?}"),
             Self::UnsupportedHmacHash(hash) => {
                 write!(f, "unsupported HMAC hash algorithm: {hash:?}")
             }
@@ -1353,6 +1358,12 @@ impl fmt::Display for CryptoProviderValidationError {
             ),
             Self::NoDtls13CipherSuites => {
                 write!(f, "CryptoProvider has no DTLS 1.3 cipher suites")
+            }
+            Self::MissingHash(hash) => {
+                write!(
+                    f,
+                    "CryptoProvider has a cipher suite with {hash:?}, but not this hash"
+                )
             }
             Self::MissingHashTestVector(hash) => {
                 write!(f, "no expected hash data for hash algorithm: {hash:?}")

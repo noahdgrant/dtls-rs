@@ -3,7 +3,9 @@ use alloc::vec::Vec;
 use super::{CipherSuiteVec, CompressionMethod, CompressionMethodVec, Dtls12CipherSuite};
 use super::{Cookie, Extension, ExtensionType, ProtocolVersion, Random, SessionId};
 use super::{ECPointFormatsExtension, SignatureAlgorithmsExtension};
-use super::{NamedGroupVec, SignatureAndHashAlgorithmVec, SrtpProfileVec};
+use super::{
+    NamedGroupVec, SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec, SrtpProfileVec,
+};
 use super::{SupportedGroupsExtension, UseSrtpExtension};
 use arrayvec::ArrayVec;
 use nom::bytes::complete::take;
@@ -99,7 +101,11 @@ impl ClientHello {
         }
 
         // Add signature algorithms extension (required for TLS 1.2+)
-        let signature_algorithms = SignatureAlgorithmsExtension::default();
+        let signature_algorithms = SignatureAlgorithmsExtension {
+            supported_signature_algorithms: SignatureAndHashAlgorithm::supported_by(
+                config.crypto_provider(),
+            ),
+        };
         let start_pos = buf.len();
         signature_algorithms.serialize(buf);
         ranges.push((ExtensionType::SignatureAlgorithms, start_pos, buf.len()));
