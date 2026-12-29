@@ -3208,7 +3208,7 @@ broken = 'epoch >= FIRST_DATA_EPOCH || !self.release_app_data'
 [[check]]
 name = "13-ack-protected/old-epoch"
 what = "Records of the handshake are listed after it"
-rfc = "RFC 9147, section 5.8.4"
+rfc = "RFC 9147, section 7"
 tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
 
 [[check.places]]
@@ -3219,7 +3219,7 @@ broken = 'epoch > 0'
 [[check]]
 name = "13-ack-of-handshake"
 what = "What is acknowledged after the handshake came after it"
-rfc = "RFC 9147, section 5.8.4"
+rfc = "RFC 9147, section 7"
 tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
 
 [[check.places]]
@@ -3238,3 +3238,33 @@ file = "src/dtls13/engine.rs"
 after = 'let delay = if '
 code = 'self.handshakes.has_gap()'
 broken = 'false'
+
+[[check]]
+name = "13-client-one-key-update"
+what = "The client sends no other KeyUpdate until the one before it is acknowledged"
+rfc = "RFC 9147, section 8"
+tests = [
+    "refusals::dtls13::only_one_key_update_waits_for_its_ack",
+    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_at_once",
+    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_over_a_bad_link",
+]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'client.pending_key_update_response && !client.engine.is_key_update_in_flight()'
+broken = 'client.pending_key_update_response'
+
+[[check]]
+name = "13-server-one-key-update"
+what = "The server sends no other KeyUpdate until the one before it is acknowledged"
+rfc = "RFC 9147, section 8"
+tests = [
+    "refusals::dtls13::only_one_key_update_waits_for_its_ack",
+    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_at_once",
+    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_over_a_bad_link",
+]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.pending_key_update_response && !server.engine.is_key_update_in_flight()'
+broken = 'server.pending_key_update_response'

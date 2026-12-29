@@ -852,11 +852,7 @@ fn a_key_update_waits_until_its_record_is_acknowledged() {
         // One that asks for one of dtls-rs.
         let request = message(KEY_UPDATE, session.message_seq, &[1]);
         session.give(HANDSHAKE, DATA_EPOCH, &request);
-        let sent = session.opened().iter();
-        let updates: Vec<_> = sent
-            .filter(|(_, _, kind, content)| *kind == HANDSHAKE && content[0] == KEY_UPDATE)
-            .map(|(epoch, seq, ..)| (u64::from(*epoch), *seq))
-            .collect();
+        let updates = key_updates(&mut session);
         let &[(epoch, seq)] = &updates[..] else {
             panic!("one KeyUpdate, not {updates:?}");
         };
@@ -883,6 +879,47 @@ fn a_key_update_waits_until_its_record_is_acknowledged() {
         session.give(ACK, DATA_EPOCH, &ack(&[(epoch, seq)]));
         assert_eq!(epoch_of_data(&mut session), (DATA_EPOCH as u8 + 1) & 3);
         assert_eq!(session.subject.error, None);
+    }
+}
+
+/// The KeyUpdates of dtls-rs so far, each with its epoch and its number.
+fn key_updates(session: &mut Session) -> Vec<(u64, u64)> {
+    let sent = session.opened().iter();
+    sent.filter(|(_, _, kind, content)| *kind == HANDSHAKE && content[0] == KEY_UPDATE)
+        .map(|(epoch, seq, ..)| (u64::from(*epoch), *seq))
+        .collect()
+}
+
+/// RFC 9147, section 8: there is no other KeyUpdate until the one before it is acknowledged. Here the peer
+/// asks for one while the limit of dtls-rs is near.
+#[test]
+fn only_one_key_update_waits_for_its_ack() {
+    const LIMIT: u64 = 8;
+    for is_client in [false, true] {
+        for records in 0..=LIMIT {
+            // The seed sets where below the limit it starts one itself.
+            let config = config()
+                .aead_encryption_limit(LIMIT)
+                .dangerously_set_rng_seed(0);
+            let subject = subject(config, is_client);
+            let mut session = match is_client {
+                true => Session::accept(honest(), subject),
+                false => Session::connect(honest(), subject),
+            };
+            for _ in 0..records {
+                session.subject.send(b"data");
+            }
+            let request = message(KEY_UPDATE, session.message_seq, &[1]);
+            session.give(HANDSHAKE, DATA_EPOCH, &request);
+            session.subject.send(b"data");
+            let updates = key_updates(&mut session);
+            assert_eq!(updates.len(), 1, "after {records} records");
+
+            // What was asked for can still come then, with the next keys.
+            session.give(ACK, DATA_EPOCH, &ack(&updates));
+            session.subject.send(b"data");
+            assert_eq!(session.subject.error, None);
+        }
     }
 }
 
@@ -915,8 +952,8 @@ fn a_record_is_acknowledged_if_all_of_it_was_kept() {
     }
 }
 
-/// RFC 9147, section 7: an ACK has its record numbers in order, and only of protected records. Section
-/// 5.8.4: after the handshake it is for what came after the handshake.
+/// RFC 9147, section 7: an ACK is for the current flight, with its record numbers in order. Here none is
+/// for a record in plaintext.
 #[test]
 fn an_ack_has_the_right_records_in_order() {
     let mut session = client(honest());

@@ -1136,8 +1136,9 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if client.pending_key_update_response {
+        // Send pending KeyUpdate response before processing new KeyUpdates. RFC 9147, section 8: not until
+        // the one before it is acknowledged.
+        if client.pending_key_update_response && !client.engine.is_key_update_in_flight() {
             client
                 .engine
                 .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
