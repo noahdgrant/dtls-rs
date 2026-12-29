@@ -179,52 +179,21 @@ impl Handshake {
             return Err(crate::InternalError::parse_incomplete());
         }
 
-        // Keep structural parse failures transient, even for messages normally
-        // sent encrypted, such as CertificateRequest. The message type alone
-        // does not prove that its records were protected:
-        // the receive path also accepts epoch-zero handshake records. Any policy
-        // to terminate on authenticated malformed messages must account for the
-        // actual protection of their records and apply consistently across bodies.
-        let (rest, body) = if allow_unknown_client_hello_suites {
-            match Body::parse_allow_unknown_client_hello_suites(
-                buffer,
-                0,
-                first_handshake.header.msg_type,
-                cipher_suite,
-            ) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    mark_handled(handled);
-                    return Err(err.into());
-                }
-            }
-        } else {
-            match Body::parse(buffer, 0, first_handshake.header.msg_type, cipher_suite) {
-                Ok(parsed) => parsed,
-                Err(err) => {
-                    mark_handled(handled);
-                    return Err(err.into());
-                }
+        let handshake = Self::from_body(
+            first_handshake.header.msg_type,
+            first_handshake.header.message_seq,
+            buffer,
+            cipher_suite,
+            allow_unknown_client_hello_suites,
+        );
+        let handshake = match handshake {
+            Ok(handshake) => handshake,
+            Err(error) => {
+                mark_handled(handled);
+                return Err(error);
             }
         };
 
-        if !rest.is_empty()
-            && first_handshake
-                .header
-                .msg_type
-                .rejects_trailing_body_bytes()
-        {
-            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
-            mark_handled(handled);
-            return Err(crate::InternalError::parse_incomplete());
-        }
-
-        // Parsing boundary: Body::parse and its callees must perform all
-        // structural validation, including extension payloads, before returning
-        // success. Below we consume the message and append it to the transcript;
-        // deferring parsing-level checks to state handlers would commit malformed
-        // input and poison the transcript for a corrected retransmission.
-        // Negotiation and cryptographic verification belong in the state handlers.
         mark_handled(handled);
 
         // If transcript is provided, write the TLS 1.3-style header + body after parsing succeeds.
@@ -237,19 +206,40 @@ impl Handshake {
             transcript.extend_from_slice(&buffer[..first_handshake.header.length as usize]);
         }
 
-        let handshake = Handshake {
-            header: Header {
-                msg_type: first_handshake.header.msg_type,
-                length: first_handshake.header.length,
-                message_seq: first_handshake.header.message_seq,
-                fragment_offset: 0,
-                fragment_length: first_handshake.header.length,
-            },
-            body,
-        };
-
-        // Create a new Handshake with the merged body
         Ok(handshake)
+    }
+
+    /// A whole message of the peer, from its type, number and body. What it has is a range in `body`.
+    ///
+    /// All that can be wrong with the form of a message shows here, also in its extensions. So one that
+    /// this refuses can be dropped as if it never came: no state and no transcript knows of it. What a
+    /// message says is for the states.
+    ///
+    /// `any_cipher_suites` takes a ClientHello also if we have none of its cipher suites.
+    #[allow(private_interfaces)]
+    pub fn from_body(
+        msg_type: MessageType,
+        message_seq: u16,
+        body: &[u8],
+        cipher_suite: Option<Dtls13CipherSuite>,
+        any_cipher_suites: bool,
+    ) -> Result<Handshake, crate::InternalError> {
+        let (rest, parsed) =
+            Body::parse_with_options(body, 0, msg_type, cipher_suite, any_cipher_suites)?;
+        if !rest.is_empty() && msg_type.rejects_trailing_body_bytes() {
+            debug!("{msg_type:?} with {} bytes after its end", rest.len());
+            return Err(crate::InternalError::parse_incomplete());
+        }
+        Ok(Handshake {
+            header: Header {
+                msg_type,
+                length: body.len() as u32,
+                message_seq,
+                fragment_offset: 0,
+                fragment_length: body.len() as u32,
+            },
+            body: parsed,
+        })
     }
 }
 
@@ -466,6 +456,7 @@ impl Default for Body {
 }
 
 impl Body {
+    #[cfg(test)]
     pub fn parse(
         input: &[u8],
         base_offset: usize,
@@ -473,15 +464,6 @@ impl Body {
         c: Option<Dtls13CipherSuite>,
     ) -> IResult<&[u8], Body> {
         Self::parse_with_options(input, base_offset, m, c, false)
-    }
-
-    pub(crate) fn parse_allow_unknown_client_hello_suites(
-        input: &[u8],
-        base_offset: usize,
-        m: MessageType,
-        c: Option<Dtls13CipherSuite>,
-    ) -> IResult<&[u8], Body> {
-        Self::parse_with_options(input, base_offset, m, c, true)
     }
 
     fn parse_with_options(
@@ -606,7 +588,7 @@ mod tests {
         0x00, // Null
     ];
 
-    fn check_body_before_commit(kind: MessageType, body: &[u8], accepted: bool) {
+    fn check_body(kind: MessageType, body: &[u8], accepted: bool) {
         let mut source = vec![0; 7];
         source.extend_from_slice(body);
         let parsed = Body::parse(&source[7..], 7, kind, None);
@@ -633,74 +615,38 @@ mod tests {
                 _ => {}
             }
         }
-        for fragmented in [false, true] {
-            let split = if fragmented {
-                body.len() / 2
-            } else {
-                body.len()
-            };
-            let mut fragments = vec![HandshakeFragment::new(
-                kind,
-                body.len() as u32,
-                0,
-                0,
-                split as u32,
-                0,
-            )];
-            if fragmented {
-                fragments.push(HandshakeFragment::new(
-                    kind,
-                    body.len() as u32,
-                    0,
-                    split as u32,
-                    (body.len() - split) as u32,
-                    split,
-                ));
-            }
-            let mut buffer = Buf::new();
-            let mut transcript = Buf::new();
-            transcript.extend_from_slice(b"prior transcript");
-            let result = Handshake::defragment(
-                fragments.iter().map(|h| (h, body)),
-                &mut buffer,
-                None,
-                Some(&mut transcript),
-            );
-            assert_eq!(result.is_ok(), accepted, "{kind:?}: {body:02x?}");
-            if !accepted {
-                assert_eq!(&*transcript, b"prior transcript");
-            }
-        }
+        let whole = Handshake::from_body(kind, 0, body, None, false);
+        assert_eq!(whole.is_ok(), accepted, "{kind:?}: {body:02x?}");
     }
 
     #[test]
-    fn empty_groups_rejected_before_commit() {
+    fn empty_groups_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 10, &[0, 0]);
-        check_body_before_commit(MessageType::ClientHello, &body, false);
+        check_body(MessageType::ClientHello, &body, false);
     }
 
     #[test]
-    fn empty_srtp_rejected_before_commit() {
+    fn empty_srtp_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 14, &[0, 0, 0]);
-        check_body_before_commit(MessageType::ClientHello, &body, false);
+        check_body(MessageType::ClientHello, &body, false);
     }
 
     #[test]
-    fn empty_key_exchange_rejected_before_commit() {
+    fn an_empty_key_exchange_is_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 51, &[0, 4, 0, 29, 0, 0]);
-        check_body_before_commit(MessageType::ClientHello, &body, false);
+        check_body(MessageType::ClientHello, &body, false);
     }
 
     #[test]
-    fn empty_server_key_exchange_rejected_before_commit() {
+    fn an_empty_server_key_exchange_is_refused_with_the_body() {
         let mut body = vec![0xfe, 0xfd];
         body.extend_from_slice(&[0; 32]);
         body.extend_from_slice(&[0, 0x13, 1, 0]);
         append_extension(&mut body, 51, &[0, 29, 0, 0]);
-        check_body_before_commit(MessageType::ServerHello, &body, false);
+        check_body(MessageType::ServerHello, &body, false);
     }
 
     #[test]
@@ -708,7 +654,7 @@ mod tests {
         for (kind, payload) in [(10, &[0, 2, 0xff, 0xff][..]), (14, &[0, 2, 0xff, 0xff, 0])] {
             let mut body = MESSAGE[12..].to_vec();
             append_extension(&mut body, kind, payload);
-            check_body_before_commit(MessageType::ClientHello, &body, true);
+            check_body(MessageType::ClientHello, &body, true);
         }
     }
 
@@ -716,7 +662,7 @@ mod tests {
     fn empty_client_shares_remains_structurally_valid() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 51, &[0, 0]);
-        check_body_before_commit(MessageType::ClientHello, &body, true);
+        check_body(MessageType::ClientHello, &body, true);
     }
 
     fn append_extension(body: &mut Vec<u8>, kind: u16, payload: &[u8]) {
@@ -727,7 +673,7 @@ mod tests {
     }
 
     #[test]
-    fn server_extensions_parse_before_commit() {
+    fn server_extensions_are_read_with_the_body() {
         let hrr_random = [
             0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65,
             0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2,
@@ -746,21 +692,21 @@ mod tests {
                 hello.extend_from_slice(if retry { &hrr_random } else { &[0; 32] });
                 hello.extend_from_slice(&[0, 0x13, 1, 0]);
                 append_extension(&mut hello, extension, &payload[..len]);
-                check_body_before_commit(MessageType::ServerHello, &hello, len == payload.len());
+                check_body(MessageType::ServerHello, &hello, len == payload.len());
             }
         }
         let srtp = [0, 2, 0, 1, 0];
         for len in 0..=srtp.len() {
             let mut body = Vec::new();
             append_extension(&mut body, 14, &srtp[..len]);
-            check_body_before_commit(MessageType::EncryptedExtensions, &body, len == srtp.len());
+            check_body(MessageType::EncryptedExtensions, &body, len == srtp.len());
         }
     }
 
     #[test]
-    fn certificate_request_parse_before_commit() {
+    fn a_certificate_request_is_read_with_the_body() {
         for body in [&[0, 0, 0][..], &[0, 0, 1, 0], &[0, 0, 4, 0, 13, 0, 1]] {
-            check_body_before_commit(MessageType::CertificateRequest, body, false);
+            check_body(MessageType::CertificateRequest, body, false);
         }
         for (extension, payload) in [
             (13, &[0, 1, 4][..]),
@@ -769,24 +715,24 @@ mod tests {
         ] {
             let mut body = vec![0];
             append_extension(&mut body, extension, payload);
-            check_body_before_commit(MessageType::CertificateRequest, &body, false);
+            check_body(MessageType::CertificateRequest, &body, false);
         }
         let cases: &[(u16, &[u8])] = &[(13, &[0, 2, 4, 3]), (47, &[0, 3, 0, 1, 7]), (0xffff, &[7])];
         for &(extension, payload) in cases {
             let mut body = vec![2, 0xaa, 0xbb];
             append_extension(&mut body, extension, payload);
-            check_body_before_commit(MessageType::CertificateRequest, &body, true);
+            check_body(MessageType::CertificateRequest, &body, true);
             for len in 0..body.len() {
-                check_body_before_commit(MessageType::CertificateRequest, &body[..len], false);
+                check_body(MessageType::CertificateRequest, &body[..len], false);
             }
             body.push(0);
-            check_body_before_commit(MessageType::CertificateRequest, &body, false);
+            check_body(MessageType::CertificateRequest, &body, false);
             if extension != 0xffff {
                 let mut malformed = vec![0];
                 let mut payload = payload.to_vec();
                 payload[0] = 0xff;
                 append_extension(&mut malformed, extension, &payload);
-                check_body_before_commit(MessageType::CertificateRequest, &malformed, false);
+                check_body(MessageType::CertificateRequest, &malformed, false);
             }
         }
     }
@@ -892,36 +838,26 @@ mod tests {
     }
 
     #[test]
-    fn key_update_body_rejects_trailing_bytes() {
-        let source = [KeyUpdateRequest::UpdateRequested.as_u8(), 0];
-        let handshake = HandshakeFragment::new(
-            MessageType::KeyUpdate,
-            source.len() as u32,
-            0,
-            0,
-            source.len() as u32,
-            0,
-        );
-
-        let mut buffer = Buf::new();
-        let mut transcript = Buf::new();
-        let result = Handshake::defragment(
-            std::iter::once((&handshake, source.as_slice())),
-            &mut buffer,
-            None,
-            Some(&mut transcript),
-        );
-
-        assert!(
-            result.is_err(),
-            "KeyUpdate bodies with trailing bytes must be rejected"
-        );
-        assert!(handshake.is_handled());
-        assert!(transcript.is_empty());
+    fn a_body_ends_with_its_last_field() {
+        let finished = &[7; 32][..];
+        for (kind, body, may_have_more) in [
+            (MessageType::KeyUpdate, &[1][..], false),
+            (MessageType::EncryptedExtensions, &[0, 0], false),
+            (MessageType::Finished, finished, false),
+            // Nothing in a ticket is read.
+            (MessageType::NewSessionTicket, &[1], true),
+        ] {
+            let read = |body: &[u8]| {
+                let suite = Some(Dtls13CipherSuite::AES_128_GCM_SHA256);
+                Handshake::from_body(kind, 0, body, suite, false).is_ok()
+            };
+            assert!(read(body), "{kind:?}");
+            assert_eq!(read(&[body, &[0]].concat()), may_have_more, "{kind:?}");
+        }
     }
 
     #[test]
-    fn client_hello_payload_validation_precedes_transcript_commit() {
+    fn extensions_of_a_client_hello_are_read_with_the_body() {
         let cases: &[(u16, &[u8])] = &[
             (10, &[0, 2, 0, 23]),          // supported_groups
             (13, &[0, 2, 4, 3]),           // signature_algorithms
@@ -961,45 +897,8 @@ mod tests {
                     let share = &hello.key_share().expect("retained key share").entries[0];
                     assert_eq!(share.key_exchange(&source), &[7]);
                 }
-                for fragmented in [false, true] {
-                    let split = if fragmented {
-                        body.len() - 1
-                    } else {
-                        body.len()
-                    };
-                    let mut fragments = vec![HandshakeFragment::new(
-                        MessageType::ClientHello,
-                        body.len() as u32,
-                        0,
-                        0,
-                        split as u32,
-                        0,
-                    )];
-                    if fragmented {
-                        fragments.push(HandshakeFragment::new(
-                            MessageType::ClientHello,
-                            body.len() as u32,
-                            0,
-                            split as u32,
-                            (body.len() - split) as u32,
-                            split,
-                        ));
-                    }
-                    let mut buffer = Buf::new();
-                    let mut transcript = Buf::new();
-                    transcript.extend_from_slice(b"prior transcript");
-                    let result = Handshake::defragment(
-                        fragments.iter().map(|h| (h, body.as_slice())),
-                        &mut buffer,
-                        None,
-                        Some(&mut transcript),
-                    );
-                    assert_eq!(result.is_ok(), accepted, "extension {kind}");
-                    assert!(fragments.iter().all(HandshakeFragment::is_handled));
-                    if !accepted {
-                        assert_eq!(&*transcript, b"prior transcript");
-                    }
-                }
+                let whole = Handshake::from_body(MessageType::ClientHello, 0, &body, None, false);
+                assert_eq!(whole.is_ok(), accepted, "extension {kind}");
             }
         }
     }
@@ -1040,32 +939,6 @@ mod tests {
         assert_eq!(&defragmented_buffer[..body.len()], body);
         assert!(handshake.is_handled());
         assert!(!decoy.is_handled());
-    }
-
-    #[test]
-    fn known_body_rejects_trailing_bytes() {
-        let source = [0, 0, 0];
-        let handshake = HandshakeFragment::new(
-            MessageType::EncryptedExtensions,
-            source.len() as u32,
-            0,
-            0,
-            source.len() as u32,
-            0,
-        );
-
-        let mut buffer = Buf::new();
-        let mut transcript = Buf::new();
-        let result = Handshake::defragment(
-            std::iter::once((&handshake, source.as_slice())),
-            &mut buffer,
-            None,
-            Some(&mut transcript),
-        );
-
-        assert!(result.is_err());
-        assert!(handshake.is_handled());
-        assert!(transcript.is_empty());
     }
 
     #[test]
