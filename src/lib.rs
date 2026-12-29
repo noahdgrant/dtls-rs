@@ -146,9 +146,10 @@
 //! The session goes on after these:
 //!
 //! - [`Error::RecordTooLarge`] of `send_application_data`: nothing was sent.
-//! - [`Error::TransmitQueueFull`], unless it comes in a handshake of DTLS 1.3:
-//!   poll until [`Output::Timeout`], and there is room again. Application data
-//!   that did not fit was not sent.
+//! - [`Error::TransmitQueueFull`]: poll until [`Output::Timeout`], and there is
+//!   room again. Then call [`handle_timeout`][handle_timeout] at the time it
+//!   gives, which sends what is left of a handshake. Application data that did
+//!   not fit was not sent.
 //!
 //! Transient, non‑fatal conditions inherent to running over an unreliable
 //! transport — malformed datagrams, replayed or out‑of‑window records, and
@@ -1152,6 +1153,7 @@ impl Dtls {
     ///
     /// `data` goes in one record, which can have 2^14 bytes (RFC 5246, section 6.2.1, and RFC 8446,
     /// section 5.1). For more the error is [`Error::RecordTooLarge`]: nothing was sent, and the session goes on.
+    /// [`Error::TransmitQueueFull`] says that too: take the output until [`Output::Timeout`], and then try again.
     /// After any other error there may be an alert for the peer, so poll until [`Output::Timeout`]
     /// before you drop this.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {

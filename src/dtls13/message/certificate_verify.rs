@@ -1,4 +1,5 @@
 use super::DigitallySigned;
+#[cfg(test)]
 use crate::buffer::Buf;
 use nom::IResult;
 
@@ -13,6 +14,7 @@ impl CertificateVerify {
         Ok((input, CertificateVerify { signed }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         self.signed.serialize(buf, output);
     }

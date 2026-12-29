@@ -35,7 +35,7 @@ pub use extensions::supported_versions::{
 };
 pub use extensions::use_srtp::{SrtpProfileId, UseSrtpExtension};
 pub use finished::Finished;
-pub use handshake::{Body, Handshake, Header, KeyUpdateRequest, MessageType};
+pub use handshake::{Body, Handshake, KeyUpdateRequest, MessageType};
 pub use id::{Cookie, SessionId};
 pub use server_hello::{HRR_RANDOM, ServerHello};
 pub use wrapped::{Asn1Cert, DistinguishedName};

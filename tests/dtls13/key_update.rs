@@ -854,14 +854,52 @@ fn dtls13_a_key_update_without_room_in_the_queue_comes_later() {
     }
     let full = client.handle_timeout(now);
     assert_eq!(full, Err(dtls::Error::TransmitQueueFull));
+    for packet in drain_outputs(&mut client).packets {
+        server.handle_packet(&packet).expect("take data");
+    }
+    let mut came = drain_outputs(&mut server).app_data.len();
 
     let mut ends = [client, server];
-    let mut came = 0;
     for _ in 0..20 {
         now += Duration::from_secs(2);
         came += exchange(&mut ends, now, || false)[1];
     }
     assert_eq!(came, 23);
+}
+
+/// RFC 8446, section 4.6.3: a KeyUpdate that has no room goes before the next data, once there is room.
+#[test]
+fn dtls13_a_key_update_without_room_goes_before_data() {
+    use dtls::Error::TransmitQueueFull;
+    use dtls::certificate::generate_self_signed_certificate;
+
+    let now = Instant::now();
+    let config = Config::builder().aead_encryption_limit(3).max_queue_tx(3);
+    let config = Arc::new(config.build().expect("build config"));
+    let [mut client, mut server] = [(); 2].map(|_| {
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        Dtls::new_13(config.clone(), certificate, now)
+    });
+    client.set_active(true);
+    let now = complete_dtls13_handshake(&mut client, &mut server, now);
+    drain_outputs(&mut client);
+    for _ in 0..3 {
+        client.send_application_data(&[7; 1100]).expect("send data");
+    }
+    assert_eq!(client.handle_timeout(now), Err(TransmitQueueFull));
+    // The last datagram has room for it.
+    assert_eq!(
+        client.send_application_data(b"data"),
+        Err(TransmitQueueFull)
+    );
+
+    let mut buffer = [0; 2048];
+    let first = client.poll_output(&mut buffer);
+    assert!(matches!(first, dtls::Output::Packet(_)));
+    let sent = client.send_application_data(&[7; 1100]);
+    assert_eq!(sent, Err(TransmitQueueFull), "the KeyUpdate has the room");
+    assert_eq!(drain_outputs(&mut client).packets.len(), 3);
+    client.send_application_data(b"data").expect("send data");
 }
 
 /// An ACK is a record too, and two that send nothing else come to rest.

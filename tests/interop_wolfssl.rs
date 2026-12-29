@@ -182,16 +182,16 @@ fn a_client_of_dtls_13_gets_through_a_bad_link() {
     );
 }
 
-/// The client acknowledges the first ServerHello after dtls-rs has sent it again. Each transmission
-/// counts (RFC 9147, section 7.2), but dtls-rs has forgotten the number of the first, and sends the
-/// ServerHello in front of what is really missing for as long as it lasts. wolfSSL does not go on from
-/// such a datagram.
+/// With the last seeds, the client acknowledges the first ServerHello after dtls-rs has sent it again.
+/// Each transmission counts (RFC 9147, section 7.2). wolfSSL does not go on from a datagram that begins
+/// with a ServerHello that it has.
 #[test]
-fn known_failure_a_server_of_dtls_13_on_a_bad_link() {
-    PEER.known_failure(
+fn a_server_of_dtls_13_works_on_a_bad_link() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate13SmallHello,
         Kind::BadLink,
+        10,
         &[80, 116, 224],
     );
 }
@@ -199,13 +199,13 @@ fn known_failure_a_server_of_dtls_13_on_a_bad_link() {
 /// The same, step by step: the Finished of the server is lost twice, and the acknowledgement of the first
 /// transmission comes after the second.
 #[test]
-fn known_failure_an_acknowledgement_names_an_earlier_server_hello() {
+fn an_acknowledgement_names_an_earlier_server_hello() {
     let faults = Faults {
         lost: vec![(Side::Server, 4), (Side::Server, 8)],
         late: vec![(Side::Client, 2, Duration::from_millis(1500))],
         ..Faults::default()
     };
-    PEER.known_failure_with(Side::Server, Auth::Certificate13SmallHello, 600, faults);
+    PEER.completes_with(Side::Server, Auth::Certificate13SmallHello, 600, faults);
 }
 
 #[test]

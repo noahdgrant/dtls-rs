@@ -38,7 +38,6 @@ pub fn alert(error: &Error) -> Option<u8> {
         | Error::PskError(_)
         | Error::TransmitQueueFull
         | Error::RecordTooLarge
-        | Error::TransmitHistoryFull
         | Error::ConfigError(_)
         | Error::ConnectionClosed
         | Error::TooManyClientHelloFragments

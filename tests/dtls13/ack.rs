@@ -146,6 +146,57 @@ fn final_flight_recovers_after_lost_ack() {
     }
 }
 
+/// RFC 9147, section 7.2: a record is acknowledged if it is in any ACK, however long the flight is and
+/// however often it went. Here the first one comes late, and the others are lost.
+#[test]
+fn an_ack_counts_for_the_first_transmission_of_a_long_flight() {
+    const RETRIES: usize = 4;
+    let now = Instant::now();
+    let certificate = || generate_self_signed_certificate().expect("certificate");
+    let config = || Config::builder().mtu(220).max_queue_tx(200);
+    let chain = (0..6).map(|_| certificate().certificate.to_vec());
+    let client = config().flight_retries(RETRIES).intermediates(chain);
+    let client = Arc::new(client.build().expect("config"));
+    let server = Arc::new(config().build().expect("config"));
+    let mut client = Dtls::new_13(client, certificate(), now);
+    let mut server = Dtls::new_13(server, certificate(), now);
+    client.set_active(true);
+    server.handle_timeout(now).expect("start the server");
+    client.handle_timeout(now).expect("start the client");
+
+    let mut flight = drain_outputs(&mut client).packets;
+    let first_ack = loop {
+        let mut answer = Vec::new();
+        for packet in &flight {
+            server.handle_packet(packet).expect("accept a datagram");
+            let sent = drain_outputs(&mut server);
+            answer.extend(sent.packets);
+            if sent.connected {
+                break;
+            }
+        }
+        assert!(!answer.is_empty(), "the handshake goes on");
+        if flight.len() >= 14 {
+            break answer;
+        }
+        flight = accept_packets(&mut client, answer);
+    };
+    let mut time = now;
+    for _ in 0..RETRIES {
+        time += Duration::from_secs(60);
+        client.handle_timeout(time).expect("a resend");
+        let again = drain_outputs(&mut client).packets;
+        assert!(again.len() >= 14, "all of the flight");
+        let lost = accept_packets(&mut server, again);
+        assert!(!lost.is_empty(), "it is acknowledged each time");
+    }
+    accept_packets(&mut client, first_ack);
+    let later = time + Duration::from_secs(600);
+    client.handle_timeout(later).expect("the flight has ended");
+    assert!(drain_outputs(&mut client).packets.is_empty());
+    assert_application_data(&mut client, &mut server);
+}
+
 /// A client with a chain of certificates, and a server, over a link that loses the last datagram of the
 /// last flight, which has the Finished, this many times. How many datagrams that flight has.
 fn connect_with_lost_finished(chain: usize, times: usize) -> usize {

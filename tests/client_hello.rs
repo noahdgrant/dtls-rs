@@ -328,11 +328,14 @@ fn a_server_without_a_number_for_its_last_flight_does_not_connect() {
             assert!(!drain(&mut server).1, "connected");
             answers = after_timeout(&mut client).0;
         }
-        // Also when the timer asks for the flight.
+        // Also when the timer asks for the flight, and each time later.
+        let mut last = now.into();
         for _ in 0..8 {
             let Output::Timeout(when) = server.poll_output(&mut [0; 2048]) else {
                 panic!("not idle");
             };
+            assert!(when > last);
+            last = when;
             let error = server.handle_timeout(when).expect_err("it cannot go on");
             assert!(!drain(&mut server).1, "connected");
             if error == Error::Timeout(TimeoutError::Connect) {
@@ -449,6 +452,49 @@ fn a_flight_goes_on_whatever_comes_meanwhile() {
         assert_eq!(result, Err(Error::UnexpectedMessage(out_of_order)));
         assert_eq!(drain(&mut endpoint).0.len(), 1, "client: {is_client}");
     }
+}
+
+/// RFC 6347, section 4.2.4: an application that only calls at the time that it is given sends all of each
+/// flight, and no time has to pass for that.
+#[test]
+fn the_rest_of_a_flight_goes_as_soon_as_there_is_room() {
+    let start = Instant::now();
+    let small = |config: ConfigBuilder| config.mtu(64).max_queue_tx(1);
+    let client = Config::builder().with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+    let mut client = Dtls::new_12_psk(Arc::new(small(client).build().expect("config")), start);
+    client.set_active(true);
+    let mut ends = [client, new(small(server_config()), start)];
+    let mut wake = [start; 2];
+    let mut connected = [false; 2];
+    let mut was_full = [false; 2];
+    for _ in 0..100 {
+        for from in [0, 1] {
+            if wake[from] <= start {
+                was_full[from] |= is_full(ends[from].handle_timeout(start));
+            }
+            let mut buffer = [0; 2048];
+            loop {
+                match ends[from].poll_output(&mut buffer) {
+                    Output::Packet(packet) => {
+                        was_full[1 - from] |= is_full(ends[1 - from].handle_packet(packet));
+                    }
+                    Output::Connected => connected[from] = true,
+                    Output::Timeout(at) => {
+                        wake[from] = at.into();
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!((was_full, connected), ([true; 2], [true; 2]));
+    assert!(wake.iter().all(|at| *at > start), "nothing is left to send");
+}
+
+fn is_full(result: Result<(), Error>) -> bool {
+    assert!(matches!(result, Ok(()) | Err(Error::TransmitQueueFull)));
+    result.is_err()
 }
 
 #[test]
