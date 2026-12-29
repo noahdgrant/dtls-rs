@@ -9,6 +9,7 @@ use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, ToBuf};
+use crate::crypto::Digest;
 use crate::crypto::HmacProvider;
 use crate::crypto::SigningKey;
 use crate::crypto::SupportedDtls13CipherSuite;
@@ -26,7 +27,8 @@ use crate::reassembly::{Fragment, Reassembly, Seen};
 use crate::records::{self, Aead13, LAST_EPOCH, Next, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
-use crate::types::{HashAlgorithm, Random};
+use crate::transcript::Transcript;
+use crate::types::{HashAlgorithm, Random, SignatureScheme};
 use crate::{
     Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SecurityError,
     SeededRng, UnexpectedMessageError,
@@ -144,9 +146,7 @@ pub struct Engine {
     /// Next handshake message sequence number for sending
     next_handshake_seq_no: u16,
 
-    /// Handshakes collected for hash computation.
-    /// TLS 1.3 transcript: msg_type(1) + length(3), no DTLS framing.
-    pub(crate) transcript: Buf,
+    transcript: Transcript,
 
     /// Handshake records to acknowledge: the epoch and the sequence number of each. The peer never sends
     /// again what is acknowledged, so nothing of these was dropped (RFC 9147, section 7).
@@ -240,8 +240,7 @@ impl Engine {
             .load_private_key(&certificate.private_key)
             .expect("Failed to load private key");
 
-        let mut buffers_free = BufferPool::new(config.max_queue_rx_bytes());
-        let transcript = buffers_free.pop();
+        let buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
 
         Self {
@@ -264,7 +263,7 @@ impl Engine {
             signing_key,
             is_client: false,
             next_handshake_seq_no: 0,
-            transcript,
+            transcript: Transcript::new(),
             received_record_numbers: ArrayVec::new(),
             handshake_ack_deadline: None,
             datagram_sealed: false,
@@ -307,14 +306,11 @@ impl Engine {
     /// and bumps the epoch-0 record sequence so subsequent records don't
     /// collide.  Does **not** enqueue the record for output — the hybrid
     /// CH was already transmitted. Retains its outstanding retry state.
-    pub fn inject_hybrid_client_hello(
-        &mut self,
-        transcript_bytes: &[u8],
-        fragment: &[u8],
-        timers: HandshakeTimers,
-    ) {
+    pub fn inject_hybrid_client_hello(&mut self, fragment: &[u8], timers: HandshakeTimers) {
         self.timers = timers;
-        self.transcript.extend_from_slice(transcript_bytes);
+        // Without the fields that DTLS adds (RFC 9147, section 5.2).
+        self.transcript.add(&fragment[..4]);
+        self.transcript.add(&fragment[12..]);
         let hello = MessageType::ClientHello.as_u8();
         self.flight
             .push(0, hello, 0, &fragment[Handshake::HEADER_LEN..]);
@@ -412,6 +408,11 @@ impl Engine {
         self.config
             .dtls13_cipher_suites()
             .any(|cs| cs.suite() == suite)
+    }
+
+    /// The signature schemes that we can check, which are all that we list.
+    pub fn signature_schemes(&self) -> ArrayVec<SignatureScheme, 2> {
+        SignatureScheme::supported_by(self.config.crypto_provider())
     }
 
     pub fn certificate_der(&self) -> &[u8] {
@@ -887,13 +888,22 @@ impl Engine {
         self.take_handshake(wanted, body, false, true)
     }
 
-    /// Like [`Self::next_handshake`], for a ClientHello that may be for DTLS 1.2: also if we have none of
-    /// its cipher suites.
+    /// Like [`Self::next_handshake`], for a hello. The caller adds it to the transcript once it accepts it.
+    pub fn next_hello(
+        &mut self,
+        wanted: MessageType,
+        body: &mut Buf,
+    ) -> Result<Option<Handshake>, Error> {
+        self.take_handshake(wanted, body, false, false)
+    }
+
+    /// Like [`Self::next_hello`], for a ClientHello that may be for DTLS 1.2: also if we have none of its
+    /// cipher suites.
     pub(crate) fn next_client_hello_for_auto_sense(
         &mut self,
         body: &mut Buf,
     ) -> Result<Option<Handshake>, Error> {
-        self.take_handshake(MessageType::ClientHello, body, true, true)
+        self.take_handshake(MessageType::ClientHello, body, true, false)
     }
 
     /// Like [`Self::next_handshake`], for a message after the handshake. No transcript has it, and another
@@ -949,21 +959,13 @@ impl Engine {
 
         *body = self.handshakes.accept().body;
         if in_transcript {
-            // RFC 9147, section 5.2: without the fields that DTLS adds.
-            self.transcript.reserve_exact(4 + body.len());
-            self.transcript.push(msg_type.as_u8());
-            let length = handshake.header.length.to_be_bytes();
-            self.transcript.extend_from_slice(&length[1..]);
-            self.transcript.extend_from_slice(body);
+            self.add_to_transcript(msg_type, body);
         }
         Ok(Some(handshake))
     }
 
-    /// Await a message again that [`Self::next_handshake`] has given, as if it never came.
-    ///
-    /// `transcript_len` is the length of the transcript before it.
-    pub fn await_again(&mut self, handshake: &Handshake, transcript_len: usize) {
-        self.transcript.resize(transcript_len, 0);
+    /// Await a hello again that [`Self::next_hello`] has given, as if it never came.
+    pub fn await_again(&mut self, handshake: &Handshake) {
         self.handshakes.start_at(handshake.header.message_seq);
     }
 
@@ -1040,13 +1042,7 @@ impl Engine {
         f(&mut body, self)?;
         let seq = self.take_message_number()?;
 
-        // RFC 9147, section 5.2: with type and length only. A peer may have made the transcript large, so
-        // do not let it double.
-        self.transcript.reserve_exact(4 + body.len());
-        self.transcript.push(msg_type.as_u8());
-        self.transcript
-            .extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
-        self.transcript.extend_from_slice(&body);
+        self.add_to_transcript(msg_type, &body);
 
         self.flight
             .push(epoch_for_message(msg_type), msg_type.as_u8(), seq, &body);
@@ -1067,6 +1063,7 @@ impl Engine {
     /// the epoch of the handshake: its client sends Finished again if our ACK was lost.
     pub fn release_application_data_retaining_handshake_keys(&mut self) -> Result<(), Error> {
         self.release_app_data = true;
+        self.transcript.keep(&[]);
         self.handshakes.raise(FIRST_DATA_EPOCH);
         self.records.read_only_alerts_in_plaintext();
         if let Some(epoch) = self.peer_epoch.take() {
@@ -1328,14 +1325,14 @@ impl Engine {
         let hmac = self.hmac();
 
         // Derive-Secret(early_secret, "derived", "")
-        let empty_hash = self.transcript_hash_of(b"");
+        let empty_hash = self.empty_hash()?;
         let mut derived = Buf::new();
         prf_hkdf::hkdf_expand_label_dtls13(
             hmac,
             hash,
             &early_secret,
             b"derived",
-            &empty_hash,
+            empty_hash.as_ref(),
             &mut derived,
             hash_len,
         )
@@ -1346,8 +1343,7 @@ impl Engine {
             .map_err(Error::CryptoError)?;
 
         // Get transcript hash up to and including ServerHello
-        let mut transcript_hash = Buf::new();
-        self.transcript_hash(&mut transcript_hash);
+        let transcript_hash = self.transcript_hash()?;
 
         // client_handshake_traffic_secret
         prf_hkdf::hkdf_expand_label_dtls13(
@@ -1355,7 +1351,7 @@ impl Engine {
             hash,
             &handshake_secret,
             b"c hs traffic",
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut c_hs_traffic,
             hash_len,
         )
@@ -1367,7 +1363,7 @@ impl Engine {
             hash,
             &handshake_secret,
             b"s hs traffic",
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut s_hs_traffic,
             hash_len,
         )
@@ -1414,14 +1410,14 @@ impl Engine {
         let hmac = self.hmac();
 
         // Derive-Secret(handshake_secret, "derived", "")
-        let empty_hash = self.transcript_hash_of(b"");
+        let empty_hash = self.empty_hash()?;
         let mut derived = Buf::new();
         prf_hkdf::hkdf_expand_label_dtls13(
             hmac,
             hash,
             handshake_secret,
             b"derived",
-            &empty_hash,
+            empty_hash.as_ref(),
             &mut derived,
             hash_len,
         )
@@ -1435,8 +1431,7 @@ impl Engine {
             .map_err(Error::CryptoError)?;
 
         // Get transcript hash up to and including server Finished
-        let mut transcript_hash = Buf::new();
-        self.transcript_hash(&mut transcript_hash);
+        let transcript_hash = self.transcript_hash()?;
 
         // exporter_master_secret = Derive-Secret(master_secret, "exp master", transcript_hash)
         prf_hkdf::hkdf_expand_label_dtls13(
@@ -1444,7 +1439,7 @@ impl Engine {
             hash,
             &master_secret,
             b"exp master",
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut exp_master,
             hash_len,
         )
@@ -1456,7 +1451,7 @@ impl Engine {
             hash,
             &master_secret,
             b"c ap traffic",
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut c_ap_traffic,
             hash_len,
         )
@@ -1468,7 +1463,7 @@ impl Engine {
             hash,
             &master_secret,
             b"s ap traffic",
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut s_ap_traffic,
             hash_len,
         )
@@ -1703,8 +1698,7 @@ impl Engine {
         )
         .map_err(Error::CryptoError)?;
 
-        let mut transcript_hash = Buf::new();
-        self.transcript_hash(&mut transcript_hash);
+        let transcript_hash = self.transcript_hash()?;
 
         // HMAC(finished_key, transcript_hash) via HKDF-Extract(salt=key, IKM=data)
         let mut verify_data = Buf::new();
@@ -1712,7 +1706,7 @@ impl Engine {
             hmac,
             hash,
             &finished_key,
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut verify_data,
         )
         .map_err(Error::CryptoError)?;
@@ -1724,68 +1718,38 @@ impl Engine {
     // Transcript Management
     // =========================================================================
 
-    pub fn transcript_hash(&self, out: &mut Buf) {
-        let hash = self.hash_algorithm();
-        let mut ctx = self
-            .config
-            .crypto_provider()
-            .hash_provider
-            .create_hash(hash)
-            // The configuration was only made with it.
-            .expect("the hash of a cipher suite");
-        ctx.update(&self.transcript);
-        ctx.clone_and_finalize(out);
+    /// Add a message, with the header of TLS 1.3 (RFC 9147, section 5.2).
+    pub fn add_to_transcript(&mut self, msg_type: MessageType, body: &[u8]) {
+        let mut header = (body.len() as u32).to_be_bytes();
+        header[0] = msg_type.as_u8();
+        self.transcript.add(&header);
+        self.transcript.add(body);
     }
 
-    /// Compute transcript hash of arbitrary data (e.g. empty for "derived" label).
-    fn transcript_hash_of(&self, data: &[u8]) -> Buf {
-        let hash = self.hash_algorithm();
-        let mut ctx = self
-            .config
-            .crypto_provider()
-            .hash_provider
-            .create_hash(hash)
-            // The configuration was only made with it.
-            .expect("the hash of a cipher suite");
-        ctx.update(data);
-        let mut out = Buf::new();
-        ctx.clone_and_finalize(&mut out);
-        out
+    /// The cipher suite is known, and with it how to hash the messages.
+    pub fn run_transcript(&mut self) {
+        let provider = self.config.crypto_provider().hash_provider;
+        self.transcript.run([self.hash_algorithm()], provider);
     }
 
-    /// Replace transcript with message_hash for HelloRetryRequest.
-    ///
-    /// Per RFC 8446 Section 4.4.1: Hash replaces transcript with
-    /// message_hash = 0xFE || 00 00 Hash.length || Hash(CH1)
-    ///
-    /// `split_at` is the byte offset that separates the portion to hash (CH1)
-    /// from the tail to preserve (HRR bytes appended by next_handshake).
-    /// The transcript becomes: message_hash(CH1) || transcript[split_at..].
-    pub fn replace_transcript_with_message_hash(&mut self, split_at: usize) {
+    /// There is a HelloRetryRequest, so the hash of the first ClientHello takes its place.
+    pub fn replace_first_hello(&mut self) -> Result<(), CryptoError> {
+        let provider = self.config.crypto_provider().hash_provider;
+        self.transcript
+            .replace_with_hash(self.hash_algorithm(), provider)
+    }
+
+    /// The hash of all messages so far.
+    pub fn transcript_hash(&self) -> Result<Digest, CryptoError> {
         let hash = self.hash_algorithm();
-        let mut hash_ctx = self
-            .config
-            .crypto_provider()
-            .hash_provider
-            .create_hash(hash)
-            // The configuration was only made with it.
-            .expect("the hash of a cipher suite");
-        hash_ctx.update(&self.transcript[..split_at]);
-        let mut hash_value = Buf::new();
-        hash_ctx.clone_and_finalize(&mut hash_value);
+        let digest = self.transcript.digest(hash);
+        digest.ok_or(CryptoError::UnsupportedHash(hash))
+    }
 
-        // Build new transcript: message_hash || tail
-        let mut new_transcript = self.buffers_free.pop();
-        // message_hash construct: msg_type=0xFE, length(3)=hash_len
-        new_transcript.push(0xFE);
-        let hash_len = hash_value.len() as u32;
-        new_transcript.extend_from_slice(&hash_len.to_be_bytes()[1..]);
-        new_transcript.extend_from_slice(&hash_value);
-        // Append the preserved tail (HRR bytes)
-        new_transcript.extend_from_slice(&self.transcript[split_at..]);
-
-        let old = mem::replace(&mut self.transcript, new_transcript);
-        self.buffers_free.push(old);
+    /// The hash of no message, which some secrets are derived with (RFC 8446, sections 7.1 and 7.5).
+    fn empty_hash(&self) -> Result<Digest, CryptoError> {
+        let provider = self.config.crypto_provider();
+        provider.digest(self.hash_algorithm(), &[])
     }
 
     // =========================================================================
@@ -1853,28 +1817,28 @@ impl Engine {
 
         // RFC 8446 Section 7.5:
         // 1. derived_secret = Derive-Secret(exporter_master_secret, label, "")
-        let empty_hash = self.transcript_hash_of(b"");
+        let empty_hash = self.empty_hash()?;
         let mut derived = Buf::new();
         prf_hkdf::hkdf_expand_label_dtls13(
             hmac,
             hash,
             exp_master,
             b"EXTRACTOR-dtls_srtp",
-            &empty_hash,
+            empty_hash.as_ref(),
             &mut derived,
             hash_len,
         )
         .map_err(Error::CryptoError)?;
 
         // 2. result = HKDF-Expand-Label(derived_secret, "exporter", Hash(context), length)
-        let context_hash = self.transcript_hash_of(b"");
+        let context_hash = self.empty_hash()?;
         let mut keying_material_buf = Buf::new();
         prf_hkdf::hkdf_expand_label_dtls13(
             hmac,
             hash,
             &derived,
             b"exporter",
-            &context_hash,
+            context_hash.as_ref(),
             &mut keying_material_buf,
             total_len,
         )
@@ -2033,22 +1997,6 @@ mod tests {
     }
 
     #[test]
-    fn own_message_does_not_double_a_large_transcript() {
-        let cert = generate_self_signed_certificate().expect("gen cert");
-        let mut engine = Engine::new(Arc::new(Config::default()), cert);
-        engine.transcript.reserve_exact(10_000);
-        engine.transcript.extend_from_slice(&[0; 10_000]);
-        engine
-            .create_handshake(MessageType::ClientHello, |body, _| {
-                body.extend_from_slice(&[7; 100]);
-                Ok(())
-            })
-            .expect("create message");
-        assert_eq!(engine.transcript.len(), 10_104);
-        assert!(engine.transcript.memory() < 10_500);
-    }
-
-    #[test]
     fn timing_resend_queue_failure_is_fatal() {
         let now = Instant::now();
         let certificate = generate_self_signed_certificate().expect("certificate");
@@ -2150,9 +2098,8 @@ mod tests {
         engine.set_cipher_suite(Dtls13CipherSuite::AES_128_GCM_SHA256);
 
         // Simulate some transcript content (normally built during handshake)
-        engine
-            .transcript
-            .extend_from_slice(b"dummy transcript for test");
+        engine.transcript.add(b"dummy transcript for test");
+        engine.run_transcript();
 
         let shared_secret = [0x42u8; 32];
 
@@ -2166,8 +2113,7 @@ mod tests {
         let hash_len = hash.output_len();
         let hmac = engine.hmac();
 
-        let mut transcript_hash = Buf::new();
-        engine.transcript_hash(&mut transcript_hash);
+        let transcript_hash = engine.transcript_hash().expect("a hash");
 
         let mut c_hs_manual = Buf::new();
         prf_hkdf::hkdf_expand_label_dtls13(
@@ -2175,7 +2121,7 @@ mod tests {
             hash,
             &handshake_secret,
             b"c hs traffic",
-            &transcript_hash,
+            transcript_hash.as_ref(),
             &mut c_hs_manual,
             hash_len,
         )

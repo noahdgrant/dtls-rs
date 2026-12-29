@@ -1,4 +1,5 @@
 use crate::buffer::Buf;
+use crate::crypto::CryptoProvider;
 use crate::types::SignatureScheme;
 use arrayvec::ArrayVec;
 use nom::Err;
@@ -15,10 +16,10 @@ pub struct SignatureAlgorithmsExtension {
 }
 
 impl SignatureAlgorithmsExtension {
-    /// Create a default SignatureAlgorithmsExtension with supported schemes.
-    pub fn default() -> Self {
+    /// What we list with this provider.
+    pub fn supported_by(provider: &CryptoProvider) -> Self {
         SignatureAlgorithmsExtension {
-            supported_signature_algorithms: SignatureScheme::supported(),
+            supported_signature_algorithms: SignatureScheme::supported_by(provider),
         }
     }
 
@@ -95,7 +96,9 @@ mod tests {
 
     #[test]
     fn capacity_matches_supported() {
-        let ext = SignatureAlgorithmsExtension::default();
+        let ext = SignatureAlgorithmsExtension {
+            supported_signature_algorithms: SignatureScheme::supported(),
+        };
         assert_eq!(
             ext.supported_signature_algorithms.capacity(),
             SignatureScheme::supported().len(),

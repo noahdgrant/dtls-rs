@@ -149,6 +149,10 @@ fn context(setup: &Setup) -> Result<SslContext, openssl::error::ErrorStack> {
     if !setup.auth.is_13() {
         context.set_cipher_list("ECDHE-ECDSA-AES128-CCM8:@SECLEVEL=0")?;
     }
+    if setup.auth == Auth::Certificate13Retry {
+        // The first hello of dtls-rs has a key for X25519 only.
+        context.set_groups_list("P-256")?;
+    }
     context.set_certificate(&*X509::from_der(own.certificate)?)?;
     context.set_private_key(&*PKey::private_key_from_pkcs8(own.private_key)?)?;
     let mode = SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT;
@@ -292,6 +296,7 @@ fn certificates_work_both_ways_round() {
 fn dtls_13_works_both_ways_round() {
     PEER.completes_on_a_good_link(Auth::Certificate13);
     PEER.completes_on_a_good_link(Auth::Certificate13SmallHello);
+    PEER.completes_on_a_good_link(Auth::Certificate13Retry);
 }
 
 #[test]

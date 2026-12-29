@@ -65,6 +65,8 @@ pub enum Auth {
     Certificate13,
     /// The same with X25519, so that the hello fits.
     Certificate13SmallHello,
+    /// The same, and the server asks for another hello (RFC 8446, section 4.1.4).
+    Certificate13Retry,
 }
 
 /// What an endpoint is made of.
@@ -151,6 +153,8 @@ pub struct Seen {
     /// counts what is encrypted.
     pub messages_in_a_record: usize,
     pub records_in_a_datagram: usize,
+    /// How often a HelloRetryRequest was sent.
+    pub retries: usize,
     /// The parts in which each message has come, by sender and number, where it is not encrypted.
     fragments: BTreeMap<(Side, usize), BTreeSet<(usize, usize)>>,
 }
@@ -179,7 +183,10 @@ struct Travelling {
 
 impl Auth {
     pub fn is_13(self) -> bool {
-        matches!(self, Auth::Certificate13 | Auth::Certificate13SmallHello)
+        matches!(
+            self,
+            Auth::Certificate13 | Auth::Certificate13SmallHello | Auth::Certificate13Retry
+        )
     }
 }
 
@@ -281,6 +288,7 @@ impl Seen {
             let messages = messages(body);
             self.messages_in_a_record = self.messages_in_a_record.max(messages.len());
             for (header, content) in messages {
+                self.retries += usize::from(is_retry(header[0], content));
                 let number = u24(&header[4..6]);
                 let start = u24(&header[6..9]);
                 let parts = self.fragments.entry((from, number)).or_default();
@@ -289,6 +297,11 @@ impl Seen {
         }
         self.records_in_a_datagram = self.records_in_a_datagram.max(records);
     }
+}
+
+/// A ServerHello with the random of a HelloRetryRequest (RFC 8446, section 4.1.3).
+fn is_retry(kind: u8, content: &[u8]) -> bool {
+    kind == 2 && content.len() > 34 && content[2..10] == *b"\xcf\x21\xad\x74\xe5\x9a\x61\x11"
 }
 
 impl Random {
