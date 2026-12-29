@@ -364,11 +364,12 @@ fn a_server_with_a_certificate_and_other_fragments() {
 }
 
 #[test]
-fn known_failure_a_server_of_dtls_13_and_other_fragments() {
-    PEER.known_failure(
+fn a_server_of_dtls_13_and_other_fragments() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate13,
         Kind::OtherFragments,
+        5,
         &[6, 23, 30],
     );
 }
@@ -391,7 +392,7 @@ fn messages_come_again_in_other_datagrams() {
 /// fragments. The link loses what the client answers until it has all of the flight, as this server
 /// takes no acknowledgement.
 #[test]
-fn known_failure_a_client_of_dtls_13_gets_other_fragments() {
+fn a_client_of_dtls_13_gets_other_fragments() {
     let lost = |number| Faults {
         lost: vec![(Side::Server, number)],
         silent: Some((Side::Client, 1)),
@@ -401,14 +402,14 @@ fn known_failure_a_client_of_dtls_13_gets_other_fragments() {
     // Without the last datagram, which has only the Finished, nothing of the certificate is missing.
     PEER.completes_with(Side::Client, auth, 600, lost(3));
 
-    PEER.known_failure_with(Side::Client, auth, 600, lost(1));
+    PEER.completes_with(Side::Client, auth, 600, lost(1));
 }
 
 /// All of the first flight is lost, and of the next the middle of the certificate. Then the largest
 /// datagram grows, so the certificate comes in larger parts, of which the first starts where one starts
 /// that has arrived.
 #[test]
-fn known_failure_a_client_of_dtls_13_gets_larger_fragments() {
+fn a_client_of_dtls_13_gets_larger_fragments() {
     let mut faults = Faults {
         lost: (0..4)
             .chain([8])
@@ -422,7 +423,7 @@ fn known_failure_a_client_of_dtls_13_gets_larger_fragments() {
 
     // After the hello, the four datagrams of the first flight and the eight of the next.
     faults.mtu = Some((13, 600));
-    PEER.known_failure_with(Side::Client, auth, 500, faults);
+    PEER.completes_with(Side::Client, auth, 500, faults);
 }
 
 /// The Finished of the client is encrypted, and comes in two fragments. The second is lost. When OpenSSL

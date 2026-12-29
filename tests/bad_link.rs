@@ -147,7 +147,7 @@ fn fragments_overlap_and_start_elsewhere() {
 
 /// The first hello takes more than one datagram, of which the second is lost.
 #[test]
-fn known_failure_a_hello_of_dtls_13_comes_again_in_another_size() {
+fn a_hello_of_dtls_13_comes_again_in_another_size() {
     let mut faults = Faults {
         lost: vec![(Side::Client, 1)],
         ..Faults::default()
@@ -155,7 +155,7 @@ fn known_failure_a_hello_of_dtls_13_comes_again_in_another_size() {
     PEER.completes_with(Side::Server, Auth::Certificate13, 600, faults.clone());
 
     faults.mtu = Some((2, 850));
-    let seen = PEER.known_failure_with(Side::Server, Auth::Certificate13, 600, faults);
+    let seen = PEER.completes_with(Side::Server, Auth::Certificate13, 600, faults);
     assert!(seen.is_cut_anew());
 }
 
@@ -203,15 +203,8 @@ fn a_datagram_has_many_records() {
     let peer = PEER_WITH_SMALL_PARTS;
     let seen = peer.completes_with(Side::Client, Auth::RawPublicKey, 1150, Faults::default());
     assert!(seen.records_in_a_datagram > 8);
-}
 
-/// The same with more than 16 in DTLS 1.3.
-#[test]
-fn known_failure_a_datagram_of_dtls_13_has_many_records() {
-    let peer = PEER_WITH_SMALL_PARTS;
-    peer.completes_with(Side::Server, Auth::Certificate13, 1000, Faults::default());
-
-    let seen = peer.known_failure_with(Side::Server, Auth::Certificate13, 1150, Faults::default());
+    let seen = peer.completes_with(Side::Server, Auth::Certificate13, 1150, Faults::default());
     assert!(seen.records_in_a_datagram > 16);
 }
 

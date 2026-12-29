@@ -87,11 +87,6 @@ impl Endpoint {
         )
     }
 
-    fn is_12(self) -> bool {
-        let others = [Endpoint::Client13, Endpoint::Server13, Endpoint::AutoServer];
-        !others.contains(&self)
-    }
-
     /// Only the RustCrypto provider has the suite that those with a pre-shared key use here.
     fn is_available(self) -> bool {
         cfg!(feature = "rust-crypto") || !self.is_psk()
@@ -223,7 +218,7 @@ fn pieces(index: u32, records: u32, messages: u32, body: usize) -> Vec<u8> {
 
 type Shape = (&'static str, fn(u32) -> Vec<u8>);
 
-/// What a DTLS 1.2 endpoint keeps of a message, also of a later one and with [`SMALL_LIMIT`].
+/// What an endpoint keeps of a message, also of a later one and with [`SMALL_LIMIT`].
 const LENGTH_THAT_FITS: u32 = 1500;
 
 /// A piece of a message that an endpoint can keep, from the awaited one on.
@@ -231,7 +226,7 @@ fn piece_that_fits(seq: u32, offset: u32, body: &[u8]) -> Vec<u8> {
     message(CERTIFICATE, LENGTH_THAT_FITS, seq as u16, offset, body)
 }
 
-/// With messages that a DTLS 1.2 endpoint keeps, whatever comes of them.
+/// With messages that an endpoint keeps, whatever comes of them.
 const SHAPES_THAT_FIT: [Shape; 3] = [
     ("the last byte of a message that fits", |i| {
         let piece = piece_that_fits(i % 9, LENGTH_THAT_FITS - 1, &[7]);
@@ -394,7 +389,7 @@ fn forged_datagrams_hold_no_more_than_the_limit() {
 
 #[test]
 fn forged_messages_that_fit_hold_no_more_than_the_limit() {
-    for endpoint in endpoints().filter(|e| e.is_12()) {
+    for endpoint in endpoints() {
         let mut all = waiting(endpoint, Config::builder().max_queue_rx_bytes(SMALL_LIMIT));
         for (shape, datagram) in SHAPES_THAT_FIT {
             let mut dtls = waiting(endpoint, Config::builder().max_queue_rx_bytes(SMALL_LIMIT));
@@ -461,7 +456,7 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
 /// The buffer of a message ends where the last byte is that has come.
 #[test]
 fn one_forged_datagram_holds_no_more_than_the_message_it_names() {
-    for endpoint in endpoints().filter(|e| e.is_12()) {
+    for endpoint in endpoints() {
         for offset in [0, 700, LENGTH_THAT_FITS - 1] {
             let mut dtls = waiting(endpoint, Config::builder());
             let datagram = record(HANDSHAKE, 0, 0, &piece_that_fits(1, offset, &[7]));

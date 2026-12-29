@@ -26,6 +26,7 @@ impl PskResolver for FixedPsk {
 enum Version {
     Psk12,
     Certificate12,
+    Dtls13,
 }
 
 fn endpoint(version: Version, config: ConfigBuilder, active: bool, now: Instant) -> Dtls {
@@ -43,6 +44,7 @@ fn endpoint(version: Version, config: ConfigBuilder, active: bool, now: Instant)
     let mut dtls = match version {
         Version::Psk12 => Dtls::new_12_psk(config, now),
         Version::Certificate12 => Dtls::new_12(config, certificate, now),
+        Version::Dtls13 => Dtls::new_13(config, certificate, now),
     };
     dtls.set_active(active);
     dtls
@@ -244,4 +246,10 @@ fn dtls12_with_a_pre_shared_key_connects() {
 #[cfg_attr(not(feature = "aws-lc-rs"), ignore = "takes minutes")]
 fn dtls12_with_certificates_connects() {
     assert_connects(Version::Certificate12);
+}
+
+#[test]
+#[cfg_attr(not(feature = "aws-lc-rs"), ignore = "takes minutes")]
+fn dtls13_connects() {
+    assert_connects(Version::Dtls13);
 }

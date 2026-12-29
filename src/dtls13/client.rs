@@ -34,6 +34,7 @@ use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls13::Server;
 use crate::dtls13::engine::Engine;
+use crate::dtls13::incoming::Datagram;
 use crate::dtls13::message::Asn1Cert;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::Certificate;
@@ -244,14 +245,17 @@ impl Client {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
-        match self.engine.parse_packet(packet).and_then(|_| {
-            let result = self.make_progress();
-            self.engine.discard_undecryptable();
-            result
-        }) {
-            Ok(()) => Ok(()),
-            Err(e) => e.into_public_error().map_or(Ok(()), Err),
+        let mut datagram = Datagram::new(packet);
+        while self.engine.take_record(&mut datagram, self.last_now)? {
+            if let Some(error) = self
+                .make_progress()
+                .err()
+                .and_then(InternalError::into_public_error)
+            {
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -404,7 +408,6 @@ impl State {
                 )?
                 .is_some()
             {
-                client.engine.advance_peer_handshake_seq();
                 client.engine.send_ack()?;
             }
         }
@@ -554,7 +557,7 @@ impl State {
         // Check for HelloRetryRequest (magic random)
         if server_hello.is_hello_retry_request() {
             if client.hello_retry {
-                client.engine.transcript.resize(transcript_len_before, 0);
+                client.engine.await_again(&handshake, transcript_len_before);
                 return Err(Error::SecurityError(
                     crate::SecurityError::UnexpectedSecondHelloRetryRequest,
                 )
@@ -603,7 +606,6 @@ impl State {
             client
                 .engine
                 .replace_transcript_with_message_hash(transcript_len_before);
-            client.engine.advance_peer_handshake_seq();
             client.engine.reset_for_hello_retry();
             client.hello_retry = true;
 
@@ -713,11 +715,10 @@ impl State {
         client.client_hs_traffic_secret = Some(c_hs_traffic);
 
         // Enable peer encryption for server's epoch 2 messages
-        client.engine.enable_peer_encryption()?;
+        client.engine.enable_peer_encryption();
 
         client.hybrid = None;
 
-        client.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitEncryptedExtensions)
     }
 
@@ -744,7 +745,6 @@ impl State {
             client.negotiated_srtp_profile = Some((*profile).into());
         }
 
-        client.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitCertificateRequest)
     }
 
@@ -781,7 +781,6 @@ impl State {
         debug!("Received CertificateRequest; enabling client authentication path");
         client.client_auth_requested = true;
 
-        client.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitCertificate)
     }
 
@@ -839,15 +838,11 @@ impl State {
                 .map(LocalEvent::PeerCert),
         );
 
-        client.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitCertificateVerify)
     }
 
     fn await_certificate_verify(self, client: &mut Client) -> Result<Self, InternalError> {
-        if !client
-            .engine
-            .has_complete_handshake(MessageType::CertificateVerify)
-        {
+        if !client.engine.has_awaited_handshake() {
             return Ok(self);
         }
 
@@ -921,12 +916,11 @@ impl State {
 
         trace!("Server CertificateVerify verified: {:?}", scheme);
 
-        client.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitFinished)
     }
 
     fn await_finished(self, client: &mut Client) -> Result<Self, InternalError> {
-        if !client.engine.has_complete_handshake(MessageType::Finished) {
+        if !client.engine.has_awaited_handshake() {
             return Ok(self);
         }
 
@@ -973,8 +967,6 @@ impl State {
         trace!("Server Finished verified successfully");
 
         drop(maybe);
-
-        client.engine.advance_peer_handshake_seq();
 
         // Derive application secrets from handshake secret + transcript through server Finished
         let handshake_secret = client.handshake_secret.as_ref().ok_or(Error::InvalidState(
@@ -1062,22 +1054,6 @@ impl State {
 
     fn send_finished(self, client: &mut Client) -> Result<Self, InternalError> {
         trace!("Sending Finished message to complete handshake");
-
-        // No records from the handshake epochs may survive into application data.
-        let unexpected_record = client
-            .engine
-            .pending_records()
-            .find(|record| record.record().sequence.epoch < 3);
-        if let Some(record) = unexpected_record {
-            debug!(
-                "Unexpected epoch at handshake completion: record={:?}, handshake={:?}",
-                record.record(),
-                record.first_handshake().map(|handshake| &handshake.header),
-            );
-            return Err(
-                Error::UnexpectedMessage(crate::UnexpectedMessageError::UnexpectedEpoch).into(),
-            );
-        }
 
         // When the server did NOT request client authentication, we skip
         // send_certificate (which calls flight_begin(5)). Start flight 5
@@ -1193,7 +1169,6 @@ impl State {
                     client.pending_key_update_response = true;
                 }
 
-                client.engine.advance_peer_handshake_seq();
                 debug!("Received KeyUpdate (request={:?})", request);
             }
         }
@@ -1214,7 +1189,6 @@ impl State {
                     unreachable!()
                 };
                 client.engine.update_recv_keys()?;
-                client.engine.advance_peer_handshake_seq();
             }
         }
 
@@ -1638,7 +1612,7 @@ mod tests {
         let mut client = Client::new_with_engine(engine, Instant::now());
         client
             .engine
-            .parse_packet(&epoch0_handshake_packet(
+            .take_datagram(&epoch0_handshake_packet(
                 MessageType::EncryptedExtensions,
                 0,
                 &[0, 9, 0, 14, 0, 5, 0, 2, 0, 7, 0],
@@ -1667,7 +1641,7 @@ mod tests {
                 engine
                     .install_application_keys(&secret, &secret)
                     .expect("application keys");
-                engine.enable_peer_encryption().expect("enable encryption");
+                engine.enable_peer_encryption();
                 engine.release_application_data();
             }
             client.state = State::AwaitApplicationData;
@@ -1748,7 +1722,7 @@ mod tests {
                 engine
                     .install_application_keys(&secret, &secret)
                     .expect("application keys");
-                engine.enable_peer_encryption().expect("enable encryption");
+                engine.enable_peer_encryption();
                 engine.release_application_data();
             }
             client.state = if half_closed {
@@ -1796,7 +1770,7 @@ mod tests {
                 loop {
                     match client.poll_output(&mut buffer) {
                         Output::Packet(packet) => {
-                            server.parse_packet(packet).expect("receive ACK");
+                            server.take_datagram(packet).expect("receive ACK");
                             acks += 1;
                         }
                         Output::Timeout(_) => break,
@@ -1868,14 +1842,12 @@ mod tests {
     #[test]
     fn empty_server_certificate_is_certificate_error() {
         let mut client = client();
-        client.engine.advance_peer_handshake_seq(); // ServerHello
-        client.engine.advance_peer_handshake_seq(); // EncryptedExtensions
 
         client
             .engine
-            .parse_packet(&epoch0_handshake_packet(
+            .take_datagram(&epoch0_handshake_packet(
                 MessageType::Certificate,
-                2,
+                0,
                 &[0, 0, 0, 0],
             ))
             .expect("queue empty Certificate");
@@ -1899,7 +1871,7 @@ mod tests {
 
         client
             .engine
-            .parse_packet(&epoch0_handshake_packet(
+            .take_datagram(&epoch0_handshake_packet(
                 MessageType::ServerHello,
                 0,
                 &server_hello_with_key_share(NamedGroup::Secp256r1),

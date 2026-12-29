@@ -166,6 +166,21 @@ impl Reassembly {
         Ok(Seen::Kept)
     }
 
+    /// Whether something waits, and the awaited message is not whole.
+    pub fn is_incomplete(&self) -> bool {
+        !self.parts.is_empty() && self.peek().is_none()
+    }
+
+    /// Whether something is missing before the last that has come.
+    pub fn has_gap(&self) -> bool {
+        let has_end = |part: &Part| part.missing + part.message.body.len() == part.total;
+        match self.parts.as_slice() {
+            [] => false,
+            [only] => !self.awaits(only.message.seq) || !has_end(only),
+            _ => self.is_incomplete(),
+        }
+    }
+
     /// The awaited message, once it is whole.
     pub fn peek(&self) -> Option<&Message> {
         let first = self.parts.first()?;

@@ -175,11 +175,17 @@ fn oversized_application_data_reports_buffer_too_small() {
 }
 
 #[test]
-fn dtls13_malformed_datagram_is_discarded_without_processing_alerts() {
+fn dtls13_a_record_that_is_cut_short_takes_nothing_from_those_before_it() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
-    let config = dtls13_config();
+    // So that the alert shows.
+    let config = Arc::new(
+        Config::builder()
+            .ignore_unprotected_alerts(false)
+            .build()
+            .expect("config"),
+    );
     let now = Instant::now();
 
     let mut server = Dtls::new_13(config, server_cert, now);
@@ -188,16 +194,12 @@ fn dtls13_malformed_datagram_is_discarded_without_processing_alerts() {
     let mut packet = dtls13_alert_record(1, 2, 40);
     packet.push(0xFF); // trailing truncated record header
 
-    server
-        .handle_packet(&packet)
-        .expect("malformed datagram should be discarded");
-
-    let mut buf = [0; 1500];
-    assert!(!matches!(server.poll_output(&mut buf), Output::CloseNotify));
+    let error = dtls::SecurityError::FatalAlert { description: 40 };
+    assert_eq!(server.handle_packet(&packet), Err(error.into()));
 }
 
 #[test]
-fn dtls13_too_many_control_records_are_discarded() {
+fn dtls13_many_control_records_are_ignored() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
@@ -214,7 +216,7 @@ fn dtls13_too_many_control_records_are_discarded() {
 
     server
         .handle_packet(&packet)
-        .expect("too many records should be discarded");
+        .expect("ACKs in plaintext do nothing");
 }
 
 #[test]
