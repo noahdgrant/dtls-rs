@@ -1,4 +1,5 @@
 use super::{Extension, ExtensionType, SrtpProfileId, UseSrtpExtension};
+#[cfg(test)]
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
 use nom::Err;
@@ -74,6 +75,7 @@ impl EncryptedExtensions {
         self.srtp_profiles.as_ref()
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         let mut extensions_len = 0usize;
         for ext in &self.extensions {

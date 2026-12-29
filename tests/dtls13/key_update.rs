@@ -854,9 +854,12 @@ fn dtls13_a_key_update_without_room_in_the_queue_comes_later() {
     }
     let full = client.handle_timeout(now);
     assert_eq!(full, Err(dtls::Error::TransmitQueueFull));
+    for packet in drain_outputs(&mut client).packets {
+        server.handle_packet(&packet).expect("take data");
+    }
+    let mut came = drain_outputs(&mut server).app_data.len();
 
     let mut ends = [client, server];
-    let mut came = 0;
     for _ in 0..20 {
         now += Duration::from_secs(2);
         came += exchange(&mut ends, now, || false)[1];

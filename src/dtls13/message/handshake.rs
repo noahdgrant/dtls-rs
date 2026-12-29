@@ -1,8 +1,8 @@
 use core::fmt;
-use core::ops::Range;
 
 use super::{Certificate, CertificateRequest, CertificateVerify, ClientHello, Dtls13CipherSuite};
 use super::{EncryptedExtensions, Finished, ServerHello};
+#[cfg(test)]
 use crate::buffer::Buf;
 use nom::Err;
 use nom::IResult;
@@ -97,6 +97,7 @@ impl Handshake {
         Ok((input, Handshake { header, body }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
         output.push(self.header.msg_type.as_u8());
         output.extend_from_slice(&self.header.length.to_be_bytes()[1..]);
@@ -215,7 +216,6 @@ pub enum Body {
     Finished(Finished),
     KeyUpdate(KeyUpdateRequest),
     Unknown(u8),
-    Fragment(Range<usize>),
 }
 
 /// RFC 8446 Section 4.6.3 KeyUpdate request type.
@@ -315,6 +315,7 @@ impl Body {
         }
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
         match self {
             Body::ClientHello(client_hello) => {
@@ -341,9 +342,6 @@ impl Body {
             }
             Body::Unknown(value) => {
                 output.push(*value);
-            }
-            Body::Fragment(range) => {
-                output.extend_from_slice(&source_buf[range.clone()]);
             }
         }
     }

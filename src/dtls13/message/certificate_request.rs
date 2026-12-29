@@ -6,6 +6,7 @@ use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
 use super::{DistinguishedName, Extension, ExtensionType, SignatureAlgorithmsExtension};
+#[cfg(test)]
 use crate::buffer::Buf;
 
 /// Parsed CertificateRequest framing. Context and serialized bytes stay in the input buffer.
@@ -76,6 +77,7 @@ impl CertificateRequest {
         &buffer[self.context.clone()]
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buffer: &[u8], output: &mut Buf) {
         output.extend_from_slice(&buffer[self.body.clone()]);
     }

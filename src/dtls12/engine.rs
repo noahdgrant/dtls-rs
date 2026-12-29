@@ -841,7 +841,9 @@ impl Engine {
             };
             let mtu = self.flight_mtu;
             let records = &mut self.records;
-            let filled = self.flight.fill(records, mtu, &mut self.rng, &mut datagram);
+            let filled = self
+                .flight
+                .fill(records, mtu, &mut self.rng, &mut datagram, |_, _| {});
             if !datagram.is_empty() {
                 self.queue_tx.push_back(datagram);
             }

@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
@@ -1022,6 +1022,46 @@ fn a_client_sends_no_key_update_until_its_finished_is_acknowledged() {
         assert_eq!(kinds[0], HANDSHAKE, "{kinds:?}");
         assert_eq!(key_updates(&mut session).len(), 1);
         assert_eq!(session.subject.error, None);
+    }
+}
+
+/// Nor does it stand in for the ServerHello, which goes again.
+#[test]
+fn an_ack_in_plaintext_acknowledges_no_server_hello() {
+    let mut peer = honest();
+    peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+    let mut session = server(peer);
+    session.give(ACK, 0, &ack(&[(0, 0)]));
+    session.subject.take();
+    session.subject.pass(Duration::from_secs(2));
+    let again = session.subject.take();
+    assert_eq!(again[0][0], HANDSHAKE, "a record in plaintext");
+    assert_eq!(again[0][RECORD_HEADER], SERVER_HELLO);
+}
+
+/// RFC 9147, section 7.1: the flight of a client acknowledges that of the server, from its first message
+/// on. An ACK for a part of it does not, nor an alert, nor a message that came before.
+#[test]
+fn a_server_repeats_its_flight_until_the_client_answers() {
+    for answer in 0..5 {
+        let mut peer = honest();
+        peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+        let mut session = server(peer);
+        // Not what is checked here: its parts may come in any order.
+        let certificate = message(CERTIFICATE, session.message_seq, &[0; 100]);
+        let first = [&certificate[..11], &[10], &certificate[12..22]].concat();
+        match answer {
+            0 => {}
+            1 => session.give(ACK, HANDSHAKE_EPOCH, &ack(&[(2, 0)])),
+            2 => session.give(ALERT, HANDSHAKE_EPOCH, &[1, 90]),
+            3 => session.give(HANDSHAKE, HANDSHAKE_EPOCH, &message(CERTIFICATE, 0, &[0])),
+            _ => session.give(HANDSHAKE, HANDSHAKE_EPOCH, &first),
+        }
+        session.subject.take();
+        session.subject.pass(Duration::from_secs(2));
+        let is_repeated = !session.subject.take().is_empty();
+        assert_eq!(is_repeated, answer < 4, "{answer}");
+        assert_eq!(session.subject.error, None, "{answer}");
     }
 }
 

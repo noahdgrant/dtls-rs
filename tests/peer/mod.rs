@@ -116,6 +116,12 @@ impl Subject {
         self.poll();
     }
 
+    /// Let this much time pass.
+    pub fn pass(&mut self, time: std::time::Duration) {
+        self.now += time;
+        self.poll();
+    }
+
     /// Let the time pass that it waits for.
     pub fn wait(&mut self) {
         self.now = self.timeout;

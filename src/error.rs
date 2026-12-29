@@ -38,8 +38,6 @@ pub enum Error {
     /// More application data than a DTLS 1.2 record can have, which is 2^14 bytes (RFC 5246, section
     /// 6.2.1). Nothing was sent.
     RecordTooLarge,
-    /// A saved DTLS 1.3 handshake record exhausted its bounded transmission history.
-    TransmitHistoryFull,
     /// Missing fields when parsing ServerHello.
     IncompleteServerHello,
     /// Something timed out.
@@ -821,7 +819,6 @@ impl fmt::Display for Error {
             Error::PskError(err) => write!(f, "psk error: {err}"),
             Error::TransmitQueueFull => write!(f, "transmit queue full"),
             Error::RecordTooLarge => write!(f, "too much data for a record"),
-            Error::TransmitHistoryFull => write!(f, "transmit record-number history full"),
             Error::IncompleteServerHello => write!(f, "incomplete ServerHello"),
             Error::Timeout(err) => write!(f, "timeout: {err}"),
             Error::ConfigError(err) => write!(f, "config error: {err}"),

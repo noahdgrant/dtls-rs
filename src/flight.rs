@@ -1,17 +1,19 @@
-//! What we have sent in the handshake, and may have to send again (RFC 6347, section 4.2.4).
+//! What we have sent in the handshake, and may have to send again (RFC 6347, section 4.2.4, and RFC 9147,
+//! section 5.8).
 //!
 //! It holds messages, not records. So a message that goes again can be cut in another way (RFC 6347,
 //! section 4.2.3). It keeps its number, and its records have new ones.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::Error;
 use crate::buffer::Buf;
 use crate::reassembly::{FRAGMENT_HEADER_LEN, Fragment};
 use crate::records::Records;
 use crate::rng::SeededRng;
-use crate::types::ContentType;
+use crate::types::{ContentType, Sequence};
 
 /// The messages that go to the peer together, in their order.
 #[derive(Default)]
@@ -20,8 +22,19 @@ pub struct Flight(Vec<Item>);
 struct Item {
     epoch: u16,
     content: Content,
-    /// The first byte that has to go out. All after it has to go out too. `None` if all has gone.
+    /// The first byte that has to go out. All after it that the peer lacks has to go out too. `None` if
+    /// all has gone.
     due: Option<u32>,
+    /// What the peer has acknowledged, in order. There is a gap between any two. An empty message counts
+    /// as one byte.
+    acknowledged: Vec<Range<u32>>,
+}
+
+/// Bytes of a message. No two messages have the same number, so this names them for good.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Piece {
+    pub seq: u16,
+    pub range: Range<u32>,
 }
 
 enum Content {
@@ -47,6 +60,7 @@ impl Flight {
             epoch,
             content,
             due: Some(0),
+            acknowledged: Vec::new(),
         });
     }
 
@@ -59,9 +73,45 @@ impl Flight {
         self.0.iter().any(|item| item.due.is_some())
     }
 
-    /// All of it has to go out again.
+    /// All of it that the peer lacks has to go out again.
     pub fn send_again(&mut self) {
-        self.0.iter_mut().for_each(|item| item.due = Some(0));
+        for item in &mut self.0 {
+            item.due = item.lacking(0).map(|range| range.start);
+        }
+    }
+
+    /// The peer has these bytes, so they never go again (RFC 9147, section 7.2).
+    pub fn acknowledge(&mut self, piece: &Piece) {
+        let mut with = self
+            .0
+            .iter_mut()
+            .filter(|item| item.seq() == Some(piece.seq));
+        if let Some(item) = with.next() {
+            item.acknowledge(piece.range.clone());
+        }
+    }
+
+    /// The peer has all that we sent in this epoch.
+    pub fn acknowledge_epoch(&mut self, epoch: u16) {
+        for item in self.0.iter_mut().filter(|item| item.epoch == epoch) {
+            item.acknowledge(0..item.len());
+        }
+    }
+
+    /// Whether the peer has all of it.
+    pub fn is_acknowledged(&self) -> bool {
+        self.0.iter().all(|item| item.lacking(0).is_none())
+    }
+
+    /// The numbers of the messages of which the peer lacks something.
+    #[cfg(all(
+        test,
+        feature = "rcgen",
+        any(feature = "aws-lc-rs", feature = "rust-crypto")
+    ))]
+    pub fn lacking(&self) -> Vec<u16> {
+        let lacking = self.0.iter().filter(|item| item.lacking(0).is_some());
+        lacking.filter_map(Item::seq).collect()
     }
 
     /// Nothing has to go out now, as if all had gone.
@@ -82,22 +132,24 @@ impl Flight {
     /// Add records with what is due to a datagram, until it has `most` bytes or nothing is due.
     ///
     /// An empty datagram always gets something. After an error, the datagram has the records before it.
+    /// `sent` gets the number of each record with a piece of a message.
     pub fn fill(
         &mut self,
         records: &mut Records,
         most: usize,
         rng: &mut SeededRng,
         datagram: &mut Buf,
+        mut sent: impl FnMut(Sequence, Piece),
     ) -> Result<(), Error> {
-        for Item {
-            epoch,
-            content,
-            due,
-        } in &mut self.0
-        {
-            let epoch = *epoch;
-            while let Some(offset) = *due {
-                let offset = offset as usize;
+        for item in &mut self.0 {
+            let epoch = item.epoch;
+            while let Some(from) = item.due {
+                let Some(lacking) = item.lacking(from) else {
+                    item.due = None;
+                    continue;
+                };
+                let Item { content, due, .. } = &mut *item;
+                let offset = lacking.start as usize;
                 let room = records.max_content(epoch, most.saturating_sub(datagram.len()));
                 let (kind, seq, body) = match content {
                     Content::Message { kind, seq, body } => (*kind, *seq, &body[..]),
@@ -119,7 +171,7 @@ impl Flight {
                 let room = room.and_then(|room| room.checked_sub(FRAGMENT_HEADER_LEN));
                 let alone = records.max_content(epoch, most);
                 let alone = alone.map_or(0, |most| most.saturating_sub(FRAGMENT_HEADER_LEN));
-                let left = body.len() - offset;
+                let left = body.len().min(lacking.end as usize) - offset;
                 // A message that fits in a datagram of its own is not cut to fill up another one.
                 let is_cut_anyway = offset > 0 || body.len() > alone;
                 let len = match room {
@@ -137,11 +189,103 @@ impl Flight {
                     bytes: &body[offset..end],
                 };
                 let content = [&fragment.header()[..], fragment.bytes];
-                records.seal(epoch, ContentType::Handshake, &content, rng, datagram)?;
+                let number =
+                    records.seal(epoch, ContentType::Handshake, &content, rng, datagram)?;
                 *due = (end < body.len()).then_some(end as u32);
+                let range = lacking.start..lacking.start + (len as u32).max(1);
+                sent(number, Piece { seq, range });
             }
         }
         Ok(())
+    }
+}
+
+impl Item {
+    fn seq(&self) -> Option<u16> {
+        match self.content {
+            Content::Message { seq, .. } => Some(seq),
+            Content::ChangeCipherSpec => None,
+        }
+    }
+
+    /// How many bytes it counts as.
+    fn len(&self) -> u32 {
+        match &self.content {
+            Content::Message { body, .. } => (body.len() as u32).max(1),
+            Content::ChangeCipherSpec => 1,
+        }
+    }
+
+    /// The first bytes from this one on that the peer has not acknowledged.
+    fn lacking(&self, mut from: u32) -> Option<Range<u32>> {
+        for range in &self.acknowledged {
+            if from < range.start {
+                return Some(from..range.start);
+            }
+            from = from.max(range.end);
+        }
+        (from < self.len()).then(|| from..self.len())
+    }
+
+    fn acknowledge(&mut self, mut new: Range<u32>) {
+        let ranges = &mut self.acknowledged;
+        let first = ranges.partition_point(|range| range.end < new.start);
+        let last = ranges.partition_point(|range| range.start <= new.end);
+        for joined in ranges.drain(first..last) {
+            new = new.start.min(joined.start)..new.end.max(joined.end);
+        }
+        ranges.insert(first, new);
+    }
+}
+
+/// Which record had which piece of our flight, for the ACKs of the peer (RFC 9147, section 7.2).
+#[derive(Default)]
+pub struct Sent(Vec<(Sequence, Piece)>);
+
+impl Sent {
+    /// With the defaults, ten datagrams go out five times at most.
+    const MOST: usize = 64;
+
+    /// The oldest makes way for one more. If it is acknowledged later, its bytes go again for nothing.
+    pub fn add(&mut self, number: Sequence, piece: Piece) {
+        if self.0.len() == Self::MOST {
+            self.0.remove(0);
+        }
+        self.0.push((number, piece));
+    }
+
+    /// What was in the record with this number, once.
+    pub fn take(&mut self, epoch: u64, number: u64) -> Option<Piece> {
+        let is_it = |sent: &(Sequence, Piece)| {
+            u64::from(sent.0.epoch) == epoch && sent.0.sequence_number == number
+        };
+        let at = self.0.iter().position(is_it)?;
+        Some(self.0.remove(at).1)
+    }
+
+    #[cfg(all(
+        test,
+        feature = "rcgen",
+        any(feature = "aws-lc-rs", feature = "rust-crypto")
+    ))]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The number of the newest record, and of the message in it.
+    #[cfg(all(
+        test,
+        feature = "rcgen",
+        any(feature = "aws-lc-rs", feature = "rust-crypto")
+    ))]
+    pub fn newest(&self) -> Option<(u64, u16)> {
+        let (number, piece) = self.0.last()?;
+        Some((number.sequence_number, piece.seq))
+    }
+
+    /// Forget all, and give the memory back.
+    pub fn clear(&mut self) {
+        self.0 = Vec::new();
     }
 }
 
@@ -177,7 +321,13 @@ mod tests {
         let mut datagrams = Vec::new();
         while flight.is_due() {
             let mut datagram = Buf::new();
-            let filled = flight.fill(records, most, &mut SeededRng::seeded(4), &mut datagram);
+            let filled = flight.fill(
+                records,
+                most,
+                &mut SeededRng::seeded(4),
+                &mut datagram,
+                |_, _| {},
+            );
             filled.expect("a datagram");
             assert!(!datagram.is_empty() && datagram.len() <= most, "{most}");
             datagrams.push(datagram.to_vec());
@@ -245,6 +395,71 @@ mod tests {
         }
     }
 
+    /// RFC 9147, section 7.2: only what the peer lacks goes again, however it is cut, and all of that does.
+    #[test]
+    fn what_is_acknowledged_does_not_go_again() {
+        let mut dice = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut roll = |sides: u64| {
+            dice ^= dice << 13;
+            dice ^= dice >> 7;
+            dice ^= dice << 17;
+            (dice % sides) as usize
+        };
+        for _ in 0..300 {
+            let bodies = bodies(&[0, 1, 300, 90]);
+            let mut flight = flight(&bodies);
+            let mut records = Records::new(ProtocolVersion::DTLS1_2);
+            // An empty message counts as one byte.
+            let mut lacking: Vec<Vec<bool>> = bodies
+                .iter()
+                .map(|body| vec![true; body.len().max(1)])
+                .collect();
+            for _ in 0..6 {
+                let mut sent = Sent::default();
+                let mut numbers = Vec::new();
+                let mut gone: Vec<Vec<bool>> =
+                    lacking.iter().map(|one| vec![false; one.len()]).collect();
+                while flight.is_due() {
+                    let mut datagram = Buf::new();
+                    let most = LEAST_MTU + roll(300);
+                    let add = |number: Sequence, piece: Piece| {
+                        for at in piece.range.clone() {
+                            let gone = &mut gone[usize::from(piece.seq)][at as usize];
+                            assert!(!*gone, "once");
+                            *gone = true;
+                        }
+                        numbers.push((number, piece.clone()));
+                        sent.add(number, piece);
+                    };
+                    let mut rng = SeededRng::seeded(4);
+                    let filled = flight.fill(&mut records, most, &mut rng, &mut datagram, add);
+                    filled.expect("a datagram");
+                    read(&[datagram.to_vec()], |fragment| {
+                        let body = &bodies[usize::from(fragment.seq)];
+                        let end = fragment.offset + fragment.bytes.len();
+                        assert_eq!(fragment.bytes, &body[fragment.offset..end]);
+                        assert_eq!(fragment.total, body.len());
+                    });
+                }
+                assert_eq!(gone, lacking);
+                for (number, piece) in numbers {
+                    if roll(2) == 0 {
+                        let taken = sent.take(number.epoch.into(), number.sequence_number);
+                        assert_eq!(taken.as_ref(), Some(&piece));
+                        flight.acknowledge(&piece);
+                        let lacking = &mut lacking[usize::from(piece.seq)];
+                        piece.range.for_each(|at| lacking[at as usize] = false);
+                    }
+                }
+                let is_whole = lacking.iter().flatten().all(|lacks| !lacks);
+                assert_eq!(flight.is_acknowledged(), is_whole);
+                flight.send_again();
+            }
+            flight.acknowledge_epoch(0);
+            assert!(flight.is_acknowledged());
+        }
+    }
+
     #[test]
     fn a_message_is_not_cut_to_fill_up_a_datagram() {
         let fragments = |lens: &[usize], most| {
@@ -276,7 +491,13 @@ mod tests {
         records.answer_as((1 << 48) - 2);
         let mut datagram = Buf::new();
         let mut fill = |flight: &mut Flight| {
-            flight.fill(&mut records, 900, &mut SeededRng::seeded(4), &mut datagram)
+            flight.fill(
+                &mut records,
+                900,
+                &mut SeededRng::seeded(4),
+                &mut datagram,
+                |_, _| {},
+            )
         };
         let error = CryptoError::SendSequenceNumberExhausted { epoch: 0 };
         assert_eq!(fill(&mut flight), Err(error.into()));
@@ -288,7 +509,13 @@ mod tests {
         assert_eq!(fill(&mut flight), Ok(()));
         assert_eq!(read(&[datagram.to_vec()], |_| {}).len(), 2);
         let mut empty = Buf::new();
-        let filled = flight.fill(&mut records, 900, &mut SeededRng::seeded(4), &mut empty);
+        let filled = flight.fill(
+            &mut records,
+            900,
+            &mut SeededRng::seeded(4),
+            &mut empty,
+            |_, _| {},
+        );
         assert_eq!(filled, Err(error.into()));
         assert!(empty.is_empty());
         flight.mark_lost(1);
