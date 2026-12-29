@@ -1,5 +1,5 @@
 //! What Finished and CertificateVerify are of: every handshake message so far (RFC 5246, sections 7.4.8
-//! and 7.4.9).
+//! and 7.4.9, and RFC 8446, section 4.4.1).
 //!
 //! The messages are kept until the two ends agree on a cipher suite, which says how to hash them. That is
 //! one ClientHello, and ServerHello for a client. From then on only the state of each hash is kept.
@@ -76,6 +76,19 @@ impl Transcript {
             }
         }
         *self = Transcript::Running(hashes);
+    }
+
+    /// The hash of the first ClientHello takes its place once there is a HelloRetryRequest: `message_hash`
+    /// (RFC 8446, section 4.4.1).
+    pub fn replace_with_hash(&mut self, algorithm: HashAlgorithm, provider: &dyn HashProvider) {
+        self.run([algorithm], provider);
+        let hello = self.digest(algorithm);
+        *self = Transcript::new();
+        if let Some(hello) = hello {
+            self.add(&[254, 0, 0, hello.as_ref().len() as u8]);
+            self.add(hello.as_ref());
+        }
+        self.run([algorithm], provider);
     }
 
     /// Nobody needs the other hashes any more.

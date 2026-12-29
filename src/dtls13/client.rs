@@ -172,7 +172,7 @@ impl Client {
 
     /// Create a client from a hybrid ClientHello probe.
     ///
-    /// Injects the hybrid's transcript and ECDHE state into a fresh engine,
+    /// Injects the hybrid's message and ECDHE state into a fresh engine,
     /// then starts in `AwaitServerHello`. The engine's handshake sequence
     /// number is advanced to 1 (one CH has been sent). The hybrid CH was
     /// already sent on the wire by `ClientPending`, so no record is
@@ -187,13 +187,9 @@ impl Client {
         let mut engine = Engine::new(config, certificate);
         engine.set_client(true);
 
-        // Inject transcript + sequence state from the hybrid CH that was
+        // Inject the message and the sequence state from the hybrid CH that was
         // already sent on the wire by ClientPending.
-        engine.inject_hybrid_client_hello(
-            &hybrid.transcript_bytes,
-            &hybrid.handshake_fragment,
-            timers,
-        );
+        engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers);
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
 
@@ -560,13 +556,9 @@ impl State {
     }
 
     fn await_server_hello(self, client: &mut Client) -> Result<Self, InternalError> {
-        // Save transcript length so we can roll back if a stale HRR
-        // retransmission arrives after we already processed one.
-        let transcript_len_before = client.engine.transcript.len();
-
         let maybe = client
             .engine
-            .next_handshake(MessageType::ServerHello, &mut client.defragment_buffer)?;
+            .next_hello(MessageType::ServerHello, &mut client.defragment_buffer)?;
 
         let Some(handshake) = maybe else {
             return Ok(self);
@@ -586,7 +578,7 @@ impl State {
         // Check for HelloRetryRequest (magic random)
         if server_hello.is_hello_retry_request() {
             if client.hello_retry {
-                client.engine.await_again(&handshake, transcript_len_before);
+                client.engine.await_again(&handshake);
                 return Err(Error::SecurityError(
                     crate::SecurityError::UnexpectedSecondHelloRetryRequest,
                 )
@@ -629,12 +621,10 @@ impl State {
                 );
             }
 
-            // Replace transcript with message_hash per RFC 8446 Section 4.4.1.
-            // The HRR was already appended to the transcript by next_handshake().
-            // We must hash only CH1, then re-append the HRR bytes.
+            client.engine.replace_first_hello();
             client
                 .engine
-                .replace_transcript_with_message_hash(transcript_len_before);
+                .add_to_transcript(MessageType::ServerHello, &client.defragment_buffer);
             client.hello_retry = true;
 
             // Per RFC 9846 Section 4.2.2: a retry may replace key_share only when HRR
@@ -685,7 +675,18 @@ impl State {
             .into());
         }
 
+        // RFC 8446, section 4.1.4
+        if client.hello_retry && client.engine.cipher_suite() != Some(cs) {
+            return Err(
+                Error::SecurityError(crate::SecurityError::CipherSuiteChangedAfterRetry(cs)).into(),
+            );
+        }
+
         client.engine.set_cipher_suite(cs);
+        client.engine.run_transcript();
+        client
+            .engine
+            .add_to_transcript(MessageType::ServerHello, &client.defragment_buffer);
         client.session_id = Some(server_hello.legacy_session_id);
 
         if server_hello.extensions.is_none() {
@@ -878,8 +879,10 @@ impl State {
         // Per RFC 8446 §4.4.3, the hash covers all messages up to but NOT
         // including CertificateVerify. next_handshake() will append CV to
         // the transcript, so we must capture the hash first.
-        let mut transcript_hash = Buf::new();
-        client.engine.transcript_hash(&mut transcript_hash);
+        let transcript_hash = client
+            .engine
+            .transcript_hash()
+            .map_err(Error::CryptoError)?;
 
         let maybe = client.engine.next_handshake(
             MessageType::CertificateVerify,
@@ -899,7 +902,7 @@ impl State {
 
         // RFC 8446 §4.4.3: The receiver MUST verify that the signature algorithm
         // is one that was offered in the signature_algorithms extension.
-        if !SignatureScheme::supported().contains(&scheme) {
+        if !client.engine.signature_schemes().contains(&scheme) {
             return Err(
                 Error::SecurityError(crate::SecurityError::SignatureSchemeNotOffered(scheme))
                     .into(),
@@ -911,7 +914,7 @@ impl State {
         let mut signed_content = Buf::new();
         signed_content.extend_from_slice(&[0x20u8; 64]);
         signed_content.extend_from_slice(b"TLS 1.3, server CertificateVerify\0");
-        signed_content.extend_from_slice(&transcript_hash);
+        signed_content.extend_from_slice(transcript_hash.as_ref());
 
         // Copy signature data since we need to drop handshake reference
         let mut signature_copy = ArrayVec::<u8, 512>::new();
@@ -1307,7 +1310,7 @@ fn handshake_create_client_hello(
 
     // 4. signature_algorithms extension
     let sa_start = ext_buf.len();
-    let sa = SignatureAlgorithmsExtension::default();
+    let sa = SignatureAlgorithmsExtension::supported_by(engine.config().crypto_provider());
     sa.serialize(&mut ext_buf);
     let sa_end = ext_buf.len();
     extensions.push(Extension {
@@ -1426,9 +1429,8 @@ pub(crate) fn handshake_create_certificate_verify(
     signed_content.extend_from_slice(&[0x20u8; 64]);
     signed_content.extend_from_slice(context_string);
 
-    let mut transcript_hash = Buf::new();
-    engine.transcript_hash(&mut transcript_hash);
-    signed_content.extend_from_slice(&transcript_hash);
+    let transcript_hash = engine.transcript_hash()?;
+    signed_content.extend_from_slice(transcript_hash.as_ref());
 
     // Sign with our private key
     let hash_alg = engine.signing_key().hash_algorithm();

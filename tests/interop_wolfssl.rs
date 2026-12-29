@@ -35,17 +35,18 @@ fn new_peer(setup: &Setup) -> Box<dyn Endpoint> {
             private_key: own.private_key,
             trusted: trusted.public_key,
         }),
-        Auth::Certificate | Auth::Certificate13 | Auth::Certificate13SmallHello => {
-            c_peers::Auth::Certificate(Keys {
-                own: own.certificate,
-                private_key: own.private_key,
-                trusted: trusted.certificate,
-            })
-        }
+        Auth::Certificate
+        | Auth::Certificate13
+        | Auth::Certificate13SmallHello
+        | Auth::Certificate13Retry => c_peers::Auth::Certificate(Keys {
+            own: own.certificate,
+            private_key: own.private_key,
+            trusted: trusted.certificate,
+        }),
     };
     let wolfssl = Wolfssl::new(&Config {
         is_server: setup.side == Side::Server,
-        is_13: setup.auth == Auth::Certificate13SmallHello,
+        is_13: setup.auth.is_13(),
         auth,
         mtu: setup.mtu,
     });
@@ -132,6 +133,7 @@ fn certificates_work_both_ways_round() {
 #[test]
 fn dtls_13_works_both_ways_round() {
     PEER.completes_on_a_good_link(Auth::Certificate13SmallHello);
+    PEER.completes_on_a_good_link(Auth::Certificate13Retry);
 }
 
 #[test]

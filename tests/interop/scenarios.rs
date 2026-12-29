@@ -92,9 +92,13 @@ impl Peer {
     /// With datagrams that hold a flight or not, one way round.
     pub fn completes_on_a_good_link_as(&self, dtls_rs_is: Side, auth: Auth) {
         for mtu in [1150, 500] {
-            let (_, done) = self.run(dtls_rs_is, auth, [mtu; 2], 0, Faults::default());
+            let (seen, done) = self.run(dtls_rs_is, auth, [mtu; 2], 0, Faults::default());
+            let what = format!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, datagrams of {mtu} bytes");
             if let Err(e) = done {
-                panic!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, datagrams of {mtu} bytes: {e}");
+                panic!("{what}: {e}");
+            }
+            if auth == Auth::Certificate13Retry {
+                assert_eq!(seen.retries, 1, "{what}: HelloRetryRequests");
             }
         }
     }

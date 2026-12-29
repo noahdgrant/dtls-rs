@@ -35,6 +35,7 @@ use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
+use crate::crypto::CryptoProvider;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls13::Client;
 use crate::dtls13::client::LocalEvent;
@@ -62,7 +63,6 @@ use crate::dtls13::message::Random;
 use crate::dtls13::message::ServerHello;
 use crate::dtls13::message::SessionId;
 use crate::dtls13::message::SignatureAlgorithmsExtension;
-use crate::dtls13::message::SignatureScheme;
 use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
@@ -478,10 +478,6 @@ impl State {
     }
 
     fn await_client_hello(self, server: &mut Server) -> Result<Self, InternalError> {
-        // Save transcript length so we can roll back if a stale ClientHello
-        // arrives after HelloRetryRequest (no cookie → must discard).
-        let transcript_len_before = server.engine.transcript.len();
-
         let was_whole = server.engine.has_awaited_handshake();
 
         let maybe = if server.auto_mode && !server.hello_retry {
@@ -491,7 +487,7 @@ impl State {
         } else {
             server
                 .engine
-                .next_handshake(MessageType::ClientHello, &mut server.defragment_buffer)?
+                .next_hello(MessageType::ClientHello, &mut server.defragment_buffer)?
         };
 
         let Some(handshake) = maybe else {
@@ -595,9 +591,21 @@ impl State {
         if retry_cookie.is_some() && server.hello_retry {
             // Discard a stale pre-HRR ClientHello and let the flight timer retransmit the HRR.
             debug!("Discarding stale ClientHello retransmission after HRR");
-            server.engine.await_again(&handshake, transcript_len_before);
+            server.engine.await_again(&handshake);
             return Ok(Self::AwaitClientHello);
         }
+        // RFC 8446, section 4.1.4
+        if server.hello_retry && server.engine.cipher_suite() != Some(selected_cipher_suite) {
+            return Err(
+                Error::SecurityError(crate::SecurityError::CipherSuiteChangedAfterRetry(
+                    selected_cipher_suite,
+                ))
+                .into(),
+            );
+        }
+        server
+            .engine
+            .add_to_transcript(MessageType::ClientHello, &server.defragment_buffer);
         if retry_cookie.is_some() || retry_group.is_some() {
             if server.hello_retry {
                 return Err(Error::SecurityError(
@@ -685,6 +693,7 @@ impl State {
 
         // Save selected cipher suite and key data for SendServerHello
         server.engine.set_cipher_suite(selected_cipher_suite);
+        server.engine.run_transcript();
 
         // Store the selected group and pub key range in a way SendServerHello can access.
         // We encode them into extension_data: first the group as 2 bytes, then the start/end
@@ -806,8 +815,8 @@ impl State {
 
         server
             .engine
-            .create_handshake(MessageType::CertificateRequest, |body, _engine| {
-                handshake_create_certificate_request(body)
+            .create_handshake(MessageType::CertificateRequest, |body, engine| {
+                handshake_create_certificate_request(body, engine.config().crypto_provider())
             })?;
 
         server.client_auth_requested = true;
@@ -964,8 +973,10 @@ impl State {
         // Per RFC 8446 §4.4.3, the hash covers all messages up to but NOT
         // including CertificateVerify. next_handshake() will append CV to
         // the transcript, so we must capture the hash first.
-        let mut transcript_hash = Buf::new();
-        server.engine.transcript_hash(&mut transcript_hash);
+        let transcript_hash = server
+            .engine
+            .transcript_hash()
+            .map_err(Error::CryptoError)?;
 
         let maybe = server.engine.next_handshake(
             MessageType::CertificateVerify,
@@ -985,7 +996,7 @@ impl State {
 
         // RFC 8446 §4.4.3: The signature algorithm MUST be one offered in
         // the signature_algorithms field of the CertificateRequest message.
-        if !SignatureScheme::supported().contains(&scheme) {
+        if !server.engine.signature_schemes().contains(&scheme) {
             return Err(
                 Error::SecurityError(crate::SecurityError::SignatureSchemeNotOffered(scheme))
                     .into(),
@@ -997,7 +1008,7 @@ impl State {
         let mut signed_content = Buf::new();
         signed_content.extend_from_slice(&[0x20u8; 64]);
         signed_content.extend_from_slice(b"TLS 1.3, client CertificateVerify\0");
-        signed_content.extend_from_slice(&transcript_hash);
+        signed_content.extend_from_slice(transcript_hash.as_ref());
 
         // Copy signature data since we need to drop handshake reference
         let mut signature_copy = ArrayVec::<u8, 512>::new();
@@ -1289,11 +1300,7 @@ fn send_hello_retry_request(
     selected_group: Option<NamedGroup>,
 ) -> Result<(), Error> {
     server.engine.set_cipher_suite(cipher_suite);
-    // Hash only the first ClientHello before appending HRR (RFC 8446 section 4.4.1).
-    let transcript_len = server.engine.transcript.len();
-    server
-        .engine
-        .replace_transcript_with_message_hash(transcript_len);
+    server.engine.replace_first_hello();
 
     let hrr_random = Random { bytes: HRR_RANDOM };
     let client_session_id = SessionId::empty();
@@ -1454,7 +1461,10 @@ fn handshake_create_encrypted_extensions(
     Ok(())
 }
 
-fn handshake_create_certificate_request(body: &mut Buf) -> Result<(), Error> {
+fn handshake_create_certificate_request(
+    body: &mut Buf,
+    provider: &CryptoProvider,
+) -> Result<(), Error> {
     // CertificateRequest format (RFC 8446 Section 4.3.2):
     // certificate_request_context<0..255>
     body.push(0); // empty context
@@ -1465,7 +1475,7 @@ fn handshake_create_certificate_request(body: &mut Buf) -> Result<(), Error> {
 
     // signature_algorithms extension (required)
     let sa_start = ext_buf.len();
-    let sa = SignatureAlgorithmsExtension::default();
+    let sa = SignatureAlgorithmsExtension::supported_by(provider);
     sa.serialize(&mut ext_buf);
     let sa_end = ext_buf.len();
     extensions.push(Extension {
@@ -1514,7 +1524,6 @@ mod tests {
         }
         server.handle_packet(last).expect("drop what is no hello");
         assert!(server.retained_hello.is_empty());
-        assert!(server.engine.transcript.is_empty());
         assert!(server.is_auto_mode());
 
         server.handle_packet(&parts[0]).expect("keep a part");
@@ -1535,7 +1544,8 @@ mod tests {
     #[test]
     fn certificate_request_omits_empty_certificate_authorities() {
         let mut body = Buf::new();
-        handshake_create_certificate_request(&mut body).expect("create CertificateRequest");
+        handshake_create_certificate_request(&mut body, Config::default().crypto_provider())
+            .expect("create CertificateRequest");
 
         assert_eq!(body[0], 0, "certificate_request_context");
         let ext_len = u16::from_be_bytes([body[1], body[2]]) as usize;
