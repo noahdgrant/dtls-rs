@@ -2472,6 +2472,28 @@ code = 'same_window + window / 2 < expected'
 broken = 'false'
 
 [[check]]
+name = "13-most-content"
+what = "A record with more than 2^14 bytes ends the session"
+rfc = "RFC 8446, section 5.2"
+tests = ["lib::records::tests::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'text.len() > MAX_CONTENT + 1'
+broken = 'false'
+
+[[check]]
+name = "13-most-content/padding"
+what = "Its padding is not counted"
+rfc = "RFC 8446, section 5.4"
+tests = ["lib::records::tests::padding_counts_for_the_size_of_a_record"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'text.len() > MAX_CONTENT + 1'
+broken = 'text.iter().rposition(|byte| *byte != 0) > Some(MAX_CONTENT)'
+
+[[check]]
 name = "13-replay-handshake"
 what = "A record of the handshake is taken once"
 rfc = "RFC 9147, section 4.5.1"

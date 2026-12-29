@@ -82,6 +82,12 @@ pub enum Refused {
     Forged,
     /// Its form shows that it is none, so no cipher has seen it.
     Malformed,
+    /// It authenticates, and has more than a record of DTLS 1.3 may have.
+    #[cfg_attr(
+        not(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto"))),
+        expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
+    )]
+    TooLong,
 }
 
 /// The records that we send in an epoch.
@@ -273,7 +279,8 @@ impl Records {
     ///
     /// One that is repeated, too large, of an epoch that is over, or not of the form it should have is
     /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). It is
-    /// an error if more records of an epoch than its limit do not authenticate.
+    /// an error if more records of an epoch than its limit do not authenticate, or if one of DTLS 1.3 does
+    /// and is too large.
     pub fn next<'a>(&mut self, datagram: &'a mut Datagram) -> Result<Next<'a>, Error> {
         loop {
             if datagram.refused >= MAX_REFUSED {
@@ -306,6 +313,8 @@ impl Records {
                     trace!("Discarding record");
                     continue;
                 }
+                // The peer itself has made it (RFC 8446, section 5.2).
+                Err(Refused::TooLong) => return Err(SecurityError::RecordOverflow.into()),
                 Err(Refused::Forged) => {
                     trace!("Discarding record: it does not authenticate");
                     reading.refused += 1;
@@ -904,6 +913,10 @@ impl Protection for Aead13 {
         // The type is the last byte that is not padding. If there is none it is 0, which is no type (RFC
         // 8446, section 5.4).
         let text = &ciphertext[..text_len];
+        // The type and the padding count (section 5.4).
+        if text.len() > MAX_CONTENT + 1 {
+            return Err(Refused::TooLong);
+        }
         let len = text.iter().rposition(|byte| *byte != 0).unwrap_or(0);
         let kind = text.get(len).copied().unwrap_or(0);
         Ok((ContentType::from_u8(kind), start..start + len))
@@ -1372,7 +1385,15 @@ mod tests {
                 let form = &mut sending.protection;
                 let sealed = form.seal(number, HANDSHAKE, content, &mut rng(), &mut out);
                 assert_eq!(sealed, Ok(()));
-                assert!(read(&mut reader, &out).is_empty(), "{name}");
+                let next = reader
+                    .next(&mut datagram(&out))
+                    .map(|next| matches!(next, Next::End));
+                let is_authentic_13 = reader.is_13 && epoch != 0;
+                let expected = match is_authentic_13 {
+                    true => Err(SecurityError::RecordOverflow.into()),
+                    false => Ok(true),
+                };
+                assert_eq!(next, expected, "{name}");
             }
             assert_eq!(refused(&reader), 0);
         }
@@ -1614,7 +1635,10 @@ mod tests {
     /// RFC 9147, section 4.2.3: a shorter one has nothing to show its number with.
     #[test]
     fn a_protected_record_has_at_least_16_bytes_of_ciphertext() {
-        for (name, mut sender, mut reader) in pairs_13() {
+        let pairs = pairs_13();
+        let has_ccm_8 = pairs.iter().any(|(name, ..)| name == "Ccm8");
+        assert!(has_ccm_8 || cfg!(feature = "aws-lc-rs"));
+        for (name, mut sender, mut reader) in pairs {
             for len in 0..=16u8 {
                 let record = [&[0b0010_1110, 0, 7, 0, len][..], &[5; 16][..len.into()]].concat();
                 assert!(read(&mut reader, &record).is_empty());
@@ -1649,6 +1673,29 @@ mod tests {
                     panic!("{suite:?}: no record {number}");
                 };
                 assert_eq!((record.kind, record.content), (kind, &inner[..len]));
+            }
+        }
+    }
+
+    /// RFC 8446, section 5.4: the padding does not make a record larger than it may be.
+    #[test]
+    fn padding_counts_for_the_size_of_a_record() {
+        for suite in suites_13() {
+            let mut form = form_13(suite, 7);
+            let mut reader = records_13();
+            reader.start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))));
+            for (number, len) in [(0, MAX_CONTENT + 1), (1, MAX_CONTENT + 2)] {
+                let mut inner = vec![0; len];
+                inner[..2].copy_from_slice(&[5, 23]);
+                let packet = unusual_13(&mut form, 2 | HAS_LENGTH, number, &inner);
+                let mut datagram = datagram(&packet);
+                let next = reader.next(&mut datagram);
+                let next = next.map(|next| matches!(next, Next::Record(one) if one.content == [5]));
+                let expected = match number {
+                    0 => Ok(true),
+                    _ => Err(SecurityError::RecordOverflow.into()),
+                };
+                assert_eq!(next, expected, "{suite:?}, {len} bytes");
             }
         }
     }
