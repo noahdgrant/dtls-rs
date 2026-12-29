@@ -1072,6 +1072,33 @@ fn a_key_update_that_lost_its_place_has_to_come_again() {
     assert_eq!(session.subject.error, None);
 }
 
+/// RFC 9147, section 4.3: one datagram can have several records. Here data is before the Finished, and
+/// behind it. It waits until the handshake is complete, and nothing waits for it.
+#[test]
+fn a_record_that_is_too_early_holds_back_no_other() {
+    let mut peer = honest();
+    peer.without_messages = vec![FINISHED];
+    let mut session = server(peer);
+    let finished = message(FINISHED, session.message_seq, &session.finished_of_client());
+    let first = session.record(APPLICATION_DATA, DATA_EPOCH, b"first");
+    session.subject.give(&first);
+    assert!(session.subject.data.is_empty() && !session.subject.connected);
+
+    let alert = record(ALERT, 0, 90, &[1, 90]);
+    let finished = session.record(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
+    let second = session.record(APPLICATION_DATA, DATA_EPOCH, b"second");
+    session
+        .subject
+        .give(&[first, alert, finished, second].concat());
+    assert!(session.subject.connected);
+    // What waited comes last.
+    assert_eq!(session.subject.data, [&b"second"[..], b"first"]);
+    // The alert is read once.
+    assert!(session.subject.dtls.poll_alert().is_some());
+    assert!(session.subject.dtls.poll_alert().is_none());
+    assert_eq!(session.subject.error, None);
+}
+
 /// RFC 9147, section 4.2.1: it waits for the keys.
 #[test]
 fn a_client_reads_data_from_before_finished_once_that_has_come() {

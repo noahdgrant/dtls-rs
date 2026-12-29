@@ -124,6 +124,8 @@ pub struct Datagram {
     bytes: Buf,
     at: usize,
     refused: u8,
+    /// The records whose keys are not there yet.
+    early: Buf,
     /// Whether it came before its keys.
     pub has_waited: bool,
 }
@@ -143,9 +145,7 @@ pub enum Next<'a> {
     /// A record that does not authenticate. Its header, which anyone can have made, says what it is. In
     /// DTLS 1.3 that is hidden.
     Refused(Option<ContentType>),
-    /// The rest begins with a record whose keys are not there yet. See [`Datagram::rest`].
-    TooEarly,
-    /// There is no more to read.
+    /// There is no more to read. Some records may have come too early: see [`Datagram::take_early`].
     End,
 }
 
@@ -272,7 +272,8 @@ impl Records {
     /// Read the next record of a datagram.
     ///
     /// One that is repeated, too large, of an epoch that is over, or not of the form it should have is
-    /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). It is
+    /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). So do
+    /// those after one that is too early, as records of a datagram can be of several epochs. It is
     /// an error if more records of an epoch than its limit do not authenticate, or if one of DTLS 1.3 does
     /// and is too large.
     pub fn next<'a>(&mut self, datagram: &'a mut Datagram) -> Result<Next<'a>, Error> {
@@ -292,7 +293,7 @@ impl Records {
             let mut newest_first = self.recv.iter_mut().rev();
             let Some(reading) = newest_first.find(|e| head.is_of(e.epoch)) else {
                 if head.epoch > self.newest && head.epoch <= self.last_of_handshake {
-                    return Ok(Next::TooEarly);
+                    datagram.keep_early(head.len);
                 }
                 datagram.at += head.len;
                 continue;
@@ -398,13 +399,31 @@ impl Datagram {
             bytes,
             at: 0,
             refused: 0,
+            early: Buf::new(),
             has_waited: false,
         }
     }
 
     /// The records that were not read.
-    pub fn rest(&self) -> &[u8] {
+    fn rest(&self) -> &[u8] {
         &self.bytes[self.at..]
+    }
+
+    /// Keep the next record, which has this length.
+    fn keep_early(&mut self, len: usize) {
+        if self.early.is_empty() {
+            // Once, however many follow.
+            self.early.reserve_exact(self.bytes.len() - self.at);
+        }
+        let record = &self.bytes[self.at..self.at + len];
+        self.early.extend_from_slice(record);
+    }
+
+    /// The records whose keys were not there yet, as a datagram of its own.
+    pub fn take_early(&mut self) -> Option<Buf> {
+        let mut early = core::mem::take(&mut self.early);
+        early.shrink_to_fit();
+        (!early.is_empty()).then_some(early)
     }
 
     pub fn into_buffer(self) -> Buf {
@@ -1093,6 +1112,13 @@ mod tests {
         seal_as(sender, first_keys(sender), DATA, content)
     }
 
+    /// Whether a datagram of one record waits for its keys.
+    fn is_early(reader: &mut Records, record: &[u8]) -> bool {
+        let mut datagram = datagram(record);
+        while !matches!(reader.next(&mut datagram), Ok(Next::End)) {}
+        datagram.take_early().is_some()
+    }
+
     fn datagram(bytes: &[u8]) -> Datagram {
         let mut buffer = Buf::new();
         buffer.extend_from_slice(bytes);
@@ -1111,7 +1137,7 @@ mod tests {
                     record.content.to_vec(),
                 )),
                 Next::Refused(_) => {}
-                Next::TooEarly | Next::End => return records,
+                Next::End => return records,
             }
         }
     }
@@ -1288,22 +1314,31 @@ mod tests {
             reader.newest = 0;
             let first = seal_as(&mut sender, 0, HANDSHAKE, b"key exchange");
             let second = seal(&mut sender, b"finished");
-            let mut waiting = datagram(&[first, second.clone()].concat());
-            let next = reader.next(&mut waiting);
-            assert!(matches!(next, Ok(Next::Record(_))), "{name}");
+            let third = seal(&mut sender, b"data");
+            // Those with keys are read, wherever they are.
+            let packet = [&second[..], &first, &third, &first].concat();
+            let mut whole = datagram(&packet);
             for _ in 0..2 {
-                assert!(matches!(reader.next(&mut waiting), Ok(Next::TooEarly)));
-                assert_eq!(waiting.rest(), second);
+                let next = reader.next(&mut whole);
+                let Ok(Next::Record(record)) = next else {
+                    panic!("{name}: {next:?}");
+                };
+                assert_eq!(record.content, b"key exchange", "{name}");
             }
+            assert!(matches!(reader.next(&mut whole), Ok(Next::End)), "{name}");
+            let early = whole.take_early().expect("two records");
+            assert_eq!(early[..], [&second[..], &third].concat());
+            assert!(whole.take_early().is_none());
+
             reader.start_reading(keys);
-            let next = reader.next(&mut waiting);
-            assert!(matches!(next, Ok(Next::Record(record)) if record.content == b"finished"));
-            assert!(matches!(reader.next(&mut waiting), Ok(Next::End)));
+            let contents = read(&mut reader, &early).into_iter().map(|record| record.2);
+            let expected = [&b"finished"[..], b"data"];
+            assert_eq!(contents.collect::<Vec<_>>(), expected, "{name}");
 
             // An epoch that is over does not wait.
             reader.stop_reading(first_keys(&sender));
             assert!(!reader.is_reading(first_keys(&sender)));
-            assert!(matches!(reader.next(&mut datagram(&second)), Ok(Next::End)));
+            assert!(!is_early(&mut reader, &second));
         }
     }
 
@@ -1844,15 +1879,12 @@ mod tests {
             }
             let waits = packets
                 .each_ref()
-                .map(|packet| matches!(reader.next(&mut datagram(packet)), Ok(Next::TooEarly)));
+                .map(|packet| is_early(&mut reader, packet));
             assert_eq!(waits, waiting, "in epoch {begun}");
         }
         // Those before the last that has begun do not wait either.
         reader.stop_reading(2);
-        assert!(matches!(
-            reader.next(&mut datagram(&packets[0])),
-            Ok(Next::End)
-        ));
+        assert!(!is_early(&mut reader, &packets[0]));
     }
 
     /// RFC 9147, section 4.1.
@@ -1875,6 +1907,7 @@ mod tests {
                 let packet = [&good[..], &bad, &after].concat();
                 let expected = [(0, 1, vec![1]), (0, 2, vec![2, 40])];
                 assert_eq!(read(&mut reader, &packet), expected, "{name}, {bad:?}");
+                assert!(!is_early(&mut reader, &bad), "{name}, {bad:?}");
             }
         }
     }

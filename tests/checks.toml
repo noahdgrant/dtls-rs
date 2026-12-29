@@ -1447,8 +1447,8 @@ tests = ["premature_records::dtls12_last_flight_completes_in_another_order"]
 
 [[check.places]]
 file = "src/records.rs"
-code = 'return Ok(Next::TooEarly);'
-broken = '{ datagram.at += head.len; continue; }'
+code = 'datagram.keep_early(head.len);'
+broken = '{}'
 
 [[check]]
 name = "12-waited-datagram-as-lost"
@@ -2865,8 +2865,22 @@ tests = ["premature_records::dtls13_flight_from_before_the_server_hello_waits_fo
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.keep_waiting(records.rest());'
-broken = '{}'
+code = 'self.keep_waiting(early);'
+broken = 'drop(early);'
+
+[[check]]
+name = "13-ciphertext-before-keys/holds-back"
+what = "What follows it in its datagram waits too"
+rfc = "RFC 9147, section 4.3"
+tests = [
+  "refusals::dtls13::a_record_that_is_too_early_holds_back_no_other",
+  "premature_records::dtls12_last_flight_completes_in_one_datagram_in_another_order",
+]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'datagram.keep_early(head.len);'
+broken = '{ datagram.keep_early(datagram.rest().len()); return Ok(Next::End); }'
 
 [[check]]
 name = "13-data-before-finished"

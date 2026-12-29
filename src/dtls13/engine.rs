@@ -72,7 +72,7 @@ pub struct Engine {
     /// before that.
     peer_epoch: Option<RecvEpoch>,
 
-    /// The rest of the newest datagram that came before its keys.
+    /// The records of the newest datagram whose keys were not there yet.
     waiting: Option<Buf>,
 
     /// Whether more can be read than when `waiting` was last tried.
@@ -374,9 +374,9 @@ impl Engine {
                 // It counts as one that was lost (RFC 9147, section 4.5.2), also if it has waited.
                 Ok(Next::Refused(_)) => {}
                 Err(error) => return Err(self.end_session(RECORD_OVERFLOW, error)),
-                Ok(next @ (Next::TooEarly | Next::End)) => {
-                    if matches!(next, Next::TooEarly) {
-                        self.keep_waiting(records.rest());
+                Ok(Next::End) => {
+                    if let Some(early) = records.take_early() {
+                        self.keep_waiting(early);
                     }
                     if mem::take(&mut owed.needs_ack) {
                         self.send_ack()?;
@@ -436,12 +436,9 @@ impl Engine {
         error
     }
 
-    /// Keep the rest of a datagram until its keys are there, in place of what waits already.
-    fn keep_waiting(&mut self, rest: &[u8]) {
-        let mut waiting = Buf::new();
-        waiting.reserve_exact(rest.len());
-        waiting.extend_from_slice(rest);
-        self.waiting = Some(waiting);
+    /// Keep these records of a datagram until their keys are there, in place of what waits already.
+    fn keep_waiting(&mut self, early: Buf) {
+        self.waiting = Some(early);
         self.limit_waiting();
     }
 
