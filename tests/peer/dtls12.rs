@@ -379,6 +379,15 @@ impl Session {
         self.message_seq += 1;
         self.transcript.extend(&message);
         let epoch = u16::from(kind == FINISHED);
+        if let (FINISHED, Some(close)) = (kind, self.peer.close) {
+            let mut contents = [(HANDSHAKE, &message[..]), (ALERT, &[1, 0])];
+            if close == Close::BeforeFinished {
+                contents.reverse();
+            }
+            let datagram = contents.map(|(kind, content)| self.record(kind, epoch, content));
+            self.subject.give(&datagram.concat());
+            return;
+        }
         for part in self.peer.cut(&message) {
             self.give(HANDSHAKE, epoch, &part);
         }
