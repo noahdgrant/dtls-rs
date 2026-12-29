@@ -170,7 +170,7 @@ fn dtls12_recovers_from_corrupted_packet() {
     assert!(!f1.is_empty(), "client should emit ClientHello");
 
     // Corrupt the record header itself (version field at bytes 1-2) so
-    // the record is rejected at parse time and nothing enters queue_rx.
+    // the record is rejected at parse time and nothing of it waits.
     for mut p in f1 {
         if p.len() > 5 {
             p[1] ^= 0xFF;

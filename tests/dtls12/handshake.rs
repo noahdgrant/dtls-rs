@@ -424,10 +424,10 @@ fn dtls12_retransmit_no_cookie_before_cookie_received() {
     //! Tests the specific bug scenario from webrtc deployments:
     //!
     //! 1. Client sends ClientHello (seq=0, no cookie)
-    //! 2. Server sends HelloVerifyRequest, clears queue_rx
+    //! 2. Server sends HelloVerifyRequest, forgets its messages
     //! 3. Client retransmits old ClientHello (seq=0, no cookie) - HVR was lost/delayed
     //! 4. Server resends HelloVerifyRequest (correct), but OLD ClientHello must NOT
-    //!    be inserted into queue_rx, otherwise it blocks the new ClientHello
+    //!    be kept, otherwise it blocks the new ClientHello
     //! 5. Client sends ClientHello (seq=1, with cookie)
     //! 6. Server should process it and send ServerHello
 
@@ -477,7 +477,7 @@ fn dtls12_retransmit_no_cookie_before_cookie_received() {
     }
 
     // Server should resend HelloVerifyRequest (this is correct behavior)
-    // The bug was that the old ClientHello got inserted into queue_rx
+    // The bug was that the old ClientHello was kept
     let f2_resend = collect_packets(&mut server);
     let f2_resend_types: Vec<u8> = f2_resend
         .iter()
@@ -500,7 +500,7 @@ fn dtls12_retransmit_no_cookie_before_cookie_received() {
     assert!(!f3.is_empty());
 
     // Deliver to server - THIS IS WHERE THE BUG MANIFESTED
-    // Before fix: queue_rx had old ClientHello (seq=0), blocking this one
+    // Before fix: it had the old ClientHello (seq=0), blocking this one
     for p in &f3 {
         server.handle_packet(p).expect("server recv f3 with cookie");
     }

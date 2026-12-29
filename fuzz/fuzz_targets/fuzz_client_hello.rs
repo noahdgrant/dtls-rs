@@ -44,7 +44,6 @@ fn fixture() -> &'static Fixture {
         let server = Config::builder()
             .with_crypto_provider(rust_crypto::default_provider())
             .dangerously_set_rng_seed(8)
-            .max_handshake_records(5)
             .max_handshake_bytes(16 * 1024)
             .with_psk_server(None, Arc::new(FixedPsk));
         let config = Arc::new(server.build().expect("config"));

@@ -116,9 +116,8 @@ pub struct Engine {
     release_app_data: bool,
 
     /// Whether we have confirmation that the peer completed the handshake, i.e.
-    /// that the peer received our final flight. Once set, a stale plaintext
-    /// handshake (which is unauthenticated and replayable after encryption is
-    /// enabled) no longer triggers a courtesy flight retransmission.
+    /// that the peer received our final flight. Once set, a repeated Finished no
+    /// longer asks for that flight.
     ///
     /// This is set from two signals, each meaningful for one role:
     /// - the client stops its resend timer when it completes, which means the

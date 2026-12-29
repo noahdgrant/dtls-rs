@@ -82,7 +82,7 @@ impl<'a> Input<'a> {
     }
 }
 
-/// Up to 9 records, one more than a datagram may have.
+/// Up to 9 records.
 fn forged_datagram(input: &mut Input, record_seq: &mut u8) -> Vec<u8> {
     let mut datagram = Vec::new();
     for _ in 0..1 + input.number() % 9 {
