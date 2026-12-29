@@ -2435,7 +2435,7 @@ tests = ["lib::records::tests::only_a_record_of_dtls_13_that_cannot_be_read_is_d
 
 [[check.places]]
 file = "src/records.rs"
-code = 'if head.epoch == 0 { 0 } else { u16::MAX }'
+code = 'if head.epoch == 0 { 0 } else { LAST_EPOCH + 1 }'
 broken = 'head.epoch'
 
 [[check]]
@@ -2757,6 +2757,88 @@ tests = ["lib::records::tests::numbers_that_are_set_and_that_run_out"]
 [[check.places]]
 file = "src/records.rs"
 code = 'sending.next > MAX_NUMBER'
+broken = 'false'
+
+[[check]]
+name = "13-last-epoch"
+what = "The epoch does not start again"
+rfc = "RFC 9147, sections 4.2.1 and 8"
+tests = [
+  "lib::dtls13::engine::tests::there_is_no_key_update_after_the_last_epoch",
+  "lib::dtls13::engine::tests::a_key_update_of_the_peer_after_the_last_epoch_ends_the_session",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '*next <= LAST_EPOCH'
+broken = 'true'
+
+[[check]]
+name = "13-last-epoch/sending"
+what = "Keys can be used for an epoch from before"
+rfc = "RFC 9147, sections 4.2.1 and 8"
+tests = ["lib::records::tests::epochs_do_not_start_again"]
+
+[[check.places]]
+file = "src/records.rs"
+code = '!(self.newest_sent + 1..=LAST_EPOCH).contains(&epoch.epoch)'
+broken = 'false'
+
+[[check]]
+name = "13-last-epoch/reading"
+what = "An epoch from before is read with other keys"
+rfc = "RFC 9147, sections 4.2.1 and 8"
+tests = ["lib::records::tests::epochs_do_not_start_again"]
+
+[[check.places]]
+file = "src/records.rs"
+code = '!(self.newest + 1..=LAST_EPOCH).contains(&epoch.epoch)'
+broken = 'false'
+
+[[check]]
+name = "13-last-epoch/goes-on"
+what = "The session goes on when the peer has other keys"
+rfc = "RFC 9147, section 8"
+tests = [
+  "lib::dtls13::engine::tests::a_key_update_of_the_peer_after_the_last_epoch_ends_the_session",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.end_session(INTERNAL_ERROR, error)'
+broken = 'error'
+
+[[check]]
+name = "13-last-message-number"
+what = "The number of a message does not start again"
+rfc = "RFC 9147, section 5.2"
+tests = ["lib::dtls13::engine::tests::the_numbers_of_messages_do_not_start_again"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'number.checked_add(1)'
+broken = 'Some(number.wrapping_add(1))'
+
+[[check]]
+name = "13-last-message-number/key-update"
+what = "A KeyUpdate without a number is an error"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::the_numbers_of_messages_do_not_start_again"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.next_handshake_seq_no == u16::MAX'
+broken = 'false'
+
+[[check]]
+name = "data-with-keys"
+what = "Data is only sent with keys"
+rfc = "RFC 9147, section 4.1, and RFC 6347, section 4.1"
+tests = ["lib::records::tests::data_is_only_sent_with_keys"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'kind == ContentType::ApplicationData'
 broken = 'false'
 
 [[check]]

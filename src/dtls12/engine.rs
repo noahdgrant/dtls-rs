@@ -1094,7 +1094,7 @@ impl Engine {
     }
 
     /// Protect what we send in epoch 1. Read that of the peer after its ChangeCipherSpec.
-    pub fn set_keys(&mut self, [client, server]: [Box<dyn Protection>; 2]) {
+    pub fn set_keys(&mut self, [client, server]: [Box<dyn Protection>; 2]) -> Result<(), Error> {
         let (ours, theirs) = match self.is_client {
             true => (client, server),
             false => (server, client),
@@ -1104,8 +1104,9 @@ impl Engine {
             Some(suite) => failure_limit(suite),
             None => 0,
         });
-        self.records.start_sending(SendEpoch::new(1, ours));
+        self.records.start_sending(SendEpoch::new(1, ours))?;
         self.peer_epoch = Some(RecvEpoch::new(1, limit, theirs));
+        Ok(())
     }
 
     /// Decrypt what comes in epoch 1, and take no handshake message of epoch 0 from now on.

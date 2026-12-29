@@ -43,7 +43,7 @@ use crate::dtls13::client::handshake_create_certificate_verify;
 use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
-use crate::dtls13::engine::{Datagram, Engine};
+use crate::dtls13::engine::Engine;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::CompressionMethod;
 use crate::dtls13::message::ContentType;
@@ -69,9 +69,7 @@ use crate::dtls13::message::parse_cookie_extension;
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{
-    Config, DtlsCertificate, Error, InternalError, Output, SecurityError, UnexpectedMessageError,
-};
+use crate::{Config, DtlsCertificate, Error, InternalError, Output};
 
 const MAX_RETAINED_CLIENT_HELLO: usize = 64;
 
@@ -258,6 +256,12 @@ impl Server {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        let result = self.take_packet(packet);
+        self.close_if_ended();
+        result
+    }
+
+    fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed {
             return Ok(());
         }
@@ -271,7 +275,7 @@ impl Server {
 
         let mut datagram = self.engine.datagram(packet);
         loop {
-            while self.take_record(&mut datagram)? {
+            while self.engine.take_record(&mut datagram, self.last_now)? {
                 if let Some(error) = self
                     .make_progress()
                     .err()
@@ -318,16 +322,11 @@ impl Server {
         }
     }
 
-    fn take_record(&mut self, datagram: &mut Datagram) -> Result<bool, Error> {
-        let result = self.engine.take_record(datagram, self.last_now);
-        if let Err(
-            Error::SecurityError(SecurityError::RecordOverflow)
-            | Error::UnexpectedMessage(UnexpectedMessageError::EmptyRecord),
-        ) = result
-        {
+    /// Nothing counts any more once the engine has ended the session.
+    fn close_if_ended(&mut self) {
+        if self.engine.has_ended() {
             self.state = State::Closed;
         }
-        result
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -349,6 +348,12 @@ impl Server {
 
     /// Handle a timeout event.
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        let result = self.take_timeout(now);
+        self.close_if_ended();
+        result
+    }
+
+    fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;

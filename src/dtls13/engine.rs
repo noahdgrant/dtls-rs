@@ -25,12 +25,13 @@ use crate::dtls13::message::MessageType;
 use crate::dtls13::message::ProtocolVersion;
 use crate::dtls13::message::Sequence;
 use crate::reassembly::{Fragment, Reassembly, Seen};
-use crate::records::{self, Aead13, Next, Records, RecvEpoch, SendEpoch};
+use crate::records::{self, Aead13, LAST_EPOCH, Next, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::types::{HashAlgorithm, Random};
 use crate::{
-    Config, CryptoError, DtlsCertificate, Error, Output, SeededRng, UnexpectedMessageError,
+    Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SeededRng,
+    UnexpectedMessageError,
 };
 
 /// Bound record-number history retained in each saved record's pooled buffer.
@@ -51,6 +52,7 @@ const USER_CANCELED: u8 = 90;
 // And some that do.
 const UNEXPECTED_MESSAGE: u8 = 10;
 const RECORD_OVERFLOW: u8 = 22;
+const INTERNAL_ERROR: u8 = 80;
 
 pub struct Engine {
     /// Configuration options.
@@ -162,6 +164,9 @@ pub struct Engine {
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
 
+    /// Whether the session was ended for an error, and the peer was told.
+    has_ended: bool,
+
     /// Alerts of the peer that the application has not taken.
     alerts: AlertQueue,
 }
@@ -250,6 +255,7 @@ impl Engine {
             key_update_in_flight: false,
             close_notify_sequence: None,
             close_notify_reported: false,
+            has_ended: false,
             alerts: AlertQueue::default(),
         }
     }
@@ -327,6 +333,11 @@ impl Engine {
         } else {
             false
         }
+    }
+
+    /// Whether the session was ended for an error, and the peer was told. Nothing counts any more then.
+    pub fn has_ended(&self) -> bool {
+        self.has_ended
     }
 
     pub fn is_cipher_suite_allowed(&self, suite: Dtls13CipherSuite) -> bool {
@@ -425,6 +436,7 @@ impl Engine {
     /// End the session for this error, and tell the peer.
     fn end_session(&mut self, description: u8, error: Error) -> Error {
         self.abort();
+        self.has_ended = true;
         let epoch = self.newest_send_epoch();
         let told = self.create_record(ContentType::Alert, epoch, false, |body| {
             body.push(2); // legacy level (ignored in DTLS 1.3)
@@ -916,6 +928,16 @@ impl Engine {
         Ok(number)
     }
 
+    /// The number for our next handshake message. They do not start again (RFC 9147, section 5.2), so
+    /// this is an error when none is left.
+    fn take_message_number(&mut self) -> Result<u16, Error> {
+        let number = self.next_handshake_seq_no;
+        self.next_handshake_seq_no = number.checked_add(1).ok_or(Error::InvalidState(
+            InvalidStateError::NoHandshakeNumberLeft,
+        ))?;
+        Ok(number)
+    }
+
     /// Create a handshake message and wrap it in a DTLS record.
     pub fn create_handshake<F>(&mut self, msg_type: MessageType, f: F) -> Result<(), Error>
     where
@@ -925,10 +947,11 @@ impl Engine {
 
         f(&mut body_buffer, self)?;
 
+        let message_seq = self.take_message_number()?;
         let handshake_header = Header {
             msg_type,
             length: body_buffer.len() as u32,
-            message_seq: self.next_handshake_seq_no,
+            message_seq,
             fragment_offset: 0,
             fragment_length: body_buffer.len() as u32,
         };
@@ -941,8 +964,6 @@ impl Engine {
             .extend_from_slice(&handshake_header.length.to_be_bytes()[1..]);
         self.transcript
             .extend_from_slice(&body_buffer[..handshake_header.length as usize]);
-
-        self.next_handshake_seq_no += 1;
 
         let epoch = epoch_for_message(msg_type);
         let total_len = body_buffer.len();
@@ -1380,7 +1401,7 @@ impl Engine {
         let ours = self.protection(send_secret)?;
         let theirs = self.protection(recv_secret)?;
         self.records
-            .start_sending(SendEpoch::new(HANDSHAKE_EPOCH, ours));
+            .start_sending(SendEpoch::new(HANDSHAKE_EPOCH, ours))?;
         self.start_reading(RecvEpoch::new(HANDSHAKE_EPOCH, u64::MAX, theirs));
 
         Ok(())
@@ -1483,7 +1504,7 @@ impl Engine {
         let ours = self.protection(send_secret)?;
         let theirs = self.protection(recv_secret)?;
         self.records
-            .start_sending(SendEpoch::new(FIRST_DATA_EPOCH, ours));
+            .start_sending(SendEpoch::new(FIRST_DATA_EPOCH, ours))?;
         self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));
         self.app_send_epoch = FIRST_DATA_EPOCH;
         self.app_send_secret = Some(send_secret.to_buf());
@@ -1520,13 +1541,13 @@ impl Engine {
         let current = self.app_send_secret.as_ref().ok_or(Error::InvalidState(
             crate::InvalidStateError::NoCurrentAppSendKeysForKeyUpdate,
         ))?;
+        let next = next_epoch(self.app_send_epoch)?;
         let next_secret = self.derive_next_traffic_secret(current)?;
         let ours = self.protection(&next_secret)?;
 
+        self.records.start_sending(SendEpoch::new(next, ours))?;
         self.records.stop_sending(self.app_send_epoch);
-        self.app_send_epoch += 1;
-        self.records
-            .start_sending(SendEpoch::new(self.app_send_epoch, ours));
+        self.app_send_epoch = next;
         self.app_send_secret = Some(next_secret);
         self.app_send_record_count = 0;
         self.aead_encryption_threshold =
@@ -1543,7 +1564,11 @@ impl Engine {
         let (epoch, current) = self.app_recv_secret.as_ref().ok_or(Error::InvalidState(
             crate::InvalidStateError::NoCurrentAppRecvKeysForKeyUpdate,
         ))?;
-        let epoch = epoch + 1;
+        let epoch = match next_epoch(*epoch) {
+            Ok(epoch) => epoch,
+            // We cannot follow. Its messages have hardly more numbers than there are epochs.
+            Err(error) => return Err(self.end_session(INTERNAL_ERROR, error)),
+        };
         let next_secret = self.derive_next_traffic_secret(current)?;
         let theirs = self.protection(&next_secret)?;
 
@@ -1564,13 +1589,20 @@ impl Engine {
     ///
     /// Arms the flight timer for retransmission. The KeyUpdate is sent on
     /// the current app epoch. Send keys rotate only after its ACK arrives.
+    ///
+    /// There is none, also if the peer has asked for it, when no epoch or no number of a message is left
+    /// (RFC 9147, section 8).
     pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
+        if next_epoch(self.app_send_epoch).is_err() || self.next_handshake_seq_no == u16::MAX {
+            debug!("No KeyUpdate is possible any more");
+            return Ok(());
+        }
+
         // Set up retransmission
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
 
-        let msg_seq = self.next_handshake_seq_no;
-        self.next_handshake_seq_no += 1;
+        let msg_seq = self.take_message_number()?;
 
         let epoch = self.app_send_epoch;
 
@@ -1887,6 +1919,12 @@ impl Entry {
 // =========================================================================
 // Helper Functions
 // =========================================================================
+
+/// The epoch after this one, if there is one: they do not start again (RFC 9147, section 8).
+fn next_epoch(epoch: u16) -> Result<u16, Error> {
+    let next = epoch.checked_add(1).filter(|next| *next <= LAST_EPOCH);
+    next.ok_or(CryptoError::NoEpochLeft.into())
+}
 
 /// Pick a random AEAD encryption threshold in `[3/4 * limit, limit]`.
 ///
@@ -2264,6 +2302,71 @@ mod tests {
         engine.release_application_data();
         engine.flight_stop_resend_timers();
         engine
+    }
+
+    /// RFC 9147, section 8: the last epoch stays, and all that is sent in it is protected.
+    #[test]
+    fn there_is_no_key_update_after_the_last_epoch() {
+        let mut engine = protected_test_engine();
+        engine.app_send_epoch = LAST_EPOCH - 1;
+        engine.update_send_keys().expect("the last keys");
+        assert_eq!(engine.app_send_epoch(), LAST_EPOCH);
+
+        for request in [
+            KeyUpdateRequest::UpdateRequested,
+            KeyUpdateRequest::UpdateNotRequested,
+        ] {
+            engine.create_key_update(request).expect("none is made");
+            assert!(!engine.is_key_update_in_flight());
+        }
+        assert!(engine_packets(&mut engine, Instant::now()).is_empty());
+
+        let updated = engine.update_send_keys();
+        assert_eq!(updated, Err(CryptoError::NoEpochLeft.into()));
+        assert_eq!(engine.app_send_epoch(), LAST_EPOCH);
+        let sent = engine.create_record(ContentType::ApplicationData, LAST_EPOCH, false, |body| {
+            body.extend_from_slice(b"some data");
+        });
+        assert_eq!(sent.expect("a record").epoch, LAST_EPOCH);
+        let packets = engine_packets(&mut engine, Instant::now());
+        assert_eq!(packets.len(), 1);
+        assert!(!packets[0].windows(9).any(|bytes| bytes == b"some data"));
+        assert!(!engine.has_ended());
+    }
+
+    #[test]
+    fn a_key_update_of_the_peer_after_the_last_epoch_ends_the_session() {
+        let mut engine = protected_test_engine();
+        let (epoch, _) = engine.app_recv_secret.as_mut().expect("a secret");
+        *epoch = LAST_EPOCH - 1;
+        engine.update_recv_keys().expect("the last keys");
+        assert!(engine.records.is_reading(LAST_EPOCH) && !engine.has_ended());
+
+        let updated = engine.update_recv_keys();
+        assert_eq!(updated, Err(CryptoError::NoEpochLeft.into()));
+        assert!(engine.has_ended());
+        let packets = engine_packets(&mut engine, Instant::now());
+        assert_eq!(packets.len(), 1, "an alert");
+    }
+
+    /// RFC 9147, section 5.2: each message has the next number.
+    #[test]
+    fn the_numbers_of_messages_do_not_start_again() {
+        let mut engine = protected_test_engine();
+        engine.next_handshake_seq_no = u16::MAX - 1;
+        let request = KeyUpdateRequest::UpdateNotRequested;
+        engine.create_key_update(request).expect("the last one");
+        assert!(engine.is_key_update_in_flight());
+        assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
+
+        engine.create_key_update(request).expect("none is made");
+        assert!(engine_packets(&mut engine, Instant::now()).is_empty());
+        for _ in 0..2 {
+            let made = engine.create_handshake(MessageType::Finished, |_, _| Ok(()));
+            let expected = Error::InvalidState(InvalidStateError::NoHandshakeNumberLeft);
+            assert_eq!(made, Err(expected));
+        }
+        assert!(engine_packets(&mut engine, Instant::now()).is_empty());
     }
 
     fn engine_packets(engine: &mut Engine, now: Instant) -> Vec<Vec<u8>> {

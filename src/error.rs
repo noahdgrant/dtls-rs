@@ -157,6 +157,8 @@ pub enum CryptoError {
         /// The epoch whose send sequence number was exhausted.
         epoch: u16,
     },
+    /// The keys of a DTLS 1.3 session were changed so often that no epoch is left for the next ones.
+    NoEpochLeft,
     /// Send keys are not available for an epoch.
     SendKeysNotAvailable {
         /// The epoch whose send keys are unavailable.
@@ -932,6 +934,7 @@ impl fmt::Display for CryptoError {
             Self::SendSequenceNumberExhausted { epoch } => {
                 write!(f, "send sequence number exhausted for epoch {epoch}")
             }
+            Self::NoEpochLeft => write!(f, "no epoch is left for new keys"),
             Self::SendKeysNotAvailable { epoch } => {
                 write!(f, "send keys not available for epoch {epoch}")
             }
