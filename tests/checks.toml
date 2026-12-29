@@ -2506,6 +2506,17 @@ code = 'recover_inner_content_type(content.as_ref())?'
 broken = 'recover_inner_content_type(content.as_ref()).unwrap_or((ContentType::ApplicationData, 0))'
 
 [[check]]
+name = "13-number-mask-counter"
+what = "With ChaCha20 the mask of a record number comes from the block that the ciphertext says"
+rfc = "RFC 9147, section 4.2.3"
+tests = ["lib::crypto::validation::tests_rust_crypto::test_default_provider_validates"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+code = 'core.set_block_pos(counter);'
+broken = 'core.set_block_pos(counter & 0x7fff_ffff);'
+
+[[check]]
 name = "13-sequence-number-handshake"
 what = "Each record of the handshake has its own sequence number"
 rfc = "RFC 9147, section 4.2.1"

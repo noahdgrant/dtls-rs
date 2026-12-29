@@ -5,7 +5,9 @@ use aes_gcm::aead::AeadInOut;
 use aes_gcm::aes::cipher::{BlockCipherEncrypt, KeyInit as BlockKeyInit};
 use aes_gcm::aes::{Aes128, Aes256};
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
-use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
+use chacha20::cipher::{Block, KeyIvInit, StreamCipherCore};
+use chacha20::variants::Ietf;
+use chacha20::{ChaChaCore, R20};
 use chacha20poly1305::ChaCha20Poly1305 as ChaCha20Poly1305Aead;
 
 use super::super::{Cipher, SupportedDtls12CipherSuite, SupportedDtls13CipherSuite};
@@ -497,9 +499,7 @@ impl SupportedDtls13CipherSuite for Tls13ChaCha20Poly1305Sha256 {
     }
 
     fn encrypt_sn(&self, sn_key: &[u8], sample: &[u8; 16]) -> [u8; 16] {
-        // RFC 9001 Section 5.4.4: ChaCha20 header protection
-        // counter = sample[0..4] (LE u32), nonce = sample[4..16]
-        // mask = first 5 bytes of ChaCha20 keystream at given counter
+        // RFC 9147, section 4.2.3: the first 4 bytes are the counter of the block, and the others the nonce.
         let counter = u32::from_le_bytes(sample[0..4].try_into().unwrap());
         let nonce: [u8; 12] = sample[4..16].try_into().unwrap();
 
@@ -507,12 +507,15 @@ impl SupportedDtls13CipherSuite for Tls13ChaCha20Poly1305Sha256 {
         let key = chacha20::Key::try_from(sn_key).unwrap();
         let nonce = chacha20::Nonce::from(nonce);
 
-        let mut cipher = chacha20::ChaCha20::new(&key, &nonce);
-        // Seek to the correct block counter position (each block = 64 bytes)
-        cipher.seek(counter as u64 * 64);
+        // The block function itself, and not the stream: this is one block, and the counter can have
+        // every value.
+        let mut core = ChaChaCore::<R20, Ietf>::new(&key, &nonce);
+        core.set_block_pos(counter);
+        let mut block = Block::<ChaChaCore<R20, Ietf>>::default();
+        core.write_keystream_block(&mut block);
 
         let mut out = [0u8; 16];
-        cipher.apply_keystream(&mut out);
+        out.copy_from_slice(&block[..16]);
         out
     }
 }

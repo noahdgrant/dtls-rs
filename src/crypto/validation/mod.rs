@@ -355,20 +355,22 @@ impl CryptoProvider {
     fn validate_dtls13_encrypt_sn(&self) -> Result<(), Error> {
         for cs in self.dtls13_cipher_suites {
             let suite = cs.suite();
-            let tv = SN_TEST_VECTORS
+            let mut vectors = SN_TEST_VECTORS
                 .iter()
-                .find(|tv| tv.suite == suite)
-                .ok_or_else(|| {
-                    provider_error(
-                        CryptoProviderValidationError::NoRecordNumberEncryptionTestVector(suite),
-                    )
-                })?;
-
-            let mask = cs.encrypt_sn(tv.sn_key, &tv.sample);
-            if mask[..tv.check_len] != tv.expected_mask[..tv.check_len] {
+                .filter(|tv| tv.suite == suite)
+                .peekable();
+            if vectors.peek().is_none() {
                 return Err(provider_error(
-                    CryptoProviderValidationError::RecordNumberEncryptionWrongMask(suite),
+                    CryptoProviderValidationError::NoRecordNumberEncryptionTestVector(suite),
                 ));
+            }
+            for tv in vectors {
+                let mask = cs.encrypt_sn(tv.sn_key, &tv.sample);
+                if mask[..tv.check_len] != tv.expected_mask[..tv.check_len] {
+                    return Err(provider_error(
+                        CryptoProviderValidationError::RecordNumberEncryptionWrongMask(suite),
+                    ));
+                }
             }
         }
         Ok(())
@@ -696,6 +698,24 @@ const SN_TEST_VECTORS: &[SnTestVector] = &[
         ],
         expected_mask: [
             0xae, 0xfe, 0xfe, 0x7d, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ],
+        check_len: 5,
+    },
+    // The same with the last block of ChaCha20 (RFC 8439, section 2.3), from OpenSSL.
+    SnTestVector {
+        suite: Dtls13CipherSuite::CHACHA20_POLY1305_SHA256,
+        sn_key: &[
+            0x25, 0xa2, 0x82, 0xb9, 0xe8, 0x2f, 0x06, 0xf2, 0x1f, 0x48, 0x89, 0x17, 0xa4, 0xfc,
+            0x8f, 0x1b, 0x73, 0x57, 0x36, 0x85, 0x60, 0x85, 0x97, 0xd0, 0xef, 0xcb, 0x07, 0x6b,
+            0x0a, 0xb7, 0xa7, 0xa4,
+        ],
+        sample: [
+            0xff, 0xff, 0xff, 0xff, 0x41, 0xf6, 0x90, 0x80, 0x57, 0x5d, 0x79, 0x99, 0xc2, 0x5a,
+            0x5b, 0xfb,
+        ],
+        expected_mask: [
+            0x4d, 0xb4, 0x33, 0xa8, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x00, 0x00,
         ],
         check_len: 5,
