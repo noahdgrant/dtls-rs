@@ -249,6 +249,43 @@ fn nothing_follows_the_last_record_number() {
     assert_eq!(numbers, [[0xff; 6]]);
 }
 
+/// The number of each record in these datagrams.
+fn numbers(packets: Vec<Vec<u8>>) -> Vec<u64> {
+    let mut numbers = Vec::new();
+    for mut rest in packets.iter().map(Vec::as_slice) {
+        while !rest.is_empty() {
+            let number = rest[5..11].iter();
+            numbers.push(number.fold(0, |number, byte| number << 8 | u64::from(*byte)));
+            rest = &rest[13 + usize::from(u16::from_be_bytes([rest[11], rest[12]]))..];
+        }
+    }
+    numbers
+}
+
+/// RFC 6347, section 4.1: a flight that is repeated after the last number is like one that is lost.
+#[test]
+fn a_flight_is_not_repeated_after_the_last_record_number() {
+    const LAST: u64 = (1 << 48) - 1;
+    let now = Instant::now();
+    let (_, [_, second]) = hellos(now);
+    let answer = |number: u64| {
+        let mut hello = second.clone();
+        hello[5..11].copy_from_slice(&number.to_be_bytes()[2..]);
+        let mut server = new(server_config(), now);
+        let result = server.handle_client_hello(&verified(verify(&hello)), now);
+        result.map(|()| (numbers(drain(&mut server).0), server))
+    };
+    let flight = answer(0).expect("a flight").0.len() as u64;
+
+    // One record of the flight can be repeated.
+    let (sent, mut server) = answer(LAST - flight).expect("a flight");
+    assert_eq!(sent, Vec::from_iter(LAST - flight..LAST));
+    let repeated: Vec<u64> = (0..2)
+        .flat_map(|_| numbers(after_timeout(&mut server).0))
+        .collect();
+    assert_eq!(repeated, [LAST]);
+}
+
 /// RFC 6347, section 4.2.1: also the answers of a server that asks for the cookie itself.
 #[test]
 fn each_answer_to_a_hello_has_the_number_of_the_hello() {

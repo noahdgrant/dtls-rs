@@ -680,7 +680,7 @@ mod tests {
     use std::vec;
 
     use super::*;
-    use crate::Config;
+    use crate::{Config, CryptoOperation};
 
     const DATA: ContentType = ContentType::ApplicationData;
     const HANDSHAKE: ContentType = ContentType::Handshake;
@@ -850,6 +850,49 @@ mod tests {
                 record[at] ^= 0x40;
             }
             assert_eq!(read(&mut reader, &record).len(), 1, "{name}");
+        }
+    }
+
+    /// What is too short for its nonce, tag, IV or MAC was not opened, so it does not count.
+    #[test]
+    fn a_record_that_is_too_short_does_not_count_as_forged() {
+        for (name, mut sender, mut reader) in pairs() {
+            let least = seal(&mut sender, b"").len() - HEADER_LEN;
+            for len in 0..least {
+                let record = plain(DATA, 1, 7, &vec![0; len]);
+                assert!(read(&mut reader, &record).is_empty());
+                assert_eq!(refused(&reader), 0, "{name}, {len} bytes");
+            }
+            read(&mut reader, &plain(DATA, 1, 7, &vec![0; least]));
+            assert_eq!(refused(&reader), 1, "{name}");
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingCipher;
+
+    impl Cipher for FailingCipher {
+        fn encrypt(&mut self, _: &mut Buf, _: Aad, _: Nonce) -> Result<(), CryptoError> {
+            Err(CryptoError::OperationFailed(CryptoOperation::Encrypt))
+        }
+
+        fn decrypt(&mut self, _: &mut TmpBuf, _: Aad, _: Nonce) -> Result<(), CryptoError> {
+            Err(CryptoError::OperationFailed(CryptoOperation::Decrypt))
+        }
+    }
+
+    /// The cipher may have used the nonce (RFC 5288, section 3).
+    #[test]
+    fn a_number_is_used_up_when_the_cipher_fails() {
+        let suite = Dtls12CipherSuite::PSK_AES128_CCM_8;
+        let form = Aead12::new(suite, Box::new(FailingCipher), &[9; 4], 8, 8);
+        let mut sender = Records::new();
+        sender.start_sending(SendEpoch::new(1, Box::new(form.expect("lengths that fit"))));
+        for used in 1..=3 {
+            let mut out = Buf::new();
+            let sealed = sender.seal(1, DATA, &[b"x"], &mut rng(), &mut out);
+            assert!(sealed.is_err() && out.is_empty());
+            assert_eq!(sender.send[1].next, used);
         }
     }
 

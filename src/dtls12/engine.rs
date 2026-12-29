@@ -1388,6 +1388,36 @@ mod tests {
         assert!(engine.flight_saved_records[0].fragment.memory() < 500);
     }
 
+    /// As the documentation of the configuration says.
+    #[test]
+    fn a_session_takes_more_forged_records_without_ccm() {
+        for suite in Dtls12CipherSuite::supported() {
+            let is_ccm = format!("{suite:?}").contains("CCM");
+            let expected = if is_ccm { 1 << 32 } else { 1 << 36 };
+            assert_eq!(failure_limit(*suite), expected, "{suite:?}");
+        }
+    }
+
+    /// The messages may come before what waits for its keys, or after it.
+    #[test]
+    fn what_waits_for_its_keys_makes_way_for_messages() {
+        const LIMIT: usize = 4000;
+        let config = Config::builder().max_queue_rx_bytes(LIMIT).build();
+        let mut engine = Engine::new(Arc::new(config.expect("valid config")), AuthMode::Psk);
+        let mut ciphertext = record(ContentType::Handshake, &[7; 3000]);
+        ciphertext[4] = 1;
+        give(&mut engine, &ciphertext);
+        for seq in 1..=8 {
+            let used = engine.handshakes.memory();
+            let waiting = engine.waiting.as_ref().map_or(0, Buf::memory);
+            assert!(used + waiting <= LIMIT, "{used} and {waiting}");
+            assert_eq!(waiting > 0, used < 1000, "{used} and {waiting}");
+            let later = message(MessageType::ServerHelloDone, seq, &[0; 200]);
+            give(&mut engine, &record(ContentType::Handshake, &later));
+        }
+        assert!(engine.waiting.is_none());
+    }
+
     #[test]
     fn duplicate_resend_restarts_backoff_and_suppresses_other_old_messages() {
         let now = Instant::now();
