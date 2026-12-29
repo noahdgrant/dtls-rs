@@ -2966,6 +2966,18 @@ code = '!self.is_client'
 broken = 'false'
 
 [[check]]
+name = "13-alert/server-within-flight"
+what = "A server whose flight has gone in part tells the client in plaintext"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::the_alert_of_a_server_within_its_flight_is_protected"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'so the client has no keys.'
+code = 'self.newest_send_epoch()'
+broken = 'if self.is_client || self.release_app_data { self.newest_send_epoch() } else { 0 }'
+
+[[check]]
 name = "13-alert/timeout-of-both-versions"
 what = "A client of both versions goes on after it has given up waiting"
 rfc = "RFC 9147, section 5.8.1"
@@ -3026,15 +3038,38 @@ broken = 'INTERNAL_ERROR'
 
 [[check]]
 name = "13-alert/queue-full"
-what = "A full queue ends no handshake"
+what = "A full queue ends the handshake"
 rfc = "RFC 8446, section 6.2"
-tests = ["refusals::dtls13::alerts::a_flight_that_does_not_fit_in_the_queue_ends_the_handshake"]
+tests = ["refusals::dtls13::alerts::a_flight_that_does_not_fit_in_the_queue_goes_on_when_there_is_room"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'Error::TransmitQueueFull =>'
-code = 'self.release_app_data'
-broken = 'true'
+code = 'matches!(error, Error::Dtls12Fallback | Error::TransmitQueueFull)'
+broken = 'matches!(error, Error::Dtls12Fallback)'
+
+[[check]]
+name = "13-alert/queue-full-rests"
+what = "What is left of a flight waits for the timer"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::alerts::a_flight_that_does_not_fit_in_the_queue_goes_on_when_there_is_room"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'What is left of a flight has room now.'
+code = 'self.flight.is_due()'
+broken = 'false'
+
+[[check]]
+name = "13-alert/queue-full-ack"
+what = "An ACK that finds no room holds up the end of the handshake"
+rfc = "RFC 9147, section 7.1"
+tests = ["lib::dtls13::engine::tests::an_ack_that_finds_no_room_goes_with_the_next_resend"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'it goes when the client repeats its flight.'
+code = 'Ok(())'
+broken = 'Err(Error::TransmitQueueFull)'
 
 [[check]]
 name = "13-alert/second-retry"

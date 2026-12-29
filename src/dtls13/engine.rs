@@ -523,13 +523,8 @@ impl Engine {
     /// End the session for this error, with the alert that belongs to it. The peer that ended the session
     /// itself gets none, and neither does one that is silent.
     pub fn fail(&mut self, error: Error) -> Error {
-        let goes_on = match error {
-            // DTLS 1.2 has the hello then.
-            Error::Dtls12Fallback => true,
-            // After the handshake there will be room again. A KeyUpdate comes later, as it is kept.
-            Error::TransmitQueueFull => self.release_app_data,
-            _ => false,
-        };
+        // DTLS 1.2 has the hello then, or there will be room again for what is left of our flight.
+        let goes_on = matches!(error, Error::Dtls12Fallback | Error::TransmitQueueFull);
         if goes_on {
             return error;
         }
@@ -792,8 +787,8 @@ impl Engine {
             timeout = deadline;
         }
 
-        // One that only sends may have nothing else to wait for.
-        if self.wants_new_keys() {
+        // One that only sends may have nothing else to wait for. What is left of a flight has room now.
+        if self.wants_new_keys() || self.flight.is_due() {
             timeout = now;
         }
 
@@ -1150,7 +1145,11 @@ impl Engine {
 
     /// Acknowledge the last flight of a client, which is the answer to ours (RFC 9147, section 7.1).
     pub fn send_ack_retransmittable(&mut self) -> Result<(), Error> {
-        self.send_ack_inner(true)
+        match self.send_ack_inner(true) {
+            // Like one that is lost: it goes when the client repeats its flight.
+            Err(Error::TransmitQueueFull) => Ok(()),
+            result => result,
+        }
     }
 
     fn send_ack_inner(&mut self, is_saved: bool) -> Result<(), Error> {
@@ -2842,6 +2841,24 @@ mod tests {
         send_message(&mut engine, 2, 0);
         engine.flight_resend("a timeout").expect("a resend");
         assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 2);
+    }
+
+    /// RFC 9147, section 7.1: the client repeats its flight until it has the ACK.
+    #[test]
+    fn an_ack_that_finds_no_room_goes_with_the_next_resend() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
+        engine.flight_begin(5);
+        send_message(&mut engine, 2, 0);
+        engine.seal_current_datagram();
+        engine.received_record_numbers.push((2, 7));
+        assert_eq!(engine.send_ack_retransmittable(), Ok(()));
+        let without_ack = engine_packets(&mut engine, now);
+        engine.flight_resend("the same again").expect("a resend");
+        let with_ack = engine_packets(&mut engine, now);
+        assert_eq!((without_ack.len(), with_ack.len()), (1, 1));
+        assert!(with_ack[0].len() > without_ack[0].len());
     }
 
     /// An ACK under keys is only possible with the ServerHello. It says nothing of the rest.

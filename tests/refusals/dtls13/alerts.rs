@@ -652,17 +652,44 @@ fn a_session_that_gives_up_waiting_is_closed_and_rests() {
     }
 }
 
-/// RFC 8446, section 6.2: the fault is our own.
+/// A full queue is no failure of the handshake. The rest goes once there is room, and no time has to pass.
 #[test]
-fn a_flight_that_does_not_fit_in_the_queue_ends_the_handshake() {
-    let session = server_with(config().mtu(200).max_queue_tx(1), honest());
-    let mut server = session.subject;
-    assert_eq!(server.error, Some(Error::TransmitQueueFull));
-    // The ServerHello is not sent any more, so nobody has the keys for the alert.
-    assert!(server.take().len() <= 1);
-    assert!(server.dtls.is_closed());
-    server.wait();
-    assert!(server.take().is_empty());
+fn a_flight_that_does_not_fit_in_the_queue_goes_on_when_there_is_room() {
+    let small = || config().mtu(200).max_queue_tx(1);
+    let (mut client, mut server) = (subject(small(), true), subject(small(), false));
+    for _ in 0..100 {
+        for datagram in client.take() {
+            server.give(&datagram);
+        }
+        for datagram in server.take() {
+            client.give(&datagram);
+        }
+        for end in [&mut client, &mut server] {
+            if end.rests_for().is_zero() {
+                end.wait();
+            }
+        }
+    }
+    for end in [client, server] {
+        assert!(end.connected);
+        assert_eq!(end.error, Some(Error::TransmitQueueFull));
+    }
+}
+
+/// RFC 8446, section 6.2: a client that has a part of the flight has keys, so it is told nothing in
+/// plaintext.
+#[test]
+fn the_alert_of_a_server_within_its_flight_is_protected() {
+    let mut session = server_with(config().mtu(200).max_queue_tx(1), honest());
+    assert_eq!(session.subject.error, Some(Error::TransmitQueueFull));
+    // The session has read the ServerHello, so it has these keys.
+    let message = message(CERTIFICATE_VERIFY, session.message_seq, &[0]);
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &message);
+    let sent = session.subject.take();
+    assert!(session.subject.dtls.is_closed());
+    assert_eq!(sent.len(), 1);
+    // RFC 9147, section 4: the last two bits of the epoch
+    assert_eq!(sent[0][0] & 0b1110_0011, 0b0010_0000 | DATA_EPOCH as u8);
 }
 
 /// What the peer sends after its first mistake does not count.
