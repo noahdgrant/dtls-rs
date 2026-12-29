@@ -302,6 +302,28 @@ fn a_secret_can_change_while_clients_have_cookies() {
     client.handle_packet(&request).expect("ignore it");
 }
 
+/// The ServerHello has the number of the request that the client does not take.
+#[test]
+fn a_client_with_a_cookie_goes_on_after_another_request() {
+    let now = Instant::now();
+    for has_all in [true, false] {
+        let (mut client, [_, second]) = hellos(now);
+        let mut request = cookie_request(verify_with(&[[2; 32]], ADDRESS, &second));
+        assert_eq!(request[17..19], [0, 1]);
+        if !has_all {
+            let body_len = 5;
+            request.truncate(VERSION + body_len);
+            request[11..13].copy_from_slice(&[0, 12 + body_len as u8]);
+            request[22..25].copy_from_slice(&[0, 0, body_len as u8]);
+        }
+        client.handle_packet(&request).expect("ignore it");
+        let mut server = new(server_config(), now);
+        let hello = verified(verify(&second));
+        server.handle_client_hello(&hello, now).expect("start");
+        assert!(connect(&mut client, &mut server), "{has_all}");
+    }
+}
+
 #[test]
 fn a_client_may_need_more_than_one_cookie() {
     let now = Instant::now();
@@ -546,28 +568,24 @@ fn only_a_new_server_starts_with_a_hello() {
     assert_eq!(server.handle_client_hello(&hello, now), not_taken);
 }
 
-fn plain_alerts(count: usize) -> Vec<u8> {
-    [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 1, 90].repeat(count)
-}
-
+/// Or anyone could use up what the client may send.
 #[test]
-fn a_handshake_takes_no_packet_with_more_records_than_it_may_have() {
+fn alerts_in_plaintext_do_not_count_as_what_a_client_has_sent() {
     let now = Instant::now();
     let (mut client, [_, second]) = hellos(now);
     let config = server_config()
         .ignore_unprotected_alerts(true)
-        .max_handshake_records(3)
         .max_handshake_bytes(1000);
     let mut server = new(config, now);
     let hello = verified(verify(&second));
     server.handle_client_hello(&hello, now).expect("start");
-    // None of these counts as what the client has sent, or the handshake would not end.
-    for (count, taken) in [(3, 3), (4, 0), (50, 0)] {
+    let alert = [21, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 1, 0, 0, 2, 1, 90];
+    for count in [1, 3] {
         for _ in 0..100 {
-            let alerts = plain_alerts(count);
+            let alerts = alert.repeat(count);
             server.handle_packet(&alerts).expect("ignore it");
-            let taken_now = std::iter::from_fn(|| server.poll_alert()).count();
-            assert_eq!(taken_now, taken);
+            let taken = std::iter::from_fn(|| server.poll_alert()).count();
+            assert_eq!(taken, count);
         }
     }
     assert!(connect(&mut client, &mut server));

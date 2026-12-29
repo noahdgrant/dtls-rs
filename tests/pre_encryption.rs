@@ -177,7 +177,8 @@ fn split_records(packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     records
 }
 
-fn assert_handshake_completion_rejects_old_epoch(dtls13: bool, to_server: bool, key_update: bool) {
+/// A plaintext message waits when the handshake completes. DTLS 1.2 drops it.
+fn assert_old_epoch_at_handshake_completion(dtls13: bool, to_server: bool, key_update: bool) {
     let now = Instant::now();
     let config = Arc::new(
         Config::builder()
@@ -255,6 +256,7 @@ fn assert_handshake_completion_rejects_old_epoch(dtls13: bool, to_server: bool, 
                 let result = destination.handle_packet(&packet);
                 drain(destination, observed);
                 if result.is_err() {
+                    assert!(dtls13, "{result:?}");
                     assert_eq!(to_server_now, to_server);
                     assert_eq!(
                         result,
@@ -264,11 +266,7 @@ fn assert_handshake_completion_rejects_old_epoch(dtls13: bool, to_server: bool, 
                     );
                     assert!(!observed.connected, "must reject before emitting Connected");
                     assert!(
-                        if dtls13 {
-                            packet[0] & 0xe0 == 0x20
-                        } else {
-                            packet[3..5] == [0, 1]
-                        },
+                        packet[0] & 0xe0 == 0x20,
                         "error must occur at completion, after receiving protected Finished"
                     );
                     return;
@@ -276,35 +274,39 @@ fn assert_handshake_completion_rejects_old_epoch(dtls13: bool, to_server: bool, 
             }
         }
     }
-    panic!("old-epoch record survived the transition to application data");
+    assert!(
+        !dtls13,
+        "old-epoch record survived the transition to application data"
+    );
+    assert!(client_out.connected && server_out.connected);
 }
 
 #[test]
-fn dtls12_client_errors_on_old_epoch_at_handshake_completion() {
-    assert_handshake_completion_rejects_old_epoch(false, false, false);
+fn dtls12_client_drops_old_epoch_at_handshake_completion() {
+    assert_old_epoch_at_handshake_completion(false, false, false);
 }
 
 #[test]
-fn dtls12_server_errors_on_old_epoch_at_handshake_completion() {
-    assert_handshake_completion_rejects_old_epoch(false, true, false);
+fn dtls12_server_drops_old_epoch_at_handshake_completion() {
+    assert_old_epoch_at_handshake_completion(false, true, false);
 }
 
 #[test]
 fn dtls13_client_errors_on_old_epoch_at_handshake_completion() {
-    assert_handshake_completion_rejects_old_epoch(true, false, false);
+    assert_old_epoch_at_handshake_completion(true, false, false);
 }
 
 #[test]
 fn dtls13_server_errors_on_old_epoch_at_handshake_completion() {
-    assert_handshake_completion_rejects_old_epoch(true, true, false);
+    assert_old_epoch_at_handshake_completion(true, true, false);
 }
 
 #[test]
 fn dtls13_client_errors_on_plaintext_key_update_at_handshake_completion() {
-    assert_handshake_completion_rejects_old_epoch(true, false, true);
+    assert_old_epoch_at_handshake_completion(true, false, true);
 }
 
 #[test]
 fn dtls13_server_errors_on_plaintext_key_update_at_handshake_completion() {
-    assert_handshake_completion_rejects_old_epoch(true, true, true);
+    assert_old_epoch_at_handshake_completion(true, true, true);
 }

@@ -54,7 +54,7 @@ const CERTIFICATE_VERIFY: u8 = 15;
 /// What small devices would configure: some datagrams of 1280 bytes.
 const SMALL_LIMIT: usize = 4096;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Endpoint {
     PskClient12,
     PskServer12,
@@ -85,6 +85,11 @@ impl Endpoint {
             self,
             Endpoint::PskClient12 | Endpoint::PskServer12 | Endpoint::PskServer12WithoutCookie
         )
+    }
+
+    fn is_12(self) -> bool {
+        let others = [Endpoint::Client13, Endpoint::Server13, Endpoint::AutoServer];
+        !others.contains(&self)
     }
 
     /// Only the RustCrypto provider has the suite that those with a pre-shared key use here.
@@ -217,6 +222,38 @@ fn pieces(index: u32, records: u32, messages: u32, body: usize) -> Vec<u8> {
 }
 
 type Shape = (&'static str, fn(u32) -> Vec<u8>);
+
+/// What a DTLS 1.2 endpoint keeps of a message, also of a later one and with [`SMALL_LIMIT`].
+const LENGTH_THAT_FITS: u32 = 1500;
+
+/// A piece of a message that an endpoint can keep, from the awaited one on.
+fn piece_that_fits(seq: u32, offset: u32, body: &[u8]) -> Vec<u8> {
+    message(CERTIFICATE, LENGTH_THAT_FITS, seq as u16, offset, body)
+}
+
+/// With messages that a DTLS 1.2 endpoint keeps, whatever comes of them.
+const SHAPES_THAT_FIT: [Shape; 3] = [
+    ("the last byte of a message that fits", |i| {
+        let piece = piece_that_fits(i % 9, LENGTH_THAT_FITS - 1, &[7]);
+        record(HANDSHAKE, 0, i, &piece)
+    }),
+    ("pieces of all messages that fit", |i| {
+        (0..9)
+            .flat_map(|seq| {
+                let piece = piece_that_fits(seq, i * 37 % 1400, &[7; 100]);
+                record(HANDSHAKE, 0, i * 9 + seq, &piece)
+            })
+            .collect()
+    }),
+    ("pieces that fit and contradict", |i| {
+        (0..9)
+            .flat_map(|at| {
+                let piece = piece_that_fits(at % 3, i * 41 % 1400, &[(i * 9 + at) as u8; 50]);
+                record(HANDSHAKE, 0, i * 9 + at, &piece)
+            })
+            .collect()
+    }),
+];
 
 const SHAPES: [Shape; 15] = [
     ("one byte of a message of 16 MiB", |i| pieces(i, 1, 1, 1)),
@@ -356,6 +393,23 @@ fn forged_datagrams_hold_no_more_than_the_limit() {
 }
 
 #[test]
+fn forged_messages_that_fit_hold_no_more_than_the_limit() {
+    for endpoint in endpoints().filter(|e| e.is_12()) {
+        let mut all = waiting(endpoint, Config::builder().max_queue_rx_bytes(SMALL_LIMIT));
+        for (shape, datagram) in SHAPES_THAT_FIT {
+            let mut dtls = waiting(endpoint, Config::builder().max_queue_rx_bytes(SMALL_LIMIT));
+            let what = format!("{endpoint:?}, {shape}");
+            let most = most_held(&mut dtls, (0..300).map(datagram));
+            most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
+            // It has kept something.
+            assert!(most.kept > SMALL_LIMIT / 4, "{what}: {most:?}");
+            let most = most_held(&mut all, (0..300).map(datagram));
+            most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
+        }
+    }
+}
+
+#[test]
 fn forged_datagrams_of_all_shapes_together_hold_no_more_than_the_limit() {
     for endpoint in endpoints() {
         let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
@@ -395,6 +449,25 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
             let known = records * (RECORD + messages as usize * MESSAGE);
             let queues = 256;
             let bound = copies * datagram.len() + known + queues;
+            let most = most_held(&mut dtls, [datagram].into_iter());
+            assert!(
+                most.kept <= bound,
+                "{endpoint:?} holds {most:?}, not {bound}"
+            );
+        }
+    }
+}
+
+/// The buffer of a message ends where the last byte is that has come.
+#[test]
+fn one_forged_datagram_holds_no_more_than_the_message_it_names() {
+    for endpoint in endpoints().filter(|e| e.is_12()) {
+        for offset in [0, 700, LENGTH_THAT_FITS - 1] {
+            let mut dtls = waiting(endpoint, Config::builder());
+            let datagram = record(HANDSHAKE, 0, 0, &piece_that_fits(1, offset, &[7]));
+            let bytes = offset as usize + 1;
+            // The map, what is known of the message, and what a queue of datagrams knows.
+            let bound = bytes + bytes.div_ceil(8) + 512;
             let most = most_held(&mut dtls, [datagram].into_iter());
             assert!(
                 most.kept <= bound,
@@ -570,16 +643,16 @@ fn a_forged_flight_of_large_messages_is_bounded() {
     use Endpoint::{CertificateClient12, CredentialsClient12, CredentialsServer12WithoutCookie};
 
     for (endpoint, shown, quarters) in [
-        (Endpoint::PskClient12, Shown::Nothing, (17, 23)),
-        (Endpoint::PskServer12WithoutCookie, Shown::Nothing, (19, 23)),
-        (CertificateClient12, Shown::Chain(1), (24, 35)),
-        (CertificateClient12, Shown::Chain(32), (24, 35)),
-        (CredentialsClient12, Shown::RawKey, (24, 35)),
-        (CredentialsClient12, Shown::Chain(3), (24, 35)),
-        (CredentialsClient12, Shown::Chain(32), (24, 35)),
-        (CredentialsServer12WithoutCookie, Shown::RawKey, (24, 35)),
-        (CredentialsServer12WithoutCookie, Shown::Chain(3), (24, 35)),
-        (CredentialsServer12WithoutCookie, Shown::Chain(32), (24, 35)),
+        (Endpoint::PskClient12, Shown::Nothing, (16, 20)),
+        (Endpoint::PskServer12WithoutCookie, Shown::Nothing, (16, 20)),
+        (CertificateClient12, Shown::Chain(1), (24, 32)),
+        (CertificateClient12, Shown::Chain(32), (24, 32)),
+        (CredentialsClient12, Shown::RawKey, (24, 32)),
+        (CredentialsClient12, Shown::Chain(3), (24, 32)),
+        (CredentialsClient12, Shown::Chain(32), (24, 32)),
+        (CredentialsServer12WithoutCookie, Shown::RawKey, (24, 32)),
+        (CredentialsServer12WithoutCookie, Shown::Chain(3), (24, 32)),
+        (CredentialsServer12WithoutCookie, Shown::Chain(32), (24, 32)),
     ] {
         if !endpoint.is_available() {
             continue;

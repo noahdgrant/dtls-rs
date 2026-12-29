@@ -164,6 +164,8 @@ fn dtls12_handles_duplicate_packets() {
         // Now deliver duplicates -- these should be tolerated
         deliver_packets(&client_out.packets, &mut server);
         deliver_packets(&server_out.packets, &mut client);
+        deliver_packets(&server_mid.packets, &mut client);
+        deliver_packets(&client_mid.packets, &mut server);
 
         if client_connected && server_connected {
             break;

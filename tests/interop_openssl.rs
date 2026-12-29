@@ -315,41 +315,50 @@ fn a_server_of_dtls_13_gets_through_a_bad_link() {
 }
 
 #[test]
-fn known_failure_a_client_with_a_raw_public_key_on_a_bad_link() {
-    PEER.known_failure(Side::Client, Auth::RawPublicKey, Kind::BadLink, &[26]);
+fn a_client_with_a_raw_public_key_on_a_bad_link() {
+    PEER.completes_and(Side::Client, Auth::RawPublicKey, Kind::BadLink, 5, &[26]);
 }
 
 #[test]
-fn known_failure_a_client_with_a_certificate_on_a_bad_link() {
-    PEER.known_failure(Side::Client, Auth::Certificate, Kind::BadLink, &[0, 5, 6]);
+fn a_client_with_a_certificate_on_a_bad_link() {
+    PEER.completes_and(
+        Side::Client,
+        Auth::Certificate,
+        Kind::BadLink,
+        5,
+        &[0, 5, 6],
+    );
 }
 
 #[test]
-fn known_failure_a_client_with_a_certificate_and_other_fragments() {
-    PEER.known_failure(
+fn a_client_with_a_certificate_and_other_fragments() {
+    PEER.completes_and(
         Side::Client,
         Auth::Certificate,
         Kind::OtherFragments,
+        5,
         &[0, 4, 5],
     );
 }
 
 #[test]
-fn known_failure_a_server_with_a_certificate_on_a_bad_link() {
-    PEER.known_failure(
+fn a_server_with_a_certificate_on_a_bad_link() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate,
         Kind::BadLink,
+        5,
         &[21, 1002, 1070],
     );
 }
 
 #[test]
-fn known_failure_a_server_with_a_certificate_and_other_fragments() {
-    PEER.known_failure(
+fn a_server_with_a_certificate_and_other_fragments() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate,
         Kind::OtherFragments,
+        5,
         &[2, 15, 19],
     );
 }
@@ -367,13 +376,13 @@ fn known_failure_a_server_of_dtls_13_and_other_fragments() {
 /// The flight takes one datagram, which comes late. Until then OpenSSL has sent it again with a datagram
 /// for each message, and the first of those is lost. The fragments stay the same.
 #[test]
-fn known_failure_messages_come_again_in_other_datagrams() {
+fn messages_come_again_in_other_datagrams() {
     let faults = Faults {
         lost: vec![(Side::Server, 1)],
         late: vec![(Side::Server, 0, Duration::from_millis(2200))],
         ..Faults::default()
     };
-    let seen = PEER.known_failure_with(Side::Client, Auth::RawPublicKey, 600, faults);
+    let seen = PEER.completes_with(Side::Client, Auth::RawPublicKey, 600, faults);
     assert!(!seen.is_cut_anew());
 }
 
@@ -419,7 +428,7 @@ fn known_failure_a_client_of_dtls_13_gets_larger_fragments() {
 /// The Finished of the client is encrypted, and comes in two fragments. The second is lost. When OpenSSL
 /// sends the flight again, the Finished starts in a datagram of its own and comes whole.
 #[test]
-fn known_failure_a_finished_in_fragments_comes_again_whole() {
+fn a_finished_in_fragments_comes_again_whole() {
     let faults = Faults::default();
     PEER.completes_with(Side::Server, Auth::RawPublicKey, 340, faults);
 
@@ -427,5 +436,5 @@ fn known_failure_a_finished_in_fragments_comes_again_whole() {
         lost: vec![(Side::Client, 3)],
         ..Faults::default()
     };
-    PEER.known_failure_with(Side::Server, Auth::RawPublicKey, 340, faults);
+    PEER.completes_with(Side::Server, Auth::RawPublicKey, 340, faults);
 }

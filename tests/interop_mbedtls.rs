@@ -117,46 +117,67 @@ fn a_server_with_a_pre_shared_key_gets_through_a_bad_link() {
 }
 
 #[test]
-fn known_failure_a_server_with_a_certificate_and_other_fragments() {
-    PEER.known_failure(
+fn a_server_with_a_certificate_and_other_fragments() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate,
         Kind::OtherFragments,
+        10,
         &[49, 55, 84],
     );
 }
 
 #[test]
-fn known_failure_a_client_with_a_certificate_on_a_bad_link() {
-    PEER.known_failure(Side::Client, Auth::Certificate, Kind::BadLink, &[21, 36]);
+fn a_client_with_a_certificate_on_a_bad_link() {
+    PEER.completes_and(
+        Side::Client,
+        Auth::Certificate,
+        Kind::BadLink,
+        10,
+        &[21, 36],
+    );
 }
 
 #[test]
-fn known_failure_a_client_with_a_certificate_and_other_fragments() {
-    PEER.known_failure(
+fn a_client_with_a_certificate_and_other_fragments() {
+    PEER.completes_and(
         Side::Client,
         Auth::Certificate,
         Kind::OtherFragments,
+        10,
         &[6, 11, 13],
     );
 }
 
 #[test]
-fn known_failure_a_server_with_a_certificate_on_a_bad_link() {
-    PEER.known_failure(
+fn a_server_with_a_certificate_on_a_bad_link() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate,
         Kind::BadLink,
+        10,
         &[20, 144, 188],
     );
 }
 
 #[test]
-fn known_failure_a_client_with_a_pre_shared_key_and_other_fragments() {
-    PEER.known_failure(Side::Client, Auth::Psk, Kind::OtherFragments, &[26, 27, 31]);
+fn a_client_with_a_pre_shared_key_and_other_fragments() {
+    PEER.completes_and(
+        Side::Client,
+        Auth::Psk,
+        Kind::OtherFragments,
+        10,
+        &[26, 27, 31],
+    );
 }
 
 #[test]
-fn known_failure_a_server_with_a_pre_shared_key_and_other_fragments() {
-    PEER.known_failure(Side::Server, Auth::Psk, Kind::OtherFragments, &[4, 5, 11]);
+fn a_server_with_a_pre_shared_key_and_other_fragments() {
+    PEER.completes_and(
+        Side::Server,
+        Auth::Psk,
+        Kind::OtherFragments,
+        10,
+        &[4, 5, 11],
+    );
 }

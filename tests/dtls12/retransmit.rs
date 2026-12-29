@@ -461,12 +461,23 @@ fn dtls12_resend_replaces_pending_handshake_flight_tail() {
     );
 }
 
+/// The last flight of the client again, after the server has answered it.
+#[cfg(feature = "rcgen")]
+fn repeat_last_flight_of_client(client: &mut Dtls) -> Vec<Vec<u8>> {
+    let deadline = drain_outputs(client).timeout.expect("a timer");
+    client.handle_timeout(deadline).expect("client resends");
+    let packets = collect_packets(client);
+    let has_finished = |h: &RecHdr| h.ctype == 22 && h.epoch == 1;
+    assert!(collect_headers(&packets).iter().any(has_finished));
+    packets
+}
+
 #[test]
 #[cfg(feature = "rcgen")]
 fn dtls12_final_flight_resend_can_share_post_release_appdata_tail() {
     let FinalFlightResend {
+        mut client,
         mut server,
-        stale_epoch0_handshake,
         ..
     } = prepare_server_final_flight_resend(Config::default().max_queue_rx());
 
@@ -486,9 +497,11 @@ fn dtls12_final_flight_resend_can_share_post_release_appdata_tail() {
         .send_application_data(b"x")
         .expect("queue final small app data");
 
-    server
-        .handle_packet(&stale_epoch0_handshake)
-        .expect("post-release duplicate should trigger final-flight resend");
+    for packet in repeat_last_flight_of_client(&mut client) {
+        server
+            .handle_packet(&packet)
+            .expect("a repeated Finished should trigger final-flight resend");
+    }
 
     let pending_headers = collect_headers(&collect_packets(&mut server));
     let app_data_records = pending_headers
@@ -970,6 +983,7 @@ fn dtls12_retransmit_exponential_backoff() {
             .flight_start_rto(Duration::from_secs(1))
             .flight_retries(4)
             .handshake_timeout(Duration::from_secs(120))
+            .dangerously_set_rng_seed(42)
             .build()
             .expect("Failed to build config"),
     );
@@ -1037,6 +1051,16 @@ fn dtls12_retransmit_exponential_backoff() {
             pair[0]
         );
     }
+
+    // The first interval is after one retransmission, and the clock went 1 ms past each timeout.
+    for (attempt, interval) in intervals.iter().enumerate() {
+        let interval = *interval - Duration::from_millis(1);
+        let nominal = Duration::from_secs(2 << attempt);
+        assert!(
+            interval >= nominal.mul_f64(0.75) && interval <= nominal.mul_f64(1.25),
+            "Interval {attempt} ({interval:?}) must be within +/-25% of {nominal:?}"
+        );
+    }
 }
 
 #[test]
@@ -1094,17 +1118,17 @@ fn dtls12_handshake_timeout_aborts() {
     );
 }
 
-/// Before the peer is confirmed (the legitimate retransmission window), a stale
-/// plaintext ClientHello still triggers a flight-6 resend, so a lost flight 6
-/// recovers. This is the contrast case to the post-confirmation suppression
-/// below: the gate must not break legitimate retransmission.
+/// Before the peer is confirmed (the legitimate retransmission window), a repeated Finished triggers a
+/// flight-6 resend, so a lost flight 6 recovers. A plaintext ClientHello does not, as anyone can send
+/// it.
 #[test]
 #[cfg(feature = "rcgen")]
-fn dtls12_stale_client_hello_before_peer_confirmed_triggers_resend() {
+fn dtls12_only_a_repeated_finished_before_peer_confirmed_triggers_resend() {
     let _ = env_logger::try_init();
 
     const RX_QUEUE_LIMIT: usize = 8;
     let FinalFlightResend {
+        mut client,
         mut server,
         stale_epoch0_handshake,
         ..
@@ -1116,28 +1140,28 @@ fn dtls12_stale_client_hello_before_peer_confirmed_triggers_resend() {
         .expect("expire previous resend cooldown");
     assert!(collect_packets(&mut server).is_empty());
 
-    // The server has sent flight 6 but has no confirmation the client received
-    // it (no authenticated application data has arrived). A stale ClientHello
-    // here means "peer still needs my flight" and must drive a resend.
     server
         .handle_packet(&stale_epoch0_handshake)
         .expect("stale ClientHello must be tolerated");
-    let resend = collect_packets(&mut server);
+    assert!(collect_packets(&mut server).is_empty());
 
+    // The server has sent flight 6 but has no confirmation the client received
+    // it (no authenticated application data has arrived).
+    for packet in repeat_last_flight_of_client(&mut client) {
+        server.handle_packet(&packet).expect("a repeated flight 5");
+    }
+    let resend = collect_packets(&mut server);
     assert!(
         !resend.is_empty(),
-        "server must resend flight 6 on a stale ClientHello while the peer is unconfirmed"
+        "server must resend flight 6 on a repeated Finished while the peer is unconfirmed"
     );
 }
 
-/// Once the peer is confirmed to have completed the handshake (the server has
-/// received authenticated application data from the client), a replayed
-/// plaintext ClientHello is unauthenticated noise and must not trigger a flight
-/// retransmission. This closes the resend-amplification window that an attacker
-/// could otherwise drive with spoofed epoch-0 handshakes.
+/// Data of the client says that it has the last flight of the server. After that neither its Finished,
+/// though protected, nor a plaintext ClientHello asks for that flight.
 #[test]
 #[cfg(feature = "rcgen")]
-fn dtls12_stale_client_hello_after_peer_confirmed_triggers_no_resend() {
+fn dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed() {
     let _ = env_logger::try_init();
 
     const RX_QUEUE_LIMIT: usize = 8;
@@ -1148,39 +1172,28 @@ fn dtls12_stale_client_hello_after_peer_confirmed_triggers_no_resend() {
         stale_epoch0_handshake,
         ..
     } = prepare_server_final_flight_resend(RX_QUEUE_LIMIT);
+    let cooldown = drain_outputs(&mut server).timeout.expect("resend cooldown");
 
-    // Finish the handshake: deliver the server's resent flight 6 to the client.
+    // It arrives late.
+    let repeated = repeat_last_flight_of_client(&mut client);
     deliver_packets(&f6_resend, &mut client);
-    assert!(
-        drain_outputs(&mut client).connected,
-        "client should connect once it receives flight 6"
-    );
+    assert!(drain_outputs(&mut client).connected);
 
-    // Client application data is the server's signal that the client completed
-    // (it could only send it after receiving flight 6).
     client
         .send_application_data(b"client-app-data")
         .expect("client sends application data");
-    let client_app = collect_packets(&mut client);
-    assert!(!client_app.is_empty(), "client should emit app-data packet");
-    deliver_packets(&client_app, &mut server);
+    deliver_packets(&collect_packets(&mut client), &mut server);
     let server_out = drain_outputs(&mut server);
-    assert_eq!(
-        server_out.app_data,
-        vec![b"client-app-data".to_vec()],
-        "server should receive the client's application data"
-    );
+    assert_eq!(server_out.app_data, vec![b"client-app-data".to_vec()]);
 
-    // Replay the stale plaintext ClientHello at the now-confirmed server.
+    // The server may send its flight again as far as the time is concerned.
     server
-        .handle_packet(&stale_epoch0_handshake)
-        .expect("stale ClientHello must be tolerated");
-    let resend = collect_packets(&mut server);
-
-    assert!(
-        resend.is_empty(),
-        "server must not resend its flight after the client is confirmed connected"
-    );
+        .handle_timeout(cooldown)
+        .expect("expire previous resend cooldown");
+    for packet in repeated.iter().chain([&stale_epoch0_handshake]) {
+        server.handle_packet(packet).expect("ignore it");
+        assert!(collect_packets(&mut server).is_empty());
+    }
 }
 
 #[cfg(feature = "rcgen")]

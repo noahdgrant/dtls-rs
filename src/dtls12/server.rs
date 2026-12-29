@@ -177,7 +177,7 @@ impl Server {
         let cookie_secret = engine.rng.seeded_bytes();
 
         let extension_data = engine.pop_buffer();
-        let defragment_buffer = engine.pop_buffer();
+        let defragment_buffer = Buf::new();
 
         Server {
             state: State::AwaitClientHello,
@@ -272,20 +272,13 @@ impl Server {
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         self.ensure_random()?;
-        match self
-            .engine
-            .parse_packet(packet)
-            .and_then(|is_client_hello| {
-                if is_client_hello {
-                    self.engine.start_handshake(self.last_now);
-                }
-                let result = self.make_progress();
-                self.engine.discard_undecryptable();
-                result
-            }) {
-            Ok(()) => Ok(()),
-            Err(e) => e.into_public_error().map_or(Ok(()), Err),
+        let Some(mut datagram) = self.engine.begin_datagram(packet) else {
+            return Ok(());
+        };
+        while self.engine.take_record(&mut datagram, self.last_now)? {
+            self.make_progress()?;
         }
+        Ok(())
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -309,10 +302,7 @@ impl Server {
         self.last_now = now;
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;
-        match self.make_progress() {
-            Ok(()) => Ok(()),
-            Err(e) => e.into_public_error().map_or(Ok(()), Err),
-        }
+        self.make_progress()
     }
 
     fn ensure_random(&mut self) -> Result<(), Error> {
@@ -362,11 +352,14 @@ impl Server {
         Ok(())
     }
 
-    fn make_progress(&mut self) -> Result<(), InternalError> {
+    fn make_progress(&mut self) -> Result<(), Error> {
         loop {
             let prev_state = self.state;
 
-            let new_state = prev_state.make_progress(self)?;
+            let new_state = match prev_state.make_progress(self) {
+                Ok(state) => state,
+                Err(e) => return e.into_public_error().map_or(Ok(()), Err),
+            };
             if prev_state != new_state {
                 self.state = new_state;
                 trace!("{:?} -> {:?}", prev_state, new_state);
@@ -1145,25 +1138,24 @@ impl State {
     }
 
     fn await_change_cipher_spec(self, server: &mut Server) -> Result<Self, InternalError> {
-        let maybe = server.engine.next_record(ContentType::ChangeCipherSpec);
-
-        let Some(_) = maybe else {
+        if !server.engine.has_change_cipher_spec() {
             // Stay in same state
             return Ok(self);
-        };
-
-        // Drop any extra CCS resends to avoid being blocked
-        trace!("Dropping any pending CCS resends from peer");
-        server.engine.drop_pending_ccs();
+        }
 
         // Expect every record to be decrypted from now on.
         trace!("Received ChangeCipherSpec; enabling peer encryption");
-        server.engine.enable_peer_encryption()?;
+        server.engine.enable_peer_encryption();
 
         Ok(Self::AwaitFinished)
     }
 
     fn await_finished(self, server: &mut Server) -> Result<Self, InternalError> {
+        if !server.engine.has_awaited_handshake() {
+            // stay in same state
+            return Ok(self);
+        }
+
         // Generate expected verify data based on current transcript.
         // This must be done before next_handshake() below since
         // it should not include Finished itself.
@@ -1254,22 +1246,6 @@ impl State {
 
     fn send_finished(self, server: &mut Server) -> Result<Self, InternalError> {
         trace!("Sending Finished message to complete handshake");
-
-        // No records from the handshake epochs may survive into application data.
-        let unexpected_record = server
-            .engine
-            .pending_records()
-            .find(|record| record.record().sequence.epoch != 1);
-        if let Some(record) = unexpected_record {
-            debug!(
-                "Unexpected epoch at handshake completion: record={:?}, handshake={:?}",
-                record.record(),
-                record.first_handshake().map(|handshake| &handshake.header),
-            );
-            return Err(
-                Error::UnexpectedMessage(crate::UnexpectedMessageError::UnexpectedEpoch).into(),
-            );
-        }
 
         server
             .engine

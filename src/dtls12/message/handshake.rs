@@ -1,6 +1,5 @@
 use core::fmt;
 use core::ops::Range;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::Certificate;
 use super::CertificateRequest;
@@ -13,19 +12,12 @@ use super::HelloVerifyRequest;
 use super::ServerHello;
 use super::ServerKeyExchange;
 use crate::buffer::Buf;
-use arrayvec::ArrayVec;
 use nom::Err;
 use nom::IResult;
 use nom::bytes::complete::take;
 use nom::error::{Error, ErrorKind};
 use nom::number::complete::be_u8;
 use nom::number::complete::{be_u16, be_u24, be_u32};
-
-// Defensive stack cap over flattened handshake fragments selected for one
-// defragmentation attempt. This intentionally does not mirror the receive
-// queue's record-count cap; exceeding 50 fragments for one handshake implies
-// pathologically tiny records and is treated as invalid input.
-const MAX_DEFRAGMENT_HANDSHAKES: usize = 50;
 
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
 pub struct Header {
@@ -43,6 +35,10 @@ pub struct Handshake {
 }
 
 impl Handshake {
+    /// Handshake header length: type(1) + length(3) + message_seq(2) + fragment_offset(3) +
+    /// fragment_length(3)
+    pub const HEADER_LEN: usize = 12;
+
     #[cfg(test)]
     pub fn new(
         msg_type: MessageType,
@@ -115,245 +111,41 @@ impl Handshake {
         self.body.serialize(source_buf, output);
     }
 
+    /// A whole message of the peer, from its type, number and body. What it has is a range in `body`.
+    ///
+    /// All that can be wrong with the form of a message shows here, also in its extensions. So one that
+    /// this refuses can be dropped as if it never came: no state and no transcript knows of it. What a
+    /// message says is for the states.
+    ///
     /// `raw_public_key` is whether a Certificate message has one, and no certificates.
     #[allow(private_interfaces)]
-    pub fn defragment<'b>(
-        mut iter: impl Iterator<Item = (&'b HandshakeFragment, &'b [u8])>,
-        buffer: &mut Buf,
+    pub fn from_body(
+        msg_type: MessageType,
+        message_seq: u16,
+        body: &[u8],
         cipher_suite: Option<Dtls12CipherSuite>,
         raw_public_key: bool,
-        transcript: Option<&mut Buf>,
     ) -> Result<Handshake, crate::InternalError> {
-        buffer.clear();
-
-        // Invariant is upheld by the caller.
-        let (first_handshake, first_buffer) = iter.next().unwrap();
-
-        let mut handled = ArrayVec::<&HandshakeFragment, MAX_DEFRAGMENT_HANDSHAKES>::new();
-        handled
-            .try_push(first_handshake)
-            .map_err(|_| crate::InternalError::too_many_records())?;
-        // The caller has seen that all of the message is there, so its length is
-        // not just a claim.
-        buffer.reserve_exact(first_handshake.header.length as usize);
-        buffer.extend_from_slice(first_handshake.body(first_buffer));
-
-        for (handshake, source_buf) in iter {
-            if handshake.header.msg_type != first_handshake.header.msg_type
-                || handshake.header.message_seq != first_handshake.header.message_seq
-            {
-                break;
-            }
-
-            handled
-                .try_push(handshake)
-                .map_err(|_| crate::InternalError::too_many_records())?;
-
-            buffer.extend_from_slice(handshake.body(source_buf));
-        }
-
-        if buffer.len() != first_handshake.header.length as usize {
-            debug!("Defragmentation failed. Fragment length mismatch");
-            return Err(crate::InternalError::parse_incomplete());
-        }
-
-        let msg_type = first_handshake.header.msg_type;
-        let parsed = if raw_public_key && msg_type == MessageType::Certificate {
-            Certificate::parse_raw_public_key(buffer, 0)
-                .map(|(rest, certificate)| (rest, Body::Certificate(certificate)))
+        let (rest, parsed) = if raw_public_key && msg_type == MessageType::Certificate {
+            let (rest, certificate) = Certificate::parse_raw_public_key(body, 0)?;
+            (rest, Body::Certificate(certificate))
         } else {
-            Body::parse(buffer, 0, msg_type, cipher_suite)
+            Body::parse(body, 0, msg_type, cipher_suite)?
         };
-        let (rest, body) = match parsed {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                mark_handled(handled);
-                return Err(err.into());
-            }
-        };
-
-        if !rest.is_empty()
-            && first_handshake
-                .header
-                .msg_type
-                .rejects_trailing_body_bytes()
-        {
-            debug!("Defragmentation failed. Body::parse() did not consume the entire buffer");
-            mark_handled(handled);
+        if !rest.is_empty() && !msg_type.is_unknown() {
+            debug!("{msg_type:?} with {} bytes after its end", rest.len());
             return Err(crate::InternalError::parse_incomplete());
         }
-
-        // Parsing boundary: Body::parse and its callees must perform all
-        // structural validation, including extension payloads, before returning
-        // success. Below we consume the message and append it to the transcript;
-        // deferring parsing-level checks to state handlers would commit malformed
-        // input and poison the transcript for a corrected retransmission.
-        // Negotiation and cryptographic verification belong in the state handlers.
-        mark_handled(handled);
-
-        // If transcript is provided, write the handshake header + body after parsing succeeds.
-        if let Some(transcript) = transcript {
-            transcript.reserve_exact(12 + buffer.len());
-            transcript.push(first_handshake.header.msg_type.as_u8());
-            transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
-            transcript.extend_from_slice(&first_handshake.header.message_seq.to_be_bytes());
-            // Defragmented handshake has fragment_offset=0 and fragment_length=length
-            transcript.extend_from_slice(&0u32.to_be_bytes()[1..]);
-            transcript.extend_from_slice(&first_handshake.header.length.to_be_bytes()[1..]);
-            transcript.extend_from_slice(&buffer[..first_handshake.header.length as usize]);
-        }
-
-        let handshake = Handshake {
-            header: Header {
-                msg_type: first_handshake.header.msg_type,
-                length: first_handshake.header.length,
-                message_seq: first_handshake.header.message_seq,
-                fragment_offset: 0,
-                fragment_length: first_handshake.header.length,
-            },
-            body,
-        };
-
-        // Create a new Handshake with the merged body
-        Ok(handshake)
-    }
-
-    #[cfg(test)]
-    pub fn fragment<'b>(
-        &self,
-        max: usize,
-        buffer: &'b mut Buf,
-    ) -> impl Iterator<Item = HandshakeFragment> + 'b {
-        // Must be called with an empty buffer.
-        assert!(buffer.is_empty());
-
-        // Note: For fragmentize, self is already serialized data in Body::Fragment
-        // which doesn't need source_buf, so we pass an empty slice
-        self.body.serialize(&[], buffer);
-
-        // If this is wrong, the serialize has not produced the same output as we parsed.
-        assert_eq!(buffer.len(), self.header.length as usize);
-
-        let header = self.header;
-
-        buffer.chunks(max).enumerate().map(move |(i, chunk)| {
-            let offset = i * max;
-
-            HandshakeFragment::new(
-                header.msg_type,
-                header.length,
-                header.message_seq,
-                offset as u32,
-                chunk.len() as u32,
-                offset,
-            )
-        })
-    }
-}
-
-/// A received piece of a handshake message, before reassembly.
-///
-/// Received pieces wait in the queue, where anyone can put them before the
-/// handshake has keys. So this has no room for a parsed [`Body`], which takes
-/// hundreds of bytes: the piece itself stays in the buffer of its record.
-#[derive(Debug)]
-pub struct HandshakeFragment {
-    pub header: Header,
-    /// Where the piece starts in the buffer of its record.
-    start: u32,
-    handled: AtomicBool,
-}
-
-impl HandshakeFragment {
-    #[cfg(test)]
-    pub fn new(
-        msg_type: MessageType,
-        length: u32,
-        message_seq: u16,
-        fragment_offset: u32,
-        fragment_length: u32,
-        start: usize,
-    ) -> Self {
-        HandshakeFragment {
+        Ok(Handshake {
             header: Header {
                 msg_type,
-                length,
+                length: body.len() as u32,
                 message_seq,
-                fragment_offset,
-                fragment_length,
+                fragment_offset: 0,
+                fragment_length: body.len() as u32,
             },
-            start: start as u32,
-            handled: AtomicBool::new(false),
-        }
-    }
-
-    /// Parse the next piece in a record, where `base_offset` is the position
-    /// of `input` in the buffer of the record.
-    pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], HandshakeFragment> {
-        let original_input = input;
-        let (input, header) = Handshake::parse_header(input)?;
-
-        let fragment_end = header.fragment_offset + header.fragment_length;
-        let fragment_out_of_bounds = fragment_end > header.length;
-        let empty_client_hello_fragment =
-            header.msg_type == MessageType::ClientHello && header.fragment_length == 0;
-
-        if fragment_out_of_bounds || empty_client_hello_fragment {
-            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
-        }
-
-        let start = base_offset + (original_input.len() - input.len());
-        let (input, _) = take(header.fragment_length as usize)(input)?;
-
-        Ok((
-            input,
-            HandshakeFragment {
-                header,
-                // A record is at most 64 KiB, so this fits.
-                start: start as u32,
-                handled: AtomicBool::new(false),
-            },
-        ))
-    }
-
-    /// The piece of the message, where `source_buf` is the buffer of the record.
-    pub fn body<'a>(&self, source_buf: &'a [u8]) -> &'a [u8] {
-        let start = self.start as usize;
-        &source_buf[start..start + self.header.fragment_length as usize]
-    }
-
-    // These are (unencrypted) handshakes that, when detected as
-    // duplicates, trigger a resend of the entire flight.
-    pub fn dupe_triggers_resend(&self) -> Option<u16> {
-        // Only trigger on the first fragment of a handshake message to avoid
-        // multiple resends caused by fragmented duplicates of the same message.
-        if self.header.fragment_offset != 0 {
-            return None;
-        }
-
-        let qualifies = matches!(
-            self.header.msg_type,
-            MessageType::ClientHello |        // flight 1 and 3
-            MessageType::HelloVerifyRequest | // flight 2
-            MessageType::ServerHelloDone |    // flight 4
-            MessageType::ClientKeyExchange // flight 5
-        );
-
-        qualifies.then_some(self.header.message_seq)
-    }
-
-    pub fn is_handled(&self) -> bool {
-        self.handled.load(Ordering::Relaxed)
-    }
-
-    pub fn set_handled(&self) {
-        self.handled.store(true, Ordering::Relaxed);
-    }
-}
-
-fn mark_handled(handled: ArrayVec<&HandshakeFragment, MAX_DEFRAGMENT_HANDSHAKES>) {
-    for handshake in handled {
-        handshake.set_handled();
+            body: parsed,
+        })
     }
 }
 
@@ -386,10 +178,6 @@ impl MessageType {
 
     const fn is_unknown(&self) -> bool {
         !matches!(*self, Self(0..=4 | 11..=16 | 20))
-    }
-
-    const fn rejects_trailing_body_bytes(&self) -> bool {
-        !self.is_unknown()
     }
 
     pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
@@ -578,7 +366,6 @@ impl Body {
 #[cfg(test)]
 mod tests {
     use arrayvec::ArrayVec;
-    use std::collections::VecDeque;
 
     use super::*;
 
@@ -613,7 +400,7 @@ mod tests {
         0x00, // CompressionMethod::Null
     ];
 
-    fn check_body_before_commit(kind: MessageType, body: &[u8], accepted: bool) {
+    fn check_body(kind: MessageType, body: &[u8], accepted: bool) {
         let mut source = vec![0; 7];
         source.extend_from_slice(body);
         let parsed = Body::parse(&source[7..], 7, kind, None);
@@ -624,66 +411,29 @@ mod tests {
             parsed.serialize(&source, &mut serialized);
             assert_eq!(&*serialized, body);
         }
-        for fragmented in [false, true] {
-            let split = if fragmented {
-                body.len() / 2
-            } else {
-                body.len()
-            };
-            let mut fragments = vec![HandshakeFragment::new(
-                kind,
-                body.len() as u32,
-                0,
-                0,
-                split as u32,
-                0,
-            )];
-            if fragmented {
-                fragments.push(HandshakeFragment::new(
-                    kind,
-                    body.len() as u32,
-                    0,
-                    split as u32,
-                    (body.len() - split) as u32,
-                    split,
-                ));
-            }
-            let mut buffer = Buf::new();
-            let mut transcript = Buf::new();
-            transcript.extend_from_slice(b"prior transcript");
-            let result = Handshake::defragment(
-                fragments.iter().map(|h| (h, body)),
-                &mut buffer,
-                None,
-                false,
-                Some(&mut transcript),
-            );
-            assert_eq!(result.is_ok(), accepted, "{kind:?}: {body:02x?}");
-            if !accepted {
-                assert_eq!(&*transcript, b"prior transcript");
-            }
-        }
+        let whole = Handshake::from_body(kind, 0, body, None, false);
+        assert_eq!(whole.is_ok(), accepted, "{kind:?}: {body:02x?}");
     }
 
     #[test]
-    fn empty_groups_rejected_before_commit() {
+    fn empty_groups_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 10, &[0, 0]);
-        check_body_before_commit(MessageType::ClientHello, &body, false);
+        check_body(MessageType::ClientHello, &body, false);
     }
 
     #[test]
-    fn empty_srtp_rejected_before_commit() {
+    fn empty_srtp_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 14, &[0, 0, 0]);
-        check_body_before_commit(MessageType::ClientHello, &body, false);
+        check_body(MessageType::ClientHello, &body, false);
     }
 
     #[test]
-    fn empty_point_formats_rejected_before_commit() {
+    fn empty_point_formats_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 11, &[0]);
-        check_body_before_commit(MessageType::ClientHello, &body, false);
+        check_body(MessageType::ClientHello, &body, false);
     }
 
     #[test]
@@ -691,7 +441,7 @@ mod tests {
         for (kind, payload) in [(10, &[0, 2, 0xff, 0xff][..]), (14, &[0, 2, 0xff, 0xff, 0])] {
             let mut body = MESSAGE[12..].to_vec();
             append_extension(&mut body, kind, payload);
-            check_body_before_commit(MessageType::ClientHello, &body, true);
+            check_body(MessageType::ClientHello, &body, true);
         }
     }
 
@@ -703,18 +453,18 @@ mod tests {
     }
 
     #[test]
-    fn server_hello_and_ticket_parse_before_commit() {
+    fn server_hello_and_ticket_are_refused_with_the_body() {
         let valid_srtp = [0, 2, 0, 1, 0];
         for len in 0..=valid_srtp.len() {
             let mut hello = vec![0xfe, 0xfd];
             hello.extend_from_slice(&[0; 32]);
             hello.extend_from_slice(&[0, 0xc0, 0x2b, 0]);
             append_extension(&mut hello, 14, &valid_srtp[..len]);
-            check_body_before_commit(MessageType::ServerHello, &hello, len == valid_srtp.len());
+            check_body(MessageType::ServerHello, &hello, len == valid_srtp.len());
         }
         let ticket = [0, 0, 0, 1, 0, 1, 7];
         for len in 0..=ticket.len() {
-            check_body_before_commit(
+            check_body(
                 MessageType::NewSessionTicket,
                 &ticket[..len],
                 len == ticket.len(),
@@ -722,14 +472,8 @@ mod tests {
         }
         let mut trailing = ticket.to_vec();
         trailing.push(0);
-        check_body_before_commit(MessageType::NewSessionTicket, &trailing, false);
-        check_body_before_commit(MessageType::NewSessionTicket, &[0; 6], true);
-    }
-
-    #[test]
-    fn queued_fragment_is_about_as_large_as_its_header() {
-        // The header takes 12 bytes on the wire.
-        assert!(std::mem::size_of::<HandshakeFragment>() <= 24);
+        check_body(MessageType::NewSessionTicket, &trailing, false);
+        check_body(MessageType::NewSessionTicket, &[0; 6], true);
     }
 
     #[test]
@@ -831,103 +575,7 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_fragment() {
-        let mut serialized = Buf::new();
-        let mut buffer = Buf::new();
-
-        let random = Random::parse(&MESSAGE[14..46]).unwrap().1;
-        let session_id = SessionId::try_new(&[0xAA]).unwrap();
-        let cookie = Cookie::try_new(&[0xBB]).unwrap();
-        let mut cipher_suites = ArrayVec::new();
-        cipher_suites.push(Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256);
-        cipher_suites.push(Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384);
-        let mut compression_methods = ArrayVec::new();
-        compression_methods.push(CompressionMethod::Null);
-
-        let client_hello = ClientHello::new(
-            ProtocolVersion::DTLS1_2,
-            random,
-            session_id,
-            cookie,
-            cipher_suites,
-            compression_methods,
-        );
-
-        let handshake = Handshake::new(
-            MessageType::ClientHello,
-            46,
-            0,
-            0,
-            46,
-            Body::ClientHello(client_hello),
-        );
-
-        // Fragment the handshake with size 10
-        let fragments: VecDeque<_> = handshake.fragment(10, &mut buffer).collect();
-
-        // Defragment the fragments
-        let mut defragmented_buffer = Buf::new();
-        let defragmented_handshake = Handshake::defragment(
-            fragments.iter().map(|h| (h, &buffer[..])),
-            &mut defragmented_buffer,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-
-        // Serialize and compare to MESSAGE
-        // Save header info and drop handshake to release buffer borrow
-        let header = defragmented_handshake.header;
-        drop(defragmented_handshake);
-
-        serialized.push(header.msg_type.as_u8());
-        serialized.extend_from_slice(&header.length.to_be_bytes()[1..]);
-        serialized.extend_from_slice(&header.message_seq.to_be_bytes());
-        serialized.extend_from_slice(&header.fragment_offset.to_be_bytes()[1..]);
-        serialized.extend_from_slice(&header.fragment_length.to_be_bytes()[1..]);
-        serialized.extend_from_slice(&defragmented_buffer[..header.length as usize]);
-        assert_eq!(&*serialized, MESSAGE);
-
-        // Parse and compare with original
-        let (rest, parsed) = Handshake::parse(&serialized, 0, None).unwrap();
-        assert_eq!(parsed, handshake);
-
-        assert!(rest.is_empty());
-    }
-
-    #[test]
-    fn failed_defragment_parse_discards_candidate_without_writing_transcript() {
-        let mut body = MESSAGE[12..].to_vec();
-        body[38] = 0;
-        body[39] = 3;
-
-        let handshake = HandshakeFragment::new(
-            MessageType::ClientHello,
-            body.len() as u32,
-            0,
-            0,
-            body.len() as u32,
-            0,
-        );
-
-        let mut defragmented_buffer = Buf::new();
-        let mut transcript = Buf::new();
-        let result = Handshake::defragment(
-            std::iter::once((&handshake, body.as_slice())),
-            &mut defragmented_buffer,
-            None,
-            false,
-            Some(&mut transcript),
-        );
-
-        assert!(result.is_err());
-        assert!(handshake.is_handled());
-        assert!(transcript.is_empty());
-    }
-
-    #[test]
-    fn client_hello_payload_validation_precedes_transcript_commit() {
+    fn client_hello_extensions_are_refused_with_the_body() {
         let cases: &[(u16, &[u8])] = &[
             (10, &[0, 2, 0, 23]),   // supported_groups
             (13, &[0, 2, 4, 3]),    // signature_algorithms
@@ -955,144 +603,28 @@ mod tests {
                     accepted,
                     "extension {kind}, malformed={malformed}"
                 );
-                for fragmented in [false, true] {
-                    let split = if fragmented {
-                        body.len() - 1
-                    } else {
-                        body.len()
-                    };
-                    let mut fragments = vec![HandshakeFragment::new(
-                        MessageType::ClientHello,
-                        body.len() as u32,
-                        0,
-                        0,
-                        split as u32,
-                        0,
-                    )];
-                    if fragmented {
-                        fragments.push(HandshakeFragment::new(
-                            MessageType::ClientHello,
-                            body.len() as u32,
-                            0,
-                            split as u32,
-                            (body.len() - split) as u32,
-                            split,
-                        ));
-                    }
-                    let mut buffer = Buf::new();
-                    let mut transcript = Buf::new();
-                    transcript.extend_from_slice(b"prior transcript");
-                    let result = Handshake::defragment(
-                        fragments.iter().map(|h| (h, body.as_slice())),
-                        &mut buffer,
-                        None,
-                        false,
-                        Some(&mut transcript),
-                    );
-                    assert_eq!(result.is_ok(), accepted, "extension {kind}");
-                    assert!(fragments.iter().all(HandshakeFragment::is_handled));
-                    if !accepted {
-                        assert_eq!(&*transcript, b"prior transcript");
-                    }
-                }
+                let whole = Handshake::from_body(MessageType::ClientHello, 0, &body, None, false);
+                assert_eq!(whole.is_ok(), accepted, "extension {kind}");
             }
         }
     }
 
     #[test]
-    fn defragment_stops_at_cross_sequence_fragment() {
-        let body = &MESSAGE[12..];
-        let mut source = body.to_vec();
-        source.push(0);
-
-        let handshake = HandshakeFragment::new(
-            MessageType::ClientHello,
-            body.len() as u32,
-            0,
-            0,
-            body.len() as u32,
-            0,
-        );
-        let decoy = HandshakeFragment::new(
-            MessageType::ClientHello,
-            body.len() as u32 + 1,
-            1,
-            body.len() as u32,
-            1,
-            body.len(),
-        );
-
-        let mut defragmented_buffer = Buf::new();
-        let defragmented_handshake = Handshake::defragment(
-            [(&handshake, source.as_slice()), (&decoy, source.as_slice())].into_iter(),
-            &mut defragmented_buffer,
-            None,
-            false,
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(defragmented_handshake.header.message_seq, 0);
-        assert_eq!(&defragmented_buffer[..body.len()], body);
-        assert!(handshake.is_handled());
-        assert!(!decoy.is_handled());
-    }
-
-    #[test]
     fn known_body_rejects_trailing_bytes() {
-        let body = [0];
-        let handshake = HandshakeFragment::new(
-            MessageType::HelloRequest,
-            body.len() as u32,
-            0,
-            0,
-            body.len() as u32,
-            0,
-        );
-
-        let mut defragmented_buffer = Buf::new();
-        let mut transcript = Buf::new();
-        let result = Handshake::defragment(
-            std::iter::once((&handshake, body.as_slice())),
-            &mut defragmented_buffer,
-            None,
-            false,
-            Some(&mut transcript),
-        );
-
-        assert!(result.is_err());
-        assert!(handshake.is_handled());
-        assert!(transcript.is_empty());
-    }
-
-    #[test]
-    fn parse_rejects_invalid_client_hello_fragments() {
-        for (length, offset, fragment_length, valid) in [
-            (4u32, 3u32, 2u32, false), // extends past the message
-            (4, 0, 0, false),          // empty fragment
-            (0, 0, 0, false),          // empty ClientHello
-            (4, 2, 2, true),           // later fragment can arrive first
-            (1, 0, 1, true),           // body validity is decided after reassembly
-        ] {
-            let mut packet = vec![MessageType::ClientHello.as_u8()];
-            packet.extend_from_slice(&length.to_be_bytes()[1..]);
-            packet.extend_from_slice(&0u16.to_be_bytes());
-            packet.extend_from_slice(&offset.to_be_bytes()[1..]);
-            packet.extend_from_slice(&fragment_length.to_be_bytes()[1..]);
-            packet.resize(packet.len() + fragment_length as usize, 0);
-            assert_eq!(
-                HandshakeFragment::parse(&packet, 0).is_ok(),
-                valid,
-                "length={length}, offset={offset}, fragment_length={fragment_length}"
-            );
-        }
+        let read = |kind, body| Handshake::from_body(kind, 3, body, None, false);
+        assert!(read(MessageType::HelloRequest, &[0]).is_err());
+        assert!(read(MessageType::ServerHelloDone, &[0]).is_err());
+        let done = read(MessageType::ServerHelloDone, &[]).expect("no body");
+        assert_eq!(done.header.message_seq, 3);
+        assert_eq!(done.body, Body::ServerHelloDone);
+        // One that we do not know has no body to compare with.
+        assert!(read(MessageType::from_u8(0xff), &[0]).is_ok());
     }
 
     #[test]
     fn parse_accepts_empty_server_hello_done() {
         let mut packet = vec![0; 12];
         packet[0] = MessageType::ServerHelloDone.as_u8();
-        assert!(HandshakeFragment::parse(&packet, 0).is_ok());
         assert!(Handshake::parse(&packet, 0, None).is_ok());
     }
 }

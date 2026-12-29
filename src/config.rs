@@ -97,7 +97,6 @@ pub struct Config {
     mtu: usize,
     max_queue_rx: usize,
     max_queue_rx_bytes: usize,
-    max_handshake_records: usize,
     max_handshake_bytes: usize,
     max_queue_tx: usize,
     require_client_certificate: bool,
@@ -125,7 +124,6 @@ impl Config {
             mtu: 1150,
             max_queue_rx: 30,
             max_queue_rx_bytes: 64 * 1024,
-            max_handshake_records: 8,
             max_handshake_bytes: usize::MAX,
             max_queue_tx: 10,
             require_client_certificate: true,
@@ -167,14 +165,6 @@ impl Config {
     #[inline(always)]
     pub fn max_queue_rx_bytes(&self) -> usize {
         self.max_queue_rx_bytes
-    }
-
-    /// Max records in an incoming packet during a DTLS 1.2 handshake.
-    ///
-    /// See [`ConfigBuilder::max_handshake_records`].
-    #[inline(always)]
-    pub fn max_handshake_records(&self) -> usize {
-        self.max_handshake_records
     }
 
     /// Max bytes to read from a peer for a DTLS 1.2 handshake.
@@ -432,7 +422,6 @@ pub struct ConfigBuilder {
     mtu: usize,
     max_queue_rx: usize,
     max_queue_rx_bytes: usize,
-    max_handshake_records: usize,
     max_handshake_bytes: usize,
     max_queue_tx: usize,
     require_client_certificate: bool,
@@ -465,6 +454,8 @@ impl ConfigBuilder {
 
     /// Set the max amount of incoming packets to buffer before dropping more input.
     ///
+    /// In DTLS 1.2 these are the records with data that the application has not taken.
+    ///
     /// Defaults to 30.
     pub fn max_queue_rx(mut self, max_queue_rx: usize) -> Self {
         self.max_queue_rx = max_queue_rx;
@@ -477,8 +468,13 @@ impl ConfigBuilder {
     /// Until the peer's keys are installed, anyone who can forge the peer's
     /// address can fill the receive queue. This limits what the queue holds,
     /// with what it has to know of each packet. Beyond it packets are dropped,
-    /// like ones lost in transit. Once there are keys only
-    /// [`Self::max_queue_rx`] applies.
+    /// like ones lost in transit. Once there are keys
+    /// [`Self::max_queue_rx`] applies in its place.
+    ///
+    /// In DTLS 1.2 it is the handshake messages of the peer that wait, whole or in
+    /// parts, and none can be larger than this. Once there are keys they can hold
+    /// half as much again. A message has one buffer, up to the last byte that has
+    /// come: a single fragment from its end reserves all of it, within this limit.
     ///
     /// The buffers that wait to be reused have the same limit, and so have the
     /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.
@@ -488,32 +484,20 @@ impl ConfigBuilder {
     /// * Packets that lead to nothing make it keep up to 2 times the limit, and
     ///   3 times with `new_auto`. The peak is 3 and 4 times the limit.
     /// * A forged flight of DTLS 1.2, with messages that each fill the limit,
-    ///   makes it keep up to 5 times the limit with pre-shared keys. The peak is
-    ///   6 times the limit. With certificates or raw public keys it keeps up to 6
-    ///   times the limit, however long the chain is, and the peak is 9 times.
+    ///   makes it keep up to 4 times the limit with pre-shared keys. The peak is
+    ///   5 times the limit. With certificates or raw public keys it keeps up to 6
+    ///   times the limit, however long the chain is, and the peak is 8 times.
     ///
     /// These were measured, without the packet that is being handled, and with
     /// 1 KiB more at most for what does not grow with the limit. It is 4 KiB for
     /// a server that takes certificates or raw public keys.
     ///
     /// The largest flight of the peer must fit, with some hundred bytes more
-    /// for each packet. A small device that only uses pre-shared keys can do
-    /// with 4 KiB. Certificates need more, and chains of them most. Defaults to
-    /// 64 KiB.
+    /// for each packet. A small device should set no more than that: 4 KiB is
+    /// enough with only pre-shared keys. Certificates need more, and chains of
+    /// them most. Defaults to 64 KiB.
     pub fn max_queue_rx_bytes(mut self, max_queue_rx_bytes: usize) -> Self {
         self.max_queue_rx_bytes = max_queue_rx_bytes;
-        self
-    }
-
-    /// Set how many records a packet of the peer may have during a DTLS 1.2 handshake.
-    ///
-    /// Each record takes memory and time, however small it is, and anyone can send some that is not
-    /// protected. A packet with more is dropped unread. A client with a pre-shared key sends 3 at once,
-    /// and one with a certificate or a raw public key 5, unless it splits a message.
-    ///
-    /// Never are more than 8 taken, also after the handshake. Defaults to 8.
-    pub fn max_handshake_records(mut self, max_handshake_records: usize) -> Self {
-        self.max_handshake_records = max_handshake_records;
         self
     }
 
@@ -521,8 +505,7 @@ impl ConfigBuilder {
     ///
     /// A packet beyond it is dropped, so the handshake then ends by its
     /// [`handshake_timeout`](Self::handshake_timeout). All packets count, also the repeated ones and
-    /// what is dropped, but not one with too many records, and not the alerts that are not protected,
-    /// which anyone can forge.
+    /// what is dropped, but not the alerts that are not protected, which anyone can forge.
     ///
     /// Defaults to no limit.
     pub fn max_handshake_bytes(mut self, max_handshake_bytes: usize) -> Self {
@@ -979,7 +962,6 @@ impl ConfigBuilder {
             mtu: self.mtu,
             max_queue_rx: self.max_queue_rx,
             max_queue_rx_bytes: self.max_queue_rx_bytes,
-            max_handshake_records: self.max_handshake_records,
             max_handshake_bytes: self.max_handshake_bytes,
             max_queue_tx: self.max_queue_tx,
             require_client_certificate: self.require_client_certificate,
@@ -1033,7 +1015,6 @@ impl fmt::Debug for Config {
             .field("mtu", &self.mtu)
             .field("max_queue_rx", &self.max_queue_rx)
             .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
-            .field("max_handshake_records", &self.max_handshake_records)
             .field("max_handshake_bytes", &self.max_handshake_bytes)
             .field("max_queue_tx", &self.max_queue_tx)
             .field(
@@ -1064,7 +1045,6 @@ impl fmt::Debug for ConfigBuilder {
             .field("mtu", &self.mtu)
             .field("max_queue_rx", &self.max_queue_rx)
             .field("max_queue_rx_bytes", &self.max_queue_rx_bytes)
-            .field("max_handshake_records", &self.max_handshake_records)
             .field("max_handshake_bytes", &self.max_handshake_bytes)
             .field("max_queue_tx", &self.max_queue_tx)
             .field(

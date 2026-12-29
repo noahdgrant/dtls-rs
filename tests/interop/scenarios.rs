@@ -101,23 +101,49 @@ impl Peer {
 
     /// A handshake and data with each seed: `usual` many, unless the environment says otherwise.
     pub fn completes(&self, dtls_rs_is: Side, auth: Auth, kind: Kind, usual: u64) {
+        self.completes_and(dtls_rs_is, auth, kind, usual, &[]);
+    }
+
+    /// The same, and also with these seeds. What the kind is about happened with each when it was added,
+    /// but signatures differ in length, so it may not with one now and then. It has to with most of
+    /// them, and then need not happen often with the usual ones.
+    pub fn completes_and(
+        &self,
+        dtls_rs_is: Side,
+        auth: Auth,
+        kind: Kind,
+        usual: u64,
+        others: &[u64],
+    ) {
         let seeds = seeds_asked_for().unwrap_or(0..usual);
         let what = format!("{auth:?}, dtls-rs is the {dtls_rs_is:?}, {kind:?}");
-        let (mut given_up, mut happened) = (0, 0);
-        for seed in seeds.clone() {
+        let (mut tried, mut given_up, mut happened) = (0, 0, 0);
+        let mut happened_with_others = 0;
+        let usual_ones = seeds.clone().filter(|seed| !others.contains(seed));
+        for seed in usual_ones.chain(others.iter().copied()) {
             let (seen, done) = self.run_seed(dtls_rs_is, auth, kind, seed);
-            happened += u64::from(kind.has_happened(&seen));
+            tried += 1;
+            let has_happened = kind.has_happened(&seen);
+            happened += u64::from(has_happened);
             match done {
-                Ok(()) => {}
+                Ok(()) => {
+                    happened_with_others += usize::from(has_happened && others.contains(&seed))
+                }
                 Err(e) if self.is_given_up(&e) => given_up += 1,
                 Err(e) => panic!("{what}, seed {seed}: {e}"),
             }
         }
-        let count = seeds.end - seeds.start;
+        let count = tried;
         println!("{what}: it has happened with {happened} of {count} seeds");
         // Else this would say nothing any more.
         assert!(given_up * 10 <= count, "{what}: {given_up} given up");
-        if count >= usual {
+        if !others.is_empty() {
+            let enough = happened_with_others * 2 > others.len();
+            assert!(
+                enough,
+                "{what}: only {happened_with_others} of {others:?} test it"
+            );
+        } else if count >= usual {
             let enough = happened * 5 >= count;
             assert!(enough, "{what}: only {happened} of {count} seeds test it");
         }

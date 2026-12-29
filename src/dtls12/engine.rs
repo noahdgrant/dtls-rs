@@ -1,29 +1,24 @@
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem;
 use core::time::Duration;
 
-use super::queue::{QueueRx, QueueTx};
+use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, TmpBuf};
 use crate::client_hello::refuse_version;
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
-use crate::dtls12::incoming::{Incoming, Record, RecordHandler, count_records};
+use crate::dtls12::incoming::{Datagram, Record, RecordHandler};
 use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion, Sequence};
 use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake};
 use crate::error::bounded_error_len;
+use crate::reassembly::{Fragment, Reassembly, Seen};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::window::ReplayWindow;
-use crate::{Config, Error, InternalError, Output, SeededRng};
-
-const MAX_DEFRAGMENT_PACKETS: usize = 50;
-
-/// How far past the awaited handshake message a queued fragment may be. The
-/// longest flight has five messages, which puts a peer at most four ahead. The
-/// rest is margin.
-const MAX_HANDSHAKE_SEQ_AHEAD: u16 = 8;
+use crate::{Config, Error, Output, SeededRng};
 
 /// A server tells a client that its Finished does not fit the pre-shared key only when a whole number
 /// of these has passed since the ClientKeyExchange came. The resolver runs in between, and may take
@@ -59,8 +54,14 @@ pub struct Engine {
     /// can forge.
     handshake_bytes: usize,
 
-    /// Queue of incoming packets.
-    queue_rx: QueueRx,
+    /// Handshake messages of the peer that are not whole, or not awaited yet.
+    handshakes: Reassembly,
+
+    /// Whether a ChangeCipherSpec has come. Anyone can send it, so it only counts once there are keys.
+    has_change_cipher_spec: bool,
+
+    /// Records with data that the application has not taken. All of them were decrypted.
+    app_data: VecDeque<Record>,
 
     /// Queue of outgoing packets.
     queue_tx: QueueTx,
@@ -90,9 +91,6 @@ pub struct Engine {
     /// Whether this engine is for a client (true) or server (false)
     is_client: bool,
 
-    /// Expected peer handshake sequence number
-    peer_handshake_seq_no: u16,
-
     /// Next handshake message sequence number for sending
     next_handshake_seq_no: u16,
 
@@ -118,9 +116,8 @@ pub struct Engine {
     release_app_data: bool,
 
     /// Whether we have confirmation that the peer completed the handshake, i.e.
-    /// that the peer received our final flight. Once set, a stale plaintext
-    /// handshake (which is unauthenticated and replayable after encryption is
-    /// enabled) no longer triggers a courtesy flight retransmission.
+    /// that the peer received our final flight. Once set, a repeated Finished no
+    /// longer asks for that flight.
     ///
     /// This is set from two signals, each meaningful for one role:
     /// - the client stops its resend timer when it completes, which means the
@@ -173,6 +170,7 @@ impl Engine {
         let crypto_context = CryptoContext::new(auth, Arc::clone(&config));
         let mut buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let transcript = buffers_free.pop();
+        let handshakes = Reassembly::new(config.max_queue_rx_bytes());
 
         Self {
             config,
@@ -181,7 +179,9 @@ impl Engine {
             sequence_epoch_0: Sequence::new(0),
             sequence_epoch_n: Sequence::new(1),
             handshake_bytes: 0,
-            queue_rx: QueueRx::new(),
+            handshakes,
+            has_change_cipher_spec: false,
+            app_data: VecDeque::new(),
             queue_tx: QueueTx::new(),
             cipher_suite: None,
             explicit_nonce_len: 0,
@@ -189,7 +189,6 @@ impl Engine {
             crypto_context,
             peer_encryption_enabled: false,
             is_client: false,
-            peer_handshake_seq_no: 0,
             next_handshake_seq_no: 0,
             transcript,
             replay: ReplayWindow::new(),
@@ -214,10 +213,6 @@ impl Engine {
         self.timers.set_handshake_deadline(deadline);
     }
 
-    pub fn start_handshake(&mut self, now: Instant) {
-        self.timers.start_handshake(now);
-    }
-
     /// Restore an already emitted hybrid ClientHello and its outstanding timers.
     pub fn inject_hybrid_client_hello(&mut self, fragment: &[u8], timers: HandshakeTimers) {
         self.timers = timers;
@@ -233,9 +228,9 @@ impl Engine {
         self.sequence_epoch_0.sequence_number += 1;
     }
 
-    /// Whether anything of the peer was queued or handled.
+    /// Whether a handshake message of the peer was taken, or a part of one.
     pub fn has_input(&self) -> bool {
-        self.peer_handshake_seq_no != 0 || !self.queue_rx.is_empty()
+        !self.handshakes.is_unused()
     }
 
     /// Go on where a server is that has answered the hellos before this message with
@@ -243,7 +238,7 @@ impl Engine {
     ///
     /// The ServerHello has the record sequence number of the hello (RFC 6347, section 4.2.1).
     pub fn continue_after_verify_requests(&mut self, message_seq: u16, record_seq: u64) {
-        self.peer_handshake_seq_no = message_seq;
+        self.handshakes.start_at(message_seq);
         self.next_handshake_seq_no = message_seq;
         self.sequence_epoch_0.sequence_number = record_seq;
     }
@@ -281,274 +276,147 @@ impl Engine {
         &mut self.crypto_context
     }
 
-    /// Unconsumed records for protocol-state validation.
-    pub fn pending_records(&self) -> impl Iterator<Item = &Record> {
-        self.queue_rx
-            .iter()
-            .flat_map(|incoming| incoming.records().iter())
-            .filter(|record| !record.is_handled())
-    }
-
-    /// Queue a datagram and report whether it contains the first ClientHello fragment.
-    pub fn parse_packet(&mut self, packet: &[u8]) -> Result<bool, InternalError> {
+    /// Begin to read a datagram of the peer, or drop it if a handshake would read too much with it.
+    pub fn begin_datagram<'a>(&mut self, packet: &'a [u8]) -> Option<Datagram<'a>> {
         if !self.release_app_data {
-            if count_records(packet) > self.config.max_handshake_records() {
-                return Err(InternalError::too_many_records());
-            }
             let handshake_bytes = self.handshake_bytes.saturating_add(packet.len());
             if handshake_bytes > self.config.max_handshake_bytes() {
                 debug!("Discarding packet: too much for a handshake");
-                return Ok(false);
+                return None;
             }
             self.handshake_bytes = handshake_bytes;
         }
-        let incoming = Incoming::parse_packet(packet, self)?;
-        if let Some(incoming) = incoming {
-            // A reordered protected flight can be retransmitted once keys are ready.
-            // A coalesced flight starts with its plaintext key-establishing records.
-            if !self.peer_encryption_enabled && incoming.first().record().sequence.epoch != 0 {
-                self.recycle_incoming(incoming);
-                return Ok(false);
-            }
-            let is_client_hello = self.insert_incoming(incoming)?;
-            return Ok(is_client_hello);
-        }
-
-        Ok(false)
+        Some(Datagram::new(packet))
     }
 
-    /// Discard ciphertext still awaiting keys after processing the datagram.
-    pub fn discard_undecryptable(&mut self) {
-        if self.peer_encryption_enabled {
-            return;
-        }
-        for incoming in self.queue_rx.iter() {
-            for record in incoming.records().iter() {
-                if record.record().sequence.epoch != 0 {
-                    record.set_handled();
-                }
-            }
-        }
-        self.purge_handled_queue_rx();
-    }
-
-    /// Insert a parsed datagram into the receive queue.
-    fn insert_incoming(&mut self, incoming: Incoming) -> Result<bool, Error> {
-        // Dispatch to specialized handlers
-        if incoming.first().first_handshake().is_some() {
-            self.insert_incoming_handshake(incoming)
-        } else {
-            self.insert_incoming_non_handshake(incoming).map(|_| false)
-        }
-    }
-
-    fn insert_incoming_handshake(&mut self, mut incoming: Incoming) -> Result<bool, Error> {
-        let first_record = incoming.first();
-        let handshake = first_record
-            .first_handshake()
-            .expect("caller ensures handshake");
-
-        let key_current = (
-            handshake.header.message_seq,
-            handshake.header.fragment_offset,
-        );
-
-        let maybe_dupe_seq = incoming
-            .records()
-            .iter()
-            .filter_map(|r| r.first_handshake())
-            .filter_map(|h| h.dupe_triggers_resend())
-            .next();
-
-        // Some MessageType when resent, means we must trigger
-        // an immediate resend of the entire flight. Once the peer is confirmed
-        // to have completed the handshake, a stale plaintext handshake is just
-        // unauthenticated noise (or a replay/amplification attempt) and must not
-        // drive a resend.
-        if let Some(dupe_seq) = maybe_dupe_seq
-            && dupe_seq < self.peer_handshake_seq_no
-            && !self.peer_handshake_confirmed
-            && let Err(error) = self.flight_resend_on_dupe()
-        {
-            self.recycle_incoming(incoming);
-            return Err(error);
-        }
-
-        // Drop old duplicates we've already processed - don't let them block newer messages.
-        if handshake.header.message_seq < self.peer_handshake_seq_no {
-            self.recycle_incoming(incoming);
-            return Ok(false);
-        }
-
-        if self.peer_encryption_enabled && first_record.record().sequence.epoch == 0 {
-            // Keep old plaintext handshake records available long enough to
-            // trigger flight resends above, but never queue or process them as
-            // new messages after peer encryption is enabled.
-            self.recycle_incoming(incoming);
-            return Ok(false);
-        }
-
-        // Reject new handshakes after initial handshake is complete (renegotiation not supported).
-        if self.release_app_data && handshake.header.message_seq >= self.peer_handshake_seq_no {
-            self.recycle_incoming(incoming);
-            return Err(Error::RenegotiationAttempt);
-        }
-
-        // No flight reaches this far past the message we wait for. Queued, the
-        // fragment would hold its slot for the rest of the handshake.
-        let seq = handshake.header.message_seq;
-        let seq_ahead = seq.saturating_sub(self.peer_handshake_seq_no);
-        if seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD {
-            self.recycle_incoming(incoming);
-            return Ok(false);
-        }
-
-        let is_client_hello = first_record.record().sequence.epoch == 0
-            && handshake.header.msg_type == MessageType::ClientHello
-            && handshake.header.message_seq == self.peer_handshake_seq_no;
-
-        let search_result = self.queue_rx.binary_search_by(|item| {
-            let key_other = item
-                .first()
-                .first_handshake()
-                .as_ref()
-                .map(|h| (h.header.message_seq, h.header.fragment_offset))
-                .unwrap_or((u16::MAX, u32::MAX));
-            key_other.cmp(&key_current)
-        });
-
-        match search_result {
-            Err(index) => {
-                let Some(index) = self.make_room(index, &mut incoming) else {
-                    self.recycle_incoming(incoming);
-                    return Ok(false);
-                };
-                // Insert in order of handshake key
-                self.queue_rx.insert(index, incoming);
-            }
-            Ok(_) => {
-                // Exact duplicate handshake fragment
-                self.recycle_incoming(incoming);
-            }
-        }
-
-        Ok(is_client_hello)
-    }
-
-    /// Whether the queue has room for another `incoming`.
+    /// Take the next record of a datagram. False if there is none.
     ///
-    /// Until the peer's keys are installed nothing queued is authenticated, so
-    /// the memory of the queue has a limit too.
-    fn has_room(&self, incoming: &Incoming) -> bool {
-        let fits_bytes = self.peer_encryption_enabled || {
-            let queued = self.queue_rx.memory_of_first(self.queue_rx.len());
-            queued + incoming.memory() <= self.config.max_queue_rx_bytes()
+    /// The states have to run after each record, as it can lead to the keys of the next.
+    pub fn take_record(
+        &mut self,
+        datagram: &mut Datagram<'_>,
+        now: Instant,
+    ) -> Result<bool, Error> {
+        let Some(record) = datagram.next_record(self) else {
+            return Ok(false);
         };
-        self.queue_rx.len() < self.config.max_queue_rx() && fits_bytes
-    }
-
-    /// Make room for the handshake fragment `incoming` at `index`, and return its
-    /// index then. Without room the caller drops it, like one lost in transit.
-    ///
-    /// Until the peer's keys are installed a full queue gives up what the
-    /// handshake reaches later: first records without a fragment, such as a
-    /// ChangeCipherSpec, then the last fragments.
-    fn make_room(&mut self, mut index: usize, incoming: &mut Incoming) -> Option<usize> {
-        if !self.peer_encryption_enabled {
-            incoming.shrink_to_fit();
-            let is_fragment = |queued: &&Incoming| queued.first().first_handshake().is_some();
-            let sooner = self.queue_rx.iter().take(index).filter(is_fragment);
-            let (count, bytes) = sooner.fold((0, incoming.memory()), |(count, bytes), queued| {
-                (count + 1, bytes + queued.memory())
-            });
-            let fits_with_sooner =
-                count < self.config.max_queue_rx() && bytes <= self.config.max_queue_rx_bytes();
-
-            while fits_with_sooner && !self.has_room(incoming) {
-                let others = self
-                    .queue_rx
-                    .iter()
-                    .rposition(|queued| !is_fragment(&queued));
-                let given_up = others.unwrap_or(self.queue_rx.len() - 1);
-                if given_up < index {
-                    index -= 1;
-                }
-                // unwrap: is ok because the queue is not empty if it has no room
-                let given_up = self.queue_rx.remove(given_up).unwrap();
-                self.recycle_incoming(given_up);
+        let content = record.content();
+        let epoch = record.epoch();
+        let result = match record.content_type() {
+            ContentType::ChangeCipherSpec => {
+                // RFC 5246, section 7.1: it is a single byte with the value 1.
+                self.has_change_cipher_spec |= content == [1];
+                Ok(())
             }
-        }
-
-        if self.has_room(incoming) {
-            return Some(index);
-        }
-        debug!("Receive queue full: {:?}", self.queue_rx);
-        None
+            ContentType::Alert => {
+                if epoch == 0 {
+                    // Or anyone could use up what the peer may send.
+                    self.handshake_bytes = self.handshake_bytes.saturating_sub(record.len());
+                }
+                self.take_alert(epoch, content)
+            }
+            ContentType::Handshake => self.take_fragments(epoch, content, now),
+            ContentType::ApplicationData => {
+                let has_room = self.app_data.len() < self.config.max_queue_rx();
+                if has_room && !self.close_notify_received {
+                    self.app_data.push_back(record);
+                    return Ok(true);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        };
+        self.push_buffer(record.into_buffer());
+        result.map(|()| true)
     }
 
-    fn insert_incoming_non_handshake(&mut self, mut incoming: Incoming) -> Result<(), Error> {
-        let first = incoming.first();
-        let seq_current = first.record().sequence;
+    fn take_alert(&mut self, epoch: u16, content: &[u8]) -> Result<(), Error> {
+        let [level, description, ..] = *content else {
+            return Ok(());
+        };
+        let is_protected = epoch != 0;
+        self.alerts
+            .push(ReceivedAlert::new(level, description, is_protected));
 
-        if self.peer_encryption_enabled
-            && seq_current.epoch == 0
-            && first.record().content_type == ContentType::Handshake
-        {
-            self.recycle_incoming(incoming);
+        if is_protected && description == 0 {
+            self.close_notify_received = true;
             return Ok(());
         }
-
-        if self.peer_encryption_enabled {
-            for record in incoming.records().iter() {
-                if record.record().sequence.epoch == 0
-                    && record.record().content_type == ContentType::Handshake
-                {
-                    if record.handshakes().is_empty() {
-                        record.set_handled();
-                    } else {
-                        for handshake in record.handshakes() {
-                            handshake.set_handled();
-                        }
-                    }
-                }
-            }
+        // Anyone can send one that is not protected. Once there are keys it never counts, and before that
+        // the application can want the same.
+        let counts = is_protected
+            || !self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts();
+        if counts && level == 2 {
+            let alert = crate::SecurityError::FatalAlert { description };
+            return Err(Error::SecurityError(alert));
         }
-
-        let search_result = self
-            .queue_rx
-            .binary_search_by_key(&seq_current, |item| item.first().record().sequence);
-
-        match search_result {
-            Err(index) => {
-                if !self.peer_encryption_enabled {
-                    incoming.shrink_to_fit();
-                }
-                // Record order alone cannot justify evicting a queued entry.
-                if self.has_room(&incoming) {
-                    self.queue_rx.insert(index, incoming);
-                } else {
-                    debug!("Receive queue full: {:?}", self.queue_rx);
-                    self.recycle_incoming(incoming);
-                }
-            }
-            Ok(_) => {
-                // Exact duplicate. For epoch 0 these come from resends. Before
-                // peer encryption is enabled, epoch-1 records are queued
-                // undecrypted and bypass the replay window, so duplicates can
-                // land here too. After that, Record::parse replay-checks every
-                // epoch-1 record before it is queued.
-                assert!(seq_current.epoch == 0 || !self.peer_encryption_enabled);
-                self.recycle_incoming(incoming);
-            }
-        }
-
         Ok(())
     }
 
-    fn recycle_incoming(&mut self, incoming: Incoming) {
-        for record in incoming.into_records() {
-            self.push_buffer(record.into_buffer());
+    /// Take the handshake messages in a record, or parts of them. What is after the last that can be read
+    /// is dropped.
+    fn take_fragments(
+        &mut self,
+        epoch: u16,
+        mut content: &[u8],
+        now: Instant,
+    ) -> Result<(), Error> {
+        while let Some((fragment, rest)) = Fragment::split(content) {
+            content = rest;
+            self.take_fragment(epoch, &fragment, now)?;
         }
+        Ok(())
+    }
+
+    fn take_fragment(
+        &mut self,
+        epoch: u16,
+        fragment: &Fragment<'_>,
+        now: Instant,
+    ) -> Result<(), Error> {
+        let msg_type = MessageType::from_u8(fragment.kind);
+        if msg_type == MessageType::HelloRequest {
+            // It is no part of a handshake, and may be ignored (RFC 5246, section 7.4.1.1).
+            return Ok(());
+        }
+        let is_request = msg_type == MessageType::HelloVerifyRequest;
+        if self.is_client && is_request && epoch == 0 && fragment.seq != 0 {
+            // Only the first message of a server can be the one that a client awaits. Another comes from a
+            // server whose secret changed, or from anyone. The ServerHello can have the same number (RFC
+            // 6347, section 4.2.1), so nothing of it is kept.
+            return Ok(());
+        }
+        let is_awaited = self.handshakes.awaits(fragment.seq);
+        match self.handshakes.insert(epoch, fragment)? {
+            Seen::Old if self.asks_for_flight(epoch, fragment) => self.flight_resend_on_dupe(),
+            // There is no renegotiation.
+            Seen::Kept if self.release_app_data => Err(Error::RenegotiationAttempt),
+            Seen::Kept if msg_type == MessageType::ClientHello && is_awaited => {
+                if !self.is_client {
+                    self.timers.start_handshake(now);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a fragment that has come before says that the peer waits for our flight.
+    ///
+    /// It sends its own again then, and only the first fragment of the last message counts.
+    fn asks_for_flight(&self, epoch: u16, fragment: &Fragment<'_>) -> bool {
+        let msg_type = MessageType::from_u8(fragment.kind);
+        let ends_flight = matches!(
+            msg_type,
+            MessageType::ClientHello           // flights 1 and 3
+                | MessageType::HelloVerifyRequest // flight 2
+                | MessageType::ServerHelloDone    // flight 4
+                | MessageType::Finished // flights 5 and 6
+        );
+        // After the handshake only the peer itself can ask for our last flight, as long as it may not
+        // have it (RFC 6347, section 4.2.4).
+        let may_ask = !self.release_app_data || epoch > 0 && msg_type == MessageType::Finished;
+        fragment.offset == 0 && ends_flight && may_ask && !self.peer_handshake_confirmed
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -600,9 +468,6 @@ impl Engine {
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8], now: Instant) -> Output<'a> {
-        // Drain incoming queue of processed records.
-        self.purge_handled_queue_rx();
-
         let buf = match self.poll_app_data(buf) {
             PollOutput::Data(p) => return Output::ApplicationData(p),
             PollOutput::BufferTooSmall { needed } => return Output::BufferTooSmall { needed },
@@ -649,44 +514,21 @@ impl Engine {
             return PollOutput::None(buf);
         }
 
-        let mut unhandled = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .filter(|r| r.record().content_type == ContentType::ApplicationData)
-            .skip_while(|r| r.is_handled());
-
-        let Some(next) = unhandled.next() else {
+        let Some(record) = self.app_data.pop_front() else {
             return PollOutput::None(buf);
         };
-
-        let record_buffer = next.buffer();
-        let fragment = next.record().fragment(record_buffer);
-        let len = fragment.len();
+        let content = record.content();
+        let len = content.len();
 
         if len > buf.len() {
+            self.app_data.push_front(record);
             return PollOutput::BufferTooSmall { needed: len };
         }
 
-        buf[..len].copy_from_slice(fragment);
-        next.set_handled();
+        buf[..len].copy_from_slice(content);
+        self.push_buffer(record.into_buffer());
 
         PollOutput::Data(&buf[..len])
-    }
-
-    fn purge_handled_queue_rx(&mut self) {
-        while let Some(peek) = self.queue_rx.front() {
-            let fully_handled = peek.records().iter().all(|r| r.is_handled());
-
-            if fully_handled {
-                let incoming = self.queue_rx.pop_front().unwrap();
-                incoming
-                    .into_records()
-                    .for_each(|r| self.buffers_free.push(r.into_buffer()));
-            } else {
-                break;
-            }
-        }
     }
 
     fn poll_packet_tx<'a>(&mut self, buf: &'a mut [u8]) -> PollOutput<'a> {
@@ -806,123 +648,73 @@ impl Engine {
         result
     }
 
-    pub fn has_complete_handshake(&mut self, wanted: MessageType) -> bool {
-        self.has_complete_handshake_with_seq(wanted, self.peer_handshake_seq_no)
+    /// Whether the awaited handshake message is whole, whatever its type.
+    pub fn has_awaited_handshake(&self) -> bool {
+        self.handshakes.peek().is_some()
     }
 
-    fn has_complete_handshake_with_seq(&mut self, wanted: MessageType, expected_seq: u16) -> bool {
-        let mut skip_handled = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            // Cap to MAX_DEFRAGMENT_PACKETS to avoid misbehaving peers
-            .take(MAX_DEFRAGMENT_PACKETS)
-            .flat_map(|r| r.handshakes().iter())
-            .skip_while(|h| h.is_handled())
-            .peekable();
-
-        let maybe_first_handshake = skip_handled.peek();
-
-        let Some(first) = maybe_first_handshake else {
-            return false;
-        };
-
-        if first.header.message_seq != expected_seq {
-            return false;
-        }
-
-        if first.header.msg_type != wanted {
-            return false;
-        }
-
-        let wanted_seq = first.header.message_seq;
-        let wanted_length = first.header.length;
-        let mut last_fragment_end = 0;
-
-        for h in skip_handled {
-            // A different seq means we're looking at a different handshake
-            if wanted_seq != h.header.message_seq {
-                continue;
-            }
-
-            // Check fragment contiguity
-            if h.header.fragment_offset != last_fragment_end {
-                return false;
-            }
-            last_fragment_end = h.header.fragment_offset + h.header.fragment_length;
-
-            // Found the last fragment to complete the wanted handshake.
-            if last_fragment_end == wanted_length {
-                return true;
-            }
-        }
-
-        false
+    /// Whether the awaited handshake message is whole, and of this type.
+    pub fn has_complete_handshake(&self, wanted: MessageType) -> bool {
+        let message = self.handshakes.peek();
+        message.is_some_and(|message| message.kind == wanted.as_u8())
     }
 
+    /// The awaited handshake message, once it is whole. Its body goes to `body`.
+    ///
+    /// It is added to the transcript. One of another type ends the handshake. One that cannot be read ends
+    /// it if the peer has protected it. If not, somebody else may have sent it: it is dropped, and the
+    /// same number is awaited again.
     pub fn next_handshake(
         &mut self,
         wanted: MessageType,
-        defragment_buffer: &mut Buf,
-    ) -> Result<Option<Handshake>, InternalError> {
-        if !self.has_complete_handshake(wanted) {
+        body: &mut Buf,
+    ) -> Result<Option<Handshake>, Error> {
+        let Some(message) = self.handshakes.peek() else {
             return Ok(None);
+        };
+        let msg_type = MessageType::from_u8(message.kind);
+        if msg_type != wanted {
+            debug!("Expected {wanted:?} and got {msg_type:?}");
+            return Err(Error::UnexpectedMessage(
+                crate::UnexpectedMessageError::HandshakeOutOfOrder,
+            ));
         }
-
-        let iter = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .skip_while(|r| r.is_handled())
-            .flat_map(|r| r.handshakes().iter().map(move |h| (h, r.buffer())))
-            .skip_while(|(h, _)| h.is_handled());
-
-        // This sets the handled flag on the handshake.
-        // Passing Some(&mut self.transcript) to have defragment write to transcript
-        // before creating the handshake, avoiding borrow conflicts.
-        let handshake = Handshake::defragment(
-            iter,
-            defragment_buffer,
+        let handshake = Handshake::from_body(
+            msg_type,
+            message.seq,
+            &message.body,
             self.cipher_suite,
             self.crypto_context.peer_has_raw_public_key(),
-            Some(&mut self.transcript),
-        )?;
+        );
+        let handshake = match handshake {
+            Ok(handshake) => handshake,
+            Err(_) if self.peer_encryption_enabled => {
+                return Err(Error::UnexpectedMessage(
+                    crate::UnexpectedMessageError::MalformedHandshake,
+                ));
+            }
+            Err(error) => {
+                debug!("Discarding {msg_type:?}: {error}");
+                self.handshakes.discard();
+                return Ok(None);
+            }
+        };
 
-        // Move the expected seq_no along
-        self.peer_handshake_seq_no = handshake.header.message_seq + 1;
-
+        *body = self.handshakes.accept().body;
+        // As if it had come in one fragment (RFC 6347, section 4.2.6).
+        self.transcript
+            .reserve_exact(Handshake::HEADER_LEN + body.len());
+        let whole = Handshake {
+            header: handshake.header,
+            body: Body::Fragment(0..body.len()),
+        };
+        whole.serialize(body, &mut self.transcript);
         Ok(Some(handshake))
     }
 
-    pub(crate) fn next_record(&mut self, ctype: ContentType) -> Option<&Record> {
-        let record = self
-            .queue_rx
-            .iter()
-            .flat_map(|i| i.records().iter())
-            .find(|r| !r.is_handled())?;
-
-        if record.record().content_type != ctype {
-            return None;
-        }
-
-        record.set_handled();
-
-        Some(record)
-    }
-
-    /// Mark any pending ChangeCipherSpec records as handled and purge them.
-    /// We can accumulate multiple ChangeCipherSpec due to resends. Since they
-    /// don't have any Handshake message_seq and each resend gives a new DTLSRecord
-    /// sequence number, we might have multiple.
-    pub fn drop_pending_ccs(&mut self) {
-        for incoming in self.queue_rx.iter() {
-            for record in incoming.records().iter() {
-                if record.record().content_type == ContentType::ChangeCipherSpec {
-                    record.set_handled();
-                }
-            }
-        }
+    /// Whether the peer protects what comes next, if there are keys.
+    pub fn has_change_cipher_spec(&self) -> bool {
+        self.has_change_cipher_spec
     }
 
     /// Create a DTLS record and serialize it into a buffer
@@ -1136,7 +928,12 @@ impl Engine {
         self.buffers_free.push(buffer_full);
 
         // Increment the sequence number for the next handshake message
-        self.next_handshake_seq_no += 1;
+        self.next_handshake_seq_no =
+            self.next_handshake_seq_no
+                .checked_add(1)
+                .ok_or(Error::InvalidState(
+                    crate::InvalidStateError::NoHandshakeNumberLeft,
+                ))?;
 
         // We want to pack as much as possible into the outgoing datagram and
         // remain within the MTU. Fragment the handshake across records as needed.
@@ -1371,11 +1168,6 @@ impl Engine {
     ///                    <------  ServerHello (seq=1)
     pub fn reset_server_for_hello_verify_request(&mut self) {
         self.transcript.clear();
-        // Per RFC 6347 §4.2.2, the next ClientHello (with cookie) has message_seq=1.
-        // We keep peer_handshake_seq_no at 1 (already incremented after first ClientHello).
-        // Clear queued incoming handshakes so the next ClientHello (with cookie)
-        // isn't rejected as a duplicate of the first ClientHello (without cookie).
-        self.queue_rx.clear();
         // Note: Don't clear flight_saved_records here - the HelloVerifyRequest should
         // still be resendable via timeout until we receive the valid ClientHello with cookie.
         // The flight_begin(4) call when processing the cookie-bearing ClientHello will
@@ -1394,8 +1186,8 @@ impl Engine {
         self.transcript.clear();
         // Note: next_handshake_seq_no stays at 1 - the next ClientHello (with cookie)
         // will have message_seq=1 per RFC 6347 §4.2.2.
-        // Note: peer_handshake_seq_no stays at 1 - the next message from server
-        // (ServerHello) will have message_seq=1 per RFC 6347 §4.2.2.
+        // The next message from the server (ServerHello) will have message_seq=1 per
+        // RFC 6347 §4.2.2, and is awaited already.
     }
 
     pub fn transcript_hash(&self, algorithm: HashAlgorithm, out: &mut Buf) {
@@ -1421,37 +1213,11 @@ impl Engine {
         self.cipher_suite = Some(cipher_suite);
     }
 
-    pub fn enable_peer_encryption(&mut self) -> Result<(), InternalError> {
+    /// Decrypt what comes in epoch 1, and take no handshake message of epoch 0 from now on.
+    pub fn enable_peer_encryption(&mut self) {
         debug!("Peer encryption enabled");
         self.peer_encryption_enabled = true;
-
-        let maybe_index_epoch1 = self
-            .queue_rx
-            .iter()
-            .position(|i| i.records().iter().any(|r| r.record().sequence.epoch == 1));
-
-        let Some(index_epoch1) = maybe_index_epoch1 else {
-            return Ok(());
-        };
-
-        // Now decrypt all entries remaining.
-        let all = self.queue_rx.split_off(index_epoch1);
-
-        for incoming in all {
-            let unhandled = incoming.into_records().filter(|r| !r.is_handled());
-            let mut failures = 0;
-
-            for record in unhandled {
-                let buf = record.into_buffer();
-                let parsed = Incoming::parse_with_failures(&buf, self, &mut failures);
-                self.buffers_free.push(buf);
-                if let Some(incoming) = parsed? {
-                    self.insert_incoming(incoming)?;
-                }
-            }
-        }
-
-        Ok(())
+        self.handshakes.raise(1);
     }
 
     fn peer_iv(&self) -> Iv {
@@ -1531,125 +1297,6 @@ impl RecordHandler for Engine {
 
     fn push_buffer(&mut self, buffer: Buf) {
         Engine::push_buffer(self, buffer);
-    }
-
-    fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
-        let epoch = record.record().sequence.epoch;
-
-        if record.record().content_type == ContentType::ChangeCipherSpec
-            && epoch == 0
-            && record.record().fragment(record.buffer()) != [1]
-        {
-            // RFC 5246 section 7.1: the message is a single byte of value 1.
-            trace!("Discarding malformed CCS record");
-            self.push_buffer(record.into_buffer());
-            return Ok(None);
-        }
-
-        if record.record().content_type == ContentType::ChangeCipherSpec
-            && epoch == 0
-            && self.peer_encryption_enabled
-        {
-            // DTLS 1.2 peers may retransmit their last handshake flight after
-            // we have already enabled peer encryption. A late plaintext CCS is
-            // no longer actionable; queuing it would leave an unhandled control
-            // record in queue_rx and prevent handled app-data records behind it
-            // from being purged.
-            self.push_buffer(record.into_buffer());
-            return Ok(None);
-        }
-
-        if record.record().content_type == ContentType::Handshake
-            && epoch == 0
-            && self.peer_encryption_enabled
-        {
-            // A stale plaintext handshake can request our previous flight, but
-            // must not discard authenticated records alongside it in this datagram.
-            let dupe_seq = record
-                .first_handshake()
-                .and_then(|handshake| handshake.dupe_triggers_resend());
-            self.push_buffer(record.into_buffer());
-            if dupe_seq.is_some_and(|seq| seq < self.peer_handshake_seq_no)
-                && !self.peer_handshake_confirmed
-            {
-                self.flight_resend_on_dupe()?;
-            }
-            return Ok(None);
-        }
-
-        if record.record().content_type == ContentType::Alert {
-            // Until there are keys, one of epoch 1 is still ciphertext.
-            let is_protected = epoch != 0;
-            if !is_protected || self.peer_encryption_enabled {
-                let fragment = record.record().fragment(record.buffer());
-                if let [level, description, ..] = *fragment {
-                    self.alerts
-                        .push(ReceivedAlert::new(level, description, is_protected));
-                }
-            }
-
-            if !is_protected {
-                // Or anyone could use up what the peer may send.
-                let record_len = record.buffer().len();
-                self.handshake_bytes = self.handshake_bytes.saturating_sub(record_len);
-                if self.peer_encryption_enabled || self.config.ignore_unprotected_alerts() {
-                    // Epoch 0 alerts are unauthenticated. Post-handshake they are always
-                    // discarded, and before it the application can want that too.
-                    self.push_buffer(record.into_buffer());
-                    return Ok(None);
-                }
-
-                let fatal_description = {
-                    let fragment = record.record().fragment(record.buffer());
-                    (fragment.len() >= 2 && fragment[0] == 2).then(|| fragment[1])
-                };
-                self.push_buffer(record.into_buffer());
-
-                if let Some(description) = fatal_description {
-                    return Err(Error::SecurityError(crate::SecurityError::FatalAlert {
-                        description,
-                    }));
-                }
-
-                return Ok(None);
-            }
-
-            if !self.peer_encryption_enabled {
-                // A CCS earlier in this datagram may enable authentication.
-                // Otherwise discard_undecryptable() will discard this record.
-                return Ok(Some(record));
-            }
-
-            let alert = {
-                let fragment = record.record().fragment(record.buffer());
-                (fragment.len() >= 2).then(|| (fragment[0], fragment[1]))
-            };
-            self.push_buffer(record.into_buffer());
-
-            if let Some((level, description)) = alert {
-                if description == 0 {
-                    self.close_notify_received = true;
-                    return Ok(None);
-                }
-
-                if level == 2 {
-                    return Err(Error::SecurityError(crate::SecurityError::FatalAlert {
-                        description,
-                    }));
-                }
-            }
-
-            return Ok(None);
-        }
-
-        if self.close_notify_received
-            && record.record().content_type == ContentType::ApplicationData
-        {
-            self.push_buffer(record.into_buffer());
-            return Ok(None);
-        }
-
-        Ok(Some(record))
     }
 
     fn is_peer_encryption_enabled(&self) -> bool {
@@ -1742,11 +1389,44 @@ mod tests {
         }
     }
 
+    fn try_to_give(engine: &mut Engine, packet: &[u8]) -> Result<(), Error> {
+        let mut datagram = engine.begin_datagram(packet).expect("no limit of bytes");
+        while engine.take_record(&mut datagram, Instant::now())? {}
+        Ok(())
+    }
+
+    fn give(engine: &mut Engine, packet: &[u8]) {
+        try_to_give(engine, packet).expect("take or drop a packet");
+    }
+
+    /// A record of epoch 0.
+    fn record(content_type: ContentType, content: &[u8]) -> Vec<u8> {
+        let mut record = vec![content_type.as_u8(), 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1];
+        record.extend_from_slice(&(content.len() as u16).to_be_bytes());
+        record.extend_from_slice(content);
+        record
+    }
+
+    fn message(msg_type: MessageType, seq: u16, body: &[u8]) -> Vec<u8> {
+        let len = body.len() as u8;
+        let mut message = vec![msg_type.as_u8(), 0, 0, len];
+        message.extend_from_slice(&seq.to_be_bytes());
+        message.extend_from_slice(&[0, 0, 0, 0, 0, len]);
+        message.extend_from_slice(body);
+        message
+    }
+
     fn duplicate_handshake(seq: u16) -> Vec<u8> {
-        let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 14, 0, 0, 0];
-        packet.extend_from_slice(&seq.to_be_bytes());
-        packet.extend_from_slice(&[0; 6]);
-        packet
+        let done = message(MessageType::ServerHelloDone, seq, &[]);
+        record(ContentType::Handshake, &done)
+    }
+
+    /// The client sends its Finished again, protected.
+    fn repeat_finished(engine: &mut Engine) {
+        let finished = message(MessageType::Finished, 2, &[0; 12]);
+        engine
+            .take_fragments(1, &finished, Instant::now())
+            .expect("take a repeated Finished");
     }
 
     fn resend_engine(now: Instant) -> Engine {
@@ -1755,7 +1435,7 @@ mod tests {
             .build()
             .expect("valid config");
         let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 3;
+        engine.continue_after_verify_requests(3, 0);
         engine.flight_begin(4);
         engine
             .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
@@ -1770,198 +1450,22 @@ mod tests {
     fn ordered_datagrams_can_arrive_out_of_order() {
         let now = Instant::now();
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 2;
+        engine.continue_after_verify_requests(2, 0);
         let later = [duplicate_handshake(3), duplicate_handshake(4)].concat();
-        engine
-            .parse_packet(&later)
-            .expect("queue sequences 3 and 4 first");
+        give(&mut engine, &later);
         assert_eq!(poll_packets(&mut engine, now).0, 0);
         assert!(!engine.has_complete_handshake(MessageType::ServerHelloDone));
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("queue sequence 2 later");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, now).0, 0);
 
-        let mut buffer = engine.pop_buffer();
+        let mut body = Buf::new();
         for seq in 2..=4 {
             let handshake = engine
-                .next_handshake(MessageType::ServerHelloDone, &mut buffer)
+                .next_handshake(MessageType::ServerHelloDone, &mut body)
                 .expect("reassemble in message order")
                 .expect("expected sequence is now available");
             assert_eq!(handshake.header.message_seq, seq);
             assert_eq!(poll_packets(&mut engine, now).0, 0);
-        }
-        engine.push_buffer(buffer);
-    }
-
-    #[test]
-    fn fragment_too_far_ahead_is_not_queued() {
-        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 2;
-        let furthest = 2 + MAX_HANDSHAKE_SEQ_AHEAD;
-
-        engine
-            .parse_packet(&duplicate_handshake(furthest + 1))
-            .expect("discard fragment no flight reaches");
-        assert!(engine.queue_rx.is_empty());
-
-        engine
-            .parse_packet(&duplicate_handshake(furthest))
-            .expect("queue last fragment a flight reaches");
-        assert_eq!(engine.queue_rx.len(), 1);
-    }
-
-    #[test]
-    fn full_queue_keeps_fragments_needed_first() {
-        let config = Config::builder()
-            .max_queue_rx(2)
-            .build()
-            .expect("valid config");
-        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        engine.peer_handshake_seq_no = 2;
-        for seq in [4, 5] {
-            engine
-                .parse_packet(&duplicate_handshake(seq))
-                .expect("fill the queue");
-        }
-
-        // Later than everything queued, so there is nothing to give up for it.
-        engine
-            .parse_packet(&duplicate_handshake(6))
-            .expect("drop fragment that does not fit");
-        // Needed before the last entry, which makes way.
-        engine
-            .parse_packet(&duplicate_handshake(3))
-            .expect("queue fragment needed sooner");
-
-        let queued: Vec<u16> = engine
-            .queue_rx
-            .iter()
-            .filter_map(|incoming| incoming.first().first_handshake())
-            .map(|handshake| handshake.header.message_seq)
-            .collect();
-        assert_eq!(queued, [3, 4]);
-    }
-
-    #[test]
-    fn full_queue_keeps_fragment_when_other_record_arrives() {
-        let config = Config::builder()
-            .max_queue_rx(2)
-            .build()
-            .expect("valid config");
-        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        let mut fragment = duplicate_handshake(1);
-        fragment[10] = 5; // record sequence
-        engine.parse_packet(&fragment).expect("queue fragment");
-
-        // Both sort before the fragment by record sequence. The second one
-        // finds the queue full.
-        for record_seq in [0, 1] {
-            let change_cipher_spec = [20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, record_seq, 0, 1, 1];
-            engine
-                .parse_packet(&change_cipher_spec)
-                .expect("queue or drop record");
-        }
-
-        let queued: Vec<u16> = engine
-            .queue_rx
-            .iter()
-            .filter_map(|incoming| incoming.first().first_handshake())
-            .map(|handshake| handshake.header.message_seq)
-            .collect();
-        assert_eq!(queued, [1]);
-        assert_eq!(engine.queue_rx.len(), 2);
-    }
-
-    #[test]
-    fn queue_has_a_limit_in_bytes_until_peer_keys_are_installed() {
-        let datagram = |seq: u16, body: usize| {
-            let mut packet = duplicate_handshake(seq);
-            packet[11..13].copy_from_slice(&(12 + body as u16).to_be_bytes());
-            packet[15..17].copy_from_slice(&(body as u16).to_be_bytes());
-            packet[23..25].copy_from_slice(&(body as u16).to_be_bytes());
-            packet.resize(25 + body, 0);
-            packet
-        };
-        let config = Config::builder()
-            .max_queue_rx_bytes(4096)
-            .build()
-            .expect("valid config");
-        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        let queue = |engine: &mut Engine, seq, body| {
-            engine
-                .parse_packet(&datagram(seq, body))
-                .expect("queue or drop fragment");
-            let queued: Vec<u16> = engine
-                .queue_rx
-                .iter()
-                .filter_map(|incoming| incoming.first().first_handshake())
-                .map(|handshake| handshake.header.message_seq)
-                .collect();
-            queued
-        };
-
-        assert_eq!(queue(&mut engine, 5, 1200), [5]);
-        assert_eq!(queue(&mut engine, 3, 600), [3, 5]);
-        assert_eq!(queue(&mut engine, 4, 1200), [3, 4, 5]);
-        // Later than all others, so it is dropped.
-        assert_eq!(queue(&mut engine, 6, 1200), [3, 4, 5]);
-        // Too large on its own, and too large with what sorts before it. Neither
-        // costs an entry.
-        assert_eq!(queue(&mut engine, 2, 4096), [3, 4, 5]);
-        assert_eq!(queue(&mut engine, 5, 3000), [3, 4, 5]);
-        // Needed sooner, and larger than the last entry.
-        assert_eq!(queue(&mut engine, 2, 2200), [2, 3]);
-        assert!(engine.queue_rx.memory_of_first(usize::MAX) <= 4096);
-
-        let incoming = Incoming::parse_packet(&datagram(6, 4096), &mut engine);
-        let mut incoming = incoming.expect("parse").expect("record");
-        engine.peer_encryption_enabled = true;
-        assert_eq!(engine.make_room(2, &mut incoming), Some(2));
-    }
-
-    fn change_cipher_spec(record_seq: u8) -> [u8; 14] {
-        [20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, record_seq, 0, 1, 1]
-    }
-
-    #[test]
-    fn full_queue_gives_up_change_cipher_spec_before_fragments() {
-        let config = Config::builder()
-            .max_queue_rx(2)
-            .build()
-            .expect("valid config");
-        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        let mut fragment = duplicate_handshake(1);
-        fragment[10] = 5; // record sequence
-        engine.parse_packet(&fragment).expect("queue fragment");
-        // Sorts before the fragment by record sequence.
-        engine
-            .parse_packet(&change_cipher_spec(0))
-            .expect("queue record");
-        assert!(engine.queue_rx[0].first().first_handshake().is_none());
-
-        // Needed later than the first fragment, which stays.
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("queue fragment");
-        let queued: Vec<Option<u16>> = engine
-            .queue_rx
-            .iter()
-            .map(|incoming| incoming.first().first_handshake())
-            .map(|handshake| handshake.map(|handshake| handshake.header.message_seq))
-            .collect();
-        assert_eq!(queued, [Some(1), Some(2)]);
-    }
-
-    #[test]
-    fn malformed_change_cipher_spec_is_not_queued() {
-        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        for body in [&[][..], &[0], &[2], &[1, 1], &[1; 500]] {
-            let mut record = vec![20, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 7];
-            record.extend_from_slice(&(body.len() as u16).to_be_bytes());
-            record.extend_from_slice(body);
-            engine.parse_packet(&record).expect("drop record");
-            assert!(engine.queue_rx.is_empty(), "{body:?}");
         }
     }
 
@@ -1977,23 +1481,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_record_does_not_keep_a_large_buffer() {
-        let mut engine = engine_with_large_free_buffers();
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("queue fragment");
-        assert_eq!(engine.queue_rx.len(), 1);
-        assert!(engine.queue_rx.memory_of_first(1) < 500);
-
-        let mut engine = engine_with_large_free_buffers();
-        engine
-            .parse_packet(&change_cipher_spec(0))
-            .expect("queue record");
-        assert_eq!(engine.queue_rx.len(), 1);
-        assert!(engine.queue_rx.memory_of_first(1) < 500);
-    }
-
-    #[test]
     fn saved_flight_does_not_keep_large_buffers() {
         let mut engine = engine_with_large_free_buffers();
         engine
@@ -2001,42 +1488,6 @@ mod tests {
             .expect("save a record");
         assert_eq!(engine.flight_saved_records.len(), 1);
         assert!(engine.flight_saved_records[0].fragment.memory() < 500);
-    }
-
-    #[test]
-    fn default_queue_holds_as_many_datagrams_as_max_queue_rx() {
-        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        let max = engine.config.max_queue_rx();
-        for i in (0..max as u32).rev() {
-            // Of one message, so that all are within a flight.
-            let mut packet = duplicate_handshake(1);
-            packet[11..13].copy_from_slice(&(12 + 1475u16).to_be_bytes());
-            packet[14..17].copy_from_slice(&[0, 0xff, 0xff]);
-            packet[19..22].copy_from_slice(&(i * 1475).to_be_bytes()[1..]);
-            packet[23..25].copy_from_slice(&1475u16.to_be_bytes());
-            packet.resize(1500, 0);
-            engine.parse_packet(&packet).expect("queue fragment");
-        }
-        assert_eq!(engine.queue_rx.len(), max);
-    }
-
-    #[test]
-    fn full_queue_keeps_its_entries_once_peer_keys_are_installed() {
-        let config = Config::builder()
-            .max_queue_rx(1)
-            .build()
-            .expect("valid config");
-        let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("fill the queue");
-        let mut incoming = Incoming::parse_packet(&duplicate_handshake(0), &mut engine)
-            .expect("parse fragment")
-            .expect("packet contains a record");
-        engine.peer_encryption_enabled = true;
-
-        assert_eq!(engine.make_room(0, &mut incoming), None);
-        assert_eq!(engine.queue_rx.len(), 1);
     }
 
     #[test]
@@ -2048,9 +1499,7 @@ mod tests {
         engine.handle_timeout(resend_at).expect("advance time");
         assert_eq!(poll_packets(&mut engine, resend_at).0, 0);
 
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("first duplicate");
+        give(&mut engine, &duplicate_handshake(1));
         let (packets, deadline) = poll_packets(&mut engine, resend_at);
         assert_eq!(packets, 1);
         assert_eq!(deadline, resend_at + engine.timers.rto());
@@ -2061,9 +1510,7 @@ mod tests {
         assert!(deadline > initial_deadline + Duration::from_secs(1));
 
         for seq in [1, 2, 1, 2] {
-            engine
-                .parse_packet(&duplicate_handshake(seq))
-                .expect("further duplicate");
+            give(&mut engine, &duplicate_handshake(seq));
             assert_eq!(poll_packets(&mut engine, resend_at), (0, deadline));
         }
         engine
@@ -2076,9 +1523,7 @@ mod tests {
         let (packets, next_deadline) = poll_packets(&mut engine, deadline);
         assert_eq!(packets, 1);
         assert!(next_deadline - deadline > deadline - resend_at);
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("duplicate after timer resend");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, deadline), (0, next_deadline));
 
         engine.flight_begin(6);
@@ -2086,9 +1531,7 @@ mod tests {
             .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
             .expect("save new flight");
         assert_eq!(poll_packets(&mut engine, deadline).0, 1);
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("new flight duplicate");
+        give(&mut engine, &duplicate_handshake(2));
         assert_eq!(poll_packets(&mut engine, deadline).0, 1);
     }
 
@@ -2097,11 +1540,10 @@ mod tests {
         let now = Instant::now();
         let mut engine = resend_engine(now);
         engine.flight_stop_resend_timers();
+        engine.release_application_data();
         poll_packets(&mut engine, now);
 
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("first final-flight duplicate");
+        repeat_finished(&mut engine);
         let (packets, deadline) = poll_packets(&mut engine, now);
         assert_eq!(packets, 1);
         assert_eq!(deadline, now + engine.timers.rto());
@@ -2110,16 +1552,12 @@ mod tests {
             .expect("final-flight cooldown remains armed");
         assert_eq!(poll_packets(&mut engine, now), (0, deadline));
         assert!(deadline < now + Duration::from_secs(10));
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("further final-flight duplicate");
+        repeat_finished(&mut engine);
         assert_eq!(poll_packets(&mut engine, now), (0, deadline));
 
         engine.handle_timeout(deadline).expect("expire cooldown");
         assert_eq!(poll_packets(&mut engine, deadline).0, 0);
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("retry after cooldown");
+        repeat_finished(&mut engine);
         let (packets, next_deadline) = poll_packets(&mut engine, deadline);
         assert_eq!(packets, 1);
         assert_eq!(next_deadline, deadline + engine.timers.rto());
@@ -2131,13 +1569,166 @@ mod tests {
     }
 
     #[test]
+    fn only_a_protected_finished_asks_for_the_last_flight() {
+        let now = Instant::now();
+        let mut engine = resend_engine(now);
+        engine.flight_stop_resend_timers();
+        engine.release_application_data();
+        let finished = message(MessageType::Finished, 2, &[0; 12]);
+        give(&mut engine, &record(ContentType::Handshake, &finished));
+        give(&mut engine, &duplicate_handshake(2));
+        let key_exchange = message(MessageType::ClientKeyExchange, 1, &[0; 12]);
+        engine
+            .take_fragments(1, &key_exchange, now)
+            .expect("take a repeated message");
+        assert_eq!(poll_packets(&mut engine, now).0, 0);
+
+        repeat_finished(&mut engine);
+        assert_eq!(poll_packets(&mut engine, now).0, 1);
+    }
+
+    /// Of a repeated message, the first fragment asks for our flight and the others do not.
+    #[test]
+    fn a_repeated_message_asks_for_our_flight_once() {
+        let now = Instant::now();
+        let fragment = |offset: u8| {
+            let mut fragment = message(MessageType::ClientHello, 1, &[0; 10]);
+            fragment[3] = 20;
+            fragment[8] = offset;
+            record(ContentType::Handshake, &fragment)
+        };
+        let mut engine = resend_engine(now);
+        give(&mut engine, &fragment(10));
+        assert_eq!(poll_packets(&mut engine, now).0, 0);
+        give(&mut engine, &fragment(0));
+        assert_eq!(poll_packets(&mut engine, now).0, 1);
+    }
+
+    #[test]
+    fn only_the_last_message_of_a_flight_asks_for_ours() {
+        let now = Instant::now();
+        for kind in 1..=u8::MAX {
+            let mut engine = resend_engine(now);
+            let kind = MessageType::from_u8(kind);
+            give(
+                &mut engine,
+                &record(ContentType::Handshake, &message(kind, 0, &[0])),
+            );
+            let ends_flight = [
+                MessageType::ClientHello,
+                MessageType::HelloVerifyRequest,
+                MessageType::ServerHelloDone,
+                MessageType::Finished,
+            ]
+            .contains(&kind);
+            let packets = poll_packets(&mut engine, now).0;
+            assert_eq!(packets, usize::from(ends_flight), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_change_cipher_spec_does_not_count() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        for body in [&[][..], &[0], &[2], &[1, 1], &[1; 500]] {
+            give(&mut engine, &record(ContentType::ChangeCipherSpec, body));
+            assert!(!engine.has_change_cipher_spec(), "{body:?}");
+        }
+        give(&mut engine, &record(ContentType::ChangeCipherSpec, &[1]));
+        assert!(engine.has_change_cipher_spec());
+    }
+
+    #[test]
+    fn a_plaintext_message_that_cannot_be_read_is_as_if_it_never_came() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        let done = MessageType::ServerHelloDone;
+        let mut body = Buf::new();
+        let wrong = record(ContentType::Handshake, &message(done, 0, &[1, 2]));
+        give(&mut engine, &wrong);
+        assert!(engine.next_handshake(done, &mut body) == Ok(None));
+        assert!(engine.transcript().is_empty());
+
+        give(&mut engine, &duplicate_handshake(0));
+        let taken = engine.next_handshake(done, &mut body).expect("read it");
+        assert_eq!(taken.expect("the message").header.message_seq, 0);
+        assert_eq!(engine.transcript(), message(done, 0, &[]));
+    }
+
+    #[test]
+    fn a_protected_message_that_cannot_be_read_is_an_error() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        engine.enable_peer_encryption();
+        let done = MessageType::ServerHelloDone;
+        engine
+            .take_fragments(1, &message(done, 0, &[1, 2]), Instant::now())
+            .expect("it is whole");
+        assert!(matches!(
+            engine.next_handshake(done, &mut Buf::new()),
+            Err(Error::UnexpectedMessage(
+                crate::UnexpectedMessageError::MalformedHandshake
+            ))
+        ));
+    }
+
+    #[test]
+    fn a_message_of_another_type_is_an_error_and_a_hello_request_is_ignored() {
+        let wanted = MessageType::ServerHello;
+        let done = MessageType::ServerHelloDone;
+        let verify = MessageType::HelloVerifyRequest;
+        for (is_client, seq, other) in [(true, 0, done), (true, 0, verify), (false, 1, verify)] {
+            let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+            engine.set_client(is_client);
+            engine.handshakes.start_at(seq);
+            let request = message(MessageType::HelloRequest, seq, &[]);
+            give(&mut engine, &record(ContentType::Handshake, &request));
+            let mut body = Buf::new();
+            assert!(engine.next_handshake(wanted, &mut body) == Ok(None));
+            let other = message(other, seq, &[]);
+            give(&mut engine, &record(ContentType::Handshake, &other));
+            assert!(matches!(
+                engine.next_handshake(wanted, &mut body),
+                Err(Error::UnexpectedMessage(
+                    crate::UnexpectedMessageError::HandshakeOutOfOrder
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_protected_verify_request_is_an_error() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        engine.set_client(true);
+        engine.handshakes.start_at(1);
+        engine.enable_peer_encryption();
+        let request = message(MessageType::HelloVerifyRequest, 1, &[]);
+        engine
+            .take_fragments(1, &request, Instant::now())
+            .expect("it is whole");
+        assert!(matches!(
+            engine.next_handshake(MessageType::Finished, &mut Buf::new()),
+            Err(Error::UnexpectedMessage(
+                crate::UnexpectedMessageError::HandshakeOutOfOrder
+            ))
+        ));
+    }
+
+    /// Each hello without a cookie takes a number of both sides.
+    #[test]
+    fn the_numbers_of_messages_do_not_overflow() {
+        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+        engine.continue_after_verify_requests(u16::MAX - 1, 0);
+        let mut send = || engine.create_handshake(MessageType::HelloVerifyRequest, |_, _| Ok(()));
+        assert_eq!(send(), Ok(()));
+        let error = crate::InvalidStateError::NoHandshakeNumberLeft;
+        assert_eq!(send(), Err(Error::InvalidState(error)));
+    }
+
+    #[test]
     fn duplicate_cooldown_starts_when_resend_is_emitted() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
         engine.flight_stop_resend_timers();
-        engine
-            .parse_packet(&duplicate_handshake(1))
-            .expect("queue final-flight resend");
+        engine.release_application_data();
+        repeat_finished(&mut engine);
         assert!(matches!(
             engine.poll_output(&mut [], now),
             Output::BufferTooSmall { .. }
@@ -2151,44 +1742,8 @@ mod tests {
         let (packets, deadline) = poll_packets(&mut engine, emitted_at);
         assert_eq!(packets, 1);
         assert_eq!(deadline, emitted_at + engine.timers.rto());
-        engine
-            .parse_packet(&duplicate_handshake(2))
-            .expect("suppress duplicate during cooldown");
+        repeat_finished(&mut engine);
         assert_eq!(poll_packets(&mut engine, emitted_at), (0, deadline));
-    }
-
-    #[test]
-    fn duplicate_datagram_recycles_its_pooled_buffer() {
-        let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        let packet = [
-            0x14, 0xFE, 0xFD, // ChangeCipherSpec, DTLS 1.2.
-            0, 0, // Epoch 0.
-            0, 0, 0, 0, 0, 1, // Record sequence 1.
-            0, 1, 1, // Fragment length 1 and ChangeCipherSpec body.
-        ];
-        engine.parse_packet(&packet).expect("queue first datagram");
-        let mut output = [0u8; 2048];
-        assert!(matches!(
-            engine.poll_output(&mut output, Instant::now()),
-            Output::Timeout(_)
-        ));
-
-        let mut buffer = engine.pop_buffer();
-        buffer.resize(2048, 0xAA);
-        engine.push_buffer(buffer);
-
-        engine
-            .parse_packet(&packet)
-            .expect("discard duplicate datagram");
-        assert!(matches!(
-            engine.poll_output(&mut output, Instant::now()),
-            Output::Timeout(_)
-        ));
-        assert_eq!(engine.queue_rx.len(), 1);
-        assert!(
-            engine.pop_buffer().into_vec().capacity() >= 2048,
-            "discarding a duplicate must preserve its reusable receive allocation"
-        );
     }
 
     #[test]

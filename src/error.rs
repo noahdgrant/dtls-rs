@@ -71,6 +71,14 @@ pub enum UnexpectedMessageError {
     UnrecognizedAutoServerResponse,
     /// A record from a handshake epoch remained when entering application data.
     UnexpectedEpoch,
+    /// A DTLS 1.2 handshake message came where another one belongs.
+    HandshakeOutOfOrder,
+    /// A protected handshake message could not be read.
+    MalformedHandshake,
+    /// Two fragments of a protected handshake message did not agree.
+    ContradictingFragments,
+    /// A protected handshake message does not fit in `max_queue_rx_bytes`.
+    MessageTooLarge,
     /// A DTLS 1.2 `ServerKeyExchange` omitted its required signature.
     ServerKeyExchangeWithoutSignature,
     /// A PSK `ServerKeyExchange` was received while processing an ECDHE suite.
@@ -125,6 +133,8 @@ pub enum InvalidStateError {
     ExporterMasterSecretNotDerived,
     /// Extended master secret was negotiated, but the session hash was not captured.
     ExtendedMasterSecretSessionHashMissing,
+    /// The peer made us send so many handshake messages that no number is left for the next one.
+    NoHandshakeNumberLeft,
     /// A verified ClientHello was given to what is not a new DTLS 1.2 server, or was not taken by it
     /// because its limits are too small.
     ClientHelloNotTaken,
@@ -837,6 +847,18 @@ impl fmt::Display for UnexpectedMessageError {
                     "pending record in unexpected epoch at handshake completion"
                 )
             }
+            Self::HandshakeOutOfOrder => {
+                write!(f, "a handshake message came where another one belongs")
+            }
+            Self::MalformedHandshake => {
+                write!(f, "a protected handshake message could not be read")
+            }
+            Self::ContradictingFragments => {
+                write!(f, "fragments of a protected handshake message contradict")
+            }
+            Self::MessageTooLarge => {
+                write!(f, "a protected handshake message is larger than the limit")
+            }
             Self::ServerKeyExchangeWithoutSignature => {
                 write!(f, "ServerKeyExchange without signature")
             }
@@ -908,6 +930,9 @@ impl fmt::Display for InvalidStateError {
                     f,
                     "extended master secret negotiated but session hash not captured"
                 )
+            }
+            Self::NoHandshakeNumberLeft => {
+                write!(f, "no number is left for another handshake message")
             }
             Self::ClientHelloNotTaken => {
                 write!(f, "the verified ClientHello did not start a handshake")

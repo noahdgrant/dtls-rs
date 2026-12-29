@@ -1,272 +1,74 @@
-use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::fmt;
-use core::ops::Deref;
-use core::sync::atomic::{AtomicBool, Ordering};
 
-use arrayvec::ArrayVec;
-use nom::error::ErrorKind;
-
+use crate::Error;
 use crate::buffer::{Buf, TmpBuf};
 use crate::crypto::{Aad, Nonce};
-use crate::dtls12::message::{ContentType, DTLSRecord, Handshake, HandshakeFragment, Sequence};
-use crate::{Error, InternalError};
+use crate::dtls12::message::{ContentType, DTLSRecord, Sequence};
 
 /// Records in one datagram that may fail decryption before the rest of the
 /// datagram is discarded unread. Bounds the work a forged datagram can cause.
 const MAX_DECRYPT_FAILURES: usize = 4;
 
-/// Handshake fragments read from one record. The rest is discarded.
-const MAX_HANDSHAKES: usize = 8;
-
-/// Holds both the UDP packet and the parsed result of that packet.
-pub struct Incoming {
-    records: Records,
+/// What has not been read of a datagram.
+pub struct Datagram<'a> {
+    rest: &'a [u8],
+    decrypt_failures: usize,
 }
 
-impl Incoming {
-    pub fn records(&self) -> &Records {
-        &self.records
-    }
-
-    pub fn first(&self) -> &Record {
-        // Invariant: Every Incoming must have at least one Record
-        // or the parser of Incoming returns None.
-        &self.records()[0]
-    }
-
-    pub fn into_records(self) -> impl Iterator<Item = Record> {
-        self.records.records.into_vec().into_iter()
-    }
-
-    /// Free the room that reused buffers have beyond their record.
-    pub fn shrink_to_fit(&mut self) {
-        for record in &mut self.records.records {
-            record.buffer.shrink_to_fit();
-        }
-    }
-
-    /// The memory this holds, in bytes.
-    pub fn memory(&self) -> usize {
-        self.records().iter().map(Record::memory).sum()
-    }
-}
-
-impl Incoming {
-    /// Parse an incoming UDP packet
-    ///
-    /// * `packet` is the data from the UDP socket.
-    /// * `decrypt` provides the decryption operations for encrypted records.
-    ///
-    /// Will surface parser errors.
-    pub fn parse_packet(
-        packet: &[u8],
-        decrypt: &mut dyn RecordHandler,
-    ) -> Result<Option<Self>, InternalError> {
-        Self::parse_with_failures(packet, decrypt, &mut 0)
-    }
-
-    /// Buffered records from one datagram share the count across parse calls.
-    pub fn parse_with_failures(
-        packet: &[u8],
-        decrypt: &mut dyn RecordHandler,
-        decrypt_failures: &mut usize,
-    ) -> Result<Option<Self>, InternalError> {
-        // Parse records directly from packet, copying each record ONCE into its own buffer
-        let records = Records::parse(packet, decrypt, decrypt_failures)?;
-
-        Ok(Self::from_records(records))
-    }
-
-    /// Returns `None` without records: for replayed frames, we discard them.
-    fn from_records(records: Records) -> Option<Self> {
-        (!records.is_empty()).then_some(Incoming { records })
-    }
-}
-
-/// A number of records parsed from a single UDP packet.
-///
-/// Holds no more than what arrived. Before the handshake has keys anyone can
-/// queue records, so unused room would be memory that a small datagram takes.
-#[derive(Debug)]
-pub struct Records {
-    pub records: Box<[Record]>,
-}
-
-impl Records {
-    pub fn parse(
-        packet: &[u8],
-        decrypt: &mut dyn RecordHandler,
-        decrypt_failures: &mut usize,
-    ) -> Result<Records, InternalError> {
-        let mut parsed_records: ArrayVec<Record, 8> = ArrayVec::new();
-        let result = Self::parse_records(packet, decrypt, decrypt_failures, &mut parsed_records);
-        if let Err(error) = result {
-            for record in parsed_records {
-                decrypt.push_buffer(record.into_buffer());
-            }
-            return Err(error);
-        }
-
-        let mut records = Vec::with_capacity(parsed_records.len());
-        for record in parsed_records {
-            if let Some(record) = decrypt.classify_record(record)? {
-                records.push(record);
-            }
-        }
-
-        Ok(records.into())
-    }
-
-    fn parse_records(
-        mut packet: &[u8],
-        decrypt: &mut dyn RecordHandler,
-        decrypt_failures: &mut usize,
-        parsed_records: &mut ArrayVec<Record, 8>,
-    ) -> Result<(), InternalError> {
-        // Find record boundaries and copy each record ONCE from the packet
-        while !packet.is_empty() {
-            if *decrypt_failures >= MAX_DECRYPT_FAILURES {
-                trace!("Discarding rest of datagram: {decrypt_failures} records failed decryption");
-                break;
-            }
-
-            if packet.len() < DTLSRecord::HEADER_LEN {
-                return Err(InternalError::parse_incomplete());
-            }
-
-            let length_bytes: [u8; 2] = packet[DTLSRecord::LENGTH_OFFSET].try_into().unwrap();
-            let length = u16::from_be_bytes(length_bytes) as usize;
-            let record_end = DTLSRecord::HEADER_LEN + length;
-
-            if packet.len() < record_end {
-                return Err(InternalError::parse_incomplete());
-            }
-
-            // This is the ONLY copy: packet -> record buffer
-            let record_slice = &packet[..record_end];
-            let record = Record::parse(record_slice, decrypt, decrypt_failures)?;
-            if let Some(record) = record {
-                if let Err(error) = parsed_records.try_push(record) {
-                    decrypt.push_buffer(error.element().into_buffer());
-                    return Err(InternalError::too_many_records());
-                }
-            } else {
-                trace!("Discarding replayed rec");
-            }
-
-            packet = &packet[record_end..];
-        }
-
-        // The receive queue preserves each datagram's internal order. Reject an
-        // unordered datagram before classifying controls or retaining any of it,
-        // so a subsequent clean retransmission can recover. The caller recycles
-        // all parsed records through the normal parser-error cleanup path.
-        if !Self::is_ordered(parsed_records, decrypt.is_peer_encryption_enabled()) {
-            return Err(InternalError::parse(ErrorKind::Verify));
-        }
-
-        Ok(())
-    }
-
-    fn is_ordered(records: &[Record], peer_encryption_enabled: bool) -> bool {
-        let mut previous_epoch = 0;
-        let mut previous_seq = None;
-        let mut seen_ccs = false;
-
-        for record in records {
-            let header = record.record();
-            let epoch = header.sequence.epoch;
-            // An unprotected alert is acted on or discarded at once and never queued,
-            // so it can be anywhere.
-            if header.content_type == ContentType::Alert && epoch == 0 {
-                continue;
-            }
-            // After peer encryption is enabled, late plaintext records are
-            // discarded separately and may trail authenticated application data.
-            if !peer_encryption_enabled && epoch < previous_epoch {
-                return false;
-            }
-            previous_epoch = epoch;
-
-            if header.content_type == ContentType::ChangeCipherSpec {
-                seen_ccs = true;
-            }
-            if header.content_type != ContentType::Handshake {
-                continue;
-            }
-            if !peer_encryption_enabled && seen_ccs && epoch == 0 {
-                return false;
-            }
-            // A queued future-epoch Finished is still ciphertext until CCS has
-            // enabled decryption; its bytes cannot be treated as message_seq.
-            if epoch > 0 && !peer_encryption_enabled {
-                continue;
-            }
-
-            // Check the full payload, including messages beyond the bounded
-            // parsed handshake list. Match its handling of malformed tails.
-            let mut fragment = header.fragment(record.buffer());
-            while !fragment.is_empty() {
-                let Ok((body, handshake)) = Handshake::parse_header(fragment) else {
-                    break;
-                };
-                let Some(remaining) = body.get(handshake.fragment_length as usize..) else {
-                    break;
-                };
-                let seq = handshake.message_seq;
-                if previous_seq.is_some_and(|previous| seq < previous) {
-                    return false;
-                }
-                // Equal sequences are normal for fragments of one message.
-                previous_seq = Some(seq);
-                fragment = remaining;
-            }
-        }
-        true
-    }
-}
-
-impl From<Vec<Record>> for Records {
-    fn from(records: Vec<Record>) -> Self {
-        Records {
-            records: records.into_boxed_slice(),
-        }
-    }
-}
-
-impl Deref for Records {
-    type Target = [Record];
-
-    fn deref(&self) -> &Self::Target {
-        &self.records
-    }
-}
-
+/// A record in plaintext: it was not protected, or it is authenticated.
 pub struct Record {
     buffer: Buf,
-    // Box is here to reduce the size of the Record struct
-    // to be passed in register instead of using memmove.
-    parsed: Box<ParsedRecord>,
+    header: DTLSRecord,
+}
+
+impl<'a> Datagram<'a> {
+    pub fn new(bytes: &'a [u8]) -> Self {
+        Datagram {
+            rest: bytes,
+            decrypt_failures: 0,
+        }
+    }
+
+    /// The next record. `None` at the end, at a record that is cut short, and after
+    /// [`MAX_DECRYPT_FAILURES`].
+    ///
+    /// One that cannot be read is dropped, and those after it count (RFC 6347, section 4.1.2.7). So is
+    /// one of epoch 1 while there are no keys: the peer sends it again.
+    pub fn next_record(&mut self, decrypt: &mut dyn RecordHandler) -> Option<Record> {
+        while self.decrypt_failures < MAX_DECRYPT_FAILURES {
+            let &[high, low] = self.rest.get(DTLSRecord::LENGTH_OFFSET)? else {
+                return None;
+            };
+            let length = usize::from(u16::from_be_bytes([high, low]));
+            let (record, rest) = self
+                .rest
+                .split_at_checked(DTLSRecord::HEADER_LEN + length)?;
+            self.rest = rest;
+            let record = Record::parse(record, decrypt, &mut self.decrypt_failures);
+            if record.is_some() {
+                return record;
+            }
+        }
+        trace!("Discarding rest of datagram: too many records failed decryption");
+        None
+    }
 }
 
 impl Record {
-    /// The first parse pass only parses the DTLSRecord header which is unencrypted.
-    /// Copies record data from UDP packet ONCE into a pooled buffer.
-    pub fn parse(
-        record_slice: &[u8],
+    /// Copies the record ONCE into a pooled buffer, and decrypts it there.
+    fn parse(
+        record: &[u8],
         decrypt: &mut dyn RecordHandler,
         decrypt_failures: &mut usize,
-    ) -> Result<Option<Record>, InternalError> {
-        // ONLY COPY: UDP packet slice -> pooled buffer
+    ) -> Option<Record> {
         let mut buffer = decrypt.pop_buffer();
-        buffer.extend_from_slice(record_slice);
-
+        buffer.extend_from_slice(record);
         match Self::parse_buffer(&mut buffer, decrypt, decrypt_failures) {
-            Ok(Some(parsed)) => Ok(Some(Record { buffer, parsed })),
-            result => {
+            Some(header) => Some(Record { buffer, header }),
+            None => {
+                trace!("Discarding record");
                 decrypt.push_buffer(buffer);
-                result.map(|_| None)
+                None
             }
         }
     }
@@ -275,54 +77,40 @@ impl Record {
         buffer: &mut Buf,
         decrypt: &mut dyn RecordHandler,
         decrypt_failures: &mut usize,
-    ) -> Result<Option<Box<ParsedRecord>>, InternalError> {
-        let parsed = match ParsedRecord::parse(buffer, 0, false) {
-            Ok(p) => p,
-            Err(e) => {
-                // RFC 6347 §4.1.2.7: Invalid records SHOULD be silently discarded.
-                // This includes epoch 0 records with invalid ContentType.
-                trace!("Discarding record: parse failed: {}", e);
-                return Ok(None);
-            }
-        };
-        // There is no cipher state beyond epoch 1 (renegotiation is unsupported).
-        // CCS belongs to epoch 0, never to the protected epoch it enables.
-        if parsed.record.sequence.epoch > 1
-            || (parsed.record.sequence.epoch != 0
-                && parsed.record.content_type == ContentType::ChangeCipherSpec)
-        {
-            return Ok(None);
-        }
-        let parsed = Box::new(parsed);
-
-        // A coalesced datagram may contain CCS followed by protected Finished.
-        // Stage ciphertext opaquely until the state machine processes that CCS;
-        // anything still undecryptable afterward is discarded.
-        let is_epoch_0 = parsed.record.sequence.epoch == 0;
-        if is_epoch_0 || !decrypt.is_peer_encryption_enabled() {
-            return Ok(Some(parsed));
-        }
-
-        // We need to decrypt the record and redo the parsing.
-        let dtls = &parsed.record;
+    ) -> Option<DTLSRecord> {
+        let (_, dtls) = DTLSRecord::parse(buffer, 0, 0).ok()?;
         let sequence = dtls.sequence;
         let content_type = dtls.content_type;
 
+        // There is no cipher state beyond epoch 1 (renegotiation is unsupported).
+        // CCS belongs to epoch 0, never to the protected epoch it enables.
+        if sequence.epoch > 1
+            || (sequence.epoch != 0 && content_type == ContentType::ChangeCipherSpec)
+        {
+            return None;
+        }
+        if sequence.epoch == 0 {
+            return Some(dtls);
+        }
+        if !decrypt.is_peer_encryption_enabled() {
+            return None;
+        }
+
         // Anti-replay check (read-only, does not update window)
         if !decrypt.replay_check(sequence) {
-            return Ok(None);
+            return None;
         }
 
         let explicit_nonce_len = decrypt.explicit_nonce_len();
         if (dtls.length as usize) < decrypt.min_protected_fragment_len() {
-            return Ok(None);
+            return None;
         }
 
-        // The entire buffer is only the single record, since we chunk
-        // records up in Records::parse()
+        // The entire buffer is only the single record, since Datagram::next_record() cuts
+        // them apart.
         let aead = |decrypt: &mut dyn RecordHandler, buffer: &mut Buf| {
             // Get a reference to the buffer
-            let (aad, nonce) = decrypt.decryption_aad_and_nonce(dtls, buffer);
+            let (aad, nonce) = decrypt.decryption_aad_and_nonce(&dtls, buffer);
 
             // Local shorthand for where the encrypted ciphertext starts
             let ciph = DTLSRecord::HEADER_LEN + explicit_nonce_len;
@@ -353,7 +141,7 @@ impl Record {
                 trace!("Discarding record: decrypt failed: {}", e);
                 *decrypt_failures += 1;
                 decrypt.note_undecryptable_record(content_type);
-                return Ok(None);
+                return None;
             }
         };
 
@@ -370,99 +158,40 @@ impl Record {
         buffer[11] = (new_len >> 8) as u8;
         buffer[12] = new_len as u8;
 
-        let parsed = ParsedRecord::parse(buffer, explicit_nonce_len, true)?;
-        let parsed = Box::new(parsed);
-
-        Ok(Some(parsed))
+        let (_, dtls) = DTLSRecord::parse(buffer, 0, explicit_nonce_len).ok()?;
+        Some(dtls)
     }
 
-    pub fn record(&self) -> &DTLSRecord {
-        &self.parsed.record
+    pub fn content_type(&self) -> ContentType {
+        self.header.content_type
     }
 
-    pub fn handshakes(&self) -> &[HandshakeFragment] {
-        &self.parsed.handshakes
+    pub fn epoch(&self) -> u16 {
+        self.header.sequence.epoch
     }
 
-    pub fn first_handshake(&self) -> Option<&HandshakeFragment> {
-        self.parsed.handshakes.first()
+    pub fn content(&self) -> &[u8] {
+        self.header.fragment(&self.buffer)
     }
 
-    pub fn is_handled(&self) -> bool {
-        if self.parsed.handshakes.is_empty() {
-            self.parsed.handled.load(Ordering::Relaxed)
-        } else {
-            self.parsed.handshakes.iter().all(|h| h.is_handled())
-        }
+    /// The bytes it had in the datagram.
+    pub fn len(&self) -> usize {
+        self.buffer.len()
     }
 
-    pub fn set_handled(&self) {
-        // Handshakes should be empty because we set_handled() on them individually
-        // during defragmentation. set_handled() on the record is only for non-handshakes.
-        assert!(self.parsed.handshakes.is_empty());
-        self.parsed.handled.store(true, Ordering::Relaxed);
-    }
-
-    pub fn buffer(&self) -> &[u8] {
-        &self.buffer
-    }
-
-    /// The memory this holds, in bytes.
-    fn memory(&self) -> usize {
-        size_of::<Box<ParsedRecord>>()
-            + self.buffer.memory()
-            + size_of::<ParsedRecord>()
-            + self.parsed.handshakes.capacity() * size_of::<HandshakeFragment>()
-    }
-
-    pub(crate) fn into_buffer(self) -> Buf {
+    pub fn into_buffer(self) -> Buf {
         self.buffer
     }
 }
 
-pub struct ParsedRecord {
-    record: DTLSRecord,
-    handshakes: Vec<HandshakeFragment>,
-    handled: AtomicBool,
-}
-
-impl ParsedRecord {
-    pub fn parse(
-        input: &[u8],
-        offset: usize,
-        authenticated: bool,
-    ) -> Result<ParsedRecord, InternalError> {
-        let (_, record) = DTLSRecord::parse(input, 0, offset)?;
-
-        // Protected bytes must remain opaque until authentication succeeds.
-        let handshakes = if record.content_type == ContentType::Handshake
-            && (record.sequence.epoch == 0 || authenticated)
-        {
-            let fragment_offset = record.fragment_range.start;
-            parse_handshakes(record.fragment(input), fragment_offset)
-        } else {
-            Vec::new()
-        };
-
-        Ok(ParsedRecord {
-            record,
-            handshakes,
-            handled: AtomicBool::new(false),
-        })
-    }
-}
-
-/// Trait abstracting record parsing-time handling for incoming records.
+/// What reading records needs: buffers, the replay window and the keys.
 ///
-/// This decouples the record parser from the full `Engine`, allowing the parse loop
-/// to acquire buffers, decrypt records, classify control records, and queue only the records that
-/// should survive into `Incoming`.
+/// This decouples the record parser from the full `Engine`.
 pub trait RecordHandler {
     /// Acquire an empty buffer whose allocation can be reused for a record.
     fn pop_buffer(&mut self) -> Buf;
     /// Recycle a buffer when parsing fails or silently discards a record.
     fn push_buffer(&mut self, buffer: Buf);
-    fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error>;
     fn is_peer_encryption_enabled(&self) -> bool;
     fn replay_check(&self, seq: Sequence) -> bool;
     fn replay_update(&mut self, seq: Sequence);
@@ -499,99 +228,26 @@ pub trait RecordHandler {
     fn note_undecryptable_record(&mut self, _content_type: ContentType) {}
 }
 
-fn parse_handshakes(mut input: &[u8], mut base_offset: usize) -> Vec<HandshakeFragment> {
-    let mut handshakes = ArrayVec::<HandshakeFragment, MAX_HANDSHAKES>::new();
-    while !input.is_empty() {
-        if let Ok((remaining, handshake)) = HandshakeFragment::parse(input, base_offset) {
-            let len = input.len() - remaining.len();
-            base_offset += len;
-            input = remaining;
-            if handshakes.try_push(handshake).is_err() {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    // Counted first, so that the queue holds no unused room.
-    handshakes.into_iter().collect()
-}
-
-/// How many records a datagram has, up to the first that is cut short.
-pub fn count_records(mut packet: &[u8]) -> usize {
-    let mut count = 0;
-    while let Some(&[high, low]) = packet.get(DTLSRecord::LENGTH_OFFSET) {
-        let length = u16::from_be_bytes([high, low]) as usize;
-        let Some(rest) = packet.get(DTLSRecord::HEADER_LEN + length..) else {
-            break;
-        };
-        count += 1;
-        packet = rest;
-    }
-    count
-}
-
-impl fmt::Debug for Incoming {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Incoming")
-            .field("records", &self.records())
-            .finish()
-    }
-}
-
 impl fmt::Debug for Record {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Record")
-            .field("record", &self.parsed.record)
-            .field("handshakes", &self.parsed.handshakes)
-            .finish()
+        self.header.fmt(f)
     }
 }
-
-/*
-Why it is sound to assert UnwindSafe for Incoming
-
-- No internal unwind boundaries: this crate does not use catch_unwind. We do not
-  cross panic boundaries internally while mutating state. This marker exists to
-  document that external callers can wrap our APIs in catch_unwind without
-  observing broken invariants from this type.
-
-- Read-only builders: our dependent builders (e.g., ParsedRecord::parse) take
-  only a &[u8] to the buffer and do not mutate the buffer during construction.
-  An unwind during builder execution therefore cannot leave the buffer partially
-  mutated across a boundary.
-
-- Decrypt-and-reparse is publish-after-complete: when decrypting we first extract
-  the buffer, mutate it (length update, in-place decrypt), and only then construct
-  a fresh Record from the fully transformed bytes. If a panic occurs mid-transformation,
-  the new Record is not built and the previously-built Record is dropped; no
-  consumer can observe a half-transformed record across an unwind boundary.
-
-- Interior mutability is benign across unwind: the only interior mutability is
-  AtomicBool "handled" flags. They are monotonic (false -> true). If an external
-  caller catches a panic and continues, the worst effect is conservatively
-  skipping work already done. This does not introduce memory unsafety or aliasing
-  violations, and no invariants rely on "handled implies delivery".
-
-Given the above, an unwind cannot leave Incoming in a state where broken
-invariants are later observed across a catch_unwind boundary. Marking Incoming
-as UnwindSafe is a sound assertion and clarifies behavior for callers.
-*/
-impl core::panic::UnwindSafe for Incoming {}
 
 #[cfg(test)]
 mod tests {
-    use crate::buffer::BufferPool;
+    use std::vec::Vec;
+
+    use arrayvec::ArrayVec;
 
     use super::*;
+    use crate::buffer::BufferPool;
 
     #[derive(Default)]
     struct TestHandler {
         buffers: BufferPool,
         buffers_acquired: usize,
         buffers_returned: usize,
-        classify_calls: usize,
-        dropped_alerts: usize,
     }
 
     impl RecordHandler for TestHandler {
@@ -603,16 +259,6 @@ mod tests {
         fn push_buffer(&mut self, buffer: Buf) {
             self.buffers_returned += 1;
             self.buffers.push(buffer);
-        }
-
-        fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
-            self.classify_calls += 1;
-            if record.record().content_type == ContentType::Alert {
-                self.dropped_alerts += 1;
-                self.push_buffer(record.into_buffer());
-                return Ok(None);
-            }
-            Ok(Some(record))
         }
 
         fn is_peer_encryption_enabled(&self) -> bool {
@@ -675,10 +321,6 @@ mod tests {
             self.buffers.push(buffer);
         }
 
-        fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
-            Ok(Some(record))
-        }
-
         fn is_peer_encryption_enabled(&self) -> bool {
             true
         }
@@ -737,215 +379,95 @@ mod tests {
         out
     }
 
-    fn build_handshake(seq: u16, offset: u32, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![14]; // ServerHelloDone; only the fragment header is parsed here.
-        out.extend_from_slice(&4u32.to_be_bytes()[1..]);
-        out.extend_from_slice(&seq.to_be_bytes());
-        out.extend_from_slice(&offset.to_be_bytes()[1..]);
-        out.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
-        out.extend_from_slice(body);
-        out
+    /// The numbers of all records that are read of a datagram, and what is in them.
+    fn read(packet: &[u8], handler: &mut dyn RecordHandler) -> Vec<(u16, u64, Vec<u8>)> {
+        let mut datagram = Datagram::new(packet);
+        let mut records = Vec::new();
+        while let Some(record) = datagram.next_record(handler) {
+            let Sequence {
+                epoch,
+                sequence_number,
+            } = record.header.sequence;
+            records.push((epoch, sequence_number, record.content().to_vec()));
+            handler.push_buffer(record.into_buffer());
+        }
+        records
     }
 
     #[test]
-    fn unordered_handshakes_discard_the_whole_datagram_before_classification() {
-        for separate_records in [false, true] {
-            let mut packet = build_record(ContentType::Alert, 0, 0, &[2, 40]);
-            let mut handshakes = Vec::new();
-            for seq in [3, 1, 2] {
-                let handshake = build_handshake(seq, 0, &[0; 4]);
-                if separate_records {
-                    packet.extend_from_slice(&build_record(
-                        ContentType::Handshake,
-                        0,
-                        u64::from(seq),
-                        &handshake,
-                    ));
-                } else {
-                    handshakes.extend_from_slice(&handshake);
-                }
-            }
-            if !separate_records {
-                packet.extend_from_slice(&build_record(ContentType::Handshake, 0, 1, &handshakes));
-            }
-
-            let mut handler = TestHandler::default();
-            let error = Incoming::parse_packet(&packet, &mut handler)
-                .expect_err("unordered datagrams produce an internal parse error");
-            assert!(error.into_public_error().is_none());
-            assert_eq!(handler.classify_calls, 0);
-            assert_eq!(handler.buffers_returned, handler.buffers_acquired);
-        }
-    }
-
-    #[test]
-    fn unordered_handshakes_beyond_the_parsed_capacity_are_discarded() {
-        let mut handshakes = Vec::new();
-        for seq in 0..8 {
-            handshakes.extend_from_slice(&build_handshake(seq, 0, &[0; 4]));
-        }
-        handshakes.extend_from_slice(&build_handshake(0, 0, &[0; 4]));
-        let packet = build_record(ContentType::Handshake, 0, 0, &handshakes);
+    fn records_come_in_the_order_of_the_datagram() {
+        // Their numbers do not have to be in order, nor to start at 0.
+        let numbers = [4, 7, 5];
+        let packet: Vec<u8> = numbers
+            .iter()
+            .flat_map(|seq| build_record(ContentType::Handshake, 0, *seq, &[*seq as u8; 3]))
+            .collect();
         let mut handler = TestHandler::default();
-        let error = Incoming::parse_packet(&packet, &mut handler)
-            .expect_err("unordered datagrams produce an internal parse error");
-        assert!(error.into_public_error().is_none());
-        assert_eq!(handler.classify_calls, 0);
+        let expected = numbers.map(|seq| (0, seq, vec![seq as u8; 3]));
+        assert_eq!(read(&packet, &mut handler), expected);
         assert_eq!(handler.buffers_returned, handler.buffers_acquired);
     }
 
     #[test]
-    fn ordered_datagrams_allow_fragments_and_arbitrary_starting_sequences() {
-        let mut packet = Vec::new();
-        for (seq, offset, body) in [
-            (4, 0, &[0; 2][..]),
-            (4, 2, &[0; 2][..]),
-            (5, 0, &[0; 4][..]),
+    fn only_a_record_that_cannot_be_read_is_dropped() {
+        let good = build_record(ContentType::Handshake, 0, 1, &[1]);
+        let after = build_record(ContentType::Alert, 0, 2, &[2, 40]);
+        for bad in [
+            build_record(ContentType::ApplicationData, 0, 9, &[0; 30]), // never in plaintext
+            build_record(ContentType::Handshake, 1, 9, &[0; 30]),       // there are no keys
+            build_record(ContentType::Handshake, 2, 9, &[0; 30]),       // there is no such epoch
+            build_record(ContentType::ChangeCipherSpec, 1, 9, &[1]),
         ] {
-            packet.extend_from_slice(&build_record(
-                ContentType::Handshake,
-                0,
-                u64::from(seq),
-                &build_handshake(seq, offset, body),
-            ));
-        }
-        let mut handler = TestHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler)
-            .expect("parse ordered fragments")
-            .expect("ordered fragments must remain available");
-        assert_eq!(incoming.records().len(), 3);
-    }
-
-    #[test]
-    fn unordered_ccs_and_epochs_discard_the_whole_datagram() {
-        let ccs = build_record(ContentType::ChangeCipherSpec, 0, 1, &[1]);
-        let finished = build_record(ContentType::Handshake, 1, 0, &[0; 16]);
-        let handshake = build_record(
-            ContentType::Handshake,
-            0,
-            0,
-            &build_handshake(4, 0, &[0; 4]),
-        );
-        for packet in [[finished, ccs.clone()].concat(), [ccs, handshake].concat()] {
+            let packet = [&good[..], &bad, &after].concat();
             let mut handler = TestHandler::default();
-            let error = Incoming::parse_packet(&packet, &mut handler)
-                .expect_err("unordered datagrams produce an internal parse error");
-            assert!(error.into_public_error().is_none());
-            assert_eq!(handler.classify_calls, 0);
+            let expected = [(0, 1, vec![1]), (0, 2, vec![2, 40])];
+            assert_eq!(read(&packet, &mut handler), expected);
             assert_eq!(handler.buffers_returned, handler.buffers_acquired);
         }
     }
 
+    /// It belongs to the epoch before the one it begins.
     #[test]
-    fn an_unprotected_alert_can_be_anywhere_in_a_datagram() {
-        let mut packet = build_record(ContentType::ChangeCipherSpec, 0, 1, &[1]);
-        packet.extend(build_record(ContentType::Handshake, 1, 0, &[0; 16]));
-        packet.extend(build_record(ContentType::Alert, 0, 2, &[2, 40]));
-        let mut handler = TestHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler)
-            .expect("the alert is not out of order")
-            .expect("the other records remain");
-        assert_eq!(handler.dropped_alerts, 1);
-        assert_eq!(incoming.records().len(), 2);
+    fn a_protected_change_cipher_spec_is_dropped() {
+        for (content_type, is_taken) in [
+            (ContentType::ChangeCipherSpec, false),
+            (ContentType::Alert, true),
+        ] {
+            let mut packet = build_protected_record(1, AUTHENTIC);
+            packet[0] = content_type.as_u8();
+            let mut handler = ForgedRecordHandler::default();
+            let taken = read(&packet, &mut handler).len();
+            assert_eq!(taken, usize::from(is_taken));
+        }
     }
 
     #[test]
-    fn parse_packet_filters_control_records_after_packet_validation() {
-        let mut packet = Vec::new();
-        packet.extend_from_slice(&build_record(ContentType::Alert, 0, 1, &[0x01, 0x00]));
-        packet.extend_from_slice(&build_record(
-            ContentType::ApplicationData,
-            1,
-            2,
-            &[0xAA, 0xBB],
-        ));
-
-        let mut handler = TestHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler)
-            .unwrap()
-            .expect("application data record should remain");
-
-        assert_eq!(handler.classify_calls, 2);
-        assert_eq!(handler.dropped_alerts, 1);
-        assert_eq!(incoming.records().len(), 1);
-        assert_eq!(
-            incoming.first().record().content_type,
-            ContentType::ApplicationData
-        );
-        assert_eq!(incoming.first().record().sequence.epoch, 1);
+    fn records_before_one_that_is_cut_short_are_read() {
+        let whole = build_record(ContentType::Handshake, 0, 1, &[0x11; 100]);
+        for cut in 0..whole.len() {
+            let packet = [&whole, &whole[..cut]].concat();
+            let mut handler = TestHandler::default();
+            assert_eq!(read(&packet, &mut handler).len(), 1, "{cut} bytes");
+        }
     }
 
     #[test]
-    fn receive_records_reuse_pooled_buffers() {
+    fn records_reuse_pooled_buffers() {
         let mut handler = TestHandler::default();
         let mut buffer = handler.pop_buffer();
         buffer.resize(2048, 0xAA);
         let allocation = buffer.as_ptr();
         handler.push_buffer(buffer);
 
-        let packet = build_record(ContentType::ApplicationData, 1, 1, &[0x11; 1500]);
-        for _ in 0..10_000 {
-            let incoming = Incoming::parse_packet(&packet, &mut handler)
-                .expect("parse application data")
-                .expect("packet contains a record");
-            assert_eq!(incoming.first().buffer().as_ptr(), allocation);
-            assert_eq!(incoming.first().buffer(), packet);
-            for record in incoming.into_records() {
-                handler.push_buffer(record.into_buffer());
-            }
+        let taken = build_record(ContentType::Handshake, 0, 1, &[0x11; 1500]);
+        let dropped = build_record(ContentType::ApplicationData, 0, 1, &[0x11; 1500]);
+        for _ in 0..100 {
+            assert!(read(&dropped, &mut handler).is_empty());
+            let mut datagram = Datagram::new(&taken);
+            let record = datagram.next_record(&mut handler).expect("a record");
+            assert_eq!(record.buffer.as_ptr(), allocation);
+            handler.push_buffer(record.into_buffer());
         }
-    }
-
-    #[test]
-    fn discarded_records_return_pooled_buffers() {
-        let mut handler = TestHandler::default();
-        let mut buffer = handler.pop_buffer();
-        buffer.resize(2048, 0xAA);
-        let allocation = buffer.as_ptr();
-        handler.push_buffer(buffer);
-
-        let packet = build_record(ContentType::ApplicationData, 0, 1, &[0x11; 1500]);
-        let incoming = Incoming::parse_packet(&packet, &mut handler)
-            .expect("invalid plaintext application data is discarded");
-        assert!(incoming.is_none());
-        let reused = handler.pop_buffer();
-        assert!(reused.is_empty());
-        assert_eq!(reused.as_ptr(), allocation);
-    }
-
-    #[test]
-    fn truncated_datagram_recycles_all_pooled_records() {
-        let mut handler = TestHandler::default();
-        let mut packet = build_record(ContentType::ApplicationData, 1, 1, &[0x11; 1500]);
-        packet.push(0xFF);
-
-        assert!(Incoming::parse_packet(&packet, &mut handler).is_err());
-        assert_eq!(handler.classify_calls, 0);
-        assert_eq!(
-            handler.buffers_returned, handler.buffers_acquired,
-            "discarding a malformed datagram must recycle its accepted records"
-        );
-    }
-
-    #[test]
-    fn oversized_datagram_recycles_all_pooled_records() {
-        let mut handler = TestHandler::default();
-        let mut packet = Vec::new();
-        for sequence in 0..9 {
-            packet.extend_from_slice(&build_record(
-                ContentType::ApplicationData,
-                1,
-                sequence,
-                &[0x11; 32],
-            ));
-        }
-
-        assert!(Incoming::parse_packet(&packet, &mut handler).is_err());
-        assert_eq!(handler.classify_calls, 0);
-        assert_eq!(
-            handler.buffers_returned, handler.buffers_acquired,
-            "discarding a datagram with too many records must recycle every record"
-        );
     }
 
     #[test]
@@ -957,9 +479,7 @@ mod tests {
         }
 
         let mut handler = ForgedRecordHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler)
-            .expect("forged records are discarded silently");
-        assert!(incoming.is_none());
+        assert!(read(&packet, &mut handler).is_empty());
         assert_eq!(handler.decrypt_calls, MAX_DECRYPT_FAILURES);
         assert_eq!(handler.buffers_returned, handler.buffers_acquired);
     }
@@ -985,19 +505,10 @@ mod tests {
         }
 
         let mut handler = ForgedRecordHandler::default();
-        let incoming = Incoming::parse_packet(&packet, &mut handler)
-            .expect("forged records are discarded silently")
-            .expect("the authenticated records remain");
-        let kept: Vec<u64> = incoming
-            .records()
-            .iter()
-            .map(|record| record.record().sequence.sequence_number)
-            .collect();
+        let records = read(&packet, &mut handler);
+        let kept: Vec<u64> = records.iter().map(|(_, sequence, _)| *sequence).collect();
         assert_eq!(kept, [0, 2]);
         assert_eq!(handler.decrypt_calls, 2 + MAX_DECRYPT_FAILURES);
-        assert_eq!(
-            handler.buffers_returned + kept.len(),
-            handler.buffers_acquired
-        );
+        assert_eq!(handler.buffers_returned, handler.buffers_acquired);
     }
 }
