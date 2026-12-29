@@ -3110,6 +3110,53 @@ code = 'self.psk_lookup_began = None;'
 broken = '{}'
 
 [[check]]
+name = "12-flight-goes-on-client"
+what = "The rest of a flight of a client goes, whatever comes meanwhile"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::a_flight_goes_on_whatever_comes_meanwhile"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = "let result = self.run_states();"
+code = 'self.engine.send_flight()'
+broken = 'if result.is_err() { Ok(()) } else { self.engine.send_flight() }'
+
+[[check]]
+name = "12-flight-goes-on"
+what = "The rest of a flight of a server goes, whatever comes meanwhile"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::a_flight_goes_on_whatever_comes_meanwhile"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = "let result = self.run_states();"
+code = 'self.engine.send_flight()'
+broken = 'if result.is_err() { Ok(()) } else { self.engine.send_flight() }'
+
+[[check]]
+name = "12-flight-error-is-told"
+what = "The application of a client hears that a flight has not gone"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::a_flight_goes_on_whatever_comes_meanwhile"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'result.and(sent)'
+broken = '{ let _ = sent; result }'
+
+[[check]]
+name = "12-flight-ends-with-close"
+what = "Nothing of a flight goes once the session is closed"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["client_hello::nothing_of_a_flight_goes_after_close"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = "pub fn abort(&mut self) {"
+code = 'self.end_last_flight();'
+broken = '{ self.flight_dupe_timeout = Timeout::Disabled; }'
+
+[[check]]
 name = "12-flight-before-data"
 what = "Data that waited for the end of the handshake goes after our Finished"
 rfc = "RFC 6347, section 4.2.4"
