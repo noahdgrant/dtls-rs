@@ -2908,6 +2908,34 @@ broken = '{ let _ = (ack_epoch, ack_seq); true }'
 # Limits
 
 [[check]]
+name = "13-ack-length"
+what = "An ACK is as long as it says, and has whole record numbers"
+rfc = "RFC 9147, section 7"
+tests = ["changed_messages::certificates_in_dtls_13"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'entries_data.len() != record_numbers_len || !record_numbers_len.is_multiple_of(16)'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'offset + 16 > entries_data.len()'
+broken = 'false'
+
+[[check]]
+name = "13-end-of-transcript"
+what = "What a peer sends after the handshake is not kept in the transcript"
+rfc = "RFC 8446, section 4.4.1"
+tests = ["changed_messages::certificates_in_dtls_13"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '*body = self.handshakes.accept().body;'
+code = 'in_transcript'
+broken = 'true'
+
+[[check]]
 name = "12-decrypt-failures"
 what = "The rest of a datagram with many forged records is dropped"
 rfc = "RFC 6347, section 4.1.2.7"
