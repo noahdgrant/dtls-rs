@@ -379,7 +379,9 @@ impl Session {
         self.message_seq += 1;
         self.transcript.extend(&message);
         let epoch = u16::from(kind == FINISHED);
-        self.give(HANDSHAKE, epoch, &message);
+        for part in self.peer.cut(&message) {
+            self.give(HANDSHAKE, epoch, &part);
+        }
     }
 
     /// Give dtls-rs the next record of an epoch.

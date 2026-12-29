@@ -185,6 +185,8 @@ pub struct Peer {
     pub without_messages: Vec<u8>,
     /// The message that comes with a number too high, as if there was another before it.
     pub gap_before: Option<u8>,
+    /// Whether each message comes in three parts. The last one comes before the one in the middle.
+    pub in_parts: bool,
     /// Datagrams that somebody else sends, each just before this part.
     pub forged: Vec<(Part, Vec<u8>)>,
     pub alter: Alter,
@@ -205,6 +207,7 @@ impl Peer {
             requested: Vec::new(),
             without_messages: Vec::new(),
             gap_before: None,
+            in_parts: false,
             forged: Vec::new(),
             alter: Box::new(|_, _| {}),
         }
@@ -218,6 +221,22 @@ impl Peer {
             }
         });
         self
+    }
+
+    /// The content of the records that a handshake message comes in.
+    fn cut(&self, message: &[u8]) -> Vec<Vec<u8>> {
+        let (header, body) = message.split_at(MESSAGE_HEADER);
+        let len = body.len();
+        if !self.in_parts || len < 3 {
+            return vec![message.to_vec()];
+        }
+        let part = |from: usize, to: usize| {
+            let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
+            let place = place.each_ref().map(|bytes| &bytes[1..]).concat();
+            [&header[..6], &place, &body[from..to]].concat()
+        };
+        let (a, b) = (len / 3, 2 * len / 3);
+        vec![part(0, a), part(b, len), part(a, b)]
     }
 
     fn forged_before(&self, part: Part) -> impl Iterator<Item = &Vec<u8>> {

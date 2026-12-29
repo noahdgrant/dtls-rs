@@ -180,6 +180,18 @@ fn an_honest_peer_connects() {
     assert_connected(&mut server_with_cookie(honest()));
 }
 
+/// What is between two parts of a message has not come yet, so it waits for that.
+#[test]
+fn a_message_in_parts_is_read_once_all_of_it_has_come() {
+    for start in SIDES {
+        let mut peer = honest();
+        peer.in_parts = true;
+        let session = start(peer);
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
+    }
+}
+
 /// Each part of it counts, whatever the hash of the cipher suite.
 fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session, other_way: fn(Peer) -> Session) {
     for suite in suites() {
