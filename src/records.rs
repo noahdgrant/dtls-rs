@@ -1,4 +1,4 @@
-//! The record layer of DTLS 1.2: where a record ends, epochs, numbers, keys, nonces and limits.
+//! The record layer: where a record ends, epochs, numbers, keys, nonces and limits.
 //!
 //! [`Records::next`] gives one record of a datagram after the other, and [`Records::seal`] makes one.
 //! What is in a record, and what the handshake is at, is for others to know.
@@ -11,7 +11,7 @@ use core::panic::{RefUnwindSafe, UnwindSafe};
 use crate::buffer::{Buf, TmpBuf};
 #[cfg(feature = "cbc")]
 use crate::crypto::cbc::{CbcCipher, IV_LEN, MIN_FRAGMENT_LEN};
-use crate::crypto::{Aad, Cipher, Dtls12CipherSuite, Iv, Nonce};
+use crate::crypto::{Aad, Cipher, Dtls12CipherSuite, Iv, Nonce, SupportedDtls13CipherSuite};
 use crate::error::bounded_error_len;
 use crate::rng::SeededRng;
 use crate::types::{ContentType, ProtocolVersion, Sequence};
@@ -21,14 +21,22 @@ use crate::{CryptoError, Error, SecurityError};
 /// Type, version, epoch, number and length.
 pub const HEADER_LEN: usize = 13;
 
-/// The most content that a record may have (RFC 5246, section 6.2.1).
+/// The most content that a record may have (RFC 5246, section 6.2.1, and RFC 8446, section 5.1).
 pub const MAX_CONTENT: usize = 1 << 14;
 
 /// The last number that a record can have.
 const MAX_NUMBER: u64 = (1 << 48) - 1;
 
-/// There is no renegotiation, so no epoch follows the first that has keys.
-const LAST_EPOCH: u16 = 1;
+// The bits of the first byte of a protected record of DTLS 1.3 (RFC 9147, section 4).
+const FIXED_BITS: u8 = 0b1110_0000;
+const PROTECTED_13: u8 = 0b0010_0000;
+const HAS_CONNECTION_ID: u8 = 0b0001_0000;
+const HAS_16_BIT_NUMBER: u8 = 0b0000_1000;
+const HAS_LENGTH: u8 = 0b0000_0100;
+const EPOCH_BITS: u8 = 0b0000_0011;
+
+/// The first epoch of DTLS 1.3 that has keys, as there is no early data (RFC 9147, section 6.1).
+const FIRST_EPOCH_13: u16 = 2;
 
 /// Records of a datagram that may fail authentication before its rest is not read. It limits the work
 /// for a datagram.
@@ -103,6 +111,10 @@ pub struct Records {
     recv: Vec<RecvEpoch>,
     /// The last epoch that we have begun to read.
     newest: u16,
+    /// The last epoch of the handshake. No record of a later one is early: the peer first sends one after
+    /// we have acknowledged its KeyUpdate, and then we have the keys (RFC 9147, section 8).
+    last_of_handshake: u16,
+    is_13: bool,
 }
 
 /// What was not read yet of a datagram.
@@ -126,8 +138,9 @@ pub struct Opened<'a> {
 #[derive(Debug)]
 pub enum Next<'a> {
     Record(Opened<'a>),
-    /// A record that does not authenticate. Its header, which anyone can have made, says what it is.
-    Refused(ContentType),
+    /// A record that does not authenticate. Its header, which anyone can have made, says what it is. In
+    /// DTLS 1.3 that is hidden.
+    Refused(Option<ContentType>),
     /// The rest begins with a record whose keys are not there yet. See [`Datagram::rest`].
     TooEarly,
     /// There is no more to read.
@@ -146,15 +159,21 @@ struct Head {
     /// Of the whole record.
     len: usize,
     epoch: u16,
+    /// Whether `epoch` is only the first that has the two bits in the header.
+    is_unified: bool,
 }
 
 impl Records {
     /// With epoch 0, which has no protection.
-    pub fn new() -> Self {
+    pub fn new(version: ProtocolVersion) -> Self {
+        let is_13 = version == ProtocolVersion::DTLS1_3;
         Records {
-            send: alloc::vec![SendEpoch::new(0, Box::new(Plain))],
-            recv: alloc::vec![RecvEpoch::new(0, u64::MAX, Box::new(Plain))],
+            send: alloc::vec![SendEpoch::new(0, Box::new(Plain { is_13 }))],
+            recv: alloc::vec![RecvEpoch::new(0, u64::MAX, Box::new(Plain { is_13 }))],
             newest: 0,
+            // DTLS 1.2 has no renegotiation here, so no epoch follows the first that has keys.
+            last_of_handshake: if is_13 { 3 } else { 1 },
+            is_13,
         }
     }
 
@@ -177,6 +196,15 @@ impl Records {
 
     pub fn start_sending(&mut self, epoch: SendEpoch) {
         self.send.push(epoch);
+    }
+
+    /// Send nothing more in this epoch.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
+    )]
+    pub fn stop_sending(&mut self, epoch: u16) {
+        self.send.retain(|e| e.epoch != epoch);
     }
 
     pub fn start_reading(&mut self, epoch: RecvEpoch) {
@@ -244,19 +272,25 @@ impl Records {
     /// Read the next record of a datagram.
     ///
     /// One that is repeated, too large, of an epoch that is over, or not of the form it should have is
-    /// left out, and those after it count (RFC 6347, section 4.1.2.7). It is an error if more records of
-    /// an epoch than its limit do not authenticate.
+    /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). It is
+    /// an error if more records of an epoch than its limit do not authenticate.
     pub fn next<'a>(&mut self, datagram: &'a mut Datagram) -> Result<Next<'a>, Error> {
         loop {
             if datagram.refused >= MAX_REFUSED {
                 trace!("Discarding the rest of a datagram: too many records do not authenticate");
                 return Ok(Next::End);
             }
-            let Some(head) = Head::read(datagram.rest()) else {
+            let head = match self.is_13 {
+                true => Head::read_13(datagram.rest()),
+                false => Head::read(datagram.rest()),
+            };
+            let Some(head) = head else {
                 return Ok(Next::End);
             };
-            let Some(reading) = self.recv.iter_mut().find(|e| e.epoch == head.epoch) else {
-                if head.epoch > self.newest && head.epoch <= LAST_EPOCH {
+            // The newest that fits (RFC 9147, section 4.2.2).
+            let mut newest_first = self.recv.iter_mut().rev();
+            let Some(reading) = newest_first.find(|e| head.is_of(e.epoch)) else {
+                if head.epoch > self.newest && head.epoch <= self.last_of_handshake {
                     return Ok(Next::TooEarly);
                 }
                 datagram.at += head.len;
@@ -265,7 +299,7 @@ impl Records {
             let start = datagram.at;
             datagram.at += head.len;
             let record = &mut datagram.bytes[start..start + head.len];
-            let claimed = ContentType::from_u8(record[0]);
+            let claimed = (!head.is_unified).then(|| ContentType::from_u8(record[0]));
             let (number, kind, content) = match reading.open(record) {
                 Ok(Some(opened)) => opened,
                 Ok(None) | Err(Refused::Malformed) => {
@@ -381,8 +415,61 @@ impl Head {
         let &[_, _, _, e0, e1, _, _, _, _, _, _, l0, l1] = bytes.first_chunk::<HEADER_LEN>()?;
         let len = HEADER_LEN + usize::from(u16::from_be_bytes([l0, l1]));
         let epoch = u16::from_be_bytes([e0, e1]);
-        (bytes.len() >= len).then_some(Head { len, epoch })
+        (bytes.len() >= len).then_some(Head {
+            len,
+            epoch,
+            is_unified: false,
+        })
     }
+
+    /// The same for DTLS 1.3, where a protected record has another header (RFC 9147, section 4.1).
+    fn read_13(bytes: &[u8]) -> Option<Self> {
+        let flags = *bytes.first()?;
+        if flags & FIXED_BITS != PROTECTED_13 {
+            // Only epoch 0 has this form, so the others are dropped as if they were over.
+            let head = Head::read(bytes)?;
+            let epoch = if head.epoch == 0 { 0 } else { u16::MAX };
+            return Some(Head { epoch, ..head });
+        }
+        // We never ask for a Connection ID, so nobody can tell how long this one is.
+        if flags & HAS_CONNECTION_ID != 0 {
+            return None;
+        }
+        let header_len = unified_len(flags);
+        let len = match flags & HAS_LENGTH {
+            0 => bytes.len(),
+            _ => {
+                let len = bytes.get(..header_len)?.last_chunk()?;
+                header_len + usize::from(u16::from_be_bytes(*len))
+            }
+        };
+        let bits = u16::from(flags & EPOCH_BITS);
+        // The number of epochs with other bits before the first that fits.
+        let after_first = bits.wrapping_sub(FIRST_EPOCH_13) & u16::from(EPOCH_BITS);
+        (bytes.len() >= len).then_some(Head {
+            len,
+            epoch: FIRST_EPOCH_13 + after_first,
+            is_unified: true,
+        })
+    }
+
+    /// Whether the record can be of this epoch.
+    fn is_of(&self, epoch: u16) -> bool {
+        match self.is_unified {
+            true => epoch >= self.epoch && (epoch - self.epoch).is_multiple_of(4),
+            false => epoch == self.epoch,
+        }
+    }
+}
+
+/// How long the header of a protected record of DTLS 1.3 is, without a Connection ID.
+fn unified_len(flags: u8) -> usize {
+    1 + number_len(flags) + if flags & HAS_LENGTH != 0 { 2 } else { 0 }
+}
+
+/// How many bytes of the number are in it.
+fn number_len(flags: u8) -> usize {
+    if flags & HAS_16_BIT_NUMBER != 0 { 2 } else { 1 }
 }
 
 /// The first record of a datagram, if it is one of epoch 0, and how long it is.
@@ -425,7 +512,8 @@ fn number_of(record: &[u8]) -> u64 {
         .fold(0, |number, byte| number << 8 | u64::from(*byte))
 }
 
-/// What is in a record of epoch 0. `None` if it cannot be there, or if the version does not fit.
+/// What is in a record of epoch 0 of DTLS 1.2. `None` if it cannot be there, or if the version does not
+/// fit.
 fn plain_kind(record: &[u8]) -> Option<ContentType> {
     let kind = ContentType::from_u8(record[0]);
     let is_known = matches!(
@@ -443,7 +531,22 @@ fn plain_kind(record: &[u8]) -> Option<ContentType> {
 }
 
 /// Epoch 0.
-struct Plain;
+struct Plain {
+    is_13: bool,
+}
+
+impl Plain {
+    /// What is in a record. `None` if it cannot be there.
+    fn kind(&self, record: &[u8]) -> Option<ContentType> {
+        if !self.is_13 {
+            return plain_kind(record);
+        }
+        // The version is ignored (RFC 9147, section 4). An ACK is never needed here: the answer to a flight
+        // in plaintext stands for it.
+        let kind = ContentType::from_u8(record[0]);
+        matches!(kind, ContentType::Alert | ContentType::Handshake).then_some(kind)
+    }
+}
 
 impl Protection for Plain {
     fn max_content(&self, room: usize) -> Option<usize> {
@@ -466,7 +569,7 @@ impl Protection for Plain {
     }
 
     fn number(&self, _expected: u64, record: &mut [u8]) -> Option<u64> {
-        plain_kind(record).map(|_| number_of(record))
+        self.kind(record).map(|_| number_of(record))
     }
 
     fn hides_number(&self) -> bool {
@@ -478,7 +581,7 @@ impl Protection for Plain {
         _number: Sequence,
         record: &mut [u8],
     ) -> Result<(ContentType, Range<usize>), Refused> {
-        let kind = plain_kind(record).ok_or(Refused::Malformed)?;
+        let kind = self.kind(record).ok_or(Refused::Malformed)?;
         Ok((kind, HEADER_LEN..record.len()))
     }
 }
@@ -675,11 +778,164 @@ impl Protection for Cbc12 {
     }
 }
 
+/// A suite of DTLS 1.3 (RFC 9147, section 4).
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
+)]
+pub struct Aead13 {
+    suite: &'static dyn SupportedDtls13CipherSuite,
+    cipher: Box<dyn Cipher>,
+    iv: [u8; 12],
+    /// It hides the numbers.
+    number_key: Buf,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
+)]
+impl Aead13 {
+    /// How much of the ciphertext the mask of a number comes from. No record has less.
+    const SAMPLE_LEN: usize = 16;
+
+    pub fn new(
+        suite: &'static dyn SupportedDtls13CipherSuite,
+        cipher: Box<dyn Cipher>,
+        iv: [u8; 12],
+        number_key: Buf,
+    ) -> Self {
+        Aead13 {
+            suite,
+            cipher,
+            iv,
+            number_key,
+        }
+    }
+
+    /// Hide the number in a header, or show it again (RFC 9147, section 4.2.3).
+    fn mask_number(&self, header: &mut [u8], sample: &[u8; Self::SAMPLE_LEN]) {
+        let mask = self.suite.encrypt_sn(&self.number_key, sample);
+        let number = &mut header[1..];
+        number.iter_mut().zip(mask).for_each(|(byte, m)| *byte ^= m);
+    }
+}
+
+impl Protection for Aead13 {
+    fn max_content(&self, room: usize) -> Option<usize> {
+        let header_len = unified_len(HAS_16_BIT_NUMBER | HAS_LENGTH);
+        let ciphertext = room.checked_sub(header_len)?;
+        // One byte is the type.
+        let most = ciphertext.checked_sub(1 + self.suite.tag_len())?;
+        (ciphertext >= Self::SAMPLE_LEN).then_some(most)
+    }
+
+    fn seal(
+        &mut self,
+        number: Sequence,
+        kind: ContentType,
+        content: &[&[u8]],
+        _rng: &mut SeededRng,
+        out: &mut Buf,
+    ) -> Result<(), Error> {
+        let tag_len = self.suite.tag_len();
+        // What follows the type is padding (RFC 8446, section 5.2).
+        let len = (len_of(content) + 1).max(Self::SAMPLE_LEN - tag_len);
+        let mut text = Buf::new();
+        text.reserve_exact(len + tag_len);
+        content
+            .iter()
+            .for_each(|piece| text.extend_from_slice(piece));
+        text.push(kind.as_u8());
+        text.resize(len, 0);
+
+        let flags = PROTECTED_13 | HAS_16_BIT_NUMBER | HAS_LENGTH;
+        let [n0, n1] = (number.sequence_number as u16).to_be_bytes();
+        // There are at most 2^14 bytes of content.
+        let [l0, l1] = ((len + tag_len) as u16).to_be_bytes();
+        let mut header = [flags | number.epoch as u8 & EPOCH_BITS, n0, n1, l0, l1];
+        // No two records have one number, so no two have one nonce (RFC 8446, section 5.3).
+        let nonce = Nonce::xor(&self.iv, number.sequence_number);
+        self.cipher
+            .encrypt(&mut text, Aad::new_dtls13(&header), nonce)?;
+
+        if let Some(sample) = text.first_chunk() {
+            self.mask_number(&mut header[..3], sample);
+        }
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&text);
+        Ok(())
+    }
+
+    fn number(&self, expected: u64, record: &mut [u8]) -> Option<u64> {
+        let flags = record[0];
+        let (header, ciphertext) = record.split_at_mut_checked(unified_len(flags))?;
+        let number = 1..1 + number_len(flags);
+        self.mask_number(&mut header[..number.end], ciphertext.first_chunk()?);
+        let low = header[number]
+            .iter()
+            .fold(0, |low, byte| low << 8 | u64::from(*byte));
+        nearest(expected, low, 8 * number_len(flags) as u32)
+    }
+
+    fn hides_number(&self) -> bool {
+        true
+    }
+
+    fn open(
+        &mut self,
+        number: Sequence,
+        record: &mut [u8],
+    ) -> Result<(ContentType, Range<usize>), Refused> {
+        let start = unified_len(record[0]);
+        let (header, ciphertext) = record
+            .split_at_mut_checked(start)
+            .ok_or(Refused::Malformed)?;
+        let text_len = ciphertext
+            .len()
+            .checked_sub(self.suite.tag_len())
+            .ok_or(Refused::Malformed)?;
+        let nonce = Nonce::xor(&self.iv, number.sequence_number);
+        // The header with the number that `number` has shown.
+        let aad = Aad::new_dtls13(header);
+        self.cipher
+            .decrypt(&mut TmpBuf::new(ciphertext), aad, nonce)
+            .map_err(|_| Refused::Forged)?;
+        // The type is the last byte that is not padding. If there is none it is 0, which is no type (RFC
+        // 8446, section 5.4).
+        let text = &ciphertext[..text_len];
+        let len = text.iter().rposition(|byte| *byte != 0).unwrap_or(0);
+        let kind = text.get(len).copied().unwrap_or(0);
+        Ok((ContentType::from_u8(kind), start..start + len))
+    }
+}
+
+/// The number that is nearest to `expected`, of those that end in these bits (RFC 9147, section 4.2.2).
+/// `None` if it is none that a record can have.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the engine of DTLS 1.3 does not use it yet")
+)]
+fn nearest(expected: u64, low: u64, bits: u32) -> Option<u64> {
+    let window = 1 << bits;
+    let same_window = expected & !(window - 1) | low;
+    let nearest = if same_window + window / 2 < expected {
+        same_window + window
+    } else if same_window > expected + window / 2 && same_window >= window {
+        same_window - window
+    } else {
+        same_window
+    };
+    (nearest <= MAX_NUMBER).then_some(nearest)
+}
+
 #[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 mod tests {
+    use std::sync::OnceLock;
     use std::vec;
 
     use super::*;
+    use crate::types::{Dtls13CipherSuite, HashAlgorithm};
     use crate::{Config, CryptoOperation};
 
     const DATA: ContentType = ContentType::ApplicationData;
@@ -689,21 +945,46 @@ mod tests {
         SeededRng::seeded(4)
     }
 
-    /// Two record layers with the same keys of each form, to send in epoch 1 and to read it.
+    fn records_12() -> Records {
+        Records::new(ProtocolVersion::DTLS1_2)
+    }
+
+    fn records_13() -> Records {
+        Records::new(ProtocolVersion::DTLS1_3)
+    }
+
+    /// The first epoch with keys.
+    fn first_keys(records: &Records) -> u16 {
+        if records.is_13 { FIRST_EPOCH_13 } else { 1 }
+    }
+
+    /// Two record layers with the same keys of each form, to send in the first epoch and to read it.
     fn pairs() -> Vec<(String, Records, Records)> {
-        let pair = |name: String, new: &dyn Fn() -> Box<dyn Protection>| {
-            let (mut sender, mut reader) = (Records::new(), Records::new());
-            sender.start_sending(SendEpoch::new(1, new()));
-            reader.start_reading(RecvEpoch::new(1, u64::MAX, new()));
-            (name, sender, reader)
-        };
+        let mut pairs = pairs_12();
+        pairs.extend(pairs_13());
+        pairs
+    }
+
+    fn pair(
+        name: String,
+        records: fn() -> Records,
+        new: &dyn Fn() -> Box<dyn Protection>,
+    ) -> (String, Records, Records) {
+        let (mut sender, mut reader) = (records(), records());
+        let epoch = first_keys(&sender);
+        sender.start_sending(SendEpoch::new(epoch, new()));
+        reader.start_reading(RecvEpoch::new(epoch, u64::MAX, new()));
+        (name, sender, reader)
+    }
+
+    fn pairs_12() -> Vec<(String, Records, Records)> {
         let config = Config::default();
         let suites = config.crypto_provider().cipher_suites.iter();
         #[allow(unused_mut)]
         let mut pairs: Vec<_> = suites
             .map(|suite| {
                 let (_, key_len, iv_len) = suite.key_lengths();
-                pair(format!("{:?}", suite.suite()), &|| {
+                pair(format!("{:?}", suite.suite()), records_12, &|| {
                     let cipher = suite.create_cipher(&vec![7; key_len]).expect("a cipher");
                     let iv = vec![9; iv_len];
                     let lens = (suite.explicit_nonce_len(), suite.tag_len());
@@ -715,12 +996,86 @@ mod tests {
         #[cfg(feature = "cbc")]
         for encrypts_then_macs in [false, true] {
             let name = format!("CBC, encrypt-then-MAC: {encrypts_then_macs}");
-            pairs.push(pair(name, &|| {
+            pairs.push(pair(name, records_12, &|| {
                 let cipher = CbcCipher::new(&[1; 32], &[2; 16], encrypts_then_macs);
                 Box::new(Cbc12::new(cipher.expect("a cipher")))
             }));
         }
         pairs
+    }
+
+    fn pairs_13() -> Vec<(String, Records, Records)> {
+        suites_13()
+            .into_iter()
+            .map(|suite| {
+                pair(format!("{:?}", suite), records_13, &|| {
+                    Box::new(form_13(suite, 7))
+                })
+            })
+            .collect()
+    }
+
+    fn suites_13() -> Vec<&'static dyn SupportedDtls13CipherSuite> {
+        let config = Config::default();
+        let suites = config.crypto_provider().dtls13_cipher_suites;
+        suites.iter().copied().chain([&Ccm8 as _]).collect()
+    }
+
+    fn form_13(suite: &'static dyn SupportedDtls13CipherSuite, key: u8) -> Aead13 {
+        let cipher = suite.create_cipher(&vec![key; suite.key_len()]);
+        let mut number_key = Buf::new();
+        number_key.resize(suite.key_len(), key + 1);
+        Aead13::new(suite, cipher.expect("a cipher"), [9; 12], number_key)
+    }
+
+    /// TLS_AES_128_CCM_8_SHA256. Its tag is shorter than what hides the number.
+    #[derive(Debug)]
+    struct Ccm8;
+
+    impl Ccm8 {
+        /// Both hide the number with AES-128.
+        fn gcm() -> &'static dyn SupportedDtls13CipherSuite {
+            static GCM: OnceLock<&dyn SupportedDtls13CipherSuite> = OnceLock::new();
+            *GCM.get_or_init(|| {
+                let config = Config::default();
+                let mut suites = config.crypto_provider().dtls13_cipher_suites.iter();
+                let gcm = suites.find(|s| s.suite() == Dtls13CipherSuite::AES_128_GCM_SHA256);
+                *gcm.expect("AES-128-GCM")
+            })
+        }
+    }
+
+    impl SupportedDtls13CipherSuite for Ccm8 {
+        fn suite(&self) -> Dtls13CipherSuite {
+            Dtls13CipherSuite::from_u16(0x1305)
+        }
+
+        fn hash_algorithm(&self) -> HashAlgorithm {
+            HashAlgorithm::SHA256
+        }
+
+        fn key_len(&self) -> usize {
+            16
+        }
+
+        fn iv_len(&self) -> usize {
+            12
+        }
+
+        fn tag_len(&self) -> usize {
+            8
+        }
+
+        fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError> {
+            let config = Config::default();
+            let mut suites = config.crypto_provider().cipher_suites.iter();
+            let ccm = suites.find(|s| s.suite() == Dtls12CipherSuite::PSK_AES128_CCM_8);
+            ccm.expect("AES-128-CCM-8").create_cipher(key)
+        }
+
+        fn encrypt_sn(&self, key: &[u8], sample: &[u8; 16]) -> [u8; 16] {
+            Self::gcm().encrypt_sn(key, sample)
+        }
     }
 
     fn seal_as(sender: &mut Records, epoch: u16, kind: ContentType, content: &[u8]) -> Vec<u8> {
@@ -731,7 +1086,7 @@ mod tests {
     }
 
     fn seal(sender: &mut Records, content: &[u8]) -> Vec<u8> {
-        seal_as(sender, 1, DATA, content)
+        seal_as(sender, first_keys(sender), DATA, content)
     }
 
     fn datagram(bytes: &[u8]) -> Datagram {
@@ -775,7 +1130,7 @@ mod tests {
     }
 
     fn refused(reader: &Records) -> u64 {
-        reader.recv.last().expect("epoch 1").refused
+        reader.recv.last().expect("an epoch").refused
     }
 
     #[test]
@@ -787,7 +1142,9 @@ mod tests {
                 .flat_map(|len| seal(&mut sender, &vec![b'x'; *len]))
                 .collect();
             let arrived = read(&mut reader, &packet);
-            let expected = (0..).zip(lens).map(|(at, len)| (1, at, vec![b'x'; len]));
+            let expected = (0..)
+                .zip(lens)
+                .map(|(at, len)| (first_keys(&reader), at, vec![b'x'; len]));
             assert_eq!(arrived, expected.collect::<Vec<_>>(), "{name}");
         }
     }
@@ -795,7 +1152,7 @@ mod tests {
     #[test]
     fn the_pieces_of_a_content_follow_each_other() {
         for (name, mut sender, mut reader) in pairs() {
-            for epoch in [0, 1] {
+            for epoch in [0, first_keys(&sender)] {
                 let mut out = Buf::new();
                 let pieces: [&[u8]; 3] = [b"one", b"", b", two"];
                 let sealed = sender.seal(epoch, HANDSHAKE, &pieces, &mut rng(), &mut out);
@@ -811,7 +1168,7 @@ mod tests {
     #[test]
     fn the_most_content_fills_the_room_and_no_more() {
         for (name, mut sender, _) in pairs() {
-            for epoch in [0, 1] {
+            for epoch in [0, first_keys(&sender)] {
                 for room in 0..200 {
                     let len = |sender: &mut Records, content| {
                         seal_as(sender, epoch, HANDSHAKE, &vec![0; content]).len()
@@ -823,14 +1180,14 @@ mod tests {
                 }
                 assert_eq!(sender.max_content(epoch, usize::MAX), Some(MAX_CONTENT));
             }
-            assert_eq!(sender.max_content(2, 1000), None);
+            assert_eq!(sender.max_content(9, 1000), None);
         }
     }
 
     /// RFC 6347, section 4.1.2.6.
     #[test]
     fn a_repeated_record_is_dropped_before_its_mac_is_checked() {
-        for (name, mut sender, mut reader) in pairs() {
+        for (name, mut sender, mut reader) in pairs_12() {
             let mut record = seal(&mut sender, b"one record");
             assert_eq!(read(&mut reader, &record).len(), 1, "{name}");
             assert_eq!(read(&mut reader, &record).len(), 0, "{name}");
@@ -856,7 +1213,7 @@ mod tests {
     /// What is too short for its nonce, tag, IV or MAC was not opened, so it does not count.
     #[test]
     fn a_record_that_is_too_short_does_not_count_as_forged() {
-        for (name, mut sender, mut reader) in pairs() {
+        for (name, mut sender, mut reader) in pairs_12() {
             let least = seal(&mut sender, b"").len() - HEADER_LEN;
             for len in 0..least {
                 let record = plain(DATA, 1, 7, &vec![0; len]);
@@ -886,7 +1243,7 @@ mod tests {
     fn a_number_is_used_up_when_the_cipher_fails() {
         let suite = Dtls12CipherSuite::PSK_AES128_CCM_8;
         let form = Aead12::new(suite, Box::new(FailingCipher), &[9; 4], 8, 8);
-        let mut sender = Records::new();
+        let mut sender = records_12();
         sender.start_sending(SendEpoch::new(1, Box::new(form.expect("lengths that fit"))));
         for used in 1..=3 {
             let mut out = Buf::new();
@@ -906,7 +1263,8 @@ mod tests {
 
             sender.answer_as(MAX_NUMBER);
             sender.send[1].next = MAX_NUMBER;
-            for epoch in [0, 1] {
+            reader.recv[1].expected = MAX_NUMBER;
+            for epoch in [0, first_keys(&sender)] {
                 let last = seal_as(&mut sender, epoch, HANDSHAKE, b"x");
                 let expected = [(epoch, MAX_NUMBER, vec![b'x'])];
                 assert_eq!(read(&mut reader, &last), expected, "{name}");
@@ -922,7 +1280,7 @@ mod tests {
     #[test]
     fn a_datagram_waits_for_its_keys() {
         for (name, mut sender, mut reader) in pairs() {
-            let keys = reader.recv.pop().expect("epoch 1");
+            let keys = reader.recv.pop().expect("the epoch");
             reader.newest = 0;
             let first = seal_as(&mut sender, 0, HANDSHAKE, b"key exchange");
             let second = seal(&mut sender, b"finished");
@@ -939,8 +1297,8 @@ mod tests {
             assert!(matches!(reader.next(&mut waiting), Ok(Next::End)));
 
             // An epoch that is over does not wait.
-            reader.stop_reading(1);
-            assert!(!reader.is_reading(1));
+            reader.stop_reading(first_keys(&sender));
+            assert!(!reader.is_reading(first_keys(&sender)));
             assert!(matches!(reader.next(&mut datagram(&second)), Ok(Next::End)));
         }
     }
@@ -986,7 +1344,7 @@ mod tests {
     #[test]
     fn a_record_has_at_most_2_14_bytes_of_content() {
         for (name, mut sender, mut reader) in pairs() {
-            for epoch in [0, 1] {
+            for epoch in [0, first_keys(&sender)] {
                 let most = vec![5; MAX_CONTENT];
                 let record = seal_as(&mut sender, epoch, HANDSHAKE, &most);
                 assert_eq!(read(&mut reader, &record)[0].2, most, "{name}");
@@ -997,7 +1355,7 @@ mod tests {
                 assert_eq!(sealed, Err(Error::RecordTooLarge), "{name}");
 
                 // Another sender could make it.
-                let sending = &mut sender.send[usize::from(epoch)];
+                let sending = &mut sender.send[usize::from(epoch != 0)];
                 let number = Sequence {
                     epoch,
                     sequence_number: 50,
@@ -1017,7 +1375,7 @@ mod tests {
     fn the_explicit_nonce_is_epoch_and_number() {
         let config = Config::default();
         let suites = config.crypto_provider().cipher_suites.iter();
-        for (suite, (name, mut sender, _)) in suites.zip(pairs()) {
+        for (suite, (name, mut sender, _)) in suites.zip(pairs_12()) {
             if suite.explicit_nonce_len() == 0 {
                 continue;
             }
@@ -1038,14 +1396,14 @@ mod tests {
             .flat_map(|number| plain(HANDSHAKE, 0, *number, &[*number as u8; 3]))
             .collect();
         let expected = numbers.map(|number| (0, number, vec![number as u8; 3]));
-        assert_eq!(read(&mut Records::new(), &packet), expected);
+        assert_eq!(read(&mut records_12(), &packet), expected);
     }
 
     #[test]
     fn only_a_record_that_cannot_be_read_is_dropped() {
         let good = plain(HANDSHAKE, 0, 1, &[1]);
         let after = plain(ContentType::Alert, 0, 2, &[2, 40]);
-        for (name, _, mut reader) in pairs() {
+        for (name, _, mut reader) in pairs_12() {
             for bad in [
                 plain(DATA, 0, 9, &[0; 30]),      // never in plaintext
                 plain(HANDSHAKE, 1, 9, &[0; 30]), // not authentic
@@ -1063,7 +1421,7 @@ mod tests {
     /// It belongs to the epoch before the one it begins, even if the keys are right.
     #[test]
     fn a_protected_change_cipher_spec_is_dropped() {
-        for (name, mut sender, mut reader) in pairs() {
+        for (name, mut sender, mut reader) in pairs_12() {
             for (kind, is_taken) in [
                 (ContentType::ChangeCipherSpec, false),
                 (ContentType::Alert, true),
@@ -1081,7 +1439,7 @@ mod tests {
         let whole = plain(HANDSHAKE, 0, 1, &[0x11; 100]);
         for cut in 0..whole.len() {
             let packet = [&whole, &whole[..cut]].concat();
-            assert_eq!(read(&mut Records::new(), &packet).len(), 1, "{cut} bytes");
+            assert_eq!(read(&mut records_12(), &packet).len(), 1, "{cut} bytes");
         }
     }
 
@@ -1092,7 +1450,7 @@ mod tests {
             let mut record = plain(HANDSHAKE, 0, 1, &[0xaa, 0xbb]);
             record[0] = kind;
             let is_taken = (20..=22).contains(&kind);
-            assert_eq!(read(&mut Records::new(), &record).len(), is_taken.into());
+            assert_eq!(read(&mut records_12(), &record).len(), is_taken.into());
             assert_eq!(first_plain(&record).is_some(), is_taken);
         }
     }
@@ -1108,7 +1466,7 @@ mod tests {
         ] {
             let mut record = plain(kind, 0, 1, &[2, 40]);
             record[1..3].copy_from_slice(&version);
-            let taken = read(&mut Records::new(), &record).len();
+            let taken = read(&mut records_12(), &record).len();
             assert_eq!(taken, usize::from(is_taken), "{version:x?} {kind:?}");
         }
     }
@@ -1116,7 +1474,7 @@ mod tests {
     /// Nothing vouches for the numbers in plaintext.
     #[test]
     fn plaintext_records_come_in_any_order() {
-        let mut reader = Records::new();
+        let mut reader = records_12();
         for number in [MAX_NUMBER, 0, 0, 3] {
             let record = plain(HANDSHAKE, 0, number, b"x");
             assert_eq!(read(&mut reader, &record), [(0, number, vec![b'x'])]);
@@ -1133,7 +1491,10 @@ mod tests {
                 .flat_map(|kind| plain(*kind, 0, 7, &[kind.as_u8(), 0]))
                 .collect();
             packet.extend(seal(&mut sender, b"data"));
-            let expected = [(0, 7, vec![21, 0]), (1, 0, b"data".to_vec())];
+            let expected = [
+                (0, 7, vec![21, 0]),
+                (first_keys(&reader), 0, b"data".to_vec()),
+            ];
             assert_eq!(read(&mut reader, &packet), expected, "{name}");
         }
     }
@@ -1149,5 +1510,286 @@ mod tests {
         assert!(first_plain(&hello[..len - 1]).is_none());
         let too_large = plain(HANDSHAKE, 0, 9, &vec![0; MAX_CONTENT + 1]);
         assert!(first_plain(&too_large).is_none());
+    }
+
+    /// A record of DTLS 1.3 with any header and padding, in epoch `flags & 3`.
+    fn unusual_13(form: &mut Aead13, flags: u8, number: u64, inner: &[u8]) -> Vec<u8> {
+        let len = (inner.len() + form.suite.tag_len()) as u16;
+        let numbers = &number.to_be_bytes()[8 - number_len(flags)..];
+        let mut header = [&[PROTECTED_13 | flags], numbers].concat();
+        if flags & HAS_LENGTH != 0 {
+            header.extend(len.to_be_bytes());
+        }
+        let mut text = Buf::new();
+        text.extend_from_slice(inner);
+        let (aad, nonce) = (Aad::new_dtls13(&header), Nonce::xor(&form.iv, number));
+        let sealed = form.cipher.encrypt(&mut text, aad, nonce);
+        sealed.expect("a ciphertext");
+        let sample = text.first_chunk().expect("a sample");
+        form.mask_number(&mut header[..1 + number_len(flags)], sample);
+        [&header[..], &text].concat()
+    }
+
+    /// RFC 9147, section 4.5.1: whether it is a repeated one shows only in the number that is hidden.
+    #[test]
+    fn a_repeated_record_with_a_hidden_number_is_opened_and_dropped() {
+        for (name, mut sender, mut reader) in pairs_13() {
+            let mut record = seal(&mut sender, b"one record");
+            assert_eq!(read(&mut reader, &record).len(), 1, "{name}");
+            assert_eq!(read(&mut reader, &record).len(), 0, "{name}");
+            assert_eq!(refused(&reader), 0, "{name}");
+            *record.last_mut().expect("a byte") ^= 1;
+            assert_eq!(read(&mut reader, &record).len(), 0, "{name}");
+            assert_eq!(refused(&reader), 1, "{name}");
+        }
+    }
+
+    /// RFC 9147, section 4: the length can only be left out in the last record of a datagram.
+    #[test]
+    fn a_protected_record_has_one_of_four_headers() {
+        for suite in suites_13() {
+            let mut form = form_13(suite, 7);
+            for flags in [
+                0,
+                HAS_LENGTH,
+                HAS_16_BIT_NUMBER,
+                HAS_16_BIT_NUMBER | HAS_LENGTH,
+            ] {
+                let mut reader = records_13();
+                reader.start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))));
+                let inner = [&b"some content"[..], &[23]].concat();
+                let packet: Vec<u8> = [HAS_LENGTH, flags, HAS_LENGTH]
+                    .iter()
+                    .zip(0..)
+                    .flat_map(|(flags, at)| unusual_13(&mut form, 2 | flags, at, &inner))
+                    .collect();
+                // Without a length, the third is taken for a part of the second.
+                let has_length = flags & HAS_LENGTH != 0;
+                reader.recv[1].limit = u64::from(!has_length);
+                let count = read(&mut reader, &packet).len();
+                assert_eq!(
+                    count,
+                    if has_length { 3 } else { 1 },
+                    "{suite:?}, {flags:b}"
+                );
+
+                let last = unusual_13(&mut form, 2 | flags, 7, &inner);
+                let expected = [(2, 7, b"some content".to_vec())];
+                assert_eq!(read(&mut reader, &last), expected, "{suite:?}, {flags:b}");
+            }
+        }
+    }
+
+    /// We never ask for one, so its length is not known, nor where the next record begins.
+    #[test]
+    fn nothing_is_read_after_a_connection_id() {
+        for (name, mut sender, mut reader) in pairs_13() {
+            let [first, mut with_id, after] = [(); 3].map(|()| seal(&mut sender, b"x"));
+            with_id[0] |= HAS_CONNECTION_ID;
+            let packet = [first, with_id, after].concat();
+            assert_eq!(read(&mut reader, &packet), [(2, 0, vec![b'x'])], "{name}");
+        }
+    }
+
+    #[test]
+    fn protected_records_before_one_that_is_cut_short_are_read() {
+        for (name, mut sender, mut reader) in pairs_13() {
+            let cut_short = seal(&mut sender, b"cut short");
+            for cut in 0..cut_short.len() {
+                let packet = [&seal(&mut sender, b"whole"), &cut_short[..cut]].concat();
+                assert_eq!(read(&mut reader, &packet).len(), 1, "{name}, {cut} bytes");
+            }
+            assert_eq!(refused(&reader), 0);
+        }
+    }
+
+    /// RFC 9147, section 4.2.3: a shorter one has nothing to show its number with.
+    #[test]
+    fn a_protected_record_has_at_least_16_bytes_of_ciphertext() {
+        for (name, mut sender, mut reader) in pairs_13() {
+            for len in 0..=16u8 {
+                let record = [&[0b0010_1110, 0, 7, 0, len][..], &[5; 16][..len.into()]].concat();
+                assert!(read(&mut reader, &record).is_empty());
+                assert_eq!(
+                    refused(&reader),
+                    u64::from(len == 16),
+                    "{name}, {len} bytes"
+                );
+            }
+            // A longer tag is enough, and otherwise there is padding.
+            let least = if name == "Ccm8" { 16 } else { 1 + 16 };
+            assert_eq!(seal(&mut sender, b"").len(), 5 + least, "{name}");
+        }
+    }
+
+    /// RFC 8446, section 5.4.
+    #[test]
+    fn the_type_is_the_last_byte_that_is_not_padding() {
+        for suite in suites_13() {
+            let mut form = form_13(suite, 7);
+            let mut reader = records_13();
+            reader.start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))));
+            let flags = 2 | HAS_LENGTH;
+            for (number, inner, kind, len) in [
+                (0, [&[1, 0, 22][..], &[0; 40]].concat(), HANDSHAKE, 2),
+                (1, [&[0, 21][..], &[0; 9]].concat(), ContentType::Alert, 1),
+                (2, [&[26][..], &[0; 9]].concat(), ContentType::Ack, 0),
+                (3, vec![0; 20], ContentType::from_u8(0), 0),
+            ] {
+                let mut datagram = datagram(&unusual_13(&mut form, flags, number, &inner));
+                let Ok(Next::Record(record)) = reader.next(&mut datagram) else {
+                    panic!("{suite:?}: no record {number}");
+                };
+                assert_eq!((record.kind, record.content), (kind, &inner[..len]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_number_is_hidden() {
+        for (name, mut sender, _) in pairs_13() {
+            let shown = (0..200u16)
+                .filter(|number| seal(&mut sender, b"x")[1..3] == number.to_be_bytes())
+                .count();
+            assert!(shown < 5, "{name}: {shown}");
+        }
+    }
+
+    /// RFC 9147, section 4.2.2.
+    #[test]
+    fn a_number_is_the_nearest_with_its_bits() {
+        for (expected, low, bits, number) in [
+            (0, 0, 8, Some(0)),
+            (0, 0xff, 8, Some(0xff)),
+            (0x17f, 0xff, 8, Some(0x1ff)),
+            (0x17f, 0x00, 8, Some(0x100)),
+            (0x1f0, 0x05, 8, Some(0x205)),
+            (0x205, 0xf0, 8, Some(0x1f0)),
+            (0x20, 0xf0, 8, Some(0xf0)),
+            (0xfff0, 0x0005, 16, Some(0x1_0005)),
+            (0x1_0005, 0xfff0, 16, Some(0xfff0)),
+            (MAX_NUMBER, 0xffff, 16, Some(MAX_NUMBER)),
+            (MAX_NUMBER + 1, 0xffff, 16, Some(MAX_NUMBER)),
+            (MAX_NUMBER, 0x0000, 16, None),
+        ] {
+            let name = format!("{low:#x} near {expected:#x}");
+            assert_eq!(nearest(expected, low, bits), number, "{name}");
+        }
+    }
+
+    #[test]
+    fn numbers_go_on_after_those_in_the_header() {
+        for (name, mut sender, mut reader) in pairs_13() {
+            sender.send[1].next = 0x1_fff0;
+            reader.recv[1].expected = 0x1_fff0;
+            for number in 0x1_fff0..0x2_0010 {
+                let record = seal(&mut sender, b"x");
+                // Some are lost, also the one before 0x2_0000.
+                if number % 2 != 0 {
+                    continue;
+                }
+                let expected = [(2, number, vec![b'x'])];
+                assert_eq!(read(&mut reader, &record), expected, "{name}");
+            }
+        }
+    }
+
+    /// RFC 9147, section 4.2.2. Each epoch has its own numbers.
+    #[test]
+    fn a_record_is_of_the_newest_epoch_with_its_two_bits() {
+        let suite = suites_13()[0];
+        let (mut sender, mut reader) = (records_13(), records_13());
+        let form = |epoch: u16| Box::new(form_13(suite, epoch as u8));
+        let mut old = Vec::new();
+        for epoch in 2..=9 {
+            sender.start_sending(SendEpoch::new(epoch, form(epoch)));
+            reader.start_reading(RecvEpoch::new(epoch, 9, form(epoch)));
+            old.push(seal_as(&mut sender, epoch, DATA, b"late"));
+            let record = seal_as(&mut sender, epoch, DATA, b"x");
+            assert_eq!(read(&mut reader, &record), [(epoch, 1, vec![b'x'])]);
+        }
+        for (record, epoch) in old.iter().zip(2..) {
+            let is_read = epoch >= 6;
+            assert_eq!(
+                read(&mut reader, record).len(),
+                usize::from(is_read),
+                "{epoch}"
+            );
+        }
+        // The bits are of a newer epoch once that is there, and only then.
+        reader.stop_reading(9);
+        assert_eq!(read(&mut reader, &old[3]), [(5, 0, b"late".to_vec())]);
+
+        sender.stop_sending(9);
+        let sealed = sender.seal(9, DATA, &[b"x"], &mut rng(), &mut Buf::new());
+        let expected = CryptoError::SendKeysNotAvailable { epoch: 9 };
+        assert_eq!(sealed, Err(expected.into()));
+    }
+
+    /// After the handshake, no peer is ahead of us (RFC 9147, section 8).
+    #[test]
+    fn only_records_of_the_handshake_wait_for_keys() {
+        let suite = suites_13()[0];
+        let form = |epoch: u16| Box::new(form_13(suite, epoch as u8));
+        let mut sender = records_13();
+        (2..=6).for_each(|epoch| sender.start_sending(SendEpoch::new(epoch, form(epoch))));
+        let packets = [2, 3, 4, 5, 6].map(|epoch| seal_as(&mut sender, epoch, DATA, b"x"));
+        let mut reader = records_13();
+        for (begun, waiting) in [
+            (0, [true, true, false, false, true]),
+            (2, [false, true, false, false, false]),
+            (3, [false; 5]),
+            (4, [false; 5]),
+        ] {
+            if begun != 0 {
+                reader.start_reading(RecvEpoch::new(begun, u64::MAX, form(begun)));
+            }
+            let waits = packets
+                .each_ref()
+                .map(|packet| matches!(reader.next(&mut datagram(packet)), Ok(Next::TooEarly)));
+            assert_eq!(waits, waiting, "in epoch {begun}");
+        }
+        // Those before the last that has begun do not wait either.
+        reader.stop_reading(2);
+        assert!(matches!(
+            reader.next(&mut datagram(&packets[0])),
+            Ok(Next::End)
+        ));
+    }
+
+    /// RFC 9147, section 4.1.
+    #[test]
+    fn only_a_record_of_dtls_13_that_cannot_be_read_is_dropped() {
+        let good = plain(HANDSHAKE, 0, 1, &[1]);
+        let after = plain(ContentType::Alert, 0, 2, &[2, 40]);
+        for (name, _, mut reader) in pairs_13() {
+            for bad in [
+                plain(DATA, 0, 9, &[0; 30]),
+                plain(ContentType::ChangeCipherSpec, 0, 9, &[1]),
+                plain(ContentType::Ack, 0, 9, &[0; 2]),
+                // Epochs with keys have another header.
+                plain(HANDSHAKE, 1, 9, &[0; 30]),
+                plain(HANDSHAKE, 2, 9, &[0; 30]),
+                plain(HANDSHAKE, 3, 9, &[0; 30]),
+                [&[0b0010_1110, 0, 9, 0, 30][..], &[0; 30]].concat(),
+                [&[0b0010_1101, 0, 9, 0, 30][..], &[0; 30]].concat(),
+            ] {
+                let packet = [&good[..], &bad, &after].concat();
+                let expected = [(0, 1, vec![1]), (0, 2, vec![2, 40])];
+                assert_eq!(read(&mut reader, &packet), expected, "{name}, {bad:?}");
+            }
+        }
+    }
+
+    /// RFC 9147, section 4.
+    #[test]
+    fn the_version_of_a_plaintext_record_of_dtls_13_is_ignored() {
+        for kind in 0..=u8::MAX {
+            let mut record = plain(HANDSHAKE, 0, 1, &[0xaa, 0xbb]);
+            record[0] = kind;
+            record[1..3].copy_from_slice(&[kind, 3]);
+            let is_taken = matches!(kind, 21 | 22);
+            assert_eq!(read(&mut records_13(), &record).len(), is_taken.into());
+        }
     }
 }
