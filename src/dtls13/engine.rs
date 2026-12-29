@@ -30,8 +30,8 @@ use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::types::{HashAlgorithm, Random};
 use crate::{
-    Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SeededRng,
-    UnexpectedMessageError,
+    Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SecurityError,
+    SeededRng, UnexpectedMessageError,
 };
 
 /// Bound record-number history retained in each saved record's pooled buffer.
@@ -51,6 +51,7 @@ const CLOSE_NOTIFY: u8 = 0;
 const USER_CANCELED: u8 = 90;
 // And some that do.
 const UNEXPECTED_MESSAGE: u8 = 10;
+const BAD_RECORD_MAC: u8 = 20;
 const RECORD_OVERFLOW: u8 = 22;
 const INTERNAL_ERROR: u8 = 80;
 
@@ -164,6 +165,9 @@ pub struct Engine {
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
 
+    /// Whether we have sent close_notify.
+    has_closed: bool,
+
     /// Whether the session is over. Nothing is sent by itself then.
     has_ended: bool,
 
@@ -255,6 +259,7 @@ impl Engine {
             key_update_in_flight: false,
             close_notify_sequence: None,
             close_notify_reported: false,
+            has_closed: false,
             has_ended: false,
             alerts: AlertQueue::default(),
         }
@@ -384,7 +389,13 @@ impl Engine {
                 Ok(Next::Record(record)) => break record,
                 // It counts as one that was lost (RFC 9147, section 4.5.2), also if it has waited.
                 Ok(Next::Refused(_)) => {}
-                Err(error) => return Err(self.end_session(RECORD_OVERFLOW, error)),
+                Err(error) => {
+                    let description = match error {
+                        Error::SecurityError(SecurityError::RecordOverflow) => RECORD_OVERFLOW,
+                        _ => BAD_RECORD_MAC,
+                    };
+                    return Err(self.end_session(description, error));
+                }
                 Ok(Next::End) => {
                     if let Some(early) = records.take_early() {
                         self.keep_waiting(early);
@@ -433,9 +444,12 @@ impl Engine {
         Ok(true)
     }
 
-    /// End the session for this error, and tell the peer.
+    /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
     fn end_session(&mut self, description: u8, error: Error) -> Error {
         self.abort();
+        if self.has_closed {
+            return error;
+        }
         let epoch = self.newest_send_epoch();
         let told = self.create_record(ContentType::Alert, epoch, false, |body| {
             body.push(2); // legacy level (ignored in DTLS 1.3)
@@ -1069,6 +1083,7 @@ impl Engine {
     /// Used by close() to stop retransmitting control records while still
     /// allowing the queued close_notify alert to be sent.
     pub fn cancel_flights(&mut self) {
+        self.has_closed = true;
         self.flight_saved_records.clear();
         self.timers.stop();
         self.handshake_ack_deadline = None;
@@ -2334,6 +2349,29 @@ mod tests {
         assert_eq!(packets.len(), 1);
         assert!(!packets[0].windows(9).any(|bytes| bytes == b"some data"));
         assert!(!engine.has_ended());
+    }
+
+    /// RFC 9147, section 8. However often the peer changes its keys, we keep no more of them.
+    #[test]
+    fn keys_from_before_key_updates_go() {
+        let mut engine = protected_test_engine();
+        let read = |engine: &Engine| {
+            let epochs = (0..=50).filter(|epoch| engine.records.is_reading(*epoch));
+            epochs.collect::<Vec<u16>>()
+        };
+        assert_eq!(read(&engine), [0, 3]);
+        for _ in 0..40 {
+            engine.update_recv_keys().expect("new keys");
+            engine.update_send_keys().expect("new keys");
+        }
+        assert_eq!(read(&engine), [0, 40, 41, 42, 43]);
+
+        let sends = |epoch: &u16| {
+            let sent = engine.create_record(ContentType::ApplicationData, *epoch, false, |_| {});
+            sent.is_ok()
+        };
+        let epochs: Vec<u16> = (FIRST_DATA_EPOCH..=50).filter(sends).collect();
+        assert_eq!(epochs, [43]);
     }
 
     #[test]

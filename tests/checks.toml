@@ -2534,7 +2534,7 @@ tests = ["refusals::dtls13::a_record_has_at_most_2_14_bytes_of_content"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.end_session(RECORD_OVERFLOW, error)'
+code = 'self.end_session(description, error)'
 broken = 'error'
 
 [[check]]
@@ -2694,6 +2694,30 @@ code = 'must_have_content && content.is_empty()'
 broken = '{ let _ = must_have_content; false }'
 
 [[check]]
+name = "13-empty-record/goes-on"
+what = "The session goes on after the alert"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn end_session('
+code = 'self.abort();'
+broken = '{}'
+
+[[check]]
+name = "13-empty-record/after-close"
+what = "An alert follows close_notify"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::no_alert_follows_close_notify"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn end_session('
+code = 'self.has_closed'
+broken = 'false'
+
+[[check]]
 name = "13-empty-record/ack"
 what = "ACKs follow the alert"
 rfc = "RFC 8446, section 6.2"
@@ -2769,6 +2793,39 @@ tests = ["lib::records::tests::numbers_that_are_set_and_that_run_out"]
 file = "src/records.rs"
 code = 'sending.next > MAX_NUMBER'
 broken = 'false'
+
+[[check]]
+name = "13-old-keys"
+what = "A peer cannot make us keep the keys of all its epochs"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::keys_from_before_key_updates_go"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.stop_reading(epoch - RECV_EPOCHS);'
+broken = '{}'
+
+[[check]]
+name = "13-old-keys/sending"
+what = "The keys that we have replaced can still be used"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::keys_from_before_key_updates_go"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.stop_sending(self.app_send_epoch);'
+broken = '{}'
+
+[[check]]
+name = "13-old-epoch/client"
+what = "A client goes on to read the epoch of the handshake"
+rfc = "RFC 9147, section 6.1"
+tests = ["refusals::dtls13::a_client_reads_nothing_of_the_epoch_of_the_handshake_after_it"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.stop_reading(HANDSHAKE_EPOCH);'
+broken = '{}'
 
 [[check]]
 name = "13-last-epoch"

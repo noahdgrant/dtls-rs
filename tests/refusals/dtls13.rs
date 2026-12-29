@@ -1200,6 +1200,25 @@ fn a_record_that_must_not_be_empty_ends_the_session() {
     }
 }
 
+/// RFC 8446, section 6.1: nothing follows our close_notify. The session ends all the same.
+#[test]
+fn no_alert_follows_close_notify() {
+    for start in SIDES {
+        let mut session = start(honest());
+        session.subject.take();
+        session.subject.dtls.close().expect("close it");
+        session.subject.wait();
+        assert_eq!(session.subject.take().len(), 1, "close_notify");
+        let seq = session.seq[usize::from(DATA_EPOCH)];
+        let empty = session.ours(DATA_EPOCH).seal_inner(seq, &[HANDSHAKE]);
+        session.subject.give(&empty);
+        let error = Error::UnexpectedMessage(EmptyRecord);
+        assert_eq!(session.subject.error, Some(error));
+        session.subject.wait();
+        assert!(session.subject.take().is_empty());
+    }
+}
+
 /// RFC 8446, section 6.2: also no ACK, though messages of the server are missing.
 #[test]
 fn nothing_is_sent_after_the_end_of_a_handshake() {
@@ -1302,6 +1321,17 @@ fn only_an_alert_of_the_epoch_of_the_handshake_counts_after_it() {
     session.give(ALERT, HANDSHAKE_EPOCH, &[2, 40]);
     let alert = FatalAlert { description: 40 };
     assert_eq!(session.subject.error, Some(Error::SecurityError(alert)));
+}
+
+/// RFC 9147, section 6.1: the server has nothing more to say there.
+#[test]
+fn a_client_reads_nothing_of_the_epoch_of_the_handshake_after_it() {
+    let mut session = client(honest());
+    session.give(ALERT, HANDSHAKE_EPOCH, &[2, 40]);
+    assert_eq!(session.subject.error, None);
+    assert!(session.subject.dtls.poll_alert().is_none());
+    session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
+    assert_eq!(session.subject.data, [b"data"]);
 }
 
 #[test]
