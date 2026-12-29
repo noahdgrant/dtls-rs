@@ -688,7 +688,12 @@ impl ConfigBuilder {
     /// [`handle_packet`](crate::Dtls::handle_packet) the error
     /// [`AuthenticationFailureLimit`](crate::SecurityError::AuthenticationFailureLimit).
     ///
-    /// Defaults to 2^32 for the suites with CCM and 2^36 for all others.
+    /// Defaults to 2^32 for the suites with CCM and 2^36 for all others. A lower number can be set.
+    ///
+    /// For AES-GCM, 2^36 is the limit of RFC 9147, section 4.5.3, for DTLS 1.3. RFC 9325, section 4.4,
+    /// has 2^28 for DTLS 1.2, and says that its limits are not mandatory. It gets that number for
+    /// random nonces. Here a nonce has the epoch and the number of the record, so none is random, as in
+    /// DTLS 1.3.
     pub fn authentication_failure_limit(mut self, limit: u64) -> Self {
         self.authentication_failure_limit = Some(limit);
         self
