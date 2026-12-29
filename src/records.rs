@@ -92,7 +92,10 @@ pub enum Refused {
 /// The records that we send in an epoch.
 pub struct SendEpoch {
     epoch: u16,
+    /// The number of the next record. An epoch with keys begins with 0, so as many were sent.
     next: u64,
+    /// How many may be protected with its keys.
+    limit: u64,
     protection: Box<dyn Protection>,
 }
 
@@ -175,7 +178,7 @@ impl Records {
     pub fn new(version: ProtocolVersion) -> Self {
         let is_13 = version == ProtocolVersion::DTLS1_3;
         Records {
-            send: alloc::vec![SendEpoch::new(0, Box::new(Plain { is_13 }))],
+            send: alloc::vec![SendEpoch::new(0, u64::MAX, Box::new(Plain { is_13 }))],
             recv: alloc::vec![RecvEpoch::new(0, u64::MAX, Box::new(Plain { is_13 }))],
             newest_sent: 0,
             newest: 0,
@@ -218,13 +221,15 @@ impl Records {
         self.send.retain(|e| e.epoch != epoch);
     }
 
-    /// Nothing is read of one that is not after all that were read before.
-    pub fn start_reading(&mut self, epoch: RecvEpoch) {
+    /// It is an error if this is not a new epoch after all others that we have read, as with
+    /// [`Self::start_sending`].
+    pub fn start_reading(&mut self, epoch: RecvEpoch) -> Result<(), Error> {
         if !(self.newest + 1..=LAST_EPOCH).contains(&epoch.epoch) {
-            return;
+            return Err(CryptoError::NoEpochLeft.into());
         }
         self.newest = epoch.epoch;
         self.recv.push(epoch);
+        Ok(())
     }
 
     /// Read nothing but alerts in plaintext from now on, as the handshake is over. All else is dropped by
@@ -240,6 +245,31 @@ impl Records {
     /// Drop all records of this epoch from now on.
     pub fn stop_reading(&mut self, epoch: u16) {
         self.recv.retain(|e| e.epoch != epoch);
+    }
+
+    /// How many records we have sent in this epoch, if it has keys.
+    pub fn sent(&self, epoch: u16) -> u64 {
+        let sending = self.send.iter().find(|e| e.epoch == epoch);
+        sending.map_or(0, |e| e.next)
+    }
+
+    /// As if this many records had been sent in this epoch, and read.
+    #[cfg(all(
+        test,
+        feature = "rcgen",
+        any(feature = "aws-lc-rs", feature = "rust-crypto")
+    ))]
+    pub fn set_sent(&mut self, epoch: u16, count: u64) {
+        let sending = self.send.iter_mut().find(|e| e.epoch == epoch);
+        sending.expect("an epoch that we send in").next = count;
+        let reading = self.recv.iter_mut().filter(|e| e.epoch == epoch);
+        reading.for_each(|e| e.expected = count);
+    }
+
+    /// How many records of this epoch did not authenticate.
+    pub fn refused(&self, epoch: u16) -> u64 {
+        let reading = self.recv.iter().find(|e| e.epoch == epoch);
+        reading.map_or(0, |e| e.refused)
     }
 
     /// Whether the records of this epoch are read.
@@ -275,6 +305,14 @@ impl Records {
         if sending.next > MAX_NUMBER {
             return Err(CryptoError::SendSequenceNumberExhausted { epoch }.into());
         }
+        // Only an alert can be the last one, so that the peer hears why the session ends.
+        let limit = match kind {
+            ContentType::Alert => sending.limit,
+            _ => sending.limit.saturating_sub(1),
+        };
+        if sending.next >= limit {
+            return Err(SecurityError::EncryptionLimit.into());
+        }
         let number = Sequence {
             epoch,
             sequence_number: sending.next,
@@ -289,8 +327,8 @@ impl Records {
     /// One that is repeated, too large, of an epoch that is over, or not of the form it should have is
     /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). So do
     /// those after one that is too early, as records of a datagram can be of several epochs. It is
-    /// an error if more records of an epoch than its limit do not authenticate, or if one of DTLS 1.3 does
-    /// and is too large.
+    /// an error if more records of the newest epoch than its limit do not authenticate, or if one of
+    /// DTLS 1.3 does and is too large. An older epoch is over at its limit.
     pub fn next<'a>(&mut self, datagram: &'a mut Datagram) -> Result<Next<'a>, Error> {
         loop {
             if datagram.refused >= MAX_REFUSED {
@@ -328,10 +366,15 @@ impl Records {
                 Err(Refused::Forged) => {
                     trace!("Discarding record: it does not authenticate");
                     reading.refused += 1;
-                    if reading.refused > reading.limit {
-                        return Err(SecurityError::AuthenticationFailureLimit.into());
-                    }
                     datagram.refused += 1;
+                    if reading.refused > reading.limit {
+                        let epoch = reading.epoch;
+                        if epoch == self.newest {
+                            return Err(SecurityError::AuthenticationFailureLimit.into());
+                        }
+                        // There are newer keys, so these can go (RFC 9147, section 4.5.3).
+                        self.stop_reading(epoch);
+                    }
                     return Ok(Next::Refused(claimed));
                 }
             };
@@ -349,10 +392,12 @@ impl Records {
 }
 
 impl SendEpoch {
-    pub fn new(epoch: u16, protection: Box<dyn Protection>) -> Self {
+    /// Up to `limit` records may be protected with its keys, of which the last is an alert.
+    pub fn new(epoch: u16, limit: u64, protection: Box<dyn Protection>) -> Self {
         SendEpoch {
             epoch,
             next: 0,
+            limit,
             protection,
         }
     }
@@ -1009,9 +1054,11 @@ mod tests {
         let (mut sender, mut reader) = (records(), records());
         let epoch = first_keys(&sender);
         sender
-            .start_sending(SendEpoch::new(epoch, new()))
+            .start_sending(SendEpoch::new(epoch, u64::MAX, new()))
             .expect("a new epoch");
-        reader.start_reading(RecvEpoch::new(epoch, u64::MAX, new()));
+        reader
+            .start_reading(RecvEpoch::new(epoch, u64::MAX, new()))
+            .expect("a new epoch");
         (name, sender, reader)
     }
 
@@ -1297,7 +1344,11 @@ mod tests {
         let form = Aead12::new(suite, Box::new(FailingCipher), &[9; 4], 8, 8);
         let mut sender = records_12();
         sender
-            .start_sending(SendEpoch::new(1, Box::new(form.expect("lengths that fit"))))
+            .start_sending(SendEpoch::new(
+                1,
+                u64::MAX,
+                Box::new(form.expect("lengths that fit")),
+            ))
             .expect("a new epoch");
         for used in 1..=3 {
             let mut out = Buf::new();
@@ -1341,17 +1392,20 @@ mod tests {
             (5, [0, 4, 5, LAST_EPOCH + 1]),
             (LAST_EPOCH, [0, 5, LAST_EPOCH, LAST_EPOCH + 1]),
         ] {
-            let started = sender.start_sending(SendEpoch::new(newest, form()));
+            let started = sender.start_sending(SendEpoch::new(newest, u64::MAX, form()));
             assert_eq!(started, Ok(()));
-            reader.start_reading(RecvEpoch::new(newest, u64::MAX, form()));
+            reader
+                .start_reading(RecvEpoch::new(newest, u64::MAX, form()))
+                .expect("a new epoch");
             assert!(reader.is_reading(newest));
             // Not even once it is over.
             sender.stop_sending(newest);
             reader.stop_reading(newest);
             for epoch in others {
-                let started = sender.start_sending(SendEpoch::new(epoch, form()));
+                let started = sender.start_sending(SendEpoch::new(epoch, u64::MAX, form()));
                 assert_eq!(started, Err(CryptoError::NoEpochLeft.into()), "{epoch}");
-                reader.start_reading(RecvEpoch::new(epoch, u64::MAX, form()));
+                let started = reader.start_reading(RecvEpoch::new(epoch, u64::MAX, form()));
+                assert_eq!(started, Err(CryptoError::NoEpochLeft.into()), "{epoch}");
             }
             assert_eq!((sender.send.len(), reader.recv.len()), (1, 1));
         }
@@ -1392,7 +1446,7 @@ mod tests {
             assert_eq!(early[..], [&second[..], &third].concat());
             assert!(whole.take_early().is_none());
 
-            reader.start_reading(keys);
+            reader.start_reading(keys).expect("a new epoch");
             let contents = read(&mut reader, &early).into_iter().map(|record| record.2);
             let expected = [&b"finished"[..], b"data"];
             assert_eq!(contents.collect::<Vec<_>>(), expected, "{name}");
@@ -1438,6 +1492,58 @@ mod tests {
             let next = reader.next(&mut datagram(&forged)).map(|_| ());
             let limit = SecurityError::AuthenticationFailureLimit;
             assert_eq!(next, Err(limit.into()), "{name}");
+        }
+    }
+
+    /// RFC 9147, section 4.5.3: there are newer keys, so the session can go on without these.
+    #[test]
+    fn an_older_epoch_is_over_at_its_limit_of_forged_records() {
+        let suite = suites_13()[0];
+        let form = |epoch: u16| Box::new(form_13(suite, epoch as u8));
+        let (mut sender, mut reader) = (records_13(), records_13());
+        for epoch in [3, 4] {
+            sender
+                .start_sending(SendEpoch::new(epoch, u64::MAX, form(epoch)))
+                .expect("a new epoch");
+            reader
+                .start_reading(RecvEpoch::new(epoch, 2, form(epoch)))
+                .expect("a new epoch");
+        }
+        let good = [3, 4].map(|epoch| seal_as(&mut sender, epoch, DATA, b"good"));
+        let mut forge = |epoch| {
+            let mut forged = seal_as(&mut sender, epoch, DATA, b"forged");
+            *forged.last_mut().expect("a byte") ^= 1;
+            reader.next(&mut datagram(&forged)).map(|_| ())
+        };
+        let too_many = Err(SecurityError::AuthenticationFailureLimit.into());
+        assert_eq!([(); 3].map(|_| forge(3)), [Ok(()), Ok(()), Ok(())]);
+        assert_eq!([(); 3].map(|_| forge(4)), [Ok(()), Ok(()), too_many]);
+        assert!(!reader.is_reading(3));
+        assert!(read(&mut reader, &good[0]).is_empty());
+        assert_eq!(read(&mut reader, &good[1]).len(), 1);
+    }
+
+    /// RFC 9147, section 4.5.3. The last record can only be an alert.
+    #[test]
+    fn the_keys_of_an_epoch_protect_no_more_records_than_their_limit() {
+        for (name, mut sender, _) in pairs() {
+            sender.send[1].limit = 5;
+            let epoch = first_keys(&sender);
+            let mut seal = |kind| {
+                let mut out = Buf::new();
+                let sealed = sender.seal(epoch, kind, &[&[2, 80]], &mut rng(), &mut out);
+                assert_eq!(sealed.is_ok(), !out.is_empty(), "{name}");
+                sealed.map(|number| number.sequence_number)
+            };
+            let first = seal(DATA).expect("a record");
+            for number in 1..4 {
+                assert_eq!(seal(DATA), Ok(first + number), "{name}");
+            }
+            let at_limit = Err(SecurityError::EncryptionLimit.into());
+            assert_eq!(seal(DATA), at_limit, "{name}");
+            assert_eq!(seal(HANDSHAKE), at_limit, "{name}");
+            assert_eq!(seal(ContentType::Alert), Ok(first + 4), "{name}");
+            assert_eq!(seal(ContentType::Alert), at_limit, "{name}");
         }
     }
 
@@ -1672,7 +1778,9 @@ mod tests {
                 HAS_16_BIT_NUMBER | HAS_LENGTH,
             ] {
                 let mut reader = records_13();
-                reader.start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))));
+                reader
+                    .start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))))
+                    .expect("a new epoch");
                 let inner = [&b"some content"[..], &[23]].concat();
                 let packet: Vec<u8> = [HAS_LENGTH, flags, HAS_LENGTH]
                     .iter()
@@ -1747,7 +1855,9 @@ mod tests {
         for suite in suites_13() {
             let mut form = form_13(suite, 7);
             let mut reader = records_13();
-            reader.start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))));
+            reader
+                .start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))))
+                .expect("a new epoch");
             let flags = 2 | HAS_LENGTH;
             for (number, inner, kind, len) in [
                 (0, [&[1, 0, 22][..], &[0; 40]].concat(), HANDSHAKE, 2),
@@ -1770,7 +1880,9 @@ mod tests {
         for suite in suites_13() {
             let mut form = form_13(suite, 7);
             let mut reader = records_13();
-            reader.start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))));
+            reader
+                .start_reading(RecvEpoch::new(2, 0, Box::new(form_13(suite, 7))))
+                .expect("a new epoch");
             for (number, len) in [(0, MAX_CONTENT + 1), (1, MAX_CONTENT + 2)] {
                 let mut inner = vec![0; len];
                 inner[..2].copy_from_slice(&[5, 23]);
@@ -1804,7 +1916,7 @@ mod tests {
             let form = suites.find(|s| s.suite() == suite).expect("the suite");
             let mut sender = records_13();
             sender
-                .start_sending(SendEpoch::new(3, Box::new(form_13(form, 7))))
+                .start_sending(SendEpoch::new(3, u64::MAX, Box::new(form_13(form, 7))))
                 .expect("a new epoch");
             sender.send[1].next = 1;
             let record = seal_as(&mut sender, 3, DATA, b"hello");
@@ -1900,9 +2012,11 @@ mod tests {
         let mut old = Vec::new();
         for epoch in 2..=9 {
             sender
-                .start_sending(SendEpoch::new(epoch, form(epoch)))
+                .start_sending(SendEpoch::new(epoch, u64::MAX, form(epoch)))
                 .expect("a new epoch");
-            reader.start_reading(RecvEpoch::new(epoch, 9, form(epoch)));
+            reader
+                .start_reading(RecvEpoch::new(epoch, 9, form(epoch)))
+                .expect("a new epoch");
             old.push(seal_as(&mut sender, epoch, DATA, b"late"));
             let record = seal_as(&mut sender, epoch, DATA, b"x");
             assert_eq!(read(&mut reader, &record), [(epoch, 1, vec![b'x'])]);
@@ -1933,7 +2047,7 @@ mod tests {
         let mut sender = records_13();
         (2..=6).for_each(|epoch| {
             sender
-                .start_sending(SendEpoch::new(epoch, form(epoch)))
+                .start_sending(SendEpoch::new(epoch, u64::MAX, form(epoch)))
                 .expect("a new epoch")
         });
         let packets = [2, 3, 4, 5, 6].map(|epoch| seal_as(&mut sender, epoch, DATA, b"x"));
@@ -1945,7 +2059,9 @@ mod tests {
             (4, [false; 5]),
         ] {
             if begun != 0 {
-                reader.start_reading(RecvEpoch::new(begun, u64::MAX, form(begun)));
+                reader
+                    .start_reading(RecvEpoch::new(begun, u64::MAX, form(begun)))
+                    .expect("a new epoch");
             }
             let waits = packets
                 .each_ref()
