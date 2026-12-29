@@ -195,3 +195,8 @@ fn known_failure_an_acknowledgement_names_an_earlier_server_hello() {
     };
     PEER.known_failure_with(Side::Server, Auth::Certificate13SmallHello, 600, faults);
 }
+
+#[test]
+fn a_client_gets_through_with_more_than_one_verify_request() {
+    interop::verify_requests::complete(new_peer);
+}

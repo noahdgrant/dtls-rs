@@ -330,6 +330,7 @@ mod dtls13;
 use dtls12::{Client as Client12, Server as Server12};
 use dtls13::{Client as Client13, Server as Server13};
 
+use alert::AlertQueue;
 use auto::ClientPending;
 
 mod psk_client;
@@ -411,6 +412,8 @@ impl fmt::Debug for DtlsCertificate {
 /// [`handle_timeout`](Self::handle_timeout).
 pub struct Dtls {
     inner: Option<Inner>,
+    /// What came before a client of [`Dtls::new_auto`] knew the version.
+    early_alerts: AlertQueue,
 }
 
 enum Inner {
@@ -585,6 +588,13 @@ fn client_hello_wants_psk(packet: &[u8], config: &Config) -> bool {
 }
 
 impl Dtls {
+    fn with(inner: Inner) -> Self {
+        Self {
+            inner: Some(inner),
+            early_alerts: AlertQueue::default(),
+        }
+    }
+
     /// Create a new DTLS 1.2 instance in the server role.
     ///
     /// Call [`set_active(true)`](Self::set_active) to switch to client
@@ -601,7 +611,7 @@ impl Dtls {
     ) -> Self {
         let now = now.into();
         let inner = Inner::Server12(Server12::new(config, certificate, now));
-        Dtls { inner: Some(inner) }
+        Self::with(inner)
     }
 
     /// Create a new DTLS 1.2 instance with [`Credentials`], in the server role.
@@ -627,9 +637,7 @@ impl Dtls {
         now: impl Into<Instant>,
     ) -> Result<Self, Error> {
         let server = Server12::with_credentials(config, credentials, now.into())?;
-        Ok(Dtls {
-            inner: Some(Inner::Server12(server)),
-        })
+        Ok(Self::with(Inner::Server12(server)))
     }
 
     /// Create a new DTLS 1.2 PSK-only instance (no certificate).
@@ -650,7 +658,7 @@ impl Dtls {
              set one via ConfigBuilder::with_psk_client or with_psk_server"
         );
         let inner = Inner::Server12(Server12::new_psk(config, now));
-        Dtls { inner: Some(inner) }
+        Self::with(inner)
     }
 
     /// Create a new DTLS 1.3 instance in the server role.
@@ -668,7 +676,7 @@ impl Dtls {
     ) -> Self {
         let now = now.into();
         let inner = Inner::Server13(Server13::new(config, certificate, now));
-        Dtls { inner: Some(inner) }
+        Self::with(inner)
     }
 
     /// Create a new DTLS instance that auto‑senses the version.
@@ -698,7 +706,7 @@ impl Dtls {
         } else {
             Inner::Server13(Server13::new_auto(config, certificate, now))
         };
-        Dtls { inner: Some(inner) }
+        Self::with(inner)
     }
 
     /// Returns the negotiated DTLS protocol version.
@@ -949,7 +957,30 @@ impl Dtls {
         }
     }
 
-    fn handle_pending_auto_client(&mut self, packet: &[u8]) -> Result<(), Error> {
+    /// Of a client that does not know the version yet.
+    fn ignores_unprotected_alerts(&self) -> bool {
+        let Some(Inner::ClientPending(client)) = &self.inner else {
+            return true;
+        };
+        client.config().ignore_unprotected_alerts()
+    }
+
+    fn handle_pending_auto_client(&mut self, mut packet: &[u8]) -> Result<(), Error> {
+        // Before there is an answer, an alert ends something only if the application wants it so.
+        while let Some((alert, rest)) = auto::split_alert(packet) {
+            if let [level, description, ..] = *alert {
+                self.early_alerts
+                    .push(ReceivedAlert::new(level, description, false));
+                if level == 2 && !self.ignores_unprotected_alerts() {
+                    return Err(SecurityError::FatalAlert { description }.into());
+                }
+            }
+            if rest.is_empty() {
+                return Ok(());
+            }
+            packet = rest;
+        }
+
         // Auto-sense client: resolve version on first server response
         let version = auto::server_hello_version(packet);
 
@@ -1063,9 +1094,12 @@ impl Dtls {
     /// Anyone can send alerts that are not protected, so only the last 8 alerts are kept. Protected
     /// ones do not make way for others. [`ReceivedAlert::is_protected`] tells them apart.
     ///
-    /// With [`Dtls::new_auto`], a client has none until it knows the version, and a server that falls
-    /// back to DTLS 1.2 can give one from before that twice.
+    /// With [`Dtls::new_auto`], those that a client gets before it knows the version count on their own,
+    /// and a server that falls back to DTLS 1.2 can give one from before that twice.
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
+        if let Some(alert) = self.early_alerts.pop() {
+            return Some(alert);
+        }
         match self.inner.as_mut()? {
             Inner::Client12(client) => client.poll_alert(),
             Inner::Server12(server) => server.poll_alert(),

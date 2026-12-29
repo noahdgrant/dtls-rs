@@ -166,8 +166,8 @@ impl Record {
         self.header.content_type
     }
 
-    pub fn epoch(&self) -> u16 {
-        self.header.sequence.epoch
+    pub fn sequence(&self) -> Sequence {
+        self.header.sequence
     }
 
     pub fn content(&self) -> &[u8] {

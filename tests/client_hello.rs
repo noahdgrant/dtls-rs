@@ -3,7 +3,7 @@
 #![cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
 
 use std::sync::{Arc, LazyLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dtls::crypto::Dtls12CipherSuite;
 use dtls::{Config, ConfigBuilder, Dtls, Error, HelloVerdict, InvalidStateError};
@@ -372,16 +372,14 @@ fn a_client_answers_the_newest_verify_request() {
     for others in [1, 4, 10] {
         for number in [0, 1, 7] {
             let mut client = new_client(Instant::now());
-            let first = drain(&mut client).0.remove(0);
-            for i in 0..others {
-                let hellos = take(&mut client, &request(number, &[i; 20]));
-                match i {
-                    0 => assert_eq!(number_and_cookie(&hellos[0]), (1, &[0; 20][..])),
-                    _ => assert!(hellos.is_empty()),
-                }
+            drain(&mut client);
+            let second = take(&mut client, &request(number, &[0; 20])).remove(0);
+            assert_eq!(number_and_cookie(&second), (1, &[0; 20][..]));
+            for i in 1..others {
+                assert!(take(&mut client, &request(number, &[i; 20])).is_empty());
             }
             // The one of the server comes last.
-            assert!(take(&mut client, &cookie_request(verify(&first))).is_empty());
+            assert!(take(&mut client, &cookie_request(verify(&second))).is_empty());
             let (hellos, now) = after_timeout(&mut client);
             assert_eq!(hellos.len(), 1);
             assert_eq!(number_and_cookie(&hellos[0]).0, 2);
@@ -425,25 +423,77 @@ fn a_client_goes_on_with_a_server_that_has_another_secret() {
     assert_connects(&mut client, &hellos[0], now);
 }
 
+/// The server may be answering the last hello already, so a later cookie waits for the timeout.
 #[test]
-fn a_client_answers_at_once_only_once_for_each_timeout() {
+fn a_client_answers_only_its_first_verify_request_at_once() {
     let mut client = new_client(Instant::now());
     drain(&mut client);
     let mut number = 0;
     for round in 0..4 {
         for i in 0..100 {
             let hellos = take(&mut client, &request(0, &[round, i]));
-            if i == 0 {
+            let is_first = (round, i) == (0, 0);
+            assert_eq!(hellos.len(), usize::from(is_first));
+            if is_first {
                 number += 1;
-                assert_eq!(number_and_cookie(&hellos[0]), (number, &[round, 0][..]));
+                assert_eq!(number_and_cookie(&hellos[0]), (number, &[0, 0][..]));
             }
-            assert_eq!(hellos.len(), usize::from(i == 0));
         }
         let (hellos, _) = after_timeout(&mut client);
         number += 1;
         assert_eq!(hellos.len(), 1);
         assert_eq!(number_and_cookie(&hellos[0]), (number, &[round, 99][..]));
     }
+}
+
+#[test]
+fn a_cookie_that_waits_is_answered_with_the_timeout() {
+    let start = Instant::now();
+    let mut client = new_client(start);
+    drain(&mut client);
+    take(&mut client, &request(0, b"first"));
+    assert!(take(&mut client, &request(0, b"second")).is_empty());
+    let Output::Timeout(when) = client.poll_output(&mut [0; 2048]) else {
+        panic!("not idle");
+    };
+    let early = [dtls::Instant::from(start), when - Duration::from_millis(1)];
+    for now in early {
+        client.handle_timeout(now).expect("in time");
+        assert!(drain(&mut client).0.is_empty());
+    }
+    let (second, _) = after_timeout(&mut client);
+    assert_eq!(second.len(), 1);
+    assert_eq!(number_and_cookie(&second[0]), (2, &b"second"[..]));
+    // It took the place of the one before, so it is all that is repeated.
+    let (repeated, _) = after_timeout(&mut client);
+    assert_eq!(repeated.len(), 1);
+    assert_eq!(repeated[0][13..], second[0][13..]);
+}
+
+/// RFC 6347, section 4.2.1: a HelloVerifyRequest has the record number of the hello that it answers.
+#[test]
+fn a_client_drops_a_verify_request_for_an_older_hello() {
+    let numbered = |record: u8, cookie: &[u8]| {
+        let mut request = request(0, cookie);
+        request[10] = record;
+        request
+    };
+    let mut client = new_client(Instant::now());
+    assert_eq!(drain(&mut client).0[0][10], 0);
+    // The answer to the repeated hello comes before that to the first, and both are for the same.
+    assert_eq!(after_timeout(&mut client).0[0][10], 1);
+    let second = take(&mut client, &numbered(1, b"first")).remove(0);
+    assert_eq!(second[10], 2);
+    for record in [0, 1] {
+        assert!(take(&mut client, &numbered(record, b"old")).is_empty());
+    }
+    let (repeated, _) = after_timeout(&mut client);
+    assert_eq!(repeated[0][13..], second[13..]);
+    // This one is for the hello before it was repeated.
+    assert!(take(&mut client, &numbered(2, b"new")).is_empty());
+    let (third, _) = after_timeout(&mut client);
+    assert_eq!(number_and_cookie(&third[0]), (2, &b"new"[..]));
+    assert!(third[0][10] > repeated[0][10]);
 }
 
 /// Only the first cookie begins a flight, so the client gives up when it has sent that often enough.
@@ -476,7 +526,9 @@ fn verify_requests_do_not_give_a_client_more_retries() {
 fn a_client_answers_a_repeated_verify_request_once() {
     let mut client = new_client(Instant::now());
     let first = drain(&mut client).0.remove(0);
-    let ours = cookie_request(verify(&first));
+    let mut ours = cookie_request(verify(&first));
+    // As if it were for the hello after that.
+    ours[10] = 1;
     let second = take(&mut client, &ours).remove(0);
     assert!(take(&mut client, &ours).is_empty());
     // It is also the newest cookie after another one, whatever its number.
@@ -537,6 +589,8 @@ fn a_client_takes_a_verify_request_in_fragments() {
 #[test]
 fn a_client_drops_a_verify_request_that_cannot_be_read() {
     let longest = [&[0xfe, 0xff, 255][..], &[7; 255]].concat();
+    // Its version does not count (RFC 6347, section 4.2.1).
+    let of_another_version = [&[3, 3][..], &longest[2..]].concat();
     let too_long = [&longest[..], &[0]].concat();
     for body in [
         &[][..],
@@ -549,11 +603,9 @@ fn a_client_drops_a_verify_request_that_cannot_be_read() {
         let mut client = new_client(Instant::now());
         drain(&mut client);
         assert!(take(&mut client, &request_with(0, body)).is_empty());
-        assert_eq!(take(&mut client, &request_with(0, &longest)).len(), 1);
+        let hellos = take(&mut client, &request_with(0, &of_another_version));
+        assert_eq!(hellos.len(), 1);
         assert!(take(&mut client, &request_with(0, body)).is_empty());
-        // With a cookie, one of another version is no error.
-        let of_tls = [&[3, 3][..], &longest[2..]].concat();
-        assert!(take(&mut client, &request_with(0, &of_tls)).is_empty());
         let (hellos, _) = after_timeout(&mut client);
         assert_eq!(number_and_cookie(&hellos[0]), (1, &longest[3..]));
     }
@@ -568,20 +620,20 @@ fn a_client_may_need_more_than_one_cookie() {
         hello[17..19].copy_from_slice(&number.to_be_bytes());
         hello
     };
-    for number in 0..4 {
+    for number in 0..16 {
         let request = cookie_request(verify(&numbered(&first, number)));
         assert_eq!(request[17..19], number.to_be_bytes());
     }
-    for number in 1..=4 {
+    for number in 1..=16 {
         let hello = verified(verify(&numbered(&second, number)));
         let mut server = new(server_config(), now);
         server.handle_client_hello(&hello, now).expect("start");
     }
     for ignored in [
-        numbered(&first, 4),
+        numbered(&first, 16),
         numbered(&first, u16::MAX),
         numbered(&second, 0),
-        numbered(&second, 5),
+        numbered(&second, 17),
         numbered(&second, u16::MAX),
     ] {
         assert!(is_ignored(&ignored));

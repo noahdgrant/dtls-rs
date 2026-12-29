@@ -146,6 +146,8 @@ fn check_offer(
         // The next cookie is the only thing that changes, but for the padding.
         let mut other = challenge(dtls13, group);
         *other.last_mut().expect("a cookie") = 7;
+        // It answers the second hello (RFC 6347, section 4.2.1).
+        other[10] = 1;
         client.handle_packet(&other).expect("another challenge");
         let when = match client.poll_output(&mut [0; 2048]) {
             Output::Timeout(when) => when,

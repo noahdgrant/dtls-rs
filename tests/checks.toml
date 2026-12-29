@@ -238,17 +238,6 @@ code = 'existing.extension_type == ext.extension_type'
 broken = 'false'
 
 [[check]]
-name = "12-client-retry-version"
-what = "The client refuses a HelloVerifyRequest of another version"
-rfc = "RFC 6347, section 4.2.1"
-tests = ["refusals::dtls12::a_client_refuses_a_hello_verify_request_of_another_version"]
-
-[[check.places]]
-file = "src/dtls12/client.rs"
-code = 'version != ProtocolVersion::DTLS1_2 && version != ProtocolVersion::DTLS1_0'
-broken = 'false'
-
-[[check]]
 name = "12-server-version"
 what = "The server refuses a client without DTLS 1.2"
 rfc = "RFC 5246, appendix E.1"
@@ -942,6 +931,28 @@ file = "src/dtls12/context.rs"
 code = '!key.is_empty()'
 broken = 'true'
 
+[[check]]
+name = "12-psk-empty/of-one-byte"
+what = "A key of one byte is none either"
+rfc = "RFC 4279, section 5.3"
+tests = ["refusals::dtls12::a_key_of_one_byte_is_taken"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+code = '!key.is_empty()'
+broken = 'key.len() > 1'
+
+[[check]]
+name = "12-psk-empty/known"
+what = "The identity of an empty key counts as known"
+rfc = "RFC 4279, section 2"
+tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_in"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'Some(resolved.is_some())'
+broken = 'Some(resolved.is_some() || server.engine.config().psk_resolver().is_some_and(|keys| keys.resolve(identity).is_some()))'
+
 # DTLS 1.2: cookies
 
 [[check]]
@@ -1296,6 +1307,20 @@ file = "src/config.rs"
 after = '''use_server_cookie: true,'''
 code = 'true'
 broken = 'false'
+
+[[check]]
+name = "auto-plaintext-alert"
+what = "An alert in plaintext does not end a client that does not know the version yet"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "alerts::unprotected_alerts_end_no_handshake_of_either_version",
+  "alerts::a_client_without_an_answer_takes_alerts_as_any_other",
+]
+
+[[check.places]]
+file = "src/lib.rs"
+code = '!self.ignores_unprotected_alerts()'
+broken = 'true'
 
 [[check]]
 name = "12-change-cipher-spec"
@@ -2860,14 +2885,43 @@ broken = '{ return Ok(()); }'
 
 [[check]]
 name = "12-verify-request-at-once"
-what = "A client answers HelloVerifyRequests at once only once for each timeout"
+what = "A client answers only the first HelloVerifyRequest at once"
 rfc = "RFC 6347, section 4.2.1"
-tests = ["client_hello::a_client_answers_at_once_only_once_for_each_timeout"]
+tests = [
+  "client_hello::a_client_answers_only_its_first_verify_request_at_once",
+  "bad_link::a_client_gets_through_with_more_than_one_verify_request",
+]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = '!is_new || client.has_answered_request'
+after = 'client.newest_cookie = is_new.then_some(request.cookie);'
+code = 'client.cookie.is_some()'
 broken = '!is_new'
+
+[[check]]
+name = "12-verify-request-early"
+what = "One that waits is not answered before the timeout"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_cookie_that_waits_is_answered_with_the_timeout"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'is_late && self.state == State::AwaitServerHello'
+broken = 'self.state == State::AwaitServerHello'
+
+[[check]]
+name = "12-verify-request-older-hello"
+what = "A client drops a HelloVerifyRequest that answers a hello before its last"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "client_hello::a_client_drops_a_verify_request_for_an_older_hello",
+  "bad_link::a_client_gets_through_with_more_than_one_verify_request",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'record_number < self.hello_from'
+broken = 'false'
 
 [[check]]
 name = "12-verify-request-repeated"
@@ -2890,6 +2944,18 @@ tests = ["client_hello::verify_requests_do_not_give_a_client_more_retries"]
 file = "src/dtls12/client.rs"
 code = 'client.engine.flight_replace()'
 broken = 'client.engine.flight_begin(3)'
+
+[[check]]
+name = "12-verify-request-replaced-hello"
+what = "A ClientHello that another took the place of is not sent again"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_cookie_that_waits_is_answered_with_the_timeout"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'pub fn flight_replace(&mut self) {'
+code = 'self.flight_clear_resends();'
+broken = '{}'
 
 [[check]]
 name = "12-hello-transcript"

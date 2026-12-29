@@ -63,9 +63,6 @@ pub struct Client {
     /// The cookie of the newest HelloVerifyRequest, if no ClientHello has it yet.
     newest_cookie: Option<Cookie>,
 
-    /// Whether a HelloVerifyRequest was answered at once since the last timeout.
-    has_answered_request: bool,
-
     /// Original auto-sense offer, retained for cookie retries.
     hybrid: Option<Box<HybridClientHello>>,
 
@@ -144,7 +141,6 @@ impl Client {
             session_id: None,
             cookie: None,
             newest_cookie: None,
-            has_answered_request: false,
             hybrid: None,
             extension_data,
             negotiated_srtp_profile: None,
@@ -193,7 +189,6 @@ impl Client {
             session_id: None,
             cookie: None,
             newest_cookie: None,
-            has_answered_request: false,
             hybrid: Some(Box::new(hybrid)),
             extension_data,
             negotiated_srtp_profile: None,
@@ -277,11 +272,8 @@ impl Client {
             self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
         }
         let is_late = self.engine.handle_timeout(now)?;
-        if is_late && self.state == State::AwaitServerHello {
-            self.has_answered_request = false;
-            if self.newest_cookie.is_some() {
-                self.state = State::SendClientHello;
-            }
+        if is_late && self.state == State::AwaitServerHello && self.newest_cookie.is_some() {
+            self.state = State::SendClientHello;
         }
         self.make_progress()
     }
@@ -474,25 +466,15 @@ impl State {
         Ok(Self::AwaitServerHello)
     }
 
-    /// Answer the newest HelloVerifyRequest (RFC 6347, section 4.2.1): at once if this is the first
-    /// answer since the last timeout, and with the next timeout if not.
+    /// Answer the newest HelloVerifyRequest (RFC 6347, section 4.2.1): the first of the handshake at once,
+    /// and a later one with the next timeout, as the server may be answering our last hello already.
+    ///
+    /// Its version does not count, and says nothing about that of the ServerHello (the same section).
     fn answer_verify_request(self, client: &mut Client) -> Result<Self, InternalError> {
         let Some(request) = client.engine.next_verify_request() else {
             // Stay in this state
             return Ok(self);
         };
-
-        // It is DTLS 1.0 whatever the server supports, or that of the ServerHello (the same section).
-        let version = request.server_version;
-        if version != ProtocolVersion::DTLS1_2 && version != ProtocolVersion::DTLS1_0 {
-            if client.cookie.is_some() {
-                return Ok(self);
-            }
-            return Err(Error::SecurityError(
-                crate::SecurityError::UnsupportedHelloVerifyRequestVersion(version),
-            )
-            .into());
-        }
 
         debug!(
             "Received HelloVerifyRequest with cookie length: {}",
@@ -500,10 +482,9 @@ impl State {
         );
         let is_new = client.cookie != Some(request.cookie);
         client.newest_cookie = is_new.then_some(request.cookie);
-        if !is_new || client.has_answered_request {
+        if client.cookie.is_some() {
             return Ok(self);
         }
-        client.has_answered_request = true;
         Ok(Self::SendClientHello)
     }
 

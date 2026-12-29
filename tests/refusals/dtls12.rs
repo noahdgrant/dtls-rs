@@ -36,11 +36,12 @@ impl PskResolver for Keys {
     }
 }
 
-struct EmptyKey;
+/// Gives this key for each identity.
+struct FixedKey(&'static [u8]);
 
-impl PskResolver for EmptyKey {
+impl PskResolver for FixedKey {
     fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
-        Some(Vec::new())
+        Some(self.0.to_vec())
     }
 }
 
@@ -310,9 +311,16 @@ fn a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_
         secure_random: &Foreseen,
         ..Config::default().crypto_provider().clone()
     };
-    for peer in psk_peers((b"nobody", &[0x42; 32])) {
-        let config = config().with_crypto_provider(provider.clone());
-        assert_refused(&Session::connect(peer, with_psk(config, false)));
+    for (identity, keys) in [
+        (&b"nobody"[..], Arc::new(Keys) as Arc<dyn PskResolver>),
+        // An empty key counts as an unknown identity.
+        (IDENTITY, Arc::new(FixedKey(b""))),
+    ] {
+        for peer in psk_peers((identity, &[0x42; 32])) {
+            let config = config().with_crypto_provider(provider.clone());
+            let subject = with_psk_of(Arc::clone(&keys), config, false);
+            assert_refused(&Session::connect(peer, subject));
+        }
     }
 }
 
@@ -337,7 +345,7 @@ fn a_server_refuses_an_unknown_identity_with_a_key_of_zeros() {
 #[test]
 fn a_server_refuses_an_empty_key() {
     for peer in psk_peers((IDENTITY, b"")) {
-        let subject = with_psk_of(Arc::new(EmptyKey), config(), false);
+        let subject = with_psk_of(Arc::new(FixedKey(b"")), config(), false);
         let mut session = Session::connect(peer, subject);
         assert!(!session.subject.connected);
         assert_eq!(session.subject.error, None);
@@ -351,10 +359,23 @@ fn a_server_refuses_an_empty_key() {
     }
 }
 
+/// How long a key has to be is for the application to say (RFC 4279, section 5.3).
+#[test]
+fn a_key_of_one_byte_is_taken() {
+    for peer in psk_peers((IDENTITY, b"k")) {
+        let subject = with_psk_of(Arc::new(FixedKey(b"k")), config(), false);
+        assert!(Session::connect(peer, subject).subject.connected);
+    }
+    for peer in psk_peers((IDENTITY, b"k")) {
+        let subject = with_psk_of(Arc::new(FixedKey(b"k")), config(), true);
+        assert!(Session::accept(peer, subject).subject.connected);
+    }
+}
+
 #[test]
 fn a_client_refuses_an_empty_key_before_its_key_exchange() {
     for peer in psk_peers((IDENTITY, b"")) {
-        let subject = with_psk_of(Arc::new(EmptyKey), config(), true);
+        let subject = with_psk_of(Arc::new(FixedKey(b"")), config(), true);
         let mut session = Session::accept(peer, subject);
         assert_refused_for(&session, PskError::ResolverReturnedNoKey);
         assert!(session.subject.take().is_empty());
@@ -381,20 +402,19 @@ fn a_server_refuses_a_cookie_that_it_did_not_make() {
     assert!(!session.subject.connected);
 }
 
+/// It is not part of choosing the version (RFC 6347, section 4.2.1).
 #[test]
-fn a_client_refuses_a_hello_verify_request_of_another_version() {
-    for (version, is_taken) in [
-        (DTLS_1_2, true),
-        (0xfeff, true),
-        (0x0303, false),
-        (0, false),
-    ] {
+fn a_client_takes_a_hello_verify_request_of_any_version() {
+    for version in [DTLS_1_2, 0xfeff, 0x0303, 0] {
         let mut client = with_certificate(config(), true);
         client.take();
         let body = [&u16::to_be_bytes(version)[..], &[1, 7]].concat();
         let message = message(HELLO_VERIFY_REQUEST, 0, &body);
         client.give(&record(HANDSHAKE, 0, 0, &message));
-        assert_eq!(client.error.is_none(), is_taken, "{version:04x}");
+        assert_eq!(client.error, None, "{version:04x}");
+        let answer = records(&client.take());
+        assert_eq!(answer.len(), 1, "{version:04x}");
+        assert_eq!(answer[0][RECORD_HEADER], CLIENT_HELLO);
     }
 }
 

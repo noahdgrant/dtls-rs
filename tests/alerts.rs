@@ -338,6 +338,67 @@ fn unprotected_alerts_end_no_dtls13_handshake() {
 }
 
 #[cfg(feature = "rcgen")]
+type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Dtls;
+
+/// A client that does not know the version yet, and one side or the other that finds it out.
+#[cfg(feature = "rcgen")]
+#[test]
+fn unprotected_alerts_end_no_handshake_of_either_version() {
+    let now = Instant::now();
+    let both: New = Dtls::new_auto;
+    for new in [
+        [both, both],
+        [both, Dtls::new_12],
+        [both, Dtls::new_13],
+        [Dtls::new_12, both],
+        [Dtls::new_13, both],
+    ] {
+        let mut endpoints = [0, 1].map(|side| {
+            let certificate = dtls::certificate::generate_self_signed_certificate();
+            let config = Arc::new(Config::default());
+            let mut endpoint = new[side](config, certificate.expect("certificate"), now);
+            endpoint.set_active(side == 0);
+            endpoint.handle_timeout(now).expect("start");
+            endpoint
+        });
+        connect_among_forged_alerts(&mut endpoints);
+    }
+}
+
+#[cfg(feature = "rcgen")]
+#[test]
+fn a_client_without_an_answer_takes_alerts_as_any_other() {
+    let now = Instant::now();
+    let new = |config: ConfigBuilder| {
+        let certificate = dtls::certificate::generate_self_signed_certificate();
+        let config = Arc::new(config.build().expect("config"));
+        let mut client = Dtls::new_auto(config, certificate.expect("certificate"), now);
+        client.set_active(true);
+        client.handle_timeout(now).expect("start");
+        assert_eq!(drain(&mut client).0.len(), 1);
+        client
+    };
+    let mut client = new(Config::builder());
+    // One that is cut short is none.
+    client.handle_packet(&plain(0, &[1])).expect("ignore it");
+    assert_eq!(alerts(&mut client), []);
+    for record_seq in 0..200 {
+        client
+            .handle_packet(&plain(record_seq, &[2, record_seq]))
+            .expect("ignore it");
+    }
+    let expected = Vec::from_iter((192..200).map(|description| (2, description, false)));
+    assert_eq!(alerts(&mut client), expected);
+
+    let mut client = new(not_ignoring());
+    client
+        .handle_packet(&plain(0, &[1, 90]))
+        .expect("a warning");
+    assert_eq!(client.handle_packet(&plain(1, &[2, 40])), fatal(40));
+    assert_eq!(alerts(&mut client), [(1, 90, false), (2, 40, false)]);
+}
+
+#[cfg(feature = "rcgen")]
 #[test]
 fn dtls13_reports_them_too() {
     let now = Instant::now();

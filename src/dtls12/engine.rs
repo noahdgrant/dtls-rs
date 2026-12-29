@@ -64,6 +64,10 @@ pub struct Engine {
     /// the same, and the ServerHello can have it too.
     verify_requests: Option<Reassembly>,
 
+    /// The record number that our last ClientHello began with. A HelloVerifyRequest with a lower one
+    /// answers a hello before it.
+    hello_from: u64,
+
     /// Whether a ChangeCipherSpec has come. Anyone can send it, so it only counts once there are keys.
     has_change_cipher_spec: bool,
 
@@ -188,6 +192,7 @@ impl Engine {
             handshake_bytes: 0,
             handshakes,
             verify_requests: None,
+            hello_from: 0,
             has_change_cipher_spec: false,
             app_data: VecDeque::new(),
             queue_tx: QueueTx::new(),
@@ -310,7 +315,8 @@ impl Engine {
             return Ok(false);
         };
         let content = record.content();
-        let epoch = record.epoch();
+        let sequence = record.sequence();
+        let epoch = sequence.epoch;
         let result = match record.content_type() {
             ContentType::ChangeCipherSpec => {
                 // RFC 5246, section 7.1: it is a single byte with the value 1.
@@ -324,7 +330,7 @@ impl Engine {
                 }
                 self.take_alert(epoch, content)
             }
-            ContentType::Handshake => self.take_fragments(epoch, content, now),
+            ContentType::Handshake => self.take_fragments(sequence, content, now),
             ContentType::ApplicationData => {
                 let has_room = self.app_data.len() < self.config.max_queue_rx();
                 if has_room && !self.close_notify_received {
@@ -366,30 +372,31 @@ impl Engine {
     /// is dropped.
     fn take_fragments(
         &mut self,
-        epoch: u16,
+        sequence: Sequence,
         mut content: &[u8],
         now: Instant,
     ) -> Result<(), Error> {
         while let Some((fragment, rest)) = Fragment::split(content) {
             content = rest;
-            self.take_fragment(epoch, &fragment, now)?;
+            self.take_fragment(sequence, &fragment, now)?;
         }
         Ok(())
     }
 
     fn take_fragment(
         &mut self,
-        epoch: u16,
+        sequence: Sequence,
         fragment: &Fragment<'_>,
         now: Instant,
     ) -> Result<(), Error> {
+        let epoch = sequence.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
         if msg_type == MessageType::HelloRequest {
             // It is no part of a handshake, and may be ignored (RFC 5246, section 7.4.1.1).
             return Ok(());
         }
         if self.is_client && msg_type == MessageType::HelloVerifyRequest && epoch == 0 {
-            return self.take_verify_request(fragment);
+            return self.take_verify_request(sequence.sequence_number, fragment);
         }
         let is_awaited = self.handshakes.awaits(fragment.seq);
         match self.handshakes.insert(epoch, fragment)? {
@@ -408,12 +415,17 @@ impl Engine {
 
     /// Take a HelloVerifyRequest, or a part of one, whatever its number.
     ///
-    /// Only what is newest is kept. After the ServerHello all are ignored.
-    fn take_verify_request(&mut self, fragment: &Fragment<'_>) -> Result<(), Error> {
+    /// Only what is newest is kept. After the ServerHello all are ignored. One has the record number of
+    /// the hello that it answers (RFC 6347, section 4.2.1), so one for a hello before our last is dropped.
+    fn take_verify_request(
+        &mut self,
+        record_number: u64,
+        fragment: &Fragment<'_>,
+    ) -> Result<(), Error> {
         let Some(requests) = &mut self.verify_requests else {
             return Ok(());
         };
-        if fragment.total > HelloVerifyRequest::MAX_LEN {
+        if fragment.total > HelloVerifyRequest::MAX_LEN || record_number < self.hello_from {
             return Ok(());
         }
         if !requests.awaits(fragment.seq) {
@@ -945,6 +957,7 @@ impl Engine {
         F: FnOnce(&mut Buf, &mut Self) -> Result<(), Error>,
     {
         self.transcript.clear();
+        self.hello_from = self.sequence_epoch_0.sequence_number;
         self.handshakes.start_at(self.next_handshake_seq_no);
         self.create_handshake(MessageType::ClientHello, f)
     }
@@ -1465,7 +1478,7 @@ mod tests {
     fn repeat_finished(engine: &mut Engine) {
         let finished = message(MessageType::Finished, 2, &[0; 12]);
         engine
-            .take_fragments(1, &finished, Instant::now())
+            .take_fragments(Sequence::new(1), &finished, Instant::now())
             .expect("take a repeated Finished");
     }
 
@@ -1619,7 +1632,7 @@ mod tests {
         give(&mut engine, &duplicate_handshake(2));
         let key_exchange = message(MessageType::ClientKeyExchange, 1, &[0; 12]);
         engine
-            .take_fragments(1, &key_exchange, now)
+            .take_fragments(Sequence::new(1), &key_exchange, now)
             .expect("take a repeated message");
         assert_eq!(poll_packets(&mut engine, now).0, 0);
 
@@ -1698,7 +1711,7 @@ mod tests {
         engine.enable_peer_encryption();
         let done = MessageType::ServerHelloDone;
         engine
-            .take_fragments(1, &message(done, 0, &[1, 2]), Instant::now())
+            .take_fragments(Sequence::new(1), &message(done, 0, &[1, 2]), Instant::now())
             .expect("it is whole");
         assert!(matches!(
             engine.next_handshake(done, &mut Buf::new()),
@@ -1740,7 +1753,7 @@ mod tests {
         engine.enable_peer_encryption();
         let request = message(MessageType::HelloVerifyRequest, 1, &[]);
         engine
-            .take_fragments(1, &request, Instant::now())
+            .take_fragments(Sequence::new(1), &request, Instant::now())
             .expect("it is whole");
         assert!(matches!(
             engine.next_handshake(MessageType::Finished, &mut Buf::new()),

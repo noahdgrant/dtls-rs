@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dtls::crypto::Dtls12CipherSuite;
 use dtls::{Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate, Instant, Output};
-use dtls::{NamedGroup, PeerRejected, PeerVerifier, PskResolver};
+use dtls::{NamedGroup, PeerRejected, PeerVerifier, PskResolver, VerifiedClientHello};
 
 use super::{Auth, Endpoint, Identity, PSK, PSK_IDENTITY, Setup, Side};
 
@@ -52,13 +52,37 @@ impl PeerVerifier for Trusted {
 
 impl DtlsRs {
     pub fn new(setup: &Setup) -> Self {
-        let own = setup.side.identity();
-        let peer = setup.side.other().identity();
         // It does not give up before the link is good again.
         let config = Config::builder()
-            .mtu(setup.mtu.into())
             .flight_retries(12)
-            .handshake_timeout(Duration::from_secs(500))
+            .handshake_timeout(Duration::from_secs(500));
+        Self::with(config, setup)
+    }
+
+    /// It waits as long as it does by default.
+    pub fn with_usual_patience(setup: &Setup) -> Self {
+        Self::with(Config::builder(), setup)
+    }
+
+    /// A server that begins with a hello whose cookie was right.
+    pub fn with_client_hello(
+        setup: &Setup,
+        hello: &VerifiedClientHello,
+        now: Duration,
+    ) -> Result<Self, String> {
+        let mut server = Self::new(setup);
+        let now = START.checked_add(now).expect("a time");
+        let taken = server.dtls.handle_client_hello(hello, now);
+        server.poll()?;
+        taken.map_err(|e| format!("dtls-rs: {e:?}"))?;
+        Ok(server)
+    }
+
+    fn with(config: ConfigBuilder, setup: &Setup) -> Self {
+        let own = setup.side.identity();
+        let peer = setup.side.other().identity();
+        let config = config
+            .mtu(setup.mtu.into())
             .dangerously_set_rng_seed(setup.seed * 2 + setup.side as u64);
         let build = |config: ConfigBuilder| Arc::new(config.build().expect("config"));
         let ecdsa = [Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8];
