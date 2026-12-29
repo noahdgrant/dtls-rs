@@ -1294,7 +1294,7 @@ impl State {
 
         // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
         // If this flight need resending, it relies on the client to resend its last flight.
-        server.engine.flight_stop_resend_timers();
+        server.engine.flight_stop_resend_timers(server.last_now);
 
         // Handshake complete
         debug!("Handshake complete; ready for application data");
@@ -1339,7 +1339,7 @@ impl State {
         if server.engine.close_notify_received() {
             // RFC 5246 §7.2.1: respond with a reciprocal close_notify and
             // close down immediately, discarding any pending writes.
-            server.engine.discard_pending_writes();
+            server.engine.discard_pending_writes()?;
             server.engine.create_record(ContentType::Alert, 1, |body| {
                 body.push(1); // level: warning
                 body.push(0); // description: close_notify

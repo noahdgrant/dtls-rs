@@ -1336,7 +1336,7 @@ impl State {
         trace!("Server Finished verified successfully");
 
         // Receiving server Finished implicitly acks our Flight 5; stop resends
-        client.engine.flight_stop_resend_timers();
+        client.engine.flight_stop_resend_timers(client.last_now);
 
         // Emit Connected event
         client.local_events.push_back(LocalEvent::Connected);
@@ -1384,7 +1384,7 @@ impl State {
         if client.engine.close_notify_received() {
             // RFC 5246 §7.2.1: respond with a reciprocal close_notify and
             // close down immediately, discarding any pending writes.
-            client.engine.discard_pending_writes();
+            client.engine.discard_pending_writes()?;
             client.engine.create_record(ContentType::Alert, 1, |body| {
                 body.push(1); // level: warning
                 body.push(0); // description: close_notify

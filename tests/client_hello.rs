@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use dtls::crypto::Dtls12CipherSuite;
 use dtls::{Config, ConfigBuilder, CryptoError, Dtls, Error, HelloVerdict, InvalidStateError};
 use dtls::{Output, ProtocolVersion, PskResolver, SecurityError, TimeoutError};
-use dtls::{VerifiedClientHello, verify_client_hello};
+use dtls::{UnexpectedMessageError, VerifiedClientHello, verify_client_hello};
 
 const ADDRESS: &[u8] = b"192.0.2.1:7";
 const SECRET: [u8; 32] = [1; 32];
@@ -412,6 +412,54 @@ fn a_server_connects_with_its_finished_after_any_record() {
     assert_eq!(packets[0][..5], [22, 0xfe, 0xfd, 0, 1]);
     client.handle_packet(&packets[0]).expect("Finished");
     assert!(drain(&mut client).1);
+}
+
+/// A client, or a server, whose flight has more datagrams than may wait. The first of them has gone.
+fn within_a_flight(is_client: bool, now: Instant) -> Dtls {
+    let small = |config: ConfigBuilder| config.mtu(64).max_queue_tx(1).use_server_cookie(false);
+    let (mut endpoint, result) = if is_client {
+        let config = Config::builder().with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+        let mut client = new(small(config), now);
+        client.set_active(true);
+        let result = client.handle_timeout(now);
+        (client, result)
+    } else {
+        let mut server = new(small(server_config()), now);
+        let hello = drain(&mut new_client(now)).0.remove(0);
+        let result = server.handle_packet(&hello);
+        (server, result)
+    };
+    assert_eq!(result, Err(Error::TransmitQueueFull));
+    assert_eq!(drain(&mut endpoint).0.len(), 1);
+    endpoint
+}
+
+/// RFC 6347, section 4.2.4: the peer cannot answer before it has the whole flight.
+#[test]
+fn a_flight_goes_on_whatever_comes_meanwhile() {
+    let now = Instant::now();
+    for is_client in [true, false] {
+        let mut endpoint = within_a_flight(is_client, now);
+        // A ServerHelloDone, whose turn it is not.
+        let mut done = vec![22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 9, 0, 12];
+        let message_seq = if is_client { 0 } else { 1 };
+        done.extend([14, 0, 0, 0, 0, message_seq, 0, 0, 0, 0, 0, 0]);
+        let out_of_order = UnexpectedMessageError::HandshakeOutOfOrder;
+        let result = endpoint.handle_packet(&done);
+        assert_eq!(result, Err(Error::UnexpectedMessage(out_of_order)));
+        assert_eq!(drain(&mut endpoint).0.len(), 1, "client: {is_client}");
+    }
+}
+
+#[test]
+fn nothing_of_a_flight_goes_after_close() {
+    let now = Instant::now();
+    for is_client in [true, false] {
+        let mut endpoint = within_a_flight(is_client, now);
+        endpoint.close().expect("close it");
+        endpoint.handle_timeout(now).expect("nothing to do");
+        assert!(drain(&mut endpoint).0.is_empty(), "client: {is_client}");
+    }
 }
 
 /// RFC 6347, section 4.2.1: also the answers of a server that asks for the cookie itself.

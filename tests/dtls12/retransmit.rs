@@ -17,6 +17,8 @@ struct FinalFlightResend {
     f6_init: Vec<Vec<u8>>,
     f6_resend: Vec<Vec<u8>>,
     stale_epoch0_handshake: Vec<u8>,
+    /// The server may send its flight again by then, and still has it.
+    after_cooldown: Instant,
 }
 
 #[cfg(feature = "rcgen")]
@@ -134,6 +136,7 @@ fn prepare_server_final_flight_resend(max_queue_rx: usize) -> FinalFlightResend 
         f6_init,
         f6_resend,
         stale_epoch0_handshake,
+        after_cooldown: now + Duration::from_secs(10),
     }
 }
 
@@ -482,12 +485,12 @@ fn dtls12_final_flight_resend_can_share_post_release_appdata_tail() {
     let FinalFlightResend {
         mut client,
         mut server,
+        after_cooldown,
         ..
     } = prepare_server_final_flight_resend(Config::default().max_queue_rx());
 
-    let cooldown = drain_outputs(&mut server).timeout.expect("resend cooldown");
     server
-        .handle_timeout(cooldown)
+        .handle_timeout(after_cooldown)
         .expect("expire previous resend cooldown");
     assert!(collect_packets(&mut server).is_empty());
 
@@ -541,7 +544,7 @@ fn dtls12_late_retransmitted_ccs_does_not_pin_receive_queue() {
         mut server,
         f6_init,
         f6_resend,
-        stale_epoch0_handshake: _,
+        ..
     } = prepare_server_final_flight_resend(RX_QUEUE_LIMIT);
 
     deliver_packets(&f6_init, &mut client);
@@ -599,8 +602,7 @@ fn dtls12_late_epoch0_handshake_does_not_pin_receive_queue() {
         mut client,
         mut server,
         f6_init,
-        f6_resend: _,
-        stale_epoch0_handshake: _,
+        ..
     } = prepare_server_final_flight_resend(RX_QUEUE_LIMIT);
 
     deliver_packets(&f6_init, &mut client);
@@ -687,6 +689,7 @@ fn dtls12_late_epoch0_handshake_trailing_app_data_does_not_pin_receive_queue() {
         f6_init,
         f6_resend: _,
         stale_epoch0_handshake,
+        ..
     } = prepare_server_final_flight_resend(RX_QUEUE_LIMIT);
 
     deliver_packets(&f6_init, &mut client);
@@ -1135,12 +1138,12 @@ fn dtls12_only_a_repeated_finished_before_peer_confirmed_triggers_resend() {
         mut client,
         mut server,
         stale_epoch0_handshake,
+        after_cooldown,
         ..
     } = prepare_server_final_flight_resend(RX_QUEUE_LIMIT);
 
-    let cooldown = drain_outputs(&mut server).timeout.expect("resend cooldown");
     server
-        .handle_timeout(cooldown)
+        .handle_timeout(after_cooldown)
         .expect("expire previous resend cooldown");
     assert!(collect_packets(&mut server).is_empty());
 
@@ -1161,6 +1164,34 @@ fn dtls12_only_a_repeated_finished_before_peer_confirmed_triggers_resend() {
     );
 }
 
+/// RFC 6347, section 4.2.4: the server answers for twice the maximum segment lifetime, 4 minutes.
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_the_last_flight_is_there_for_four_minutes() {
+    const TIME: Duration = Duration::from_secs(240);
+    for is_late in [false, true] {
+        let before = Instant::now();
+        let FinalFlightResend {
+            mut client,
+            mut server,
+            ..
+        } = prepare_server_final_flight_resend(8);
+        let after = Instant::now();
+        let now = match is_late {
+            false => before + TIME - Duration::from_millis(1),
+            true => after + TIME,
+        };
+        server.handle_timeout(now).expect("nothing to do");
+        // Nothing wakes for the end of it.
+        let next = drain_outputs(&mut server).timeout.expect("a time");
+        assert!(next > now + Duration::from_secs(24 * 60 * 60));
+        for packet in repeat_last_flight_of_client(&mut client) {
+            server.handle_packet(&packet).expect("a repeated flight 5");
+        }
+        assert_eq!(collect_packets(&mut server).is_empty(), is_late);
+    }
+}
+
 /// Data of the client says that it has the last flight of the server. After that neither its Finished,
 /// though protected, nor a plaintext ClientHello asks for that flight.
 #[test]
@@ -1174,9 +1205,9 @@ fn dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed() {
         mut server,
         f6_resend,
         stale_epoch0_handshake,
+        after_cooldown,
         ..
     } = prepare_server_final_flight_resend(RX_QUEUE_LIMIT);
-    let cooldown = drain_outputs(&mut server).timeout.expect("resend cooldown");
 
     // It arrives late.
     let repeated = repeat_last_flight_of_client(&mut client);
@@ -1192,7 +1223,7 @@ fn dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed() {
 
     // The server may send its flight again as far as the time is concerned.
     server
-        .handle_timeout(cooldown)
+        .handle_timeout(after_cooldown)
         .expect("expire previous resend cooldown");
     for packet in repeated.iter().chain([&stale_epoch0_handshake]) {
         server.handle_packet(packet).expect("ignore it");
