@@ -37,6 +37,10 @@ use crate::{
 /// The epoch of the keys that protect the handshake.
 const HANDSHAKE_EPOCH: u16 = 2;
 
+/// How long a server answers a Finished that comes again: twice the maximum segment lifetime of TCP
+/// (RFC 9147, section 5.8.1), which is 2 minutes (RFC 9293, section 3.4.1).
+const LAST_FLIGHT_TIME: Duration = Duration::from_secs(2 * 2 * 60);
+
 /// The epoch of the first keys that protect data. A KeyUpdate leads to the next (RFC 9147, section 6.1).
 const FIRST_DATA_EPOCH: u16 = 3;
 
@@ -149,7 +153,8 @@ pub struct Engine {
     transcript: Transcript,
 
     /// Handshake records to acknowledge: the epoch and the sequence number of each. The peer never sends
-    /// again what is acknowledged, so nothing of these was dropped (RFC 9147, section 7).
+    /// again what is acknowledged, so nothing of these was dropped (RFC 9147, section 7). There are never
+    /// more than fit in a datagram.
     received_record_numbers: ArrayVec<(u64, u64), 32>,
 
     /// Deadline for sending a handshake ACK (epoch 2).
@@ -166,8 +171,8 @@ pub struct Engine {
     /// Which record had which piece of it.
     sent: Sent,
 
-    /// Our ACK for the last flight of a client, with its epoch, to send it again.
-    saved_ack: Option<(u16, Buf)>,
+    /// When a server stops reading the epoch of the handshake. This wakes nobody.
+    handshake_epoch_ends: Timeout,
 
     timers: HandshakeTimers,
 
@@ -186,9 +191,6 @@ pub struct Engine {
     /// A locally sent KeyUpdate is awaiting its ACK. Send keys are rotated only
     /// after that ACK arrives, so application data continues on the old epoch.
     key_update_in_flight: bool,
-
-    /// The peer has asked for a KeyUpdate, which has to wait until it can go.
-    owes_key_update: bool,
 
     /// Sequence number of the received close_notify alert, if any.
     /// Per RFC 9147 §5.10, any data with an epoch/sequence number pair
@@ -269,14 +271,13 @@ impl Engine {
             datagram_sealed: false,
             flight: Flight::default(),
             sent: Sent::default(),
-            saved_ack: None,
+            handshake_epoch_ends: Timeout::Disabled,
             timers,
             release_app_data: false,
             exporter_master_secret: None,
             aead_encryption_threshold: u64::MAX,
             asked_in_epoch: None,
             key_update_in_flight: false,
-            owes_key_update: false,
             close_notify_sequence: None,
             close_notify_reported: false,
             has_closed: false,
@@ -338,8 +339,11 @@ impl Engine {
 
     /// Whether it is time for a KeyUpdate that asks for one of the peer, before a limit is reached (RFC
     /// 9147, section 4.5.3).
+    ///
+    /// None begins once the peer has sent close_notify, as it sends nothing more, and so no ACK (RFC 8446,
+    /// section 6.1). Data goes on until the keys are at their limit.
     pub fn wants_new_keys(&self) -> bool {
-        if !self.can_update_keys() {
+        if !self.can_update_keys() || self.close_notify_received() {
             return false;
         }
         let has_sent = self.records.sent(self.app_send_epoch) >= self.aead_encryption_threshold;
@@ -350,32 +354,18 @@ impl Engine {
         has_sent || has_refused && self.asked_in_epoch != peer_epoch
     }
 
-    /// Whether a KeyUpdate can go now.
-    ///
-    /// Our last flight is sent again until it is acknowledged, whether it ends the handshake (RFC 9147,
-    /// section 5.8.1) or is a KeyUpdate (section 8). So the next one waits for that. And there is none
-    /// when no epoch or no number of a message is left.
+    /// Whether a KeyUpdate can go now: not before the last one is acknowledged (RFC 9147, section 8), and
+    /// not when no epoch or no number of a message is left.
     fn can_update_keys(&self) -> bool {
         let is_open = self.release_app_data && !self.has_closed && !self.has_ended;
         let is_left =
             next_epoch(self.app_send_epoch).is_ok() && self.next_handshake_seq_no != u16::MAX;
-        is_open && is_left && self.flight.is_empty()
+        is_open && is_left && !self.key_update_in_flight
     }
 
-    /// Send the KeyUpdate that the peer has asked for (RFC 8446, section 4.6.3). If it cannot go yet, it
-    /// comes with the ACK that it waits for, and so before our next data with that.
-    ///
-    /// One of our own that is on its way is as good.
+    /// Send the KeyUpdate that the peer has asked for (RFC 8446, section 4.6.3). One of our own that is on
+    /// its way is as good.
     pub fn answer_key_update(&mut self) -> Result<(), Error> {
-        self.owes_key_update = !self.key_update_in_flight;
-        self.send_owed_key_update()
-    }
-
-    fn send_owed_key_update(&mut self) -> Result<(), Error> {
-        if !self.owes_key_update || !self.can_update_keys() {
-            return Ok(());
-        }
-        self.owes_key_update = false;
         self.create_key_update(KeyUpdateRequest::UpdateNotRequested)
     }
 
@@ -566,6 +556,10 @@ impl Engine {
             _ if !counts => Ok(()),
             CLOSE_NOTIFY => {
                 self.close_notify_sequence.get_or_insert(sequence);
+                if self.release_app_data {
+                    // No ACK comes for what we send from now on. One from before can still arrive.
+                    self.timers.stop_flight();
+                }
                 Ok(())
             }
             USER_CANCELED => Ok(()),
@@ -596,7 +590,10 @@ impl Engine {
             match self.take_fragment(epoch, &fragment, now)? {
                 Seen::Old => {
                     has_old = true;
-                    if Self::asks_for_flight(&fragment) && !owed.has_flight {
+                    // After the handshake it asks for an ACK.
+                    let asks_for_flight =
+                        Self::asks_for_flight(&fragment) && !self.release_app_data;
+                    if asks_for_flight && !owed.has_flight {
                         owed.has_flight = true;
                         self.flight_resend_on_dupe()?;
                     }
@@ -608,18 +605,20 @@ impl Engine {
 
         // An ACK covers the whole record. Records without keys get none: what came in them can still make
         // way for something else.
-        let is_awaiting_ack = epoch >= FIRST_DATA_EPOCH || epoch > 0 && !self.release_app_data;
-        if has_dropped || !is_awaiting_ack {
+        if has_dropped || epoch == 0 {
             return Ok(());
         }
-        let number = (u64::from(epoch), sequence.sequence_number);
-        if self.received_record_numbers.is_full() {
-            // RFC 9147, section 7.1: those that were not acknowledged yet matter more. A flight can come
-            // several times before its ACK, and each time under new numbers.
+        if self.received_record_numbers.len() >= self.most_in_ack() {
+            self.send_ack()?;
+        }
+        if self.received_record_numbers.len() >= self.most_in_ack() {
+            // It could not go. RFC 9147, section 7.1: those that were not acknowledged yet matter more. A
+            // flight can come several times before its ACK, and each time under new numbers.
             self.received_record_numbers.remove(0);
         }
+        let number = (u64::from(epoch), sequence.sequence_number);
         self.received_record_numbers.push(number);
-        // RFC 9147, section 7: the ACK of a message after the handshake may have been lost.
+        // RFC 9147, section 7: the ACK of the last flight, or of a message after it, may have been lost.
         owed.needs_ack |= has_old && self.release_app_data;
         Ok(())
     }
@@ -665,8 +664,7 @@ impl Engine {
     fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
         // The resend is of the same budget as the timed ones, so what comes again cannot get around
         // `flight_retries`.
-        let is_empty = self.flight.is_empty() && self.saved_ack.is_none();
-        if is_empty || !self.timers.request_resend(&mut self.rng) {
+        if self.flight.is_empty() || !self.timers.request_resend(&mut self.rng) {
             return Ok(());
         }
         self.flight_resend("dupe triggers resend")
@@ -679,6 +677,12 @@ impl Engine {
             .map_err(Error::Timeout)?
         {
             self.flight_resend("flight timeout")?;
+        }
+        if let Timeout::Armed(end) = self.handshake_epoch_ends
+            && now >= end
+        {
+            self.handshake_epoch_ends = Timeout::Disabled;
+            self.records.stop_reading(HANDSHAKE_EPOCH);
         }
 
         // During handshake, schedule/flush ACKs to help peer with selective retransmission
@@ -782,6 +786,11 @@ impl Engine {
         debug!("Begin flight {}", flight_no);
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
+        if flight_no == 5 {
+            // The first answer in the epoch of the handshake is for the ServerHello, so no ClientHello goes
+            // again (RFC 9147, section 7.2).
+            self.records.stop_sending(0);
+        }
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
@@ -792,7 +801,6 @@ impl Engine {
     fn flight_clear_resends(&mut self) {
         self.flight.clear();
         self.sent.clear();
-        self.saved_ack = None;
     }
 
     pub fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
@@ -803,15 +811,7 @@ impl Engine {
         if !self.flight.is_due() {
             self.flight.send_again();
         }
-        self.send_flight()?;
-        if let Some((epoch, ack)) = self.saved_ack.take() {
-            let sent = self.create_record(ContentType::Ack, epoch, |content| {
-                content.extend_from_slice(&ack);
-            });
-            self.saved_ack = Some((epoch, ack));
-            sent?;
-        }
-        Ok(())
+        self.send_flight()
     }
 
     /// Make the datagrams with what is due of our flight. After an error the rest is still due.
@@ -1055,16 +1055,30 @@ impl Engine {
 
     /// The handshake is complete, for a client: it needs no more of what the server sends in it.
     pub fn release_application_data(&mut self) -> Result<(), Error> {
-        self.release_application_data_retaining_handshake_keys()?;
+        self.complete_handshake()?;
         self.records.stop_reading(HANDSHAKE_EPOCH);
         // The server has all that it needs of them once it has our Finished.
         self.received_record_numbers.clear();
         Ok(())
     }
 
-    /// The handshake is complete, and what the peer sends from now on is read. A server goes on to read
-    /// the epoch of the handshake: its client sends Finished again if our ACK was lost.
-    pub fn release_application_data_retaining_handshake_keys(&mut self) -> Result<(), Error> {
+    /// The handshake is complete, for a server: it sends nothing more in the epochs before.
+    ///
+    /// It goes on to read the one of the handshake for a while, as its client sends Finished again if our
+    /// ACK was lost.
+    pub fn release_application_data_retaining_handshake_keys(
+        &mut self,
+        now: Instant,
+    ) -> Result<(), Error> {
+        self.complete_handshake()?;
+        self.records.stop_sending(0);
+        self.records.stop_sending(HANDSHAKE_EPOCH);
+        self.handshake_epoch_ends = Timeout::Armed(deadline(now, LAST_FLIGHT_TIME));
+        Ok(())
+    }
+
+    /// What the peer sends from now on is read.
+    fn complete_handshake(&mut self) -> Result<(), Error> {
         self.release_app_data = true;
         self.transcript.keep(&[]);
         self.handshakes.raise(FIRST_DATA_EPOCH);
@@ -1116,33 +1130,38 @@ impl Engine {
         self.handshake_ack_deadline = None;
     }
 
-    /// Send an ACK record listing received handshake record numbers.
+    /// Acknowledge what has come since the last time.
     ///
-    /// ACK format: record_numbers_length(2) + N * (epoch(8) + sequence(8))
+    /// If the queue is full, that comes with the next ACK. The peer sends its records again until then.
     pub fn send_ack(&mut self) -> Result<(), Error> {
-        self.send_ack_inner(false)
+        match self.create_ack() {
+            Err(Error::TransmitQueueFull) => Ok(()),
+            sent => {
+                self.received_record_numbers.clear();
+                sent
+            }
+        }
     }
 
-    /// Acknowledge the last flight of a client, which is the answer to ours (RFC 9147, section 7.1).
-    pub fn send_ack_retransmittable(&mut self) -> Result<(), Error> {
-        self.send_ack_inner(true)
-    }
-
-    fn send_ack_inner(&mut self, is_saved: bool) -> Result<(), Error> {
+    fn create_ack(&mut self) -> Result<(), Error> {
         if self.received_record_numbers.is_empty() {
             return Ok(());
         }
-
-        let mut entries = mem::take(&mut self.received_record_numbers);
+        let content = ack_of(&mut self.received_record_numbers);
+        // RFC 9147, section 7: the highest that we have.
         let epoch = self.newest_send_epoch();
-        let content = ack_of(&mut entries);
         let sent = self.create_record(ContentType::Ack, epoch, |body| {
             body.extend_from_slice(&content);
         });
-        if is_saved {
-            self.saved_ack = Some((epoch, content));
-        }
         sent.map(drop)
+    }
+
+    /// How many numbers an ACK has at most. It cannot be cut, so it has to fit in a datagram.
+    fn most_in_ack(&self) -> usize {
+        let mtu = self.config.mtu();
+        let content = self.records.max_content(self.newest_send_epoch(), mtu);
+        let numbers = content.unwrap_or(0).saturating_sub(2) / 16;
+        numbers.clamp(1, self.received_record_numbers.capacity())
     }
 
     /// Of those with keys.
@@ -1177,6 +1196,10 @@ impl Engine {
             }
             if let Some(piece) = self.sent.take(ack_epoch, number) {
                 self.flight.acknowledge(&piece);
+                if ack_epoch >= u64::from(FIRST_DATA_EPOCH) {
+                    // A server reads this epoch only after our Finished.
+                    self.flight.acknowledge_epoch(HANDSHAKE_EPOCH);
+                }
             }
         }
 
@@ -1186,12 +1209,14 @@ impl Engine {
         debug!("The peer has our flight");
         self.timers.stop_flight();
         self.flight_clear_resends();
+        if self.release_app_data {
+            self.records.stop_sending(HANDSHAKE_EPOCH);
+        }
         // Until now, data went on with the old keys (RFC 9147, section 8).
         if mem::take(&mut self.key_update_in_flight) {
             self.update_send_keys()?;
         }
-
-        self.send_owed_key_update()
+        Ok(())
     }
 
     // =========================================================================
@@ -1252,16 +1277,11 @@ impl Engine {
             .has_gap()
             .then(|| deadline(now, self.timers.rto() / 4));
 
-        // All of them have epoch 2, as there are no later keys yet.
-        if !self.handshake_in_progress() || self.received_record_numbers.is_empty() {
+        if !self.handshake_in_progress() {
             return Ok(());
         }
-        let mut record_numbers = self.received_record_numbers.clone();
-        let content = ack_of(&mut record_numbers);
-        self.create_record(ContentType::Ack, HANDSHAKE_EPOCH, |body| {
-            body.extend_from_slice(&content);
-        })
-        .map(drop)
+        // The next one has these numbers too, as this one can be lost.
+        self.create_ack()
     }
 
     /// Pop a buffer from the buffer pool for temporary use
@@ -1594,9 +1614,13 @@ impl Engine {
             return Ok(());
         }
 
-        // Set up retransmission
+        // Our last flight of the handshake may still be on its way. Then this one joins it, and both go again
+        // until they are acknowledged. The retries begin anew, once for a session.
         self.timers.begin_flight(&mut self.rng);
-        self.flight_clear_resends();
+        if self.close_notify_received() {
+            // It goes once, as nothing answers it.
+            self.timers.stop_flight();
+        }
 
         let msg_seq = self.take_message_number()?;
 
@@ -2167,17 +2191,92 @@ mod tests {
 
     #[test]
     fn the_newest_record_is_always_in_the_ack_list() {
-        let mut sender = protected_test_engine();
-        let mut peer = protected_test_engine();
         let numbers: ArrayVec<(u64, u64), 32> = (100..132).map(|seq| (3, seq)).collect();
         assert!(numbers.is_full());
-        peer.received_record_numbers = numbers.clone();
-        send_messages(&mut sender, &[(MessageType::KeyUpdate, 0)]);
-        for packet in engine_packets(&mut sender, Instant::now()) {
-            peer.take_datagram(&packet).expect("take the KeyUpdate");
+        for has_room in [true, false] {
+            let mut sender = protected_test_engine();
+            let mut peer = protected_test_engine();
+            if !has_room {
+                let config = Config::builder().max_queue_tx(1).build();
+                peer.config = Arc::new(config.expect("a config"));
+                peer.create_record(ContentType::ApplicationData, 3, |body| body.push(1))
+                    .expect("room for one");
+                peer.seal_current_datagram();
+            }
+            peer.received_record_numbers = numbers.clone();
+            send_messages(&mut sender, &[(MessageType::KeyUpdate, 0)]);
+            for packet in engine_packets(&mut sender, Instant::now()) {
+                peer.take_datagram(&packet).expect("take the KeyUpdate");
+            }
+            // Those from before have gone in an ACK, if they could.
+            assert_eq!(engine_packets(&mut peer, Instant::now()).len(), 1);
+            let (newest, before) = peer.received_record_numbers.split_last().expect("some");
+            assert_eq!(*newest, (3, 0));
+            assert_eq!(before, if has_room { &[] } else { &numbers[1..] });
         }
-        assert_eq!(peer.received_record_numbers[..31], numbers[1..]);
-        assert_eq!(peer.received_record_numbers.last(), Some(&(3, 0)));
+    }
+
+    /// RFC 9147, section 4.1: all but alerts is protected after the handshake, so nothing looks into the rest.
+    #[test]
+    fn only_alerts_are_read_in_plaintext_after_the_handshake() {
+        for (kind, is_read) in [(ContentType::Handshake, false), (ContentType::Alert, true)] {
+            let mut sender = test_engine();
+            sender
+                .create_record(kind, 0, |body| body.extend_from_slice(&[0; 12]))
+                .expect("a record");
+            let packet = engine_packets(&mut sender, Instant::now()).concat();
+            let mut engine = protected_test_engine();
+            let mut datagram = engine.datagram(&packet);
+            let taken = engine.take_record(&mut datagram, Instant::now());
+            assert_eq!(taken, Ok(is_read), "{kind:?}");
+        }
+    }
+
+    /// Whether a record can go in this epoch.
+    fn sends_in(engine: &mut Engine, epoch: u16) -> bool {
+        match engine.create_record(ContentType::Alert, epoch, |body| body.push(1)) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error, CryptoError::SendKeysNotAvailable { epoch }.into());
+                false
+            }
+        }
+    }
+
+    /// No epoch is used once nothing can have to go in it any more.
+    #[test]
+    fn the_epochs_of_the_handshake_end() {
+        let with_keys = || {
+            let mut engine = test_engine();
+            engine.set_cipher_suite(Dtls13CipherSuite::AES_128_GCM_SHA256);
+            let secret = [0x42; 32].as_slice().to_buf();
+            let keys = engine.install_handshake_keys(&secret, &secret);
+            keys.expect("handshake keys");
+            let keys = engine.install_application_keys(&secret, &secret);
+            keys.expect("application keys");
+            engine
+        };
+
+        let mut server = with_keys();
+        assert!([0, 2, 3].map(|epoch| sends_in(&mut server, epoch)) == [true; 3]);
+        server
+            .release_application_data_retaining_handshake_keys(Instant::now())
+            .expect("a new epoch");
+        let sends = [0, 2, 3].map(|epoch| sends_in(&mut server, epoch));
+        assert_eq!(sends, [false, false, true]);
+
+        let mut client = with_keys();
+        client.set_client(true);
+        client.flight_begin(1);
+        assert!(sends_in(&mut client, 0));
+        client.flight_begin(5);
+        assert!(!sends_in(&mut client, 0));
+        send_message(&mut client, 2, 0);
+        client.release_application_data().expect("a new epoch");
+        assert!(sends_in(&mut client, 2));
+        client.process_ack(3, &ack_for(&[(2, 0)])).expect("an ACK");
+        let sends = [0, 2, 3].map(|epoch| sends_in(&mut client, epoch));
+        assert_eq!(sends, [false, false, true]);
     }
 
     #[test]
@@ -2649,8 +2748,7 @@ mod tests {
                 .is_some()
         );
         peer.update_recv_keys().expect("rotate peer receive keys");
-        peer.send_ack_retransmittable()
-            .expect("ACK original KeyUpdate");
+        peer.send_ack().expect("ACK original KeyUpdate");
         let original_ack = engine_packets(&mut peer, now);
         assert!(!original_ack.is_empty());
 
@@ -2665,16 +2763,13 @@ mod tests {
         let retransmission = engine_packets(&mut sender, later);
         assert!(!retransmission.is_empty());
         let ack = if lost {
+            let mut replies = Vec::new();
             for packet in retransmission {
                 peer.take_datagram(&packet)
                     .expect("receive retransmitted KeyUpdate");
-                engine_packets(&mut peer, later);
+                replies.extend(engine_packets(&mut peer, later));
             }
-            // Model a peer repeating the original ACK after the first copy was lost.
-            peer.flight_resend("repeat KeyUpdate ACK")
-                .expect("resend saved ACK");
-            let replies = engine_packets(&mut peer, later);
-            assert!(!replies.is_empty(), "peer must retransmit its saved ACK");
+            assert!(!replies.is_empty(), "peer must acknowledge it again");
             replies
         } else {
             original_ack
@@ -2776,27 +2871,6 @@ mod tests {
         assert!(engine.flight.is_empty());
     }
 
-    /// RFC 9147, section 5.8.1: the ACK for the last flight of a client comes again, also if it had no room
-    /// the last time.
-    #[test]
-    fn a_saved_ack_without_room_is_not_lost() {
-        let now = Instant::now();
-        let mut engine = protected_test_engine();
-        engine.received_record_numbers.push((2, 0));
-        engine.send_ack_retransmittable().expect("an ACK");
-        engine_packets(&mut engine, now);
-
-        engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
-        engine
-            .create_record(ContentType::ApplicationData, 3, |body| body.push(1))
-            .expect("room for one");
-        let resent = engine.flight_resend("a duplicate");
-        assert_eq!(resent, Err(Error::TransmitQueueFull));
-        assert_eq!(engine_packets(&mut engine, now).len(), 1);
-        engine.flight_resend("a duplicate").expect("room for it");
-        assert_eq!(engine_packets(&mut engine, now).len(), 1);
-    }
-
     /// The datagrams of a flight that goes again are new ones. In one that still waits, the peer would get
     /// the same twice, or none if it is lost.
     #[test]
@@ -2831,7 +2905,7 @@ mod tests {
         let mut engine = protected_test_engine();
         send_message(&mut engine, 0, 0);
         engine.received_record_numbers.push((2, 0));
-        engine.send_ack_retransmittable().expect("an ACK");
+        engine.send_ack().expect("an ACK");
         engine_packets(&mut engine, now);
         for _ in 0..100 {
             engine.flight_resend("a duplicate").expect("a resend");

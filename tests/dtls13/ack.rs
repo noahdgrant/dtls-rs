@@ -260,3 +260,63 @@ fn the_last_flight_is_acknowledged_however_often_it_came() {
     }
     assert!(longest >= 14);
 }
+
+/// RFC 9147, section 7: a flight with more records than an ACK has room for gets several, and each fits in
+/// a datagram. They come without a wait. If some are lost, those for a later transmission do as well.
+#[test]
+fn a_flight_of_any_length_is_acknowledged() {
+    const MTU: usize = 220;
+    for loses_acks in [false, true] {
+        let mut now = Instant::now();
+        let certificate = || generate_self_signed_certificate().expect("certificate");
+        let config = || Config::builder().mtu(MTU).max_queue_tx(200);
+        let chain = (0..20).map(|_| certificate().certificate.to_vec());
+        let client = config().intermediates(chain).build().expect("config");
+        let server = config().build().expect("config");
+        let mut client = Dtls::new_13(Arc::new(client), certificate(), now);
+        let mut server = Dtls::new_13(Arc::new(server), certificate(), now);
+        client.set_active(true);
+        server.handle_timeout(now).expect("start the server");
+
+        let (mut client_connected, mut server_connected) = (false, false);
+        let (mut records, mut acks) = (0, 0);
+        for round in 0..5 {
+            client.handle_timeout(now).expect("the client goes on");
+            let mut to_server = drain_outputs(&mut client);
+            while !to_server.packets.is_empty() {
+                client_connected |= to_server.connected;
+                if client_connected {
+                    records = records.max(to_server.packets.len());
+                }
+                let mut answer = Vec::new();
+                for packet in to_server.packets {
+                    server.handle_packet(&packet).expect("accept a datagram");
+                    let sent = drain_outputs(&mut server);
+                    server_connected |= sent.connected;
+                    answer.extend(sent.packets);
+                }
+                assert!(answer.iter().all(|packet| packet.len() <= MTU));
+                if client_connected {
+                    answer.retain(|_| {
+                        acks += 1;
+                        !loses_acks || round > 1 || acks % 2 == 0
+                    });
+                }
+                for packet in &answer {
+                    client.handle_packet(packet).expect("accept a datagram");
+                }
+                to_server = drain_outputs(&mut client);
+            }
+            if !loses_acks {
+                break;
+            }
+            now += Duration::from_secs(20);
+        }
+        assert!(client_connected && server_connected);
+        assert!(records > 32, "{records} records");
+        now += Duration::from_secs(60);
+        client.handle_timeout(now).expect("the flight has ended");
+        assert!(drain_outputs(&mut client).packets.is_empty());
+        assert_application_data(&mut client, &mut server);
+    }
+}

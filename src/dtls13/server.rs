@@ -1095,7 +1095,7 @@ impl State {
         drop(maybe);
 
         // ACK the client's epoch-2 flight so it stops retransmitting
-        server.engine.send_ack_retransmittable()?;
+        server.engine.send_ack()?;
 
         // Emit Connected event
         server.local_events.push_back(LocalEvent::Connected);
@@ -1117,7 +1117,7 @@ impl State {
 
         server
             .engine
-            .release_application_data_retaining_handshake_keys()?;
+            .release_application_data_retaining_handshake_keys(server.last_now)?;
 
         debug!("Handshake complete; ready for application data");
 

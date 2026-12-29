@@ -1087,41 +1087,181 @@ fn a_key_update_that_is_asked_for_goes_before_the_next_data() {
     }
 }
 
+/// The epoch, the type and the first byte of each protected record since the first `count`.
+fn since(session: &mut Session, count: usize) -> Vec<(u16, u8, u8)> {
+    let records = session.opened()[count..].iter();
+    records.map(|one| (one.0, one.2, one.3[0])).collect()
+}
+
 /// RFC 9147, section 5.8.1: the last flight of a client comes again until it is acknowledged. A KeyUpdate
 /// of the server is no ACK for it, as a server may send one as soon as it has sent its own Finished (RFC
-/// 8446, section 4.6.3). What it asks for waits, and then goes before the next data.
+/// 8446, section 4.6.3). A KeyUpdate of the client goes beside it. A server reads its epoch only after the
+/// Finished, so an ACK for it is for both.
 #[test]
-fn a_client_sends_no_key_update_until_its_finished_is_acknowledged() {
+fn a_key_update_goes_beside_the_last_flight_of_a_client() {
+    const LAST_FLIGHT: (u16, u8, u8) = (HANDSHAKE_EPOCH, HANDSHAKE, FINISHED);
+    const UPDATE: (u16, u8, u8) = (DATA_EPOCH, HANDSHAKE, KEY_UPDATE);
     for is_asked in [false, true] {
-        let config = config().aead_encryption_limit(if is_asked { 1000 } else { 4 });
-        let mut session = Session::accept(honest_without_ack(), subject(config, true));
-        assert!(session.subject.connected);
-        if is_asked {
-            let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        for acknowledges_flight in [false, true] {
+            let config = config().aead_encryption_limit(if is_asked { 1000 } else { 4 });
+            let mut session = Session::accept(honest_without_ack(), subject(config, true));
+            assert!(session.subject.connected);
+            if is_asked {
+                let request = message(KEY_UPDATE, session.message_seq, &[1]);
+                session.give(HANDSHAKE, DATA_EPOCH, &request);
+            }
+            for _ in 0..4 {
+                session.subject.send(b"data");
+            }
+            assert_eq!(key_updates(&mut session).len(), 1);
+
+            // Neither an ACK for data nor one for what was not sent says anything.
+            let data = session
+                .opened()
+                .iter()
+                .find(|one| one.2 == APPLICATION_DATA);
+            let data = data.map(|one| (u64::from(one.0), one.1)).expect("data");
+            session.give(ACK, DATA_EPOCH, &ack(&[data, (3, 90), (4, 0)]));
+            let count = session.opened().len();
+            session.subject.wait();
+            assert_eq!(since(&mut session, count), [LAST_FLIGHT, UPDATE]);
+
+            if acknowledges_flight {
+                session.acknowledge_flight();
+                let count = session.opened().len();
+                session.subject.wait();
+                assert_eq!(since(&mut session, count), [UPDATE]);
+            }
+            // Any of its records will do.
+            let first = key_updates(&mut session)[0];
+            session.give(ACK, DATA_EPOCH, &ack(&[first]));
+            session.has_acknowledged_keys();
+            let count = session.opened().len();
+            session.subject.pass(Duration::from_secs(60));
+            session.subject.send(b"data");
+            let expected = [(DATA_EPOCH + 1, APPLICATION_DATA, b'd')];
+            assert_eq!(since(&mut session, count), expected);
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// RFC 9147, section 5.8.1: a server acknowledges the last flight of a client as often as that comes, also
+/// while its own KeyUpdate is on its way. That does not go more often for it.
+#[test]
+fn a_finished_that_comes_again_is_acknowledged_each_time() {
+    for update_before_finished in [None, Some(false), Some(true)] {
+        let mut peer = honest();
+        peer.without_messages = vec![FINISHED];
+        let mut session = server(peer);
+        let finished = message(FINISHED, session.message_seq, &session.finished_of_client());
+        let request = message(KEY_UPDATE, session.message_seq + 1, &[1]);
+        if update_before_finished == Some(true) {
             session.give(HANDSHAKE, DATA_EPOCH, &request);
         }
-        for _ in 0..4 {
-            session.subject.send(b"data");
+        session.finish();
+        if update_before_finished == Some(false) {
+            session.give(HANDSHAKE, DATA_EPOCH, &request);
         }
-        let count = session.opened().len();
-        session.subject.wait();
-        let again = session.opened()[count..].iter();
-        let again: Vec<_> = again.map(|one| (one.0, one.2, one.3[0])).collect();
-        assert_eq!(again, [(HANDSHAKE_EPOCH, HANDSHAKE, FINISHED)]);
-        assert!(key_updates(&mut session).is_empty());
+        assert!(session.subject.connected);
+        let updates = key_updates(&mut session).len();
+        assert_eq!(updates, usize::from(update_before_finished.is_some()));
+        for _ in 0..20 {
+            let number = (2, session.seq[usize::from(HANDSHAKE_EPOCH)]);
+            let before = acknowledged(&mut session).len();
+            session.give(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
+            assert_eq!(acknowledged(&mut session)[before..], [number]);
+        }
+        assert_eq!(key_updates(&mut session).len(), updates);
+        assert_eq!(session.subject.error, None);
+    }
+}
 
-        let count = session.opened().len();
-        let acknowledged = session.opened().iter().map(|one| (u64::from(one.0), one.1));
-        let numbers: Vec<_> = acknowledged.filter(|(epoch, _)| *epoch == 2).collect();
-        let acks = session.record(ACK, DATA_EPOCH, &ack(&numbers));
-        assert_eq!(session.subject.dtls.handle_packet(&acks), Ok(()));
-        if is_asked {
-            assert!(session.subject.dtls.send_application_data(b"data").is_ok());
+/// RFC 9147, section 5.8.1: it does so for twice the maximum segment lifetime, 4 minutes. After that it
+/// reads nothing of the epoch of the handshake.
+#[test]
+fn a_server_reads_the_epoch_of_the_handshake_for_four_minutes() {
+    const TIME: Duration = Duration::from_secs(240);
+    for is_late in [false, true] {
+        let mut session = server(honest());
+        let finished = message(FINISHED, session.message_seq - 1, &[0; 32]);
+        let before = acknowledged(&mut session).len();
+        let early = if is_late { 0 } else { 1 };
+        session.subject.pass(TIME - Duration::from_millis(early));
+        session.give(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
+        assert_eq!(acknowledged(&mut session).len() == before, is_late);
+        session.give(ALERT, HANDSHAKE_EPOCH, &[2, 40]);
+        assert_eq!(session.subject.error.is_none(), is_late);
+        assert_eq!(session.subject.dtls.poll_alert().is_none(), is_late);
+    }
+}
+
+/// RFC 8446, section 6.1: a peer that has sent close_notify sends nothing more, and so no ACK. The other
+/// side can go on to send. Its KeyUpdate is not repeated then, and none begins.
+#[test]
+fn nobody_waits_for_an_ack_of_a_peer_that_has_closed() {
+    for is_client in [false, true] {
+        for is_on_its_way in [false, true] {
+            let config = config().aead_encryption_limit(4);
+            let subject = subject(config, is_client);
+            let mut session = match is_client {
+                true => Session::accept(honest(), subject),
+                false => Session::connect(honest(), subject),
+            };
+            if is_on_its_way {
+                (0..4).for_each(|_| session.subject.send(b"data"));
+            }
+            session.give(ALERT, DATA_EPOCH, &[1, 0]);
+            assert!(session.subject.close_notify);
+            let count = session.opened().len();
+            for _ in 0..10 {
+                session.subject.pass(Duration::from_secs(60));
+                session.subject.send(b"data");
+            }
+            let expected = [(DATA_EPOCH, APPLICATION_DATA, b'd'); 10];
+            assert_eq!(since(&mut session, count), expected);
+            let updates = key_updates(&mut session).len();
+            assert_eq!(updates, usize::from(is_on_its_way));
+            assert_eq!(session.subject.error, None);
         }
+    }
+}
+
+/// RFC 9147, section 5.10: what has a lower number than a close_notify counts, also if it comes after it.
+#[test]
+fn what_a_peer_sent_before_it_closed_counts() {
+    for start in SIDES {
+        // Its ACK for our KeyUpdate
+        let mut session = start(honest());
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        session.give(HANDSHAKE, DATA_EPOCH, &request);
+        let updates = key_updates(&mut session);
+        let late = session.record(ACK, DATA_EPOCH, &ack(&updates));
+        session.give(ALERT, DATA_EPOCH, &[1, 0]);
+        session.subject.give(&late);
+        session.has_acknowledged_keys();
+        let count = session.opened().len();
         session.subject.send(b"data");
-        let kinds: Vec<u8> = session.opened()[count..].iter().map(|one| one.2).collect();
-        assert_eq!(kinds[0], HANDSHAKE, "{kinds:?}");
-        assert_eq!(key_updates(&mut session).len(), 1);
+        let expected = [(DATA_EPOCH + 1, APPLICATION_DATA, b'd')];
+        assert_eq!(since(&mut session, count), expected);
+
+        // What it asks for goes before the next data (RFC 8446, section 4.6.3), once.
+        let mut session = start(honest());
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        let late = session.record(HANDSHAKE, DATA_EPOCH, &request);
+        session.give(ALERT, DATA_EPOCH, &[1, 0]);
+        let count = session.opened().len();
+        session.subject.give(&late);
+        session.subject.send(b"data");
+        for _ in 0..10 {
+            session.subject.pass(Duration::from_secs(60));
+        }
+        let expected = [
+            (DATA_EPOCH, ACK, 0),
+            (DATA_EPOCH, HANDSHAKE, KEY_UPDATE),
+            (DATA_EPOCH, APPLICATION_DATA, b'd'),
+        ];
+        assert_eq!(since(&mut session, count), expected);
         assert_eq!(session.subject.error, None);
     }
 }
@@ -1292,11 +1432,12 @@ fn an_ack_has_the_right_records_in_order() {
     let last = session.message_seq - 1;
     let of_flight = acknowledged(&mut session);
     assert_eq!(of_flight, [(2, 0), (2, 1), (2, 2)]);
-    // A certificate that came before, and then something new.
+    // A certificate that came before, whose ACK may have been lost, and then something new.
     let old = message(CERTIFICATE, last - 2, &[7; 20]);
     session.give(HANDSHAKE, HANDSHAKE_EPOCH, &old);
     session.update_keys();
-    assert_eq!(acknowledged(&mut session)[of_flight.len()..], [(3, 0)]);
+    let since = &acknowledged(&mut session)[of_flight.len()..];
+    assert_eq!(since, [(2, 3), (3, 0)]);
 }
 
 /// RFC 9147, section 7.1: what comes after a gap is acknowledged at once.
@@ -1355,7 +1496,7 @@ fn a_key_update_from_before_finished_waits_for_it() {
             // The client sends its Finished again, as nobody has acknowledged it.
             assert!(!session.subject.take().is_empty());
             session.give(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
-            assert_eq!(acknowledged(&mut session), FLIGHT_OF_CLIENT);
+            assert_eq!(acknowledged(&mut session), [(2, 3)]);
         } else {
             let expected = [&FLIGHT_OF_CLIENT[..], &[EARLY_KEY_UPDATE]].concat();
             assert_eq!(acknowledged(&mut session), expected);

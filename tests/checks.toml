@@ -3360,43 +3360,54 @@ broken = 'true'
 
 [[check]]
 name = "13-one-key-update"
-what = "There is no KeyUpdate until our last flight is acknowledged, be it Finished or a KeyUpdate"
-rfc = "RFC 9147, sections 5.8.1 and 8"
+what = "A KeyUpdate goes before the last one is acknowledged"
+rfc = "RFC 9147, section 8"
 tests = [
   "refusals::dtls13::only_one_key_update_waits_for_its_ack",
-  "refusals::dtls13::a_client_sends_no_key_update_until_its_finished_is_acknowledged",
-  "dtls13::rcgen::key_update::dtls13_a_key_update_waits_for_the_ack_of_finished",
+  "lib::dtls13::engine::tests::a_key_update_on_its_way_is_also_the_answer",
 ]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'fn can_update_keys('
-code = 'self.flight.is_empty()'
-broken = 'true'
-
-[[check]]
-name = "13-one-key-update/answer"
-what = "What the peer asks for while a KeyUpdate is on its way leads to one more"
-rfc = "RFC 8446, section 4.6.3"
-tests = ["lib::dtls13::engine::tests::a_key_update_on_its_way_is_also_the_answer"]
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-after = 'pub fn answer_key_update('
 code = '!self.key_update_in_flight'
 broken = 'true'
 
 [[check]]
-name = "13-key-update-answer/forgotten"
-what = "A KeyUpdate that has to wait for an ACK does not come after it"
-rfc = "RFC 8446, section 4.6.3"
-tests = ["refusals::dtls13::a_client_sends_no_key_update_until_its_finished_is_acknowledged"]
+name = "13-one-key-update/finished"
+what = "A KeyUpdate ends the last flight of a client"
+rfc = "RFC 9147, section 5.8.1"
+tests = [
+  "refusals::dtls13::a_key_update_goes_beside_the_last_flight_of_a_client",
+  "dtls13::rcgen::key_update::dtls13_a_key_update_waits_for_the_ack_of_finished",
+]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'fn process_ack('
-code = 'self.send_owed_key_update()'
-broken = 'Ok(())'
+code = 'self.flight.push(epoch, kind, msg_seq, &[request.as_u8()]);'
+broken = '{ self.flight.clear(); self.flight.push(epoch, kind, msg_seq, &[request.as_u8()]); }'
+
+[[check]]
+name = "13-one-key-update/for-both"
+what = "An ACK for a KeyUpdate says nothing of the flight before it"
+rfc = "RFC 9147, section 7.2"
+tests = ["refusals::dtls13::a_key_update_goes_beside_the_last_flight_of_a_client"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.flight.acknowledge_epoch(HANDSHAKE_EPOCH);'
+broken = '{}'
+
+[[check]]
+name = "13-one-key-update/any-ack"
+what = "An ACK for a part of the last flight is for all of it"
+rfc = "RFC 9147, section 7.2"
+tests = ["dtls13::ack::the_last_flight_is_acknowledged_however_often_it_came"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'ack_epoch >= u64::from(FIRST_DATA_EPOCH)'
+broken = 'true'
 
 [[check]]
 name = "13-key-limit/closed"
@@ -3564,7 +3575,7 @@ broken = 'true'
 name = "13-plaintext-after-handshake"
 what = "After the handshake, only alerts are read in plaintext"
 rfc = "RFC 9147, section 4.1"
-tests = ["refusals::dtls13::nothing_in_plaintext_counts_after_the_handshake"]
+tests = ["lib::dtls13::engine::tests::only_alerts_are_read_in_plaintext_after_the_handshake"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
@@ -4676,10 +4687,7 @@ broken = '{}'
 name = "13-flight-answered"
 what = "The answer of a client ends the flight of the server"
 rfc = "RFC 9147, section 7.1"
-tests = [
-  "refusals::dtls13::a_server_repeats_its_flight_until_the_client_answers",
-  "refusals::dtls13::a_server_updates_its_keys_after_finished",
-]
+tests = ["refusals::dtls13::a_server_repeats_its_flight_until_the_client_answers"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
@@ -4734,17 +4742,6 @@ code = 'self.send_flight()?;'
 broken = '{}'
 
 [[check]]
-name = "13-saved-ack"
-what = "An ACK that had no room does not come again"
-rfc = "RFC 9147, section 5.8.1"
-tests = ["lib::dtls13::engine::tests::a_saved_ack_without_room_is_not_lost"]
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.saved_ack = Some((epoch, ack));'
-broken = '{ if sent.is_ok() { self.saved_ack = Some((epoch, ack)); } }'
-
-[[check]]
 name = "13-ack-epoch"
 what = "An ACK does not count for a record of a higher epoch"
 rfc = "RFC 9147, section 7"
@@ -4774,8 +4771,8 @@ tests = ["refusals::dtls13::a_record_is_acknowledged_if_all_of_it_was_kept"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'has_dropped || !is_awaiting_ack'
-broken = '!is_awaiting_ack'
+code = 'has_dropped || epoch == 0'
+broken = 'epoch == 0'
 
 [[check]]
 name = "13-early-key-update"
@@ -4820,7 +4817,7 @@ broken = 'self.missing = self.total - end;'
 name = "13-ack-newest"
 what = "A record that comes when the ACK is full takes the place of the oldest"
 rfc = "RFC 9147, section 7.1"
-tests = ["dtls13::ack::the_last_flight_is_acknowledged_however_often_it_came"]
+tests = ["lib::dtls13::engine::tests::the_newest_record_is_always_in_the_ack_list"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
@@ -4846,19 +4843,77 @@ tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'epoch >= FIRST_DATA_EPOCH || epoch > 0 && !self.release_app_data'
-broken = 'epoch >= FIRST_DATA_EPOCH || !self.release_app_data'
+code = 'has_dropped || epoch == 0'
+broken = 'has_dropped'
 
 [[check]]
-name = "13-ack-protected/old-epoch"
-what = "Records of the handshake are listed after it"
-rfc = "RFC 9147, section 7"
-tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
+name = "13-ack-finished"
+what = "A server acknowledges the last flight of a client once"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_finished_that_comes_again_is_acknowledged_each_time"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'epoch >= FIRST_DATA_EPOCH || epoch > 0 && !self.release_app_data'
-broken = 'epoch > 0'
+code = 'has_dropped || epoch == 0'
+broken = 'has_dropped || epoch == 0 || epoch == HANDSHAKE_EPOCH && self.release_app_data'
+
+[[check]]
+name = "13-ack-finished/only-that"
+what = "A Finished that comes again asks for a KeyUpdate"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_finished_that_comes_again_is_acknowledged_each_time"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'Self::asks_for_flight(&fragment) && !self.release_app_data'
+broken = 'Self::asks_for_flight(&fragment)'
+
+[[check]]
+name = "13-ack-finished/for-good"
+what = "A server reads the epoch of the handshake for longer than 4 minutes"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_server_reads_the_epoch_of_the_handshake_for_four_minutes"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.handshake_epoch_ends = Timeout::Armed(deadline(now, '
+code = 'LAST_FLIGHT_TIME'
+broken = 'LAST_FLIGHT_TIME * 2'
+
+[[check]]
+name = "13-ack-finished/shorter"
+what = "A server reads the epoch of the handshake for less than 4 minutes"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_server_reads_the_epoch_of_the_handshake_for_four_minutes"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.handshake_epoch_ends = Timeout::Armed(deadline(now, '
+code = 'LAST_FLIGHT_TIME'
+broken = 'LAST_FLIGHT_TIME / 2'
+
+[[check]]
+name = "13-ack-full"
+what = "A flight with more records than an ACK has room for is only acknowledged in part"
+rfc = "RFC 9147, section 7"
+tests = ["dtls13::ack::a_flight_of_any_length_is_acknowledged"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'if has_dropped || epoch == 0 {'
+code = 'self.send_ack()?;'
+broken = '{}'
+
+[[check]]
+name = "13-ack-full/datagram"
+what = "An ACK can be larger than a datagram"
+rfc = "RFC 9147, section 4.4"
+tests = ["dtls13::ack::a_flight_of_any_length_is_acknowledged"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'numbers.clamp(1, self.received_record_numbers.capacity())'
+broken = 'self.received_record_numbers.capacity()'
 
 [[check]]
 name = "13-ack-of-handshake"
@@ -4868,8 +4923,104 @@ tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
+after = 'pub fn release_application_data('
 code = 'self.received_record_numbers.clear();'
 broken = '{}'
+
+[[check]]
+name = "13-ack-once"
+what = "What was acknowledged is in the next ACK too"
+rfc = "RFC 9147, section 7"
+tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'Err(Error::TransmitQueueFull) => Ok(()),'
+code = 'self.received_record_numbers.clear();'
+broken = '{}'
+
+[[check]]
+name = "13-sending-epochs"
+what = "A client can send in plaintext after its last flight began"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::dtls13::engine::tests::the_epochs_of_the_handshake_end"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'flight_no == 5'
+broken = 'false'
+
+[[check]]
+name = "13-sending-epochs/server-plaintext"
+what = "A server can send in plaintext after the handshake"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["lib::dtls13::engine::tests::the_epochs_of_the_handshake_end"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn release_application_data_retaining_handshake_keys('
+code = 'self.records.stop_sending(0);'
+broken = '{}'
+
+[[check]]
+name = "13-sending-epochs/server"
+what = "A server can send in the epoch of the handshake after it"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["lib::dtls13::engine::tests::the_epochs_of_the_handshake_end"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn release_application_data_retaining_handshake_keys('
+code = 'self.records.stop_sending(HANDSHAKE_EPOCH);'
+broken = '{}'
+
+[[check]]
+name = "13-sending-epochs/client"
+what = "A client can send in the epoch of the handshake once its last flight is acknowledged"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["lib::dtls13::engine::tests::the_epochs_of_the_handshake_end"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'debug!("The peer has our flight");'
+code = 'self.records.stop_sending(HANDSHAKE_EPOCH);'
+broken = '{}'
+
+[[check]]
+name = "13-key-limit/peer-closed"
+what = "A KeyUpdate begins that nobody will acknowledge"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::nobody_waits_for_an_ack_of_a_peer_that_has_closed"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn wants_new_keys('
+code = 'self.close_notify_received()'
+broken = 'false'
+
+[[check]]
+name = "13-key-update-closed"
+what = "A KeyUpdate goes again to a peer that has closed"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::nobody_waits_for_an_ack_of_a_peer_that_has_closed"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.close_notify_sequence.get_or_insert(sequence);'
+code = 'self.release_app_data'
+broken = 'false'
+
+[[check]]
+name = "13-key-update-closed/answer"
+what = "The answer to a KeyUpdate goes again to a peer that has closed"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::what_a_peer_sent_before_it_closed_counts"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn create_key_update('
+code = 'self.close_notify_received()'
+broken = 'false'
 
 [[check]]
 name = "13-ack-gap"

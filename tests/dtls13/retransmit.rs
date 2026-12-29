@@ -1033,7 +1033,7 @@ fn dtls13_a_flight_can_be_longer_than_the_queue() {
     for with_long_flight in [0, 1] {
         let mut now = Instant::now();
         let mut ends = [0, 1].map(|end| {
-            let mut config = Config::builder().mtu(300).max_queue_tx(8);
+            let mut config = Config::builder().mtu(300).max_queue_tx(8).flight_retries(1);
             if end == with_long_flight {
                 config = config.intermediates((0..10).map(|_| vec![1; 300]));
             }
