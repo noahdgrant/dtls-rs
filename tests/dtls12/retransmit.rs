@@ -250,7 +250,11 @@ fn dtls12_resends_each_flight_epoch_and_sequence_increase() {
     trigger_timeout(&mut server, &mut now);
     let resend2_pkts = collect_packets(&mut server);
     let resend2_hdrs = collect_headers(&resend2_pkts);
-    assert_epochs_and_seq_increased(&init2_hdrs, &resend2_hdrs);
+    // Each time it has the number of the ClientHello (RFC 6347, section 4.2.1).
+    for hdrs in [&init2_hdrs, &resend2_hdrs] {
+        let numbers = hdrs.iter().map(|hdr| (hdr.epoch, hdr.seq));
+        assert_eq!(Vec::from_iter(numbers), [(0, resend1_hdrs[0].seq)]);
+    }
     for p in resend2_pkts {
         client.handle_packet(&p).expect("client recv f2");
     }

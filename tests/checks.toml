@@ -1191,6 +1191,20 @@ code = 'plain.next = number;'
 broken = '{ let _ = number; }'
 
 [[check]]
+name = "12-answer-number/timer"
+what = "An answer that the timer repeats has the next number"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "client_hello::an_answer_that_the_timer_repeats_has_the_number_of_the_hello_too",
+  "dtls12::retransmit::dtls12_resends_each_flight_epoch_and_sequence_increase",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.flight_no == VERIFY_REQUEST_FLIGHT'
+broken = 'self.flight_no == VERIFY_REQUEST_FLIGHT && reason != "flight timeout"'
+
+[[check]]
 name = "12-plaintext-number"
 what = "A number in plaintext keeps no other record out"
 rfc = "RFC 6347, section 4.1.2.6"

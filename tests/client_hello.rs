@@ -271,6 +271,28 @@ fn each_answer_to_a_hello_has_the_number_of_the_hello() {
     assert_eq!((answer[10], answer[13]), (20, 2));
 }
 
+/// RFC 6347, section 4.2.1.
+#[test]
+fn an_answer_that_the_timer_repeats_has_the_number_of_the_hello_too() {
+    let now = Instant::now();
+    let mut hello = drain(&mut new_client(now)).0.remove(0);
+    let mut server = new(server_config(), now);
+    let mut timer_repeats_as = |hello: &[u8], number: u8| {
+        server.handle_packet(hello).expect("a hello");
+        drain(&mut server);
+        let answers = std::iter::repeat_with(|| after_timeout(&mut server).0);
+        let answers = answers.take(5).find(|answers| !answers.is_empty());
+        let answers = answers.expect("an answer");
+        assert_eq!(answers.len(), 1);
+        assert_eq!((answers[0][10], answers[0][13]), (number, 3));
+    };
+    // Once before the hello comes again, and once after that.
+    for number in [7, 9] {
+        hello[10] = number;
+        timer_repeats_as(&hello, number);
+    }
+}
+
 #[test]
 fn a_cookie_is_for_one_address() {
     let (_, [_, second]) = hellos(Instant::now());

@@ -757,10 +757,6 @@ impl Engine {
             return Ok(());
         }
 
-        if self.flight_no == VERIFY_REQUEST_FLIGHT {
-            // It answers the hello that has come again.
-            self.answer_client_hello();
-        }
         self.flight_resend("dupe triggers resend")?;
         self.flight_dupe_timeout = Timeout::Unarmed;
         Ok(())
@@ -768,6 +764,11 @@ impl Engine {
 
     fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
+
+        if self.flight_no == VERIFY_REQUEST_FLIGHT {
+            // It answers the last hello, whether that has come again or the timer has run out.
+            self.answer_client_hello();
+        }
 
         let replace_pending_handshake_output = !self.release_app_data;
 
