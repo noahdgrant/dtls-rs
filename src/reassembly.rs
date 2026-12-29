@@ -19,6 +19,9 @@ const MAX_AHEAD: u32 = 8;
 
 const CLIENT_HELLO: u8 = 1;
 
+/// Type, length and number of a message, and which part of it follows (RFC 6347, section 4.2.2).
+pub const FRAGMENT_HEADER_LEN: usize = 12;
+
 /// Handshake messages that are not whole yet, or whose turn has not come.
 ///
 /// They come out in the order of their numbers: [`Self::peek`] shows the awaited one once it is whole.
@@ -271,6 +274,16 @@ impl<'a> Fragment<'a> {
             bytes,
         };
         Some((fragment, rest))
+    }
+
+    /// What goes before its bytes in a record.
+    pub fn header(&self) -> [u8; FRAGMENT_HEADER_LEN] {
+        let length = |len: usize| (len as u32).to_be_bytes();
+        let [_, t0, t1, t2] = length(self.total);
+        let [s0, s1] = self.seq.to_be_bytes();
+        let [_, o0, o1, o2] = length(self.offset);
+        let [_, l0, l1, l2] = length(self.bytes.len());
+        [self.kind, t0, t1, t2, s0, s1, o0, o1, o2, l0, l1, l2]
     }
 
     /// Whether it can be of a message: it is inside of it, and has some of it if there is some.

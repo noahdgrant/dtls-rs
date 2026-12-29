@@ -3137,8 +3137,84 @@ tests = ["client_hello::a_flight_is_not_repeated_after_the_last_record_number"]
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = '// Like one that is lost. The next answer'
-code = 'result = Ok(());'
+code = 'self.flight.mark_lost(0);'
+broken = 'return Err(CryptoError::SendSequenceNumberExhausted { epoch: 0 }.into());'
+
+[[check]]
+name = "12-connected-after-flight"
+what = "A server is connected once its last flight is made"
+rfc = "RFC 6347, section 4.2.4"
+tests = [
+  "client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect",
+  "client_hello::a_server_connects_when_all_of_its_last_flight_has_room",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.send_flight()?;'
 broken = '{}'
+
+[[check]]
+name = "12-connected-after-flight/lost"
+what = "A flight that has never gone counts as lost"
+rfc = "RFC 6347, section 4.1"
+tests = ["client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '!self.flight.is_due()'
+broken = 'true'
+
+[[check]]
+name = "12-connected-with-finished"
+what = "A server is connected once its Finished is made"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::a_server_connects_with_its_finished_after_any_record"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = "self.flight_dupe_timeout = Timeout::Disabled;\n        // A server that has looked"
+code = 'self.psk_lookup_began = None;'
+broken = '{}'
+
+[[check]]
+name = "12-flight-before-data"
+what = "Data that waited for the end of the handshake goes after our Finished"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::data::data_that_waited_goes_after_our_finished"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'pub fn create_record<F>'
+code = 'self.send_flight()?;'
+broken = '{}'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.send_flight()?;'
+broken = '{}'
+
+[[check]]
+name = "12-flight-size"
+what = "A datagram of a flight has at most the bytes that it may have"
+rfc = "RFC 6347, section 4.1.1"
+tests = ["lib::flight::tests::a_flight_that_is_cut_anew_has_the_same_messages"]
+
+[[check.places]]
+file = "src/flight.rs"
+code = 'most.saturating_sub(datagram.len())'
+broken = 'most'
+
+[[check]]
+name = "12-flight-not-cut"
+what = "A message that fits in a datagram is not cut to fill up another one"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["lib::flight::tests::a_message_is_not_cut_to_fill_up_a_datagram"]
+
+[[check.places]]
+file = "src/flight.rs"
+code = 'offset > 0 || body.len() > alone'
+broken = 'true'
 
 [[check]]
 name = "12-waiting-bytes"
@@ -3462,7 +3538,7 @@ tests = ["client_hello::a_cookie_that_waits_is_answered_with_the_timeout"]
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'pub fn flight_replace(&mut self) {'
-code = 'self.flight_clear_resends();'
+code = 'self.flight.clear();'
 broken = '{}'
 
 [[check]]
