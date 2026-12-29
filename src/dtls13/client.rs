@@ -109,9 +109,6 @@ pub struct Client {
     /// Data that is sent before we are connected.
     queued_data: Vec<Buf>,
 
-    /// Whether we need to respond with our own KeyUpdate
-    pending_key_update_response: bool,
-
     /// Active key exchange state (ECDHE)
     active_key_exchange: Option<Box<dyn ActiveKeyExchange>>,
 
@@ -160,7 +157,6 @@ impl Client {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
-            pending_key_update_response: false,
             active_key_exchange: None,
             hello_retry: false,
             hrr_selected_group: None,
@@ -215,7 +211,6 @@ impl Client {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
-            pending_key_update_response: false,
             active_key_exchange,
             hello_retry: false,
             hrr_selected_group: None,
@@ -1164,15 +1159,6 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates. RFC 9147, section 8: not until
-        // the one before it is acknowledged.
-        if client.pending_key_update_response && !client.engine.is_key_update_in_flight() {
-            client
-                .engine
-                .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-            client.pending_key_update_response = false;
-        }
-
         // Check for incoming KeyUpdate
         if client.engine.has_complete_handshake(MessageType::KeyUpdate) {
             let maybe = client.engine.next_handshake_no_transcript(
@@ -1188,15 +1174,17 @@ impl State {
                 // Install new recv keys
                 client.engine.update_recv_keys()?;
 
-                // ACK the KeyUpdate record
-                client.engine.send_ack()?;
-
-                // If peer requested us to update, schedule our own KeyUpdate
+                // Our own comes before our next data (RFC 8446, section 4.6.3), and not before the one
+                // that waits for its ACK (RFC 9147, section 8).
+                let acknowledged = client.engine.send_ack();
                 if request == KeyUpdateRequest::UpdateRequested
                     && !client.engine.is_key_update_in_flight()
                 {
-                    client.pending_key_update_response = true;
+                    client
+                        .engine
+                        .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
                 }
+                acknowledged?;
 
                 debug!("Received KeyUpdate (request={:?})", request);
             }

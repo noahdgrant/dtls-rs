@@ -863,3 +863,29 @@ fn dtls13_a_key_update_without_room_in_the_queue_comes_later() {
     }
     assert_eq!(came, 23);
 }
+
+/// An ACK is a record too, and two that send nothing else come to rest.
+#[test]
+fn dtls13_an_ack_leads_to_no_key_update() {
+    for limit in 1..8 {
+        let (mut ends, now) = connected_with_limit(limit, 0);
+        ends[0].send_application_data(b"data").expect("send data");
+        let mut sent = 0;
+        loop {
+            let mut is_quiet = true;
+            for from in [0, 1] {
+                ends[from].handle_timeout(now).expect("stay connected");
+                for packet in drain_outputs(&mut ends[from]).packets {
+                    let taken = ends[1 - from].handle_packet(&packet);
+                    taken.expect("stay connected");
+                    is_quiet = false;
+                    sent += 1;
+                }
+            }
+            assert!(sent < 20, "with a limit of {limit}");
+            if is_quiet {
+                break;
+            }
+        }
+    }
+}

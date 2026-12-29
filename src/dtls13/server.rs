@@ -132,9 +132,6 @@ pub struct Server {
     /// Cookie secret for HMAC-based DoS protection.
     cookie_secret: Option<[u8; 32]>,
 
-    /// Whether we need to respond with our own KeyUpdate.
-    pending_key_update_response: bool,
-
     /// When true, a ClientHello without DTLS 1.3 in `supported_versions`
     /// returns [`Error::Dtls12Fallback`] instead of a security error.
     /// Used by the auto-sense server path.
@@ -206,7 +203,6 @@ impl Server {
             client_auth_requested: false,
             hello_retry: false,
             cookie_secret,
-            pending_key_update_response: false,
             auto_mode,
             retained_hello: VecDeque::with_capacity(10),
         }
@@ -1140,15 +1136,6 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates. RFC 9147, section 8: not until
-        // the one before it is acknowledged.
-        if server.pending_key_update_response && !server.engine.is_key_update_in_flight() {
-            server
-                .engine
-                .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-            server.pending_key_update_response = false;
-        }
-
         // Check for incoming KeyUpdate
         if server.engine.has_complete_handshake(MessageType::KeyUpdate) {
             let maybe = server.engine.next_handshake_no_transcript(
@@ -1164,15 +1151,17 @@ impl State {
                 // Install new recv keys
                 server.engine.update_recv_keys()?;
 
-                // ACK the KeyUpdate record
-                server.engine.send_ack()?;
-
-                // If peer requested us to update, schedule our own KeyUpdate
+                // Our own comes before our next data (RFC 8446, section 4.6.3), and not before the one
+                // that waits for its ACK (RFC 9147, section 8).
+                let acknowledged = server.engine.send_ack();
                 if request == KeyUpdateRequest::UpdateRequested
                     && !server.engine.is_key_update_in_flight()
                 {
-                    server.pending_key_update_response = true;
+                    server
+                        .engine
+                        .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
                 }
+                acknowledged?;
 
                 debug!("Received KeyUpdate (request={:?})", request);
             }

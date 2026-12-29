@@ -948,6 +948,25 @@ fn a_key_update_waits_until_its_record_is_acknowledged() {
     }
 }
 
+/// RFC 8446, section 4.6.3: the answer to `update_requested` goes before the next data, though the
+/// application makes no other call in between.
+#[test]
+fn a_key_update_that_is_asked_for_goes_before_the_next_data() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let first = session.opened().len();
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        let request = session.record(HANDSHAKE, DATA_EPOCH, &request);
+        let taken = session.subject.dtls.handle_packet(&request);
+        assert_eq!(taken, Ok(()));
+        session.subject.send(b"data");
+        let sent = session.opened()[first..].iter().map(|sent| sent.2);
+        let expected = [ACK, HANDSHAKE, APPLICATION_DATA];
+        assert_eq!(sent.collect::<Vec<u8>>(), expected);
+        assert_eq!(key_updates(&mut session).len(), 1);
+    }
+}
+
 /// The KeyUpdates of dtls-rs so far, each with its epoch and its number.
 fn key_updates(session: &mut Session) -> Vec<(u64, u64)> {
     let sent = session.opened().iter();

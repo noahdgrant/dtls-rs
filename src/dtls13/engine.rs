@@ -391,7 +391,8 @@ impl Engine {
     fn new_threshold(&mut self) -> u64 {
         let most = self.key_limits().sent / 2;
         let wanted = self.config.aead_encryption_limit().min(most);
-        jittered_aead_threshold(wanted, &mut self.rng)
+        // The ACK for a KeyUpdate of the peer is a record too, and must not lead to another KeyUpdate.
+        jittered_aead_threshold(wanted.max(2), &mut self.rng)
     }
 
     /// Whether the session is over, as [`Self::abort`] or an error has ended it.

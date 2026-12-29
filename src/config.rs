@@ -686,7 +686,7 @@ impl ConfigBuilder {
     /// call that needed another record returns
     /// [`EncryptionLimit`](crate::SecurityError::EncryptionLimit).
     ///
-    /// Defaults to 2^23 (8,388,608). More than half of that limit counts as half of it.
+    /// Defaults to 2^23 (8,388,608). More than half of that limit counts as half of it, and 1 counts as 2.
     pub fn aead_encryption_limit(mut self, limit: u64) -> Self {
         self.aead_encryption_limit = limit;
         self

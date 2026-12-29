@@ -2998,6 +2998,33 @@ code = 'self.config.aead_encryption_limit().min(most)'
 broken = 'self.config.aead_encryption_limit()'
 
 [[check]]
+name = "13-key-limit/least"
+what = "The ACK for a KeyUpdate leads to another KeyUpdate"
+rfc = "RFC 9147, section 8"
+tests = ["dtls13::rcgen::key_update::dtls13_an_ack_leads_to_no_key_update"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'wanted.max(2)'
+broken = 'wanted'
+
+[[check]]
+name = "13-key-update-answer"
+what = "The answer to a KeyUpdate goes before the next data"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["refusals::dtls13::a_key_update_that_is_asked_for_goes_before_the_next_data"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'request == KeyUpdateRequest::UpdateRequested'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'request == KeyUpdateRequest::UpdateRequested'
+broken = 'false'
+
+[[check]]
 name = "13-key-limit/too-late"
 what = "The keys are changed only at their limit"
 rfc = "RFC 9147, section 4.5.3"
@@ -4423,8 +4450,9 @@ tests = [
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'client.pending_key_update_response && !client.engine.is_key_update_in_flight()'
-broken = 'client.pending_key_update_response'
+after = 'let acknowledged = client.engine.send_ack();'
+code = '!client.engine.is_key_update_in_flight()'
+broken = 'true'
 
 [[check]]
 name = "13-server-one-key-update"
@@ -4438,5 +4466,6 @@ tests = [
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.pending_key_update_response && !server.engine.is_key_update_in_flight()'
-broken = 'server.pending_key_update_response'
+after = 'let acknowledged = server.engine.send_ack();'
+code = '!server.engine.is_key_update_in_flight()'
+broken = 'true'
