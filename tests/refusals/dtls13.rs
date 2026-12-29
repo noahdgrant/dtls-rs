@@ -11,6 +11,7 @@ use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup};
 use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
 
+use crate::hashes::CountingHashes;
 use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
@@ -563,6 +564,60 @@ fn a_finished_in_plaintext_is_dropped() {
         let session: Session = start(peer);
         assert!(session.subject.connected);
         assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 8446, section 4.4: CertificateVerify and Finished are of all messages before them, so the endpoint
+/// hashes those when such a message has come. No other record leads to that.
+#[test]
+fn the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come() {
+    for (is_client, awaited) in [
+        (true, CERTIFICATE_VERIFY),
+        (true, FINISHED),
+        (false, CERTIFICATE_VERIFY),
+        (false, FINISHED),
+    ] {
+        let counting = CountingHashes::new();
+        let subject = subject(
+            config().with_crypto_provider(counting.provider()),
+            is_client,
+        );
+        let mut peer = honest();
+        peer.without_messages = match awaited {
+            CERTIFICATE_VERIFY => vec![CERTIFICATE_VERIFY, FINISHED],
+            _ => vec![FINISHED],
+        };
+        let mut session = match is_client {
+            true => Session::accept(peer, subject),
+            false => Session::connect(peer, subject),
+        };
+        // After ServerHello, EncryptedExtensions and Certificate, or after ClientHello and Certificate.
+        let next = 2 + u16::from(is_client) + u16::from(awaited == FINISHED);
+        let body = match awaited {
+            CERTIFICATE_VERIFY => {
+                [&ECDSA_SECP256R1_SHA256.to_be_bytes()[..], &[0, 2, 7, 7]].concat()
+            }
+            _ => vec![0; 32],
+        };
+
+        let before = counting.count();
+        let ahead = message(FINISHED, next + 2, &[0; 32]);
+        for _ in 0..20 {
+            let others = [
+                record(HANDSHAKE, 0, 90, &[]),
+                record(HANDSHAKE, 0, 91, &message(awaited, next, &body)),
+                record(ACK, 0, 92, &[0, 0]),
+                session.record(HANDSHAKE, HANDSHAKE_EPOCH, &ahead),
+                session.record(ACK, HANDSHAKE_EPOCH, &[0, 0]),
+            ];
+            session.subject.give(&others.concat());
+        }
+        assert_eq!(session.subject.error, None);
+        assert_eq!(counting.count(), before);
+
+        session.give(HANDSHAKE, HANDSHAKE_EPOCH, &message(awaited, next, &body));
+        assert!(session.subject.error.is_some());
+        assert_eq!(counting.count(), before + 1);
     }
 }
 

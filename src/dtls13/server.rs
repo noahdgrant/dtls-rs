@@ -946,6 +946,13 @@ impl State {
     }
 
     fn await_certificate_verify(self, server: &mut Server) -> Result<Self, InternalError> {
+        if !server
+            .engine
+            .has_complete_handshake(MessageType::CertificateVerify)
+        {
+            return Ok(self);
+        }
+
         // Compute transcript hash BEFORE consuming CertificateVerify.
         // Per RFC 8446 §4.4.3, the hash covers all messages up to but NOT
         // including CertificateVerify. next_handshake() will append CV to
@@ -1021,6 +1028,10 @@ impl State {
     }
 
     fn await_finished(self, server: &mut Server) -> Result<Self, InternalError> {
+        if !server.engine.has_complete_handshake(MessageType::Finished) {
+            return Ok(self);
+        }
+
         // Compute expected verify_data BEFORE consuming Finished
         // (verify_data uses transcript hash up to but not including Finished)
         let client_hs_secret =

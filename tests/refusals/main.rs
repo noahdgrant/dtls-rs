@@ -5,6 +5,7 @@
 
 mod dtls12;
 mod dtls13;
+mod hashes;
 #[path = "../peer/mod.rs"]
 mod peer;
 mod provider;

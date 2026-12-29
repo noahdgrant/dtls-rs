@@ -3026,6 +3026,56 @@ code = 'self.app_data.len() < self.config.max_queue_rx()'
 broken = 'true'
 
 [[check]]
+name = "13-server-finished-computed-once"
+what = "The server computes the Finished to expect once, when Finished has come"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!server.engine.has_complete_handshake(MessageType::Finished)'
+broken = 'false'
+
+[[check]]
+name = "13-server-signed-content-computed-once"
+what = "The server computes what has to be signed once, when CertificateVerify has come"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '''
+!server
+            .engine
+            .has_complete_handshake(MessageType::CertificateVerify)'''
+broken = 'false'
+
+[[check]]
+name = "13-client-finished-computed-once"
+what = "The client computes the Finished to expect once, when Finished has come"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!client.engine.has_complete_handshake(MessageType::Finished)'
+broken = 'false'
+
+[[check]]
+name = "13-client-signed-content-computed-once"
+what = "The client computes what has to be signed once, when CertificateVerify has come"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '''
+!client
+            .engine
+            .has_complete_handshake(MessageType::CertificateVerify)'''
+broken = 'false'
+
+[[check]]
 name = "13-fragment-bounds"
 what = "A fragment is inside its message"
 rfc = "RFC 9147, section 5.5"
