@@ -13,6 +13,7 @@ use nom::number::complete::{be_u8, be_u16};
 
 use crate::Instant;
 use crate::buffer::Buf;
+use crate::crypto::CryptoProvider;
 #[cfg(feature = "std")]
 use crate::time_tricks::InstantExt;
 use crate::{CryptoError, SeededRng};
@@ -640,6 +641,13 @@ impl SignatureScheme {
         let mut schemes = ArrayVec::new();
         schemes.push(SignatureScheme::ECDSA_SECP256R1_SHA256);
         schemes.push(SignatureScheme::ECDSA_SECP384R1_SHA384);
+        schemes
+    }
+
+    /// Those of [`Self::supported`] whose hash the provider has.
+    pub(crate) fn supported_by(provider: &CryptoProvider) -> ArrayVec<SignatureScheme, 2> {
+        let mut schemes = Self::supported();
+        schemes.retain(|scheme| provider.has_hash(scheme.hash_algorithm()));
         schemes
     }
 

@@ -59,10 +59,10 @@ const EXT_RENEGOTIATION_INFO: u16 = 0xFF01;
 
 /// A self-contained hybrid ClientHello compatible with both DTLS 1.2 and 1.3.
 ///
-/// Holds the offer fields, serialized transcript and crypto state needed to fork into either
+/// Holds the offer fields, the serialized message and crypto state needed to fork into either
 /// version's handshake once the server responds:
 ///
-/// - **DTLS 1.3 fork**: transcript bytes and ECDHE private key are injected
+/// - **DTLS 1.3 fork**: the message and the ECDHE private key are injected
 ///   into a `Client13` via `new_from_hybrid`.
 /// - **DTLS 1.2 fork**: random and transcript are injected into `Client12`.
 ///   Both clients retain the offer for cookie retries.
@@ -83,14 +83,10 @@ pub(crate) struct HybridClientHello {
     extension_data: Buf,
     mtu: usize,
 
-    /// TLS-style transcript bytes: msg_type(1) + length(3) + CH body.
-    /// Does not include DTLS message_seq/fragment_offset/fragment_length.
-    pub transcript_bytes: Buf,
-
     /// DTLS handshake fragment: msg_type(1) + length(3) + message_seq(2)
     ///     + fragment_offset(3) + fragment_length(3) + CH body.
     ///     Used by [`wire_packet`](Self::wire_packet) to build the on-wire record
-    ///     and by `Client12::new_from_hybrid` for transcript injection.
+    ///     and by both clients for their transcripts.
     pub handshake_fragment: Buf,
 }
 
@@ -174,7 +170,7 @@ impl HybridClientHello {
 
         // 4. signature_algorithms
         let start = ext_buf.len();
-        let sa = SignatureAlgorithmsExtension::default();
+        let sa = SignatureAlgorithmsExtension::supported_by(config.crypto_provider());
         sa.serialize(&mut ext_buf);
         ext_entries.push((EXT_SIGNATURE_ALGORITHMS, start, ext_buf.len()));
 
@@ -215,21 +211,14 @@ impl HybridClientHello {
                 .collect(),
             extension_data: ext_buf,
             mtu: config.mtu(),
-            transcript_bytes: Buf::new(),
             handshake_fragment: Buf::new(),
         };
         let mut ch_body = Buf::new();
         hello.serialize(&mut ch_body);
 
-        // ---- Build transcript bytes: msg_type(1) + length(3) + body ----
-        let mut transcript_bytes = Buf::new();
-        transcript_bytes.push(0x01); // ClientHello msg_type
-        let body_len = ch_body.len() as u32;
-        transcript_bytes.extend_from_slice(&body_len.to_be_bytes()[1..]);
-        transcript_bytes.extend_from_slice(&ch_body);
-
         // ---- Build DTLS handshake fragment ----
         // msg_type(1) + length(3) + message_seq(2) + frag_offset(3) + frag_len(3) + body
+        let body_len = ch_body.len() as u32;
         let mut handshake_fragment = Buf::new();
         handshake_fragment.push(0x01); // msg_type = ClientHello
         handshake_fragment.extend_from_slice(&body_len.to_be_bytes()[1..]); // length (3 bytes)
@@ -238,7 +227,6 @@ impl HybridClientHello {
         handshake_fragment.extend_from_slice(&body_len.to_be_bytes()[1..]); // fragment_length (3 bytes)
         handshake_fragment.extend_from_slice(&ch_body);
 
-        hello.transcript_bytes = transcript_bytes;
         hello.handshake_fragment = handshake_fragment;
         Ok(hello)
     }

@@ -500,6 +500,8 @@ pub enum SecurityError {
     NoCommonKeyExchangeGroup,
     /// A HelloRetryRequest selected a disallowed cipher suite.
     HrrSelectedDisallowedCipherSuite,
+    /// After a HelloRetryRequest, the peer goes on with another cipher suite than the one in it.
+    CipherSuiteChangedAfterRetry(Dtls13CipherSuite),
     /// A HelloRetryRequest did not select DTLS 1.3.
     HrrDidNotSelectDtls13,
     /// A ServerHello selected a non-null compression method.
@@ -1228,6 +1230,9 @@ impl fmt::Display for SecurityError {
             Self::NoCommonKeyExchangeGroup => write!(f, "no common key exchange group"),
             Self::HrrSelectedDisallowedCipherSuite => {
                 write!(f, "HRR selected disallowed cipher suite")
+            }
+            Self::CipherSuiteChangedAfterRetry(suite) => {
+                write!(f, "cipher suite changed after HelloRetryRequest: {suite:?}")
             }
             Self::HrrDidNotSelectDtls13 => write!(f, "HRR did not select DTLS 1.3"),
             Self::ServerHelloCompressionMustBeNull => {

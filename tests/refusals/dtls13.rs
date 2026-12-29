@@ -7,15 +7,15 @@ use std::time::Instant;
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
-    AuthenticationFailureLimit, FatalAlert, RecordOverflow,
+    AuthenticationFailureLimit, CipherSuiteChangedAfterRetry, FatalAlert, RecordOverflow,
     SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{Dtls13CipherSuite, NamedGroup};
+use dtls::crypto::{Dtls13CipherSuite, NamedGroup, SignatureScheme};
 use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
 
-use crate::hashes::CountingHashes;
+use crate::hashes::{CountingHashes, provider_without_sha384};
 use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
@@ -428,6 +428,101 @@ fn a_client_refuses_a_wrong_retry() {
     }
 }
 
+/// A hash of the messages has begun by then, and it is that of the suite (RFC 8446, section 4.1.4).
+#[test]
+fn neither_side_goes_on_with_another_suite_after_a_retry() {
+    let extensions = [&[0, 43, 0, 2, 0xfe, 0xfc][..], &[0, 44, 0, 3, 0, 1, 7]].concat();
+    for (suite, name) in [
+        (AES_256_GCM_SHA384, Dtls13CipherSuite::AES_256_GCM_SHA384),
+        (
+            CHACHA20_POLY1305_SHA256,
+            Dtls13CipherSuite::CHACHA20_POLY1305_SHA256,
+        ),
+    ] {
+        let error = Some(Error::SecurityError(CipherSuiteChangedAfterRetry(name)));
+
+        let mut client = subject(config(), true);
+        client.take();
+        let first = message(SERVER_HELLO, 0, &retry(AES_128_GCM_SHA256, &extensions));
+        client.give(&record(HANDSHAKE, 0, 0, &first));
+        assert_eq!(client.error, None);
+        let mut hello = retry(suite, &extensions[..6]);
+        hello[2..34].fill(7); // the random of a ServerHello
+        client.give(&record(HANDSHAKE, 0, 1, &message(SERVER_HELLO, 1, &hello)));
+        assert_eq!(client.error, error);
+
+        let mut is_first = true;
+        let change = move |body: &mut Vec<u8>| {
+            if !std::mem::take(&mut is_first) {
+                // Behind the version, the random, two empty fields and the length
+                body[38..40].copy_from_slice(&suite.to_be_bytes());
+            }
+        };
+        let peer = honest().alter(Part::Message(CLIENT_HELLO), change);
+        assert_eq!(server_with_cookie(peer).subject.error, error);
+    }
+}
+
+/// RFC 8446, sections 4.2.3, 4.3.2 and 4.4.3.
+#[test]
+fn neither_side_lists_or_takes_a_scheme_whose_hash_the_provider_does_not_have() {
+    let without_sha384 = || config().with_crypto_provider(provider_without_sha384());
+    // The number of the extension, two lengths, and ecdsa_secp256r1_sha256
+    let list = [0, 13, 0, 4, 0, 2, 4, 3];
+    let lists = |bytes: &[u8]| bytes.windows(list.len()).any(|bytes| bytes == list);
+
+    let now = Instant::now();
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let config = Arc::new(without_sha384().build().expect("config"));
+    let of_either_version = Dtls::new_auto(config, certificate, now);
+    for mut client in [
+        subject(without_sha384(), true),
+        Subject::new(of_either_version, true, now),
+    ] {
+        assert!(client.take().iter().any(|packet| lists(packet)));
+    }
+    let client = |peer| Session::accept(peer, subject(without_sha384(), true));
+    let server = |peer| Session::connect(peer, subject(without_sha384(), false));
+    assert!(client(honest()).subject.connected);
+    let mut session = server(honest());
+    assert!(session.subject.connected);
+    assert!(session.opened().iter().any(|(.., content)| lists(content)));
+
+    let error = SignatureSchemeNotOffered(SignatureScheme::ECDSA_SECP384R1_SHA384);
+    for session in [client(honest_with_p384()), server(honest_with_p384())] {
+        assert_eq!(session.subject.error, Some(error.clone().into()));
+    }
+}
+
+/// The hash of the suite runs until the last Finished, and nothing needs the messages after that
+/// (RFC 8446, section 4.4.1).
+#[test]
+fn the_messages_are_hashed_until_the_handshake_is_complete() {
+    for is_client in [true, false] {
+        for retries in [false, true] {
+            for is_complete in [false, true] {
+                let counting = CountingHashes::new();
+                let config = config()
+                    .with_crypto_provider(counting.provider())
+                    .use_server_cookie(retries);
+                let subject = subject(config, is_client);
+                let mut peer = honest();
+                peer.retries = retries;
+                if !is_complete {
+                    peer.without_messages = vec![FINISHED];
+                }
+                let session = match is_client {
+                    true => Session::accept(peer, subject),
+                    false => Session::connect(peer, subject),
+                };
+                assert_eq!(session.subject.error, None);
+                assert_eq!(session.subject.connected, is_complete);
+                assert_eq!(counting.running(), usize::from(!is_complete));
+            }
+        }
+    }
+}
+
 /// It asks for a key share, and the client leaves it out again.
 #[test]
 fn a_server_asks_for_another_hello_only_once() {
@@ -469,10 +564,16 @@ fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
     let kept = server_with_cookie(honest().alter(Part::Message(CLIENT_HELLO), keep));
     assert!(kept.subject.connected);
 
-    let mut peer = honest();
-    let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello.borrow()));
-    peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
-    assert!(server_with_cookie(peer).subject.connected);
+    // Without the cookie it does not matter which cipher suite it has.
+    for suite in [AES_128_GCM_SHA256, AES_256_GCM_SHA384] {
+        let mut hello = hello.borrow().clone();
+        // Behind the version, the random, two empty fields and the length
+        hello[38..40].copy_from_slice(&suite.to_be_bytes());
+        let mut peer = honest();
+        let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello));
+        peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
+        assert!(server_with_cookie(peer).subject.connected);
+    }
 }
 
 /// The nonce is of the sequence number, so neither is ever used again with the same keys.

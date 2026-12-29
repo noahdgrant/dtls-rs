@@ -1987,9 +1987,64 @@ rfc = "RFC 8446, section 4.4.1"
 tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
+file = "src/transcript.rs"
+code = 'self.add(hello.as_ref());'
+broken = 'self.add(&[0; 48][..hello.as_ref().len()]);'
+
+[[check]]
+name = "13-hybrid-hello-transcript"
+what = "The hello of a client that finds out the version is in the transcript"
+rfc = "RFC 8446, section 4.4.1"
+tests = ["auto::handshake::auto_client_to_dtls13_server_no_cookie"]
+
+[[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'hash_ctx.update(&self.transcript[..split_at]);'
+code = 'self.transcript.add(&fragment[12..]);'
 broken = '{}'
+
+[[check]]
+name = "13-transcript-end"
+what = "After the handshake nothing is kept of its messages"
+rfc = "RFC 8446, section 4.4.1"
+tests = ["refusals::dtls13::the_messages_are_hashed_until_the_handshake_is_complete"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.transcript.keep(&[]);'
+broken = '{}'
+
+[[check]]
+name = "13-client-same-suite"
+what = "After a HelloRetryRequest the client refuses a ServerHello with another cipher suite"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::neither_side_goes_on_with_another_suite_after_a_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'client.hello_retry && client.engine.cipher_suite() != Some(cs)'
+broken = 'false'
+
+[[check]]
+name = "13-server-same-suite"
+what = "After a HelloRetryRequest the server keeps to its cipher suite"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::neither_side_goes_on_with_another_suite_after_a_retry"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.cipher_suite() != Some(selected_cipher_suite)'
+broken = 'false'
+
+[[check]]
+name = "13-listed-hashes"
+what = "An endpoint lists only signature schemes whose hash its provider has"
+rfc = "RFC 8446, section 4.2.3"
+tests = ["refusals::dtls13::neither_side_lists_or_takes_a_scheme_whose_hash_the_provider_does_not_have"]
+
+[[check.places]]
+file = "src/types.rs"
+code = 'provider.has_hash(scheme.hash_algorithm())'
+broken = '{ let _ = (provider, scheme); true }'
 
 # DTLS 1.3: what the hellos agree on
 
@@ -2180,8 +2235,19 @@ tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_w
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.engine.await_again(&handshake, transcript_len_before);'
+code = 'server.engine.await_again(&handshake);'
 broken = ''
+
+[[check]]
+name = "13-server-late-hello/another-suite"
+what = "A hello without the cookie counts if it has another cipher suite"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'retry_cookie.is_some() && server.hello_retry'
+broken = 'retry_cookie.is_some() && server.hello_retry && server.engine.cipher_suite() == Some(selected_cipher_suite)'
 
 [[check]]
 name = "13-server-cookie/last-byte"
@@ -2330,7 +2396,7 @@ tests = ["refusals::dtls13::an_honest_peer_connects"]
 [[check.places]]
 file = "src/dtls13/client.rs"
 after = 'b"TLS 1.3, server CertificateVerify'
-code = 'signed_content.extend_from_slice(&transcript_hash);'
+code = 'signed_content.extend_from_slice(transcript_hash.as_ref());'
 broken = '{}'
 
 [[check]]
@@ -2341,7 +2407,7 @@ tests = ["refusals::dtls13::neither_side_takes_a_signature_scheme_that_does_not_
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = '!SignatureScheme::supported().contains(&scheme)'
+code = '!client.engine.signature_schemes().contains(&scheme)'
 broken = 'false'
 
 [[check]]
@@ -2481,7 +2547,7 @@ tests = ["refusals::dtls13::an_honest_peer_connects"]
 [[check.places]]
 file = "src/dtls13/server.rs"
 after = 'b"TLS 1.3, client CertificateVerify'
-code = 'signed_content.extend_from_slice(&transcript_hash);'
+code = 'signed_content.extend_from_slice(transcript_hash.as_ref());'
 broken = '{}'
 
 [[check]]
@@ -2492,7 +2558,7 @@ tests = ["refusals::dtls13::neither_side_takes_a_signature_scheme_that_does_not_
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = '!SignatureScheme::supported().contains(&scheme)'
+code = '!server.engine.signature_schemes().contains(&scheme)'
 broken = 'false'
 
 [[check]]
@@ -3708,18 +3774,6 @@ broken = 'false'
 file = "src/dtls13/engine.rs"
 code = 'offset + 16 > entries_data.len()'
 broken = 'false'
-
-[[check]]
-name = "13-end-of-transcript"
-what = "What a peer sends after the handshake is not kept in the transcript"
-rfc = "RFC 8446, section 4.4.1"
-tests = ["changed_messages::certificates_in_dtls_13"]
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-after = '*body = self.handshakes.accept().body;'
-code = 'in_transcript'
-broken = 'true'
 
 [[check]]
 name = "12-decrypt-failures"

@@ -1,5 +1,5 @@
 //! What Finished and CertificateVerify are of: every handshake message so far (RFC 5246, sections 7.4.8
-//! and 7.4.9).
+//! and 7.4.9, and RFC 8446, section 4.4.1).
 //!
 //! The messages are kept until the two ends agree on a cipher suite, which says how to hash them. That is
 //! one ClientHello, and ServerHello for a client. From then on only the state of each hash is kept.
@@ -9,6 +9,7 @@ use core::mem;
 
 use arrayvec::ArrayVec;
 
+use crate::CryptoError;
 use crate::buffer::Buf;
 use crate::crypto::{Digest, HashAlgorithm, HashContext, HashProvider};
 
@@ -44,8 +45,6 @@ impl Transcript {
     pub fn add(&mut self, bytes: &[u8]) {
         match self {
             Transcript::Text(text) => {
-                // A peer may have made the message large, so do not let it double.
-                text.reserve_exact(bytes.len());
                 text.extend_from_slice(bytes);
             }
             Transcript::Running(hashes) => {
@@ -78,6 +77,23 @@ impl Transcript {
         *self = Transcript::Running(hashes);
     }
 
+    /// The hash of the first ClientHello takes its place once there is a HelloRetryRequest: `message_hash`
+    /// (RFC 8446, section 4.4.1).
+    pub fn replace_with_hash(
+        &mut self,
+        algorithm: HashAlgorithm,
+        provider: &dyn HashProvider,
+    ) -> Result<(), CryptoError> {
+        self.run([algorithm], provider);
+        let hello = self.digest(algorithm);
+        let hello = hello.ok_or(CryptoError::UnsupportedHash(algorithm))?;
+        *self = Transcript::new();
+        self.add(&[254, 0, 0, hello.as_ref().len() as u8]);
+        self.add(hello.as_ref());
+        self.run([algorithm], provider);
+        Ok(())
+    }
+
     /// Nobody needs the other hashes any more.
     pub fn keep(&mut self, algorithms: &[HashAlgorithm]) {
         if let Transcript::Running(hashes) = self {
@@ -98,5 +114,28 @@ impl Transcript {
             Transcript::Running(hashes) => &hashes[..],
         };
         hashes.iter().filter_map(Hash::digest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Nothing;
+
+    impl HashProvider for Nothing {
+        fn create_hash(&self, _: HashAlgorithm) -> Option<Box<dyn HashContext>> {
+            None
+        }
+    }
+
+    #[test]
+    fn a_hash_that_the_provider_does_not_have_takes_no_place() {
+        let mut transcript = Transcript::new();
+        transcript.add(b"a hello");
+        let replaced = transcript.replace_with_hash(HashAlgorithm::SHA256, &Nothing);
+        let error = CryptoError::UnsupportedHash(HashAlgorithm::SHA256);
+        assert_eq!(replaced, Err(error));
     }
 }

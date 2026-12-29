@@ -113,7 +113,7 @@ impl DtlsRs {
                 Dtls::new_12_with_credentials(config, credentials, START).expect("credentials")
             }
             Auth::Certificate13 => Dtls::new_13(build(config), certificate, START),
-            Auth::Certificate13SmallHello => {
+            Auth::Certificate13SmallHello | Auth::Certificate13Retry => {
                 let config = config.kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1]);
                 Dtls::new_13(build(config), certificate, START)
             }
