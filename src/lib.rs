@@ -138,18 +138,20 @@
 //!
 //! Every `Error` returned by the public API
 //! ([`handle_packet`][handle_packet], [`handle_timeout`][handle_timeout],
-//! `send_application_data`, and `close`) is **fatal**: the connection is no
-//! longer usable and must be thrown away. The engine has no recoverable
-//! error states, so the correct response is always to drop the `Dtls`
-//! instance — and start a fresh handshake if you still need a connection.
+//! `send_application_data`, and `close`) but one is **fatal**: the connection
+//! is no longer usable. There may still be an alert that tells the peer, so poll
+//! until [`Output::Timeout`] and send what comes. Then drop the `Dtls` instance,
+//! and start a fresh handshake if you still need a connection.
+//!
+//! The exception is [`Error::RecordTooLarge`] of `send_application_data`.
+//! Nothing was sent then, and the session goes on.
 //!
 //! Transient, non‑fatal conditions inherent to running over an unreliable
 //! transport — malformed datagrams, replayed or out‑of‑window records, and
 //! other parser noise — are handled internally and never surface as an
 //! `Error`. Such packets are discarded (logged at `debug!`) while the
 //! connection keeps running. You therefore never need to distinguish
-//! "retry" from "give up": a returned `Error` always means give up on this
-//! connection.
+//! "retry" from "give up": any other `Error` means give up on this connection.
 //!
 //! # Example (Sans‑IO loop)
 //!
@@ -1138,6 +1140,11 @@ impl Dtls {
     /// Once the version is selected, data sent before handshake completion is
     /// buffered internally and returns `Ok(data.len())`. An empty slice also
     /// returns `Ok(0)` on success; this does not indicate handshake readiness.
+    ///
+    /// In DTLS 1.2, `data` goes in one record, which can have 2^14 bytes (RFC 5246, section 6.2.1).
+    /// For more the error is [`Error::RecordTooLarge`]: nothing was sent, and the session goes on.
+    /// After any other error there may be an alert for the peer, so poll until [`Output::Timeout`]
+    /// before you drop this.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {
         // unwrap is ok, we only have an Option to deal with pending auto.
         let inner = self.inner.as_mut().unwrap();
