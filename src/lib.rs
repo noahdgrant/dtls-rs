@@ -138,13 +138,18 @@
 //!
 //! Every `Error` returned by the public API
 //! ([`handle_packet`][handle_packet], [`handle_timeout`][handle_timeout],
-//! `send_application_data`, and `close`) but one is **fatal**: the connection
+//! `send_application_data`, and `close`) but two is **fatal**: the connection
 //! is no longer usable. There may still be an alert that tells the peer, so poll
 //! until [`Output::Timeout`] and send what comes. Then drop the `Dtls` instance,
 //! and start a fresh handshake if you still need a connection.
 //!
-//! The exception is [`Error::RecordTooLarge`] of `send_application_data`.
+//! One exception is [`Error::RecordTooLarge`] of `send_application_data`.
 //! Nothing was sent then, and the session goes on.
+//!
+//! The other is [`Error::TransmitQueueFull`] in DTLS 1.2. Poll until
+//! [`Output::Timeout`], and there is room again. Then call
+//! [`handle_timeout`][handle_timeout] at the time it gives, which sends what is
+//! left of a handshake. Application data that did not fit was not sent.
 //!
 //! Transient, non‑fatal conditions inherent to running over an unreliable
 //! transport — malformed datagrams, replayed or out‑of‑window records, and

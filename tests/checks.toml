@@ -3974,6 +3974,29 @@ code = 'self.engine.send_flight()'
 broken = 'if result.is_err() { Ok(()) } else { self.engine.send_flight() }'
 
 [[check]]
+name = "12-flight-goes-on-at-once"
+what = "The rest of a flight goes as soon as there is room"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::the_rest_of_a_flight_goes_as_soon_as_there_is_room"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = "fn poll_timeout(&self, now: Instant) -> Instant {"
+code = 'self.waits_for_room && self.flight.is_due()'
+broken = 'false'
+
+[[check]]
+name = "12-flight-goes-on-at-once/any-error"
+what = "Only a full queue asks for the next call at once"
+rfc = "RFC 6347, section 4.1"
+tests = ["client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.waits_for_room && self.flight.is_due()'
+broken = 'self.flight.is_due()'
+
+[[check]]
 name = "12-flight-error-is-told"
 what = "The application of a client hears that a flight has not gone"
 rfc = "RFC 6347, section 4.2.4"
