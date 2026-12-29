@@ -934,8 +934,13 @@ fn a_plaintext_record_with_the_highest_number_changes_nothing() {
 /// the peer is told.
 #[test]
 fn the_session_ends_after_too_many_forged_records() {
-    const LIMIT: usize = 5;
-    let config = || config().authentication_failure_limit(LIMIT as u64);
+    for limit in [0, 5] {
+        ends_after_forged_records(limit);
+    }
+}
+
+fn ends_after_forged_records(limit: usize) {
+    let config = || config().authentication_failure_limit(limit as u64);
     for is_client in [true, false] {
         for suite in suites() {
             let peer = honest_with(suite);
@@ -951,16 +956,16 @@ fn the_session_ends_after_too_many_forged_records() {
             // Neither of these counts: it came before, or nothing protects it.
             let mut changed = repeated.clone();
             damage(&mut changed);
-            for _ in 0..2 * LIMIT {
+            for _ in 0..2 * limit {
                 session.subject.give(&changed);
                 session.subject.give(&record(HANDSHAKE, 0, 90, &[0; 40]));
             }
             // Those that authenticate do not set the number back.
-            for _ in 0..LIMIT {
+            for _ in 0..limit {
                 session.subject.give(&forged);
                 session.give(APPLICATION_DATA, 1, b"good");
             }
-            assert_eq!(session.subject.data.len(), 1 + LIMIT, "{suite:04x}");
+            assert_eq!(session.subject.data.len(), 1 + limit, "{suite:04x}");
             assert_eq!(session.subject.error, None);
 
             session.subject.give(&forged);
@@ -969,10 +974,28 @@ fn the_session_ends_after_too_many_forged_records() {
             let bad_record_mac = [2, 20];
             assert_eq!(session.opened().last(), Some(&bad_record_mac.to_vec()));
             session.give(APPLICATION_DATA, 1, b"late");
-            assert_eq!(session.subject.data.len(), 1 + LIMIT);
+            assert_eq!(session.subject.data.len(), 1 + limit);
             let sent = session.subject.dtls.send_application_data(b"late");
             assert_eq!(sent, Err(Error::ConnectionClosed));
         }
+    }
+}
+
+/// Nothing that a server sends is protected before its ChangeCipherSpec (RFC 5246, section 7.1).
+#[test]
+fn a_server_that_ends_before_its_finished_says_so_in_plaintext() {
+    for suite in suites() {
+        let mut peer = honest_with(suite);
+        let forged = record(HANDSHAKE, 1, 0, &[0; 64]);
+        peer.forged = vec![(Part::Message(FINISHED), forged)];
+        let server = new(&peer, config().authentication_failure_limit(0), false);
+        let mut session = Session::connect(peer, server);
+        let error = SecurityError::AuthenticationFailureLimit;
+        assert_eq!(session.subject.error, Some(error.into()));
+        assert!(session.opened().is_empty(), "{suite:04x}");
+        let last = session.received.last().expect("an alert");
+        let bad_record_mac = record(ALERT, 0, seq(last), &[2, 20]);
+        assert_eq!(*last, bad_record_mac);
     }
 }
 
