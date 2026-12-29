@@ -35,6 +35,9 @@ pub enum Error {
     PskError(PskError),
     /// Outgoing queue exceeded capacity.
     TransmitQueueFull,
+    /// More application data than a DTLS 1.2 record can have, which is 2^14 bytes (RFC 5246, section
+    /// 6.2.1). Nothing was sent.
+    RecordTooLarge,
     /// A saved DTLS 1.3 handshake record exhausted its bounded transmission history.
     TransmitHistoryFull,
     /// Missing fields when parsing ServerHello.
@@ -469,6 +472,8 @@ pub enum SecurityError {
     ServerSelectedDisallowedSrtpProfile(SrtpProfile),
     /// The server sent an unsolicited `use_srtp` extension.
     UnexpectedUseSrtpExtension,
+    /// More records failed authentication than a DTLS 1.2 session takes. It is closed.
+    AuthenticationFailureLimit,
     /// A client asked for a server name that is malformed (RFC 6066, section 3).
     MalformedServerName,
     /// DTLS 1.2 extended master secret was required but not negotiated.
@@ -815,6 +820,7 @@ impl fmt::Display for Error {
             Error::SecurityError(err) => write!(f, "security error: {err}"),
             Error::PskError(err) => write!(f, "psk error: {err}"),
             Error::TransmitQueueFull => write!(f, "transmit queue full"),
+            Error::RecordTooLarge => write!(f, "too much data for a record"),
             Error::TransmitHistoryFull => write!(f, "transmit record-number history full"),
             Error::IncompleteServerHello => write!(f, "incomplete ServerHello"),
             Error::Timeout(err) => write!(f, "timeout: {err}"),
@@ -1192,6 +1198,9 @@ impl fmt::Display for SecurityError {
             }
             Self::UnexpectedUseSrtpExtension => {
                 write!(f, "server sent unsolicited use_srtp extension")
+            }
+            Self::AuthenticationFailureLimit => {
+                write!(f, "too many records that do not authenticate")
             }
             Self::MalformedServerName => write!(f, "malformed server name in ClientHello"),
             Self::ExtendedMasterSecretNotNegotiated => {
