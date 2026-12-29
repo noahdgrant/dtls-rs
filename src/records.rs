@@ -253,6 +253,19 @@ impl Records {
         sending.map_or(0, |e| e.next)
     }
 
+    /// As if this many records had been sent in this epoch, and read.
+    #[cfg(all(
+        test,
+        feature = "rcgen",
+        any(feature = "aws-lc-rs", feature = "rust-crypto")
+    ))]
+    pub fn set_sent(&mut self, epoch: u16, count: u64) {
+        let sending = self.send.iter_mut().find(|e| e.epoch == epoch);
+        sending.expect("an epoch that we send in").next = count;
+        let reading = self.recv.iter_mut().filter(|e| e.epoch == epoch);
+        reading.for_each(|e| e.expected = count);
+    }
+
     /// How many records of this epoch did not authenticate.
     pub fn refused(&self, epoch: u16) -> u64 {
         let reading = self.recv.iter().find(|e| e.epoch == epoch);

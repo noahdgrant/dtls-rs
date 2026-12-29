@@ -466,7 +466,8 @@ pub enum SecurityError {
     /// More records failed authentication than a session takes with one key. It is closed.
     AuthenticationFailureLimit,
     /// No more records can be protected with the key of a DTLS 1.3 session, and the peer has not
-    /// acknowledged the change to the next one. It is closed.
+    /// acknowledged the change to the next one. It is closed. If the peer is silent for some time before
+    /// that, [`Error::Timeout`] comes first.
     EncryptionLimit,
     /// A record of the peer had more than 2^14 bytes in DTLS 1.3, with its padding (RFC 8446, section
     /// 5.4).

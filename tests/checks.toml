@@ -3293,6 +3293,177 @@ code = 'self.asked_in_epoch != peer_epoch'
 broken = 'true'
 
 [[check]]
+name = "13-one-key-update"
+what = "There is no KeyUpdate until our last flight is acknowledged, be it Finished or a KeyUpdate"
+rfc = "RFC 9147, sections 5.8.1 and 8"
+tests = [
+  "refusals::dtls13::only_one_key_update_waits_for_its_ack",
+  "refusals::dtls13::a_client_sends_no_key_update_until_its_finished_is_acknowledged",
+  "dtls13::rcgen::key_update::dtls13_a_key_update_waits_for_the_ack_of_finished",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn can_update_keys('
+code = '!self.has_unacknowledged_flight()'
+broken = 'true'
+
+[[check]]
+name = "13-one-key-update/server"
+what = "A server waits for an ACK of its flight after the Finished of the client"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_server_updates_its_keys_after_finished"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn send_ack_retransmittable('
+code = 'self.flight_clear_resends();'
+broken = '{}'
+
+[[check]]
+name = "13-one-key-update/answer"
+what = "What the peer asks for while a KeyUpdate is on its way leads to one more"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["lib::dtls13::engine::tests::a_key_update_on_its_way_is_also_the_answer"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn answer_key_update('
+code = '!self.key_update_in_flight'
+broken = 'true'
+
+[[check]]
+name = "13-key-update-answer/forgotten"
+what = "A KeyUpdate that has to wait for an ACK does not come after it"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["refusals::dtls13::a_client_sends_no_key_update_until_its_finished_is_acknowledged"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn process_ack('
+code = 'self.send_owed_key_update()'
+broken = 'Ok(())'
+
+[[check]]
+name = "13-key-limit/closed"
+what = "One that has closed asks to be called for a KeyUpdate"
+rfc = "RFC 8446, section 6.1"
+tests = ["dtls13::rcgen::key_update::dtls13_one_that_has_closed_asks_for_no_call"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn can_update_keys('
+code = '!self.has_closed'
+broken = 'true'
+
+[[check]]
+name = "13-key-limit/ended"
+what = "One whose session is over asks to be called for a KeyUpdate"
+rfc = "RFC 8446, section 6.2"
+tests = [
+  "lib::dtls13::client::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+  "lib::dtls13::server::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn can_update_keys('
+code = '!self.has_ended'
+broken = 'true'
+
+[[check]]
+name = "13-key-limit/last-epoch"
+what = "One without a next epoch asks to be called for a KeyUpdate"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::there_is_no_key_update_after_the_last_epoch"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'next_epoch(self.app_send_epoch).is_ok()'
+broken = 'true'
+
+[[check]]
+name = "13-encryption-limit/first-keys"
+what = "The first keys for data have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::all_keys_have_the_limit_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '.start_sending(SendEpoch::new(FIRST_DATA_EPOCH,'
+code = 'sent'
+broken = 'sent.max(u64::MAX)'
+
+[[check]]
+name = "13-encryption-limit/next-keys"
+what = "The keys after a KeyUpdate have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::all_keys_have_the_limit_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn update_send_keys('
+code = 'self.key_limits().sent'
+broken = 'u64::MAX'
+
+[[check]]
+name = "13-encryption-limit/handshake"
+what = "The keys of the handshake have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::all_keys_have_the_limit_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '.start_sending(SendEpoch::new(HANDSHAKE_EPOCH,'
+code = 'sent'
+broken = 'sent.max(u64::MAX)'
+
+[[check]]
+name = "13-encryption-limit/one-alert"
+what = "What is tried after the end takes the alert away"
+rfc = "RFC 8446, section 6.2"
+tests = ["lib::dtls13::engine::tests::the_session_ends_at_the_limit_of_its_keys"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn end_session('
+code = 'self.has_ended'
+broken = 'false'
+
+[[check]]
+name = "13-encryption-limit/closed"
+what = "The application can go on to send after the end"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "lib::dtls13::client::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+  "lib::dtls13::server::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'pub fn send_application_data('
+code = 'self.close_if_ended();'
+broken = '{}'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'pub fn send_application_data('
+code = 'self.close_if_ended();'
+broken = '{}'
+
+[[check]]
+name = "13-failure-limit/handshake"
+what = "The keys of the handshake take forged records without end"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["refusals::dtls13::too_many_wrong_records_with_the_keys_of_the_handshake_end_it"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.start_reading(RecvEpoch::new(HANDSHAKE_EPOCH,'
+code = 'refused'
+broken = 'refused.max(u64::MAX)'
+
+[[check]]
 name = "13-old-epoch/server"
 what = "A server reads two epochs with the same bits"
 rfc = "RFC 9147, section 4.2.2"
@@ -4518,35 +4689,3 @@ file = "src/dtls13/engine.rs"
 after = 'let delay = if '
 code = 'self.handshakes.has_gap()'
 broken = 'false'
-
-[[check]]
-name = "13-client-one-key-update"
-what = "The client sends no other KeyUpdate until the one before it is acknowledged"
-rfc = "RFC 9147, section 8"
-tests = [
-    "refusals::dtls13::only_one_key_update_waits_for_its_ack",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_at_once",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_over_a_bad_link",
-]
-
-[[check.places]]
-file = "src/dtls13/client.rs"
-after = 'let acknowledged = client.engine.send_ack();'
-code = '!client.engine.is_key_update_in_flight()'
-broken = 'true'
-
-[[check]]
-name = "13-server-one-key-update"
-what = "The server sends no other KeyUpdate until the one before it is acknowledged"
-rfc = "RFC 9147, section 8"
-tests = [
-    "refusals::dtls13::only_one_key_update_waits_for_its_ack",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_at_once",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_over_a_bad_link",
-]
-
-[[check.places]]
-file = "src/dtls13/server.rs"
-after = 'let acknowledged = server.engine.send_ack();'
-code = '!server.engine.is_key_update_in_flight()'
-broken = 'true'

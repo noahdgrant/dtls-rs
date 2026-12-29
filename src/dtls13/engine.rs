@@ -186,6 +186,9 @@ pub struct Engine {
     /// after that ACK arrives, so application data continues on the old epoch.
     key_update_in_flight: bool,
 
+    /// The peer has asked for a KeyUpdate, which has to wait until it can go.
+    owes_key_update: bool,
+
     /// Sequence number of the received close_notify alert, if any.
     /// Per RFC 9147 §5.10, any data with an epoch/sequence number pair
     /// after this must be discarded; earlier records are still valid.
@@ -283,6 +286,7 @@ impl Engine {
             aead_encryption_threshold: u64::MAX,
             asked_in_epoch: None,
             key_update_in_flight: false,
+            owes_key_update: false,
             close_notify_sequence: None,
             close_notify_reported: false,
             has_closed: false,
@@ -351,15 +355,10 @@ impl Engine {
         self.app_send_epoch
     }
 
-    pub fn is_key_update_in_flight(&self) -> bool {
-        self.key_update_in_flight
-    }
-
     /// Whether it is time for a KeyUpdate that asks for one of the peer, before a limit is reached (RFC
     /// 9147, section 4.5.3).
     pub fn wants_new_keys(&self) -> bool {
-        let is_open = self.release_app_data && !self.has_closed && !self.has_ended;
-        if !is_open || self.key_update_in_flight || !self.can_update_keys() {
+        if !self.can_update_keys() {
             return false;
         }
         let has_sent = self.records.sent(self.app_send_epoch) >= self.aead_encryption_threshold;
@@ -370,9 +369,39 @@ impl Engine {
         has_sent || has_refused && self.asked_in_epoch != peer_epoch
     }
 
-    /// Whether an epoch and the number of a message are left for a KeyUpdate.
+    /// Whether a KeyUpdate can go now.
+    ///
+    /// Our last flight is sent again until it is acknowledged, whether it ends the handshake (RFC 9147,
+    /// section 5.8.1) or is a KeyUpdate (section 8). So the next one waits for that. And there is none
+    /// when no epoch or no number of a message is left.
     fn can_update_keys(&self) -> bool {
-        next_epoch(self.app_send_epoch).is_ok() && self.next_handshake_seq_no != u16::MAX
+        let is_open = self.release_app_data && !self.has_closed && !self.has_ended;
+        let is_left =
+            next_epoch(self.app_send_epoch).is_ok() && self.next_handshake_seq_no != u16::MAX;
+        is_open && is_left && !self.has_unacknowledged_flight()
+    }
+
+    /// An ACK of our own is saved too, but there is none for it.
+    fn has_unacknowledged_flight(&self) -> bool {
+        let mut saved = self.flight_saved_records.iter();
+        saved.any(|entry| entry.content_type == ContentType::Handshake)
+    }
+
+    /// Send the KeyUpdate that the peer has asked for (RFC 8446, section 4.6.3). If it cannot go yet, it
+    /// comes with the ACK that it waits for, and so before our next data with that.
+    ///
+    /// One of our own that is on its way is as good.
+    pub fn answer_key_update(&mut self) -> Result<(), Error> {
+        self.owes_key_update = !self.key_update_in_flight;
+        self.send_owed_key_update()
+    }
+
+    fn send_owed_key_update(&mut self) -> Result<(), Error> {
+        if !self.owes_key_update || !self.can_update_keys() {
+            return Ok(());
+        }
+        self.owes_key_update = false;
+        self.create_key_update(KeyUpdateRequest::UpdateNotRequested)
     }
 
     /// Those of the suite, or less if the configuration says so.
@@ -500,7 +529,11 @@ impl Engine {
     }
 
     /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
+    /// The first error does so, and nothing after it takes its alert away.
     fn end_session(&mut self, description: u8, error: Error) -> Error {
+        if self.has_ended {
+            return error;
+        }
         self.abort();
         if self.has_closed {
             return error;
@@ -1170,10 +1203,9 @@ impl Engine {
         self.send_ack_inner(false)
     }
 
+    /// Acknowledge the last flight of a client, which is the answer to ours (RFC 9147, section 7.1).
     pub fn send_ack_retransmittable(&mut self) -> Result<(), Error> {
-        if !self.received_record_numbers.is_empty() {
-            self.flight_clear_resends();
-        }
+        self.flight_clear_resends();
         self.send_ack_inner(true)
     }
 
@@ -1285,7 +1317,7 @@ impl Engine {
             self.timers.stop_flight();
         }
 
-        Ok(())
+        self.send_owed_key_update()
     }
 
     // =========================================================================
@@ -1679,11 +1711,10 @@ impl Engine {
     /// Arms the flight timer for retransmission. The KeyUpdate is sent on
     /// the current app epoch. Send keys rotate only after its ACK arrives.
     ///
-    /// There is none, also if the peer has asked for it, when no epoch or no number of a message is left
-    /// (RFC 9147, section 8).
+    /// There is none when [`Self::can_update_keys`] says no.
     pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
         if !self.can_update_keys() {
-            debug!("No KeyUpdate is possible any more");
+            debug!("No KeyUpdate can go now");
             return Ok(());
         }
 
@@ -2071,6 +2102,17 @@ mod tests {
         pub fn is_reading(&self, epoch: u16) -> bool {
             self.records.is_reading(epoch)
         }
+
+        /// An engine after the handshake. All of them have the same keys.
+        pub fn connected() -> Engine {
+            protected_test_engine()
+        }
+
+        /// Leave this many records for the keys of an epoch, by the limit of their suite.
+        pub fn leave_records(&mut self, epoch: u16, left: u64) {
+            let limit = KeyLimits::of(Dtls13CipherSuite::AES_128_GCM_SHA256).sent;
+            self.records.set_sent(epoch, limit - left);
+        }
     }
 
     fn test_engine() -> Engine {
@@ -2412,12 +2454,16 @@ mod tests {
         engine.update_send_keys().expect("the last keys");
         assert_eq!(engine.app_send_epoch(), LAST_EPOCH);
 
+        // It has sent enough for one, and does not ask to be called for it.
+        engine.leave_records(LAST_EPOCH, 10);
+        let now = Instant::now();
+        assert!(engine.poll_timeout(now) > now);
         for request in [
             KeyUpdateRequest::UpdateRequested,
             KeyUpdateRequest::UpdateNotRequested,
         ] {
             engine.create_key_update(request).expect("none is made");
-            assert!(!engine.is_key_update_in_flight());
+            assert!(!engine.key_update_in_flight);
         }
         assert!(engine_packets(&mut engine, Instant::now()).is_empty());
 
@@ -2509,6 +2555,23 @@ mod tests {
         }
     }
 
+    /// RFC 9147, section 4.5.3: the keys of the handshake have a limit too, and so have the first keys for
+    /// data and those after a KeyUpdate.
+    #[test]
+    fn all_keys_have_the_limit_of_their_suite() {
+        for epoch in [HANDSHAKE_EPOCH, FIRST_DATA_EPOCH, FIRST_DATA_EPOCH + 1] {
+            let mut engine = protected_test_engine();
+            if epoch > FIRST_DATA_EPOCH {
+                engine.update_send_keys().expect("the next keys");
+            }
+            engine.leave_records(epoch, 2);
+            let mut send = || engine.create_record(ContentType::Handshake, epoch, false, |_| {});
+            assert!(send().is_ok(), "{epoch}");
+            let at_limit = SecurityError::EncryptionLimit;
+            assert_eq!(send(), Err(at_limit.into()), "{epoch}");
+        }
+    }
+
     /// RFC 9147, section 4.5.3: with a KeyUpdate that is not acknowledged there are no new keys.
     #[test]
     fn the_session_ends_at_the_limit_of_its_keys() {
@@ -2522,11 +2585,14 @@ mod tests {
             let ours = SendEpoch::new(4, 3, keys(&engine));
             engine.records.start_sending(ours).expect("a new epoch");
             engine.app_send_epoch = 4;
-            let mut send = |kind| engine.create_record(kind, 4, false, |body| body.push(7));
-            assert!(send(kind).is_ok() && send(kind).is_ok());
-            let at_limit = SecurityError::EncryptionLimit;
-            assert_eq!(send(kind), Err(at_limit.into()));
+            let send =
+                |engine: &mut Engine| engine.create_record(kind, 4, false, |body| body.push(7));
+            assert!(send(&mut engine).is_ok() && send(&mut engine).is_ok());
+            let at_limit = Error::from(SecurityError::EncryptionLimit);
+            assert_eq!(send(&mut engine), Err(at_limit.clone()));
             assert!(engine.has_ended());
+            // The alert stays, whatever else is tried.
+            assert_eq!(send(&mut engine), Err(at_limit));
 
             let packets = engine_packets(&mut engine, Instant::now());
             let [packet] = &packets[..] else {
@@ -2560,6 +2626,21 @@ mod tests {
         assert_eq!(packets.len(), 1, "an alert");
     }
 
+    /// RFC 8446, section 4.6.3: what a peer asks for is a KeyUpdate before our next data, and one of our own
+    /// that waits for its ACK is that.
+    #[test]
+    fn a_key_update_on_its_way_is_also_the_answer() {
+        let mut engine = protected_test_engine();
+        let request = KeyUpdateRequest::UpdateRequested;
+        engine.create_key_update(request).expect("a KeyUpdate");
+        assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
+        engine.answer_key_update().expect("no other one");
+        engine.process_ack(3, &ack_for(&[(3, 0)])).expect("an ACK");
+        assert_eq!(engine.app_send_epoch(), 4);
+        assert!(!engine.key_update_in_flight);
+        assert!(engine_packets(&mut engine, Instant::now()).is_empty());
+    }
+
     /// RFC 9147, section 5.2: each message has the next number.
     #[test]
     fn the_numbers_of_messages_do_not_start_again() {
@@ -2567,7 +2648,7 @@ mod tests {
         engine.next_handshake_seq_no = u16::MAX - 1;
         let request = KeyUpdateRequest::UpdateNotRequested;
         engine.create_key_update(request).expect("the last one");
-        assert!(engine.is_key_update_in_flight());
+        assert!(engine.key_update_in_flight);
         assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
 
         engine.create_key_update(request).expect("none is made");
@@ -2706,7 +2787,7 @@ mod tests {
             engine_packets(&mut sender, now);
         }
         assert!(
-            sender.is_key_update_in_flight() || peer.has_complete_handshake(MessageType::KeyUpdate),
+            sender.key_update_in_flight || peer.has_complete_handshake(MessageType::KeyUpdate),
             "ACK must not retire a fresh KeyUpdate that the receiver discarded"
         );
     }
@@ -2827,7 +2908,7 @@ mod tests {
         }
 
         assert!(
-            !sender.is_key_update_in_flight(),
+            !sender.key_update_in_flight,
             "earlier transmission must be ACKed"
         );
         assert_eq!(

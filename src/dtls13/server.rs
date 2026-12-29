@@ -1151,15 +1151,10 @@ impl State {
                 // Install new recv keys
                 server.engine.update_recv_keys()?;
 
-                // Our own comes before our next data (RFC 8446, section 4.6.3), and not before the one
-                // that waits for its ACK (RFC 9147, section 8).
+                // Our own comes before our next data (RFC 8446, section 4.6.3).
                 let acknowledged = server.engine.send_ack();
-                if request == KeyUpdateRequest::UpdateRequested
-                    && !server.engine.is_key_update_in_flight()
-                {
-                    server
-                        .engine
-                        .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
+                if request == KeyUpdateRequest::UpdateRequested {
+                    server.engine.answer_key_update()?;
                 }
                 acknowledged?;
 
@@ -1508,6 +1503,59 @@ mod tests {
 
         server.handle_packet(&parts[0]).expect("keep a part");
         assert_eq!(server.retained_hello.len(), 1);
+    }
+
+    /// RFC 8446, section 6.2: at the limit of its keys the server tells the peer that the session is over,
+    /// also if the peer asks for new keys just then.
+    #[test]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+    fn the_peer_gets_an_alert_at_the_limit_of_our_keys() {
+        use crate::SecurityError;
+        use crate::certificate::generate_self_signed_certificate;
+
+        const INTERNAL_ERROR: u8 = 80;
+        let at_limit = Error::from(SecurityError::EncryptionLimit);
+        for request in [
+            None,
+            Some(KeyUpdateRequest::UpdateNotRequested),
+            Some(KeyUpdateRequest::UpdateRequested),
+        ] {
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            let mut server = Server::new(Arc::new(Config::default()), certificate, Instant::now());
+            server.engine = Engine::connected();
+            server.state = State::AwaitApplicationData;
+            let mut peer = Engine::connected();
+            // It is for the alert.
+            server.engine.leave_records(3, 1);
+            peer.leave_records(3, 20);
+
+            let now = Instant::now();
+            let mut buffer = [0; 2048];
+            if let Some(request) = request {
+                peer.create_key_update(request).expect("a KeyUpdate");
+                let Output::Packet(packet) = peer.poll_output(&mut buffer, now) else {
+                    panic!("a KeyUpdate");
+                };
+                assert_eq!(server.handle_packet(packet), Err(at_limit.clone()));
+            } else {
+                assert_eq!(server.send_application_data(b"data"), Err(at_limit.clone()));
+            }
+            let sent = server.send_application_data(b"data");
+            assert_eq!(sent, Err(Error::ConnectionClosed));
+
+            let Output::Packet(packet) = server.poll_output(&mut buffer) else {
+                panic!("an alert after {request:?}");
+            };
+            let told = SecurityError::FatalAlert {
+                description: INTERNAL_ERROR,
+            };
+            assert_eq!(peer.take_datagram(packet), Err(told.into()));
+            // It is over, and asks for no call.
+            let Output::Timeout(timeout) = server.poll_output(&mut buffer) else {
+                panic!("nothing more after {request:?}");
+            };
+            assert!(timeout > now + core::time::Duration::from_secs(60));
+        }
     }
 
     /// One byte of a ClientHello of this length.

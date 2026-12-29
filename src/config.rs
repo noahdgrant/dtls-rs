@@ -680,10 +680,14 @@ impl ConfigBuilder {
     /// Set after how many records at most a DTLS 1.3 session begins to change its keys.
     ///
     /// It sends a KeyUpdate at a random point in the last quarter before that, and asks the peer for one.
-    /// Until the peer has acknowledged it, the session goes on with the old keys. They have a limit of
-    /// their own (RFC 9147, section 4.5.3): 23,726,566 records with AES-GCM, and all that can have a number
-    /// with ChaCha20-Poly1305. Then the session ends: the peer gets the alert `internal_error`, and the
-    /// call that needed another record returns
+    /// Until the peer has acknowledged it, the session goes on with the old keys, but not for long: without
+    /// an ACK, [`handle_timeout`](crate::Dtls::handle_timeout) returns
+    /// [`Timeout`](crate::Error::Timeout) once [`flight_retries`](Self::flight_retries) are used up. That
+    /// is about half a minute with the defaults.
+    ///
+    /// The old keys also have a limit of their own (RFC 9147, section 4.5.3): 23,726,566 records with
+    /// AES-GCM, and all that can have a number with ChaCha20-Poly1305. If that is reached first, the session
+    /// ends: the peer gets the alert `internal_error`, and the call that needed another record returns
     /// [`EncryptionLimit`](crate::SecurityError::EncryptionLimit).
     ///
     /// Defaults to 2^23 (8,388,608). More than half of that limit counts as half of it, and 1 counts as 2.
