@@ -1863,10 +1863,10 @@ impl Engine {
     }
 
     /// There is a HelloRetryRequest, so the hash of the first ClientHello takes its place.
-    pub fn replace_first_hello(&mut self) {
+    pub fn replace_first_hello(&mut self) -> Result<(), CryptoError> {
         let provider = self.config.crypto_provider().hash_provider;
         self.transcript
-            .replace_with_hash(self.hash_algorithm(), provider);
+            .replace_with_hash(self.hash_algorithm(), provider)
     }
 
     /// The hash of all messages so far.

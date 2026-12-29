@@ -1284,7 +1284,7 @@ fn send_hello_retry_request(
     selected_group: Option<NamedGroup>,
 ) -> Result<(), Error> {
     server.engine.set_cipher_suite(cipher_suite);
-    server.engine.replace_first_hello();
+    server.engine.replace_first_hello()?;
 
     let hrr_random = Random { bytes: HRR_RANDOM };
     let client_session_id = SessionId::empty();

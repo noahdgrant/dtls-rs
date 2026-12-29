@@ -617,7 +617,10 @@ impl State {
                 );
             }
 
-            client.engine.replace_first_hello();
+            client
+                .engine
+                .replace_first_hello()
+                .map_err(Error::CryptoError)?;
             client
                 .engine
                 .add_to_transcript(MessageType::ServerHello, &client.defragment_buffer);

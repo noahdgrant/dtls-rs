@@ -564,10 +564,16 @@ fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
     let kept = server_with_cookie(honest().alter(Part::Message(CLIENT_HELLO), keep));
     assert!(kept.subject.connected);
 
-    let mut peer = honest();
-    let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello.borrow()));
-    peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
-    assert!(server_with_cookie(peer).subject.connected);
+    // Without the cookie it does not matter which cipher suite it has.
+    for suite in [AES_128_GCM_SHA256, AES_256_GCM_SHA384] {
+        let mut hello = hello.borrow().clone();
+        // Behind the version, the random, two empty fields and the length
+        hello[38..40].copy_from_slice(&suite.to_be_bytes());
+        let mut peer = honest();
+        let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello));
+        peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
+        assert!(server_with_cookie(peer).subject.connected);
+    }
 }
 
 /// The nonce is of the sequence number, so neither is ever used again with the same keys.

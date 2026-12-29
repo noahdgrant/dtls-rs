@@ -2239,6 +2239,17 @@ code = 'server.engine.await_again(&handshake);'
 broken = ''
 
 [[check]]
+name = "13-server-late-hello/another-suite"
+what = "A hello without the cookie counts if it has another cipher suite"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'retry_cookie.is_some() && server.hello_retry'
+broken = 'retry_cookie.is_some() && server.hello_retry && server.engine.cipher_suite() == Some(selected_cipher_suite)'
+
+[[check]]
 name = "13-server-cookie/last-byte"
 what = "Only the last byte of the cookie is compared"
 rfc = "RFC 9147, section 5.1"
