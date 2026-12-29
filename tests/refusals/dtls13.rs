@@ -404,6 +404,38 @@ fn a_record_is_taken_once() {
     }
 }
 
+/// An endpoint that reads on would let an attacker guess as often as records fit in a datagram.
+#[test]
+fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
+    for (count, arrives) in [(3, true), (4, false)] {
+        for mut session in [client(honest()), server(honest())] {
+            let mut wrong = || {
+                let mut record = session.record(APPLICATION_DATA, DATA_EPOCH, b"wrong");
+                damage(&mut record);
+                record
+            };
+            let mut datagram: Vec<u8> = (0..count).flat_map(|_| wrong()).collect();
+            datagram.extend(session.record(APPLICATION_DATA, DATA_EPOCH, b"right"));
+            session.subject.give(&datagram);
+            assert_eq!(session.subject.data.len(), usize::from(arrives));
+        }
+    }
+}
+
+/// So who repeats old records does not make a server send its last flight again and again.
+#[test]
+fn a_repeated_record_of_the_handshake_gets_no_answer() {
+    let mut session = server(honest());
+    assert!(session.subject.connected);
+    session.subject.take();
+    let finished = message(FINISHED, 3, &[0; 32]);
+    let record = session.record(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
+    session.subject.give(&record);
+    assert!(!session.subject.take().is_empty(), "a new record");
+    session.subject.give(&record);
+    assert!(session.subject.take().is_empty(), "the same record");
+}
+
 /// Whatever is changed in a record, it is dropped, and the right one is taken after it.
 #[test]
 fn a_changed_record_is_dropped_and_changes_nothing() {
