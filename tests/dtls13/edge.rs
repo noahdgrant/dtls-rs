@@ -1298,10 +1298,12 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    // Low limit to trigger KeyUpdate quickly.
+    // Low limit to trigger KeyUpdate quickly. The seed sets how many there are: the keys of four
+    // epochs are kept, and with some seeds the last is the fifth.
     let config = Arc::new(
         Config::builder()
             .aead_encryption_limit(5)
+            .dangerously_set_rng_seed(0)
             .build()
             .expect("build config"),
     );
