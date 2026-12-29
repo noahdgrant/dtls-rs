@@ -109,9 +109,6 @@ pub struct Client {
     /// Data that is sent before we are connected.
     queued_data: Vec<Buf>,
 
-    /// Whether we need to respond with our own KeyUpdate
-    pending_key_update_response: bool,
-
     /// Active key exchange state (ECDHE)
     active_key_exchange: Option<Box<dyn ActiveKeyExchange>>,
 
@@ -160,7 +157,6 @@ impl Client {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
-            pending_key_update_response: false,
             active_key_exchange: None,
             hello_retry: false,
             hrr_selected_group: None,
@@ -211,7 +207,6 @@ impl Client {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
-            pending_key_update_response: false,
             active_key_exchange,
             hello_retry: false,
             hrr_selected_group: None,
@@ -337,12 +332,13 @@ impl Client {
         }
 
         let epoch = self.engine.app_send_epoch();
-        self.engine
+        let sent = self
+            .engine
             .create_record(ContentType::ApplicationData, epoch, false, |body| {
                 body.extend_from_slice(data);
-            })?;
-
-        Ok(())
+            });
+        self.close_if_ended();
+        sent.map(drop)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -1135,7 +1131,7 @@ impl State {
                 .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
         }
 
-        client.engine.release_application_data();
+        client.engine.release_application_data()?;
 
         debug!("Handshake complete; ready for application data");
 
@@ -1143,8 +1139,7 @@ impl State {
     }
 
     fn await_application_data(self, client: &mut Client) -> Result<Self, InternalError> {
-        // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if client.engine.needs_key_update() && !client.engine.is_key_update_in_flight() {
+        if client.engine.wants_new_keys() {
             client.initiate_key_update()?;
         }
 
@@ -1167,15 +1162,6 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates. RFC 9147, section 8: not until
-        // the one before it is acknowledged.
-        if client.pending_key_update_response && !client.engine.is_key_update_in_flight() {
-            client
-                .engine
-                .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-            client.pending_key_update_response = false;
-        }
-
         // Check for incoming KeyUpdate
         if client.engine.has_complete_handshake(MessageType::KeyUpdate) {
             let maybe = client.engine.next_handshake_no_transcript(
@@ -1191,15 +1177,12 @@ impl State {
                 // Install new recv keys
                 client.engine.update_recv_keys()?;
 
-                // ACK the KeyUpdate record
-                client.engine.send_ack()?;
-
-                // If peer requested us to update, schedule our own KeyUpdate
-                if request == KeyUpdateRequest::UpdateRequested
-                    && !client.engine.is_key_update_in_flight()
-                {
-                    client.pending_key_update_response = true;
+                // Our own comes before our next data (RFC 8446, section 4.6.3).
+                let acknowledged = client.engine.send_ack();
+                if request == KeyUpdateRequest::UpdateRequested {
+                    client.engine.answer_key_update()?;
                 }
+                acknowledged?;
 
                 debug!("Received KeyUpdate (request={:?})", request);
             }
@@ -1627,6 +1610,54 @@ mod tests {
         packet
     }
 
+    /// RFC 8446, section 6.2: at the limit of its keys the client tells the peer that the session is over,
+    /// also if the peer asks for new keys just then.
+    #[test]
+    fn the_peer_gets_an_alert_at_the_limit_of_our_keys() {
+        const INTERNAL_ERROR: u8 = 80;
+        let at_limit = Error::from(SecurityError::EncryptionLimit);
+        for request in [
+            None,
+            Some(KeyUpdateRequest::UpdateNotRequested),
+            Some(KeyUpdateRequest::UpdateRequested),
+        ] {
+            let mut client = client();
+            client.engine = Engine::connected();
+            client.state = State::AwaitApplicationData;
+            let mut peer = Engine::connected();
+            // It is for the alert.
+            client.engine.leave_records(3, 1);
+            peer.leave_records(3, 20);
+
+            let now = Instant::now();
+            let mut buffer = [0; 2048];
+            if let Some(request) = request {
+                peer.create_key_update(request).expect("a KeyUpdate");
+                let Output::Packet(packet) = peer.poll_output(&mut buffer, now) else {
+                    panic!("a KeyUpdate");
+                };
+                assert_eq!(client.handle_packet(packet), Err(at_limit.clone()));
+            } else {
+                assert_eq!(client.send_application_data(b"data"), Err(at_limit.clone()));
+            }
+            let sent = client.send_application_data(b"data");
+            assert_eq!(sent, Err(Error::ConnectionClosed));
+
+            let Output::Packet(packet) = client.poll_output(&mut buffer) else {
+                panic!("an alert after {request:?}");
+            };
+            let told = SecurityError::FatalAlert {
+                description: INTERNAL_ERROR,
+            };
+            assert_eq!(peer.take_datagram(packet), Err(told.into()));
+            // It is over, and asks for no call.
+            let Output::Timeout(timeout) = client.poll_output(&mut buffer) else {
+                panic!("nothing more after {request:?}");
+            };
+            assert!(timeout > now + core::time::Duration::from_secs(60));
+        }
+    }
+
     #[test]
     fn server_cannot_select_an_unoffered_srtp_profile() {
         let profile = SrtpProfile::AEAD_AES_128_GCM;
@@ -1675,7 +1706,7 @@ mod tests {
                     .install_application_keys(&secret, &secret)
                     .expect("application keys");
                 engine.enable_peer_encryption();
-                engine.release_application_data();
+                engine.release_application_data().expect("a new epoch");
             }
             client.state = State::AwaitApplicationData;
             let now = Instant::now();
@@ -1750,7 +1781,7 @@ mod tests {
                     .install_application_keys(&secret, &secret)
                     .expect("application keys");
                 engine.enable_peer_encryption();
-                engine.release_application_data();
+                engine.release_application_data().expect("a new epoch");
             }
             client.state = if half_closed {
                 State::HalfClosedLocal

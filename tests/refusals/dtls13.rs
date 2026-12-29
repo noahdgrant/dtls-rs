@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
-    CipherSuiteChangedAfterRetry, FatalAlert, RecordOverflow,
+    AuthenticationFailureLimit, CipherSuiteChangedAfterRetry, FatalAlert, RecordOverflow,
     SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
@@ -73,6 +73,13 @@ fn server_without_certificate(peer: Peer) -> Session {
 
 fn honest() -> Peer {
     peer(AES_128_GCM_SHA256)
+}
+
+/// A server that does not acknowledge the Finished of the client on its own.
+fn honest_without_ack() -> Peer {
+    let mut peer = honest();
+    peer.without_ack = true;
+    peer
 }
 
 fn honest_with_p384() -> Peer {
@@ -641,6 +648,83 @@ fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
     }
 }
 
+/// RFC 9147, section 4.5.3: the peer is asked for new keys at half of the limit, once, and the session
+/// ends when more records than the limit do not authenticate.
+#[test]
+fn too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys() {
+    const LIMIT: u64 = 6;
+    const BAD_RECORD_MAC: u8 = 20;
+    for is_client in [false, true] {
+        let subject = subject(config().authentication_failure_limit(LIMIT), is_client);
+        let mut session = match is_client {
+            true => Session::accept(honest(), subject),
+            false => Session::connect(honest(), subject),
+        };
+        let damaged = |session: &mut Session, epoch| {
+            let mut wrong = session.record(APPLICATION_DATA, epoch, b"wrong");
+            damage(&mut wrong);
+            wrong
+        };
+        let old = damaged(&mut session, DATA_EPOCH);
+        for count in 1..=LIMIT {
+            session.subject.give(&old);
+            let updates = key_updates(&mut session);
+            assert_eq!(updates.len(), usize::from(count > LIMIT / 2), "{count}");
+            session.give(ACK, DATA_EPOCH, &ack(&updates));
+        }
+        let mut sent = session.opened().iter();
+        let update =
+            sent.find(|(_, _, kind, content)| *kind == HANDSHAKE && content[0] == KEY_UPDATE);
+        assert_eq!(update.expect("a KeyUpdate").3[12], 1, "update_requested");
+
+        session.has_acknowledged_keys();
+        assert_eq!(key_updates(&mut session).len(), 1, "asked once");
+
+        // The next keys have a limit of their own. The old ones can go.
+        session.update_keys();
+        session.subject.give(&old);
+        session.give(APPLICATION_DATA, DATA_EPOCH, b"late");
+        assert!(session.subject.data.is_empty());
+        let new = damaged(&mut session, DATA_EPOCH + 1);
+        for _ in 0..LIMIT {
+            session.subject.give(&new);
+        }
+        session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"good");
+        assert_eq!(session.subject.data, [b"good"]);
+        assert_eq!(session.subject.error, None);
+        assert_eq!(key_updates(&mut session).len(), 2);
+
+        session.subject.give(&new);
+        assert_eq!(
+            session.subject.error,
+            Some(AuthenticationFailureLimit.into())
+        );
+        let last = session.opened().last().expect("an alert");
+        assert_eq!((last.2, &last.3[..]), (ALERT, &[2, BAD_RECORD_MAC][..]));
+        let sent = session.subject.dtls.send_application_data(b"data");
+        assert_eq!(sent, Err(Error::ConnectionClosed));
+    }
+}
+
+/// RFC 9147, section 4.5.3: the keys of the handshake have a limit too.
+#[test]
+fn too_many_wrong_records_with_the_keys_of_the_handshake_end_it() {
+    const LIMIT: u64 = 6;
+    let mut peer = honest();
+    peer.without_messages = vec![FINISHED];
+    let config = config().authentication_failure_limit(LIMIT);
+    let mut session = Session::connect(peer, subject(config, false));
+    let mut wrong = session.record(HANDSHAKE, HANDSHAKE_EPOCH, b"wrong");
+    damage(&mut wrong);
+    for _ in 0..LIMIT {
+        session.subject.give(&wrong);
+        assert_eq!(session.subject.error, None);
+    }
+    session.subject.give(&wrong);
+    let expected = AuthenticationFailureLimit.into();
+    assert_eq!(session.subject.error, Some(expected));
+}
+
 /// So who repeats old records does not make a server send its last flight again and again.
 #[test]
 fn a_repeated_record_of_the_handshake_gets_no_answer() {
@@ -902,13 +986,6 @@ fn nothing_in_plaintext_counts_after_the_handshake() {
     }
 }
 
-/// The content of an ACK for these records, each with its epoch and its number.
-fn ack(records: &[(u64, u64)]) -> Vec<u8> {
-    let numbers = records.iter().flat_map(|(epoch, seq)| [*epoch, *seq]);
-    let numbers: Vec<u8> = numbers.flat_map(u64::to_be_bytes).collect();
-    with_len::<2>(&numbers)
-}
-
 /// The records that dtls-rs has acknowledged so far.
 fn acknowledged(session: &mut Session) -> Vec<(u64, u64)> {
     let mut all = Vec::new();
@@ -985,6 +1062,84 @@ fn a_key_update_waits_until_its_record_is_acknowledged() {
     }
 }
 
+/// RFC 8446, section 4.6.3: the answer to `update_requested` goes before the next data, though the
+/// application makes no other call in between.
+#[test]
+fn a_key_update_that_is_asked_for_goes_before_the_next_data() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let first = session.opened().len();
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        let request = session.record(HANDSHAKE, DATA_EPOCH, &request);
+        let taken = session.subject.dtls.handle_packet(&request);
+        assert_eq!(taken, Ok(()));
+        session.subject.send(b"data");
+        let sent = session.opened()[first..].iter().map(|sent| sent.2);
+        let expected = [ACK, HANDSHAKE, APPLICATION_DATA];
+        assert_eq!(sent.collect::<Vec<u8>>(), expected);
+        assert_eq!(key_updates(&mut session).len(), 1);
+    }
+}
+
+/// RFC 9147, section 5.8.1: the last flight of a client comes again until it is acknowledged. A KeyUpdate
+/// of the server is no ACK for it, as a server may send one as soon as it has sent its own Finished (RFC
+/// 8446, section 4.6.3). What it asks for waits, and then goes before the next data.
+#[test]
+fn a_client_sends_no_key_update_until_its_finished_is_acknowledged() {
+    for is_asked in [false, true] {
+        let config = config().aead_encryption_limit(if is_asked { 1000 } else { 4 });
+        let mut session = Session::accept(honest_without_ack(), subject(config, true));
+        assert!(session.subject.connected);
+        if is_asked {
+            let request = message(KEY_UPDATE, session.message_seq, &[1]);
+            session.give(HANDSHAKE, DATA_EPOCH, &request);
+        }
+        for _ in 0..4 {
+            session.subject.send(b"data");
+        }
+        let count = session.opened().len();
+        session.subject.wait();
+        let again = session.opened()[count..].iter();
+        let again: Vec<_> = again.map(|one| (one.0, one.2, one.3[0])).collect();
+        assert_eq!(again, [(HANDSHAKE_EPOCH, HANDSHAKE, FINISHED)]);
+        assert!(key_updates(&mut session).is_empty());
+
+        let count = session.opened().len();
+        let acknowledged = session.opened().iter().map(|one| (u64::from(one.0), one.1));
+        let numbers: Vec<_> = acknowledged.filter(|(epoch, _)| *epoch == 2).collect();
+        let acks = session.record(ACK, DATA_EPOCH, &ack(&numbers));
+        assert_eq!(session.subject.dtls.handle_packet(&acks), Ok(()));
+        if is_asked {
+            assert!(session.subject.dtls.send_application_data(b"data").is_ok());
+        }
+        session.subject.send(b"data");
+        let kinds: Vec<u8> = session.opened()[count..].iter().map(|one| one.2).collect();
+        assert_eq!(kinds[0], HANDSHAKE, "{kinds:?}");
+        assert_eq!(key_updates(&mut session).len(), 1);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 9147, section 7.1: the Finished of a client acknowledges the flight of the server, also when its
+/// record gets no ACK, as something else in it was not kept. So a KeyUpdate does not wait for one.
+#[test]
+fn a_server_updates_its_keys_after_finished() {
+    let mut peer = honest();
+    peer.without_messages = vec![FINISHED];
+    let mut session = server_without_certificate(peer);
+    let finished = message(FINISHED, session.message_seq, &session.finished_of_client());
+    let dropped = message(KEY_UPDATE, session.message_seq + 1000, &[0]);
+    let both = [finished, dropped].concat();
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &both);
+    assert!(session.subject.connected);
+    assert_eq!(acknowledged(&mut session), []);
+
+    let request = message(KEY_UPDATE, session.message_seq + 1, &[1]);
+    session.give(HANDSHAKE, DATA_EPOCH, &request);
+    assert_eq!(key_updates(&mut session).len(), 1);
+    assert_eq!(session.subject.error, None);
+}
+
 /// The KeyUpdates of dtls-rs so far, each with its epoch and its number.
 fn key_updates(session: &mut Session) -> Vec<(u64, u64)> {
     let sent = session.opened().iter();
@@ -1058,7 +1213,7 @@ fn a_record_is_acknowledged_if_all_of_it_was_kept() {
 /// for a record in plaintext.
 #[test]
 fn an_ack_has_the_right_records_in_order() {
-    let mut session = client(honest());
+    let mut session = client(honest_without_ack());
     let [ticket, update] = [(NEW_SESSION_TICKET, &[7; 20][..]), (KEY_UPDATE, &[0])].map(|one| {
         session.message_seq += 1;
         let message = message(one.0, session.message_seq - 1, one.1);
@@ -1254,7 +1409,7 @@ fn an_ack_for_the_last_flight_is_protected() {
     let waiting = || {
         let mut peer = honest();
         peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
-        [client(honest()), server(peer)]
+        [client(honest_without_ack()), server(peer)]
     };
     for session in waiting() {
         assert!(!with_ack(session, 0).is_empty());

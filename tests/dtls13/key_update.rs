@@ -298,8 +298,8 @@ fn dtls13_key_update_old_epoch_packet_still_decrypted() {
     );
 
     // Now deliver the delayed packet that was captured before the KeyUpdate.
-    // The server has completed one or more KeyUpdates by now. The old epoch
-    // keys (epoch 3) are retained in the app_recv_keys array (up to 4 entries).
+    // The server has completed one or more KeyUpdates by now. It reads the
+    // newest epoch and the one before.
     // Each epoch has its own replay window, so the old-epoch packet is accepted
     // and decrypted (the per-epoch window for epoch 3 hasn't seen this seqno).
     //
@@ -804,5 +804,156 @@ fn dtls13_both_update_their_keys_over_a_bad_link() {
             now += Duration::from_millis(1);
             assert_eq!(exchange(&mut ends, now, || false), [1, 1], "seed {seed}");
         }
+    }
+}
+
+/// Who only sends has no other reason to be called (RFC 9147, section 4.5.3).
+#[test]
+fn dtls13_one_that_only_sends_asks_to_be_called_for_its_key_update() {
+    for sender in [0, 1] {
+        let (mut ends, now) = connected_with_limit(4, 0);
+        let end = &mut ends[sender];
+        let mut calls = 0;
+        for _ in 0..4 {
+            end.send_application_data(b"data").expect("send data");
+            let sent = drain_outputs(end);
+            if sent.timeout.is_some_and(|timeout| timeout <= now) {
+                end.handle_timeout(now).expect("a KeyUpdate");
+                let sent = drain_outputs(end);
+                assert_eq!(sent.packets.len(), 1);
+                assert!(sent.timeout.is_some_and(|timeout| timeout > now));
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 1);
+    }
+}
+
+/// A KeyUpdate that finds no room to be sent comes later, as its number is taken (RFC 9147, section 5.2).
+#[test]
+fn dtls13_a_key_update_without_room_in_the_queue_comes_later() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    let now = Instant::now();
+    let [mut client, mut server] = [1, 2].map(|seed| {
+        let config = Config::builder()
+            .aead_encryption_limit(3)
+            .max_queue_tx(3)
+            .dangerously_set_rng_seed(seed)
+            .build()
+            .expect("build config");
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        Dtls::new_13(Arc::new(config), certificate, now)
+    });
+    client.set_active(true);
+    let mut now = complete_dtls13_handshake(&mut client, &mut server, now);
+    drain_outputs(&mut client);
+    drain_outputs(&mut server);
+    for _ in 0..3 {
+        client.send_application_data(&[7; 1100]).expect("send data");
+    }
+    let full = client.handle_timeout(now);
+    assert_eq!(full, Err(dtls::Error::TransmitQueueFull));
+
+    let mut ends = [client, server];
+    let mut came = 0;
+    for _ in 0..20 {
+        now += Duration::from_secs(2);
+        came += exchange(&mut ends, now, || false)[1];
+    }
+    assert_eq!(came, 23);
+}
+
+/// An ACK is a record too, and two that send nothing else come to rest.
+#[test]
+fn dtls13_an_ack_leads_to_no_key_update() {
+    for limit in 1..8 {
+        let (mut ends, now) = connected_with_limit(limit, 0);
+        ends[0].send_application_data(b"data").expect("send data");
+        let mut sent = 0;
+        loop {
+            let mut is_quiet = true;
+            for from in [0, 1] {
+                ends[from].handle_timeout(now).expect("stay connected");
+                for packet in drain_outputs(&mut ends[from]).packets {
+                    let taken = ends[1 - from].handle_packet(&packet);
+                    taken.expect("stay connected");
+                    is_quiet = false;
+                    sent += 1;
+                }
+            }
+            assert!(sent < 20, "with a limit of {limit}");
+            if is_quiet {
+                break;
+            }
+        }
+    }
+}
+
+/// RFC 9147, section 5.8.1: a Finished that is lost comes again, also if the client has to change its keys
+/// soon.
+#[test]
+fn dtls13_a_key_update_waits_for_the_ack_of_finished() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    for limit in [2, 3, 5, 1000] {
+        let mut now = Instant::now();
+        let [mut client, server] = [1, 2].map(|seed| {
+            let config = Config::builder()
+                .aead_encryption_limit(limit)
+                .dangerously_set_rng_seed(seed)
+                .build()
+                .expect("build config");
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            Dtls::new_13(Arc::new(config), certificate, now)
+        });
+        client.set_active(true);
+        let mut ends = [client, server];
+        let mut connected = [false; 2];
+        let mut came = 0;
+        for _ in 0..200 {
+            now += Duration::from_millis(100);
+            for from in [0, 1] {
+                ends[from].handle_timeout(now).expect("stay connected");
+                let mut sent = drain_outputs(&mut ends[from]);
+                came += sent.app_data.len();
+                if from == 0 && sent.connected {
+                    // The Finished is lost, and so is this.
+                    for _ in 0..5 {
+                        ends[0].send_application_data(b"lost").expect("send data");
+                    }
+                    drain_outputs(&mut ends[0]);
+                    sent.packets.clear();
+                }
+                connected[from] |= sent.connected;
+                for packet in sent.packets {
+                    let taken = ends[1 - from].handle_packet(&packet);
+                    taken.expect("stay connected");
+                }
+            }
+        }
+        assert_eq!(connected, [true; 2], "with a limit of {limit}");
+        ends[0].send_application_data(b"data").expect("send data");
+        for packet in drain_outputs(&mut ends[0]).packets {
+            ends[1].handle_packet(&packet).expect("take data");
+        }
+        came += drain_outputs(&mut ends[1]).app_data.len();
+        assert_eq!(came, 1);
+    }
+}
+
+/// One that has closed needs no more keys.
+#[test]
+fn dtls13_one_that_has_closed_asks_for_no_call() {
+    for end in [0, 1] {
+        let (mut ends, now) = connected_with_limit(4, 0);
+        let end = &mut ends[end];
+        for _ in 0..4 {
+            end.send_application_data(b"data").expect("send data");
+        }
+        end.close().expect("close");
+        end.handle_timeout(now).expect("stay open for the peer");
+        let timeout = drain_outputs(end).timeout.expect("a timeout");
+        assert!(timeout > now);
     }
 }

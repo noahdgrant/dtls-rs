@@ -132,9 +132,6 @@ pub struct Server {
     /// Cookie secret for HMAC-based DoS protection.
     cookie_secret: Option<[u8; 32]>,
 
-    /// Whether we need to respond with our own KeyUpdate.
-    pending_key_update_response: bool,
-
     /// When true, a ClientHello without DTLS 1.3 in `supported_versions`
     /// returns [`Error::Dtls12Fallback`] instead of a security error.
     /// Used by the auto-sense server path.
@@ -206,7 +203,6 @@ impl Server {
             client_auth_requested: false,
             hello_retry: false,
             cookie_secret,
-            pending_key_update_response: false,
             auto_mode,
             retained_hello: VecDeque::with_capacity(10),
         }
@@ -391,12 +387,13 @@ impl Server {
         }
 
         let epoch = self.engine.app_send_epoch();
-        self.engine
+        let sent = self
+            .engine
             .create_record(ContentType::ApplicationData, epoch, false, |body| {
                 body.extend_from_slice(data);
-            })?;
-
-        Ok(())
+            });
+        self.close_if_ended();
+        sent.map(drop)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -1119,7 +1116,7 @@ impl State {
 
         server
             .engine
-            .release_application_data_retaining_handshake_keys();
+            .release_application_data_retaining_handshake_keys()?;
 
         debug!("Handshake complete; ready for application data");
 
@@ -1127,8 +1124,7 @@ impl State {
     }
 
     fn await_application_data(self, server: &mut Server) -> Result<Self, InternalError> {
-        // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if server.engine.needs_key_update() && !server.engine.is_key_update_in_flight() {
+        if server.engine.wants_new_keys() {
             server.initiate_key_update()?;
         }
 
@@ -1151,15 +1147,6 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates. RFC 9147, section 8: not until
-        // the one before it is acknowledged.
-        if server.pending_key_update_response && !server.engine.is_key_update_in_flight() {
-            server
-                .engine
-                .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
-            server.pending_key_update_response = false;
-        }
-
         // Check for incoming KeyUpdate
         if server.engine.has_complete_handshake(MessageType::KeyUpdate) {
             let maybe = server.engine.next_handshake_no_transcript(
@@ -1175,15 +1162,12 @@ impl State {
                 // Install new recv keys
                 server.engine.update_recv_keys()?;
 
-                // ACK the KeyUpdate record
-                server.engine.send_ack()?;
-
-                // If peer requested us to update, schedule our own KeyUpdate
-                if request == KeyUpdateRequest::UpdateRequested
-                    && !server.engine.is_key_update_in_flight()
-                {
-                    server.pending_key_update_response = true;
+                // Our own comes before our next data (RFC 8446, section 4.6.3).
+                let acknowledged = server.engine.send_ack();
+                if request == KeyUpdateRequest::UpdateRequested {
+                    server.engine.answer_key_update()?;
                 }
+                acknowledged?;
 
                 debug!("Received KeyUpdate (request={:?})", request);
             }
@@ -1528,6 +1512,59 @@ mod tests {
 
         server.handle_packet(&parts[0]).expect("keep a part");
         assert_eq!(server.retained_hello.len(), 1);
+    }
+
+    /// RFC 8446, section 6.2: at the limit of its keys the server tells the peer that the session is over,
+    /// also if the peer asks for new keys just then.
+    #[test]
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+    fn the_peer_gets_an_alert_at_the_limit_of_our_keys() {
+        use crate::SecurityError;
+        use crate::certificate::generate_self_signed_certificate;
+
+        const INTERNAL_ERROR: u8 = 80;
+        let at_limit = Error::from(SecurityError::EncryptionLimit);
+        for request in [
+            None,
+            Some(KeyUpdateRequest::UpdateNotRequested),
+            Some(KeyUpdateRequest::UpdateRequested),
+        ] {
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            let mut server = Server::new(Arc::new(Config::default()), certificate, Instant::now());
+            server.engine = Engine::connected();
+            server.state = State::AwaitApplicationData;
+            let mut peer = Engine::connected();
+            // It is for the alert.
+            server.engine.leave_records(3, 1);
+            peer.leave_records(3, 20);
+
+            let now = Instant::now();
+            let mut buffer = [0; 2048];
+            if let Some(request) = request {
+                peer.create_key_update(request).expect("a KeyUpdate");
+                let Output::Packet(packet) = peer.poll_output(&mut buffer, now) else {
+                    panic!("a KeyUpdate");
+                };
+                assert_eq!(server.handle_packet(packet), Err(at_limit.clone()));
+            } else {
+                assert_eq!(server.send_application_data(b"data"), Err(at_limit.clone()));
+            }
+            let sent = server.send_application_data(b"data");
+            assert_eq!(sent, Err(Error::ConnectionClosed));
+
+            let Output::Packet(packet) = server.poll_output(&mut buffer) else {
+                panic!("an alert after {request:?}");
+            };
+            let told = SecurityError::FatalAlert {
+                description: INTERNAL_ERROR,
+            };
+            assert_eq!(peer.take_datagram(packet), Err(told.into()));
+            // It is over, and asks for no call.
+            let Output::Timeout(timeout) = server.poll_output(&mut buffer) else {
+                panic!("nothing more after {request:?}");
+            };
+            assert!(timeout > now + core::time::Duration::from_secs(60));
+        }
     }
 
     /// One byte of a ClientHello of this length.

@@ -2920,6 +2920,7 @@ tests = ["refusals::dtls13::nothing_is_sent_after_the_end_of_a_handshake"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
+after = 'fn handshake_in_progress('
 code = '!self.has_ended'
 broken = 'true'
 
@@ -2997,7 +2998,7 @@ tests = ["lib::dtls13::engine::tests::keys_from_before_key_updates_go"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.records.stop_reading(epoch - RECV_EPOCHS);'
+code = 'self.records.stop_reading(over);'
 broken = '{}'
 
 [[check]]
@@ -3019,6 +3020,7 @@ tests = ["refusals::dtls13::a_client_reads_nothing_of_the_epoch_of_the_handshake
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
+after = 'pub fn release_application_data('
 code = 'self.records.stop_reading(HANDSHAKE_EPOCH);'
 broken = '{}'
 
@@ -3068,6 +3070,7 @@ tests = [
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
+after = 'pub fn update_recv_keys('
 code = 'self.end_session(INTERNAL_ERROR, error)'
 broken = 'error'
 
@@ -3090,8 +3093,8 @@ tests = ["lib::dtls13::engine::tests::the_numbers_of_messages_do_not_start_again
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.next_handshake_seq_no == u16::MAX'
-broken = 'false'
+code = 'self.next_handshake_seq_no != u16::MAX'
+broken = 'true'
 
 [[check]]
 name = "data-with-keys"
@@ -3107,12 +3110,423 @@ broken = 'false'
 [[check]]
 name = "13-key-limit"
 what = "The keys are changed before their limit"
-rfc = "RFC 8446, section 5.5"
+rfc = "RFC 9147, section 4.5.3"
 tests = ["dtls13::rcgen::conformance::application_data_waits_for_key_update_ack"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.app_send_record_count >= self.aead_encryption_threshold'
+code = 'self.records.sent(self.app_send_epoch) >= self.aead_encryption_threshold'
+broken = 'false'
+
+[[check]]
+name = "13-key-limit/setting"
+what = "A setting above the limit counts"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::new_keys_are_asked_for_at_half_of_the_limit"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.config.aead_encryption_limit().min(most)'
+broken = 'self.config.aead_encryption_limit()'
+
+[[check]]
+name = "13-key-limit/least"
+what = "The ACK for a KeyUpdate leads to another KeyUpdate"
+rfc = "RFC 9147, section 8"
+tests = ["dtls13::rcgen::key_update::dtls13_an_ack_leads_to_no_key_update"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'wanted.max(2)'
+broken = 'wanted'
+
+[[check]]
+name = "13-key-update-answer"
+what = "The answer to a KeyUpdate goes before the next data"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["refusals::dtls13::a_key_update_that_is_asked_for_goes_before_the_next_data"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'request == KeyUpdateRequest::UpdateRequested'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'request == KeyUpdateRequest::UpdateRequested'
+broken = 'false'
+
+[[check]]
+name = "13-key-limit/too-late"
+what = "The keys are changed only at their limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::new_keys_are_asked_for_at_half_of_the_limit"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.key_limits().sent / 2'
+broken = 'self.key_limits().sent'
+
+[[check]]
+name = "13-key-limit/not-called"
+what = "One that only sends is not called for its KeyUpdate"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "dtls13::rcgen::key_update::dtls13_one_that_only_sends_asks_to_be_called_for_its_key_update",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn poll_timeout('
+code = 'self.wants_new_keys()'
+broken = 'false'
+
+[[check]]
+name = "13-key-limit/no-room"
+what = "A KeyUpdate that found no room does not come"
+rfc = "RFC 9147, section 5.2"
+tests = ["dtls13::rcgen::key_update::dtls13_a_key_update_without_room_in_the_queue_comes_later"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.key_update_in_flight = true;'
+broken = '{}'
+
+[[check]]
+name = "13-encryption-limit"
+what = "The keys protect no more records than their limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "lib::records::tests::the_keys_of_an_epoch_protect_no_more_records_than_their_limit",
+  "lib::dtls13::engine::tests::the_session_ends_at_the_limit_of_its_keys",
+]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'sending.next >= limit'
+broken = 'false'
+
+[[check]]
+name = "13-encryption-limit/no-alert"
+what = "There is no record left for the alert"
+rfc = "RFC 8446, section 6.2"
+tests = [
+  "lib::records::tests::the_keys_of_an_epoch_protect_no_more_records_than_their_limit",
+  "lib::dtls13::engine::tests::the_session_ends_at_the_limit_of_its_keys",
+]
+
+[[check.places]]
+file = "src/records.rs"
+after = 'ContentType::Alert =>'
+code = 'sending.limit'
+broken = 'sending.limit - 1'
+
+[[check]]
+name = "13-encryption-limit/goes-on"
+what = "The session goes on without keys"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::the_session_ends_at_the_limit_of_its_keys"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'let number = match sealed {'
+code = 'return Err(self.end_session(INTERNAL_ERROR, error));'
+broken = 'return Err(error);'
+
+[[check]]
+name = "13-encryption-limit/aes-gcm"
+what = "AES-GCM has another limit"
+rfc = "RFC 8446, section 5.5"
+tests = ["lib::dtls13::engine::tests::keys_have_the_limits_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn of(suite: Dtls13CipherSuite)'
+code = '23_726_566'
+broken = '1 << 25'
+
+[[check]]
+name = "13-encryption-limit/aes-ccm"
+what = "AES-CCM has another limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::keys_have_the_limits_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'Dtls13CipherSuite::AES_128_CCM_SHA256 => KeyLimits {'
+code = '1 << 23'
+broken = '1 << 24'
+
+[[check]]
+name = "13-failure-limit"
+what = "The session ends after too many forged records"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "refusals::dtls13::too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'refused.unwrap_or(u64::MAX).min(limits.refused)'
+broken = 'u64::MAX - refused.unwrap_or(0).min(limits.refused)'
+
+[[check]]
+name = "13-failure-limit/aes-gcm"
+what = "AES-GCM has another limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::keys_have_the_limits_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'sent: 23_726_566'
+code = '1 << 36'
+broken = '1 << 37'
+
+[[check]]
+name = "13-failure-limit/after-key-update"
+what = "The keys after a KeyUpdate have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "refusals::dtls13::too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn update_recv_keys('
+code = 'self.key_limits().refused'
+broken = 'u64::MAX'
+
+[[check]]
+name = "13-failure-limit/older-epoch"
+what = "The limit of older keys ends the session"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "lib::records::tests::an_older_epoch_is_over_at_its_limit_of_forged_records",
+  "refusals::dtls13::too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys",
+]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'epoch == self.newest'
+broken = 'true'
+
+[[check]]
+name = "13-failure-limit/older-goes-on"
+what = "Older keys are used after their limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::records::tests::an_older_epoch_is_over_at_its_limit_of_forged_records"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.stop_reading(epoch);'
+broken = '{}'
+
+[[check]]
+name = "13-failure-limit/asks"
+what = "The peer is not asked for new keys"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "refusals::dtls13::too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'refused > self.key_limits().refused / 2'
+broken = 'false'
+
+[[check]]
+name = "13-failure-limit/asks-once"
+what = "The peer is asked again and again"
+rfc = "RFC 9147, section 8"
+tests = [
+  "refusals::dtls13::too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.asked_in_epoch != peer_epoch'
+broken = 'true'
+
+[[check]]
+name = "13-one-key-update"
+what = "There is no KeyUpdate until our last flight is acknowledged, be it Finished or a KeyUpdate"
+rfc = "RFC 9147, sections 5.8.1 and 8"
+tests = [
+  "refusals::dtls13::only_one_key_update_waits_for_its_ack",
+  "refusals::dtls13::a_client_sends_no_key_update_until_its_finished_is_acknowledged",
+  "dtls13::rcgen::key_update::dtls13_a_key_update_waits_for_the_ack_of_finished",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn can_update_keys('
+code = '!self.has_unacknowledged_flight()'
+broken = 'true'
+
+[[check]]
+name = "13-one-key-update/server"
+what = "A server waits for an ACK of its flight after the Finished of the client"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_server_updates_its_keys_after_finished"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn send_ack_retransmittable('
+code = 'self.flight_clear_resends();'
+broken = '{}'
+
+[[check]]
+name = "13-one-key-update/answer"
+what = "What the peer asks for while a KeyUpdate is on its way leads to one more"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["lib::dtls13::engine::tests::a_key_update_on_its_way_is_also_the_answer"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn answer_key_update('
+code = '!self.key_update_in_flight'
+broken = 'true'
+
+[[check]]
+name = "13-key-update-answer/forgotten"
+what = "A KeyUpdate that has to wait for an ACK does not come after it"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["refusals::dtls13::a_client_sends_no_key_update_until_its_finished_is_acknowledged"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn process_ack('
+code = 'self.send_owed_key_update()'
+broken = 'Ok(())'
+
+[[check]]
+name = "13-key-limit/closed"
+what = "One that has closed asks to be called for a KeyUpdate"
+rfc = "RFC 8446, section 6.1"
+tests = ["dtls13::rcgen::key_update::dtls13_one_that_has_closed_asks_for_no_call"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn can_update_keys('
+code = '!self.has_closed'
+broken = 'true'
+
+[[check]]
+name = "13-key-limit/ended"
+what = "One whose session is over asks to be called for a KeyUpdate"
+rfc = "RFC 8446, section 6.2"
+tests = [
+  "lib::dtls13::client::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+  "lib::dtls13::server::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn can_update_keys('
+code = '!self.has_ended'
+broken = 'true'
+
+[[check]]
+name = "13-key-limit/last-epoch"
+what = "One without a next epoch asks to be called for a KeyUpdate"
+rfc = "RFC 9147, section 8"
+tests = ["lib::dtls13::engine::tests::there_is_no_key_update_after_the_last_epoch"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'next_epoch(self.app_send_epoch).is_ok()'
+broken = 'true'
+
+[[check]]
+name = "13-encryption-limit/first-keys"
+what = "The first keys for data have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::all_keys_have_the_limit_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '.start_sending(SendEpoch::new(FIRST_DATA_EPOCH,'
+code = 'sent'
+broken = 'sent.max(u64::MAX)'
+
+[[check]]
+name = "13-encryption-limit/next-keys"
+what = "The keys after a KeyUpdate have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::all_keys_have_the_limit_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn update_send_keys('
+code = 'self.key_limits().sent'
+broken = 'u64::MAX'
+
+[[check]]
+name = "13-encryption-limit/handshake"
+what = "The keys of the handshake have no limit"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["lib::dtls13::engine::tests::all_keys_have_the_limit_of_their_suite"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '.start_sending(SendEpoch::new(HANDSHAKE_EPOCH,'
+code = 'sent'
+broken = 'sent.max(u64::MAX)'
+
+[[check]]
+name = "13-encryption-limit/one-alert"
+what = "What is tried after the end takes the alert away"
+rfc = "RFC 8446, section 6.2"
+tests = ["lib::dtls13::engine::tests::the_session_ends_at_the_limit_of_its_keys"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn end_session('
+code = 'self.has_ended'
+broken = 'false'
+
+[[check]]
+name = "13-encryption-limit/closed"
+what = "The application can go on to send after the end"
+rfc = "RFC 9147, section 4.5.3"
+tests = [
+  "lib::dtls13::client::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+  "lib::dtls13::server::tests::the_peer_gets_an_alert_at_the_limit_of_our_keys",
+]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'pub fn send_application_data('
+code = 'self.close_if_ended();'
+broken = '{}'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'pub fn send_application_data('
+code = 'self.close_if_ended();'
+broken = '{}'
+
+[[check]]
+name = "13-failure-limit/handshake"
+what = "The keys of the handshake take forged records without end"
+rfc = "RFC 9147, section 4.5.3"
+tests = ["refusals::dtls13::too_many_wrong_records_with_the_keys_of_the_handshake_end_it"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.start_reading(RecvEpoch::new(HANDSHAKE_EPOCH,'
+code = 'refused'
+broken = 'refused.max(u64::MAX)'
+
+[[check]]
+name = "13-old-epoch/server"
+what = "A server reads two epochs with the same bits"
+rfc = "RFC 9147, section 4.2.2"
+tests = ["lib::dtls13::engine::tests::a_server_reads_the_epoch_of_the_handshake_until_epoch_6"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'epoch == HANDSHAKE_EPOCH + 4'
 broken = 'false'
 
 [[check]]
@@ -3235,8 +3649,8 @@ tests = ["refusals::dtls13::a_server_gives_no_data_to_its_application_before_fin
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
-broken = 'self.start_reading(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
+code = 'self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, refused, theirs));'
+broken = 'self.start_reading(RecvEpoch::new(FIRST_DATA_EPOCH, refused, theirs))?;'
 
 [[check]]
 name = "13-message-end"
@@ -4224,8 +4638,8 @@ tests = [
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
-broken = 'self.start_reading(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));'
+code = 'self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, refused, theirs));'
+broken = 'self.start_reading(RecvEpoch::new(FIRST_DATA_EPOCH, refused, theirs))?;'
 
 [[check]]
 name = "13-handshake-epoch-data"
@@ -4318,33 +4732,3 @@ file = "src/dtls13/engine.rs"
 after = 'let delay = if '
 code = 'self.handshakes.has_gap()'
 broken = 'false'
-
-[[check]]
-name = "13-client-one-key-update"
-what = "The client sends no other KeyUpdate until the one before it is acknowledged"
-rfc = "RFC 9147, section 8"
-tests = [
-    "refusals::dtls13::only_one_key_update_waits_for_its_ack",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_at_once",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_over_a_bad_link",
-]
-
-[[check.places]]
-file = "src/dtls13/client.rs"
-code = 'client.pending_key_update_response && !client.engine.is_key_update_in_flight()'
-broken = 'client.pending_key_update_response'
-
-[[check]]
-name = "13-server-one-key-update"
-what = "The server sends no other KeyUpdate until the one before it is acknowledged"
-rfc = "RFC 9147, section 8"
-tests = [
-    "refusals::dtls13::only_one_key_update_waits_for_its_ack",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_at_once",
-    "dtls13::rcgen::key_update::dtls13_both_update_their_keys_over_a_bad_link",
-]
-
-[[check.places]]
-file = "src/dtls13/server.rs"
-code = 'server.pending_key_update_response && !server.engine.is_key_update_in_flight()'
-broken = 'server.pending_key_update_response'

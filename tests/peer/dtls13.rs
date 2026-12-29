@@ -392,7 +392,21 @@ impl Session {
 
         self.set_data_keys(data_keys);
         self.read_flight(b"TLS 1.3, client CertificateVerify")?;
+        if !self.peer.without_ack {
+            self.acknowledge_flight();
+        }
         Some(())
+    }
+
+    /// Send the ACK for the last flight of the client (RFC 9147, section 7.1).
+    pub fn acknowledge_flight(&mut self) {
+        let flight = self.opened.iter();
+        let flight =
+            flight.filter(|(epoch, _, kind, _)| (*epoch, *kind) == (HANDSHAKE_EPOCH, HANDSHAKE));
+        let numbers: Vec<(u64, u64)> = flight
+            .map(|(epoch, seq, ..)| (u64::from(*epoch), *seq))
+            .collect();
+        self.give(ACK, DATA_EPOCH, &ack(&numbers));
     }
 
     fn read_client_hello(&mut self) -> Option<Hello> {
@@ -459,6 +473,12 @@ impl Session {
         let updated = self.ours.last().expect("keys").updated();
         self.message_seq += 1;
         self.ours.push(updated);
+    }
+
+    /// Read what dtls-rs protects with its next keys too, once it has the ACK of its KeyUpdate.
+    pub fn has_acknowledged_keys(&mut self) {
+        let updated = self.theirs.last().expect("keys").updated();
+        self.theirs.push(updated);
     }
 
     /// Change our keys (RFC 9147, section 8), without asking dtls-rs to change its own.
@@ -611,4 +631,11 @@ fn expand(hash: Hash, secret: &[u8], label: &[u8], context: &[u8], len: usize) -
     let mut out = hash.mac(secret, &info);
     out.truncate(len);
     out
+}
+
+/// The content of an ACK for these records, each with its epoch and its number.
+pub fn ack(records: &[(u64, u64)]) -> Vec<u8> {
+    let numbers = records.iter().flat_map(|(epoch, seq)| [*epoch, *seq]);
+    let numbers: Vec<u8> = numbers.flat_map(u64::to_be_bytes).collect();
+    with_len::<2>(&numbers)
 }

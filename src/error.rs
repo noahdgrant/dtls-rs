@@ -463,8 +463,12 @@ pub enum SecurityError {
     ServerSelectedDisallowedSrtpProfile(SrtpProfile),
     /// The server sent an unsolicited `use_srtp` extension.
     UnexpectedUseSrtpExtension,
-    /// More records failed authentication than a DTLS 1.2 session takes. It is closed.
+    /// More records failed authentication than a session takes with one key. It is closed.
     AuthenticationFailureLimit,
+    /// No more records can be protected with the key of a DTLS 1.3 session, and the peer has not
+    /// acknowledged the change to the next one. It is closed. If the peer is silent for some time before
+    /// that, [`Error::Timeout`] comes first.
+    EncryptionLimit,
     /// A record of the peer had more than 2^14 bytes in DTLS 1.3, with its padding (RFC 8446, section
     /// 5.4).
     RecordOverflow,
@@ -1191,6 +1195,7 @@ impl fmt::Display for SecurityError {
             Self::AuthenticationFailureLimit => {
                 write!(f, "too many records that do not authenticate")
             }
+            Self::EncryptionLimit => write!(f, "too many records protected with one key"),
             Self::RecordOverflow => write!(f, "record of the peer is too large"),
             Self::MalformedServerName => write!(f, "malformed server name in ClientHello"),
             Self::ExtendedMasterSecretNotNegotiated => {
