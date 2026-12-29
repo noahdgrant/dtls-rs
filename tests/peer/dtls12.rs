@@ -374,6 +374,7 @@ impl Session {
             self.subject.give(datagram);
         }
         (self.peer.alter)(Part::Message(kind), &mut body);
+        self.message_seq += u16::from(self.peer.gap_before == Some(kind));
         let message = message(kind, self.message_seq, &body);
         self.message_seq += 1;
         self.transcript.extend(&message);

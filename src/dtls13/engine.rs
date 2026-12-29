@@ -3286,6 +3286,29 @@ mod tests {
         );
     }
 
+    /// The same for each epoch with keys, and for the keys from before a KeyUpdate.
+    #[test]
+    fn protected_sequence_numbers_reject_overflow() {
+        let mut engine = protected_test_engine();
+        engine.update_send_keys().expect("new keys");
+        let (previous, current) = (engine.prev_app_send_epoch, engine.app_send_epoch);
+        assert_ne!(previous, current);
+        for epoch in [2, previous, current] {
+            let send = |engine: &mut Engine| {
+                engine.create_ciphertext_record(ContentType::Alert, epoch, false, |_| {})
+            };
+            assert_eq!(send(&mut engine), Ok(()));
+            engine.hs_send_seq = MAX_SEQUENCE_NUMBER;
+            engine.prev_app_send_seq = MAX_SEQUENCE_NUMBER;
+            engine.app_send_seq = MAX_SEQUENCE_NUMBER;
+            let exhausted = CryptoError::SendSequenceNumberExhausted { epoch };
+            assert_eq!(send(&mut engine), Err(Error::CryptoError(exhausted)));
+            engine.hs_send_seq = 0;
+            engine.prev_app_send_seq = 0;
+            engine.app_send_seq = 0;
+        }
+    }
+
     /// Issue 3: `derive_handshake_secrets` must return the handshake_secret
     /// alongside the traffic secrets, eliminating the need for a separate
     /// `derive_handshake_secret` method.

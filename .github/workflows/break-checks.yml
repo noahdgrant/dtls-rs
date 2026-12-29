@@ -1,8 +1,8 @@
 name: Break the security checks
 
-# Each push only sees that every check of tests/checks.toml is still where it says, in
-# scripts/check.sh. Breaking them takes minutes, which are limited while the repository is private:
-# so once a week, and by hand for a pull request that moves checks.
+# On each push, scripts/check.sh only sees that every check of tests/checks.toml is still where it
+# says, and that its tests run. Breaking them takes minutes, which are limited while the repository
+# is private: so once a week, and by hand for a pull request that moves checks.
 on:
   workflow_dispatch:
   schedule:
@@ -32,11 +32,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: See if there was a commit in the last week
-        id: week
-        run: echo "commit=$(git log -1 --since='8 days ago' --format=%h)" >> "$GITHUB_OUTPUT"
       - name: Take what check.yml built of the dependencies
-        if: github.event_name != 'schedule' || steps.week.outputs.commit
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: false
@@ -44,5 +40,4 @@ jobs:
             .
             mcu
             fuzz
-      - if: github.event_name != 'schedule' || steps.week.outputs.commit
-        run: scripts/break-checks.py
+      - run: scripts/break-checks.py

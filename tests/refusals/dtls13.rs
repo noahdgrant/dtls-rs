@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
-use dtls::SecurityError::{SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered};
+use dtls::SecurityError::{
+    FatalAlert, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
+};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup};
 use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
@@ -159,6 +161,28 @@ fn neither_side_takes_a_certificate_of_somebody_else() {
     }
 }
 
+/// The first certificate is the one of the peer (RFC 8446, section 4.4.2), and others only vouch.
+#[test]
+fn neither_side_takes_a_signature_by_another_certificate_of_the_chain() {
+    for start in SIDES {
+        for (is_first, connects) in [(true, false), (false, true)] {
+            let certificate = with_len::<3>(&Identity::new().certificate);
+            let another = [&certificate[..], &[0, 0]].concat();
+            let add = move |body: &mut Vec<u8>| {
+                let ours = &body[4..];
+                let chain = if is_first {
+                    [&another, ours]
+                } else {
+                    [ours, &another]
+                };
+                *body = [vec![0], with_len::<3>(&chain.concat())].concat();
+            };
+            let session = start(honest().alter(Part::Message(CERTIFICATE), add));
+            assert_eq!(session.subject.connected, connects);
+        }
+    }
+}
+
 #[test]
 fn neither_side_takes_a_signature_scheme_that_does_not_fit() {
     for start in [client, server] {
@@ -234,6 +258,18 @@ fn neither_side_connects_when_a_message_is_left_out() {
         let mut anonymous = honest();
         anonymous.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY];
         assert!(!start(anonymous).subject.connected);
+    }
+}
+
+/// It waits for the one between them, as anything could be missing.
+#[test]
+fn neither_side_connects_when_a_number_is_left_out() {
+    for start in SIDES {
+        for kind in [CERTIFICATE, FINISHED] {
+            let mut peer = honest();
+            peer.gap_before = Some(kind);
+            assert!(!start(peer).subject.connected, "before message {kind}");
+        }
     }
 }
 
@@ -583,6 +619,17 @@ fn neither_side_takes_an_extension_twice() {
         let session: Session = start(peer);
         assert!(!session.subject.connected);
     }
+
+    // EncryptedExtensions with the profile that the client offered, once and twice.
+    for times in [1, 2] {
+        let config = config().srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM]);
+        let profile = with_len::<2>(&SRTP_WITH_AES_128_GCM);
+        let extension = [&USE_SRTP.to_be_bytes()[..], &profile].concat();
+        let select = move |body: &mut Vec<u8>| *body = with_len::<2>(&extension.repeat(times));
+        let peer = honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), select);
+        let session = Session::accept(peer, subject(config, true));
+        assert_eq!(session.subject.connected, times == 1);
+    }
 }
 
 #[test]
@@ -592,6 +639,18 @@ fn nothing_counts_after_close_notify() {
         assert!(session.subject.close_notify);
         session.give(APPLICATION_DATA, DATA_EPOCH, b"late");
         assert!(session.subject.data.is_empty());
+    }
+}
+
+#[test]
+fn a_fatal_alert_ends_the_session() {
+    for mut session in SIDES.map(|start| start(honest())) {
+        session.give(ALERT, DATA_EPOCH, &[2, 40]);
+        let error = &session.subject.error;
+        assert!(matches!(
+            error,
+            Some(Error::SecurityError(FatalAlert { .. }))
+        ));
     }
 }
 

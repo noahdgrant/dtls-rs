@@ -393,6 +393,7 @@ impl Session {
         }
         (self.peer.alter)(Part::Message(kind), &mut body);
         self.count(kind, &body);
+        self.message_seq += u16::from(self.peer.gap_before == Some(kind));
         let message = message(kind, self.message_seq, &body);
         self.message_seq += 1;
         let epoch = match kind {

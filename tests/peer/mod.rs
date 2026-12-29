@@ -181,6 +181,8 @@ pub struct Peer {
     pub requested: Vec<u16>,
     /// Messages that it does not send, nor counts in the transcript.
     pub without_messages: Vec<u8>,
+    /// The message that comes with a number too high, as if there was another before it.
+    pub gap_before: Option<u8>,
     /// Datagrams that somebody else sends, each just before this part.
     pub forged: Vec<(Part, Vec<u8>)>,
     pub alter: Alter,
@@ -199,6 +201,7 @@ impl Peer {
             more_extensions: Vec::new(),
             requested: Vec::new(),
             without_messages: Vec::new(),
+            gap_before: None,
             forged: Vec::new(),
             alter: Box::new(|_, _| {}),
         }

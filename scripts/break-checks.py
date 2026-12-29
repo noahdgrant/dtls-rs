@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Breaks each security check in turn, and fails if the tests do not notice.
 
-tests/checks.toml has the checks. This copies the crate to target/broken, puts each broken check in
-beside the right one, and builds that once. An environment variable then picks the one that is
-broken, so each costs only the time of its tests.
+tests/checks.toml has the ways to break them. `NAME` takes a check away, and `NAME/WEAKER` leaves a
+weaker one. This copies the crate to target/broken, puts each broken form in beside the right one,
+and builds that once for each provider. An environment variable then picks the one that is broken,
+so each costs only the time of its tests.
 
   scripts/break-checks.py               all of them
-  scripts/break-checks.py NAME...       only these
+  scripts/break-checks.py NAME...       only these, with their weaker forms
   scripts/break-checks.py --applies     only see that each is still in the code. This builds nothing
+  scripts/break-checks.py --tests       only see that their tests run, with what check.sh has built
   scripts/break-checks.py --find NAME...  run every test with these broken, and say which notice
 """
 
@@ -24,7 +26,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 COPY = ROOT / "target" / "broken"
-FEATURES = "rust-crypto,rcgen,cbc"
+# The same as in check.sh, so that --tests has nothing to build.
+FEATURES = {"rust-crypto": "rust-crypto,rcgen,cbc", "aws-lc-rs": "aws-lc-rs,rcgen"}
 VARIABLE = "DTLS_RS_BROKEN_CHECK"
 # A test that hangs with a broken check has not noticed it.
 TIMEOUT_SECONDS = 120
@@ -44,35 +47,54 @@ def main():
     )
     parser.add_argument("names", nargs="*", metavar="NAME")
     parser.add_argument("--applies", action="store_true")
+    parser.add_argument("--tests", action="store_true")
     parser.add_argument("--find", action="store_true")
     args = parser.parse_args()
 
-    checks = tomllib.loads((ROOT / "tests" / "checks.toml").read_text())["check"]
-    names = [check["name"] for check in checks]
+    breaks = tomllib.loads((ROOT / "tests" / "checks.toml").read_text()).get("check", [])
+    names = [one["name"] for one in breaks]
+    checks = {name for name in names if "/" not in name}
+    if not breaks:
+        sys.exit("tests/checks.toml has no checks")
     if len(set(names)) != len(names):
-        sys.exit("Two checks have the same name")
+        sys.exit("Two have the same name")
+    if alone := [name for name in names if name.split("/")[0] not in checks]:
+        sys.exit(f"Weaker than what: {', '.join(alone)}")
     if unknown := set(args.names) - set(names):
         sys.exit(f"No such check: {', '.join(sorted(unknown))}")
 
     # All go in, whichever are asked for, so that one that no longer applies always shows.
-    sources = put_in(checks)
-    missing_tests(checks, allow_none=args.find)
-    print(f"{len(checks)} checks are where tests/checks.toml says", flush=True)
-    if args.applies:
+    sources = put_in(breaks)
+    missing_tests(breaks, allow_none=args.find)
+    if args.tests:
+        tests_run(breaks)
+    count = f"{len(checks)} checks, with {len(breaks)} ways to break them,"
+    print(f"{count} are where tests/checks.toml says", flush=True)
+    if args.applies or args.tests:
         return
 
-    chosen = [check for check in checks if not args.names or check["name"] in args.names]
-    programs = build(sources)
+    asked = lambda name: name in args.names or name.split("/")[0] in args.names
+    chosen = [one for one in breaks if not args.names or asked(one["name"])]
+    write_copy(sources)
+    programs = {provider: build(COPY, provider) for provider in providers(chosen)}
     if args.find:
         find(chosen, programs)
     else:
         demand(chosen, programs)
 
 
-def put_in(checks):
-    """The changed source files, with the right and the broken form of each check."""
+def provider_of(one):
+    return one.get("provider", "rust-crypto")
+
+
+def providers(breaks):
+    return sorted({provider_of(one) for one in breaks})
+
+
+def put_in(breaks):
+    """The changed source files, with the right and the broken forms of each check."""
     edits, errors = {}, []
-    places = [(check["name"], place) for check in checks for place in check["places"]]
+    places = [(one["name"], place) for one in breaks for place in one["places"]]
     for name, place in places:
         file, code, text = place["file"], place["code"], (ROOT / place["file"]).read_text()
         start = 0
@@ -88,17 +110,19 @@ def put_in(checks):
         if at < 0:
             errors.append(f"{name}: `{code}` is no longer in {file}")
             continue
-        edits.setdefault(file, []).append((at, at + len(code), name, place["broken"]))
+        # One place can be broken in several ways.
+        ways = edits.setdefault(file, {}).setdefault((at, at + len(code)), [])
+        ways.append((name, place["broken"]))
 
     sources = {}
     for file, places in edits.items():
-        places.sort()
-        for (_, end, one, _), (start, _, other, _) in zip(places, places[1:]):
+        places = sorted(places.items())
+        for ((_, end), ways), ((start, _), others) in zip(places, places[1:]):
             if start < end:
-                errors.append(f"{one} and {other} are in the same place")
+                errors.append(f"{ways[0][0]} and {others[0][0]} overlap in {file}")
         text = (ROOT / file).read_text()
-        for start, end, name, broken in reversed(places):
-            text = text[:start] + either(name, text[start:end], broken) + text[end:]
+        for (start, end), ways in reversed(places):
+            text = text[:start] + either(ways, text[start:end]) + text[end:]
         sources[file] = text
     if errors:
         sys.exit("\n".join(errors))
@@ -107,8 +131,9 @@ def put_in(checks):
     return sources
 
 
-def either(name, code, broken):
-    choice = f'if crate::is_broken("{name}") {{ {broken} }} else {{ {code} }}'
+def either(ways, code):
+    choices = [f'if crate::is_broken("{name}") {{ {broken} }} else ' for name, broken in ways]
+    choice = "".join(choices) + f"{{ {code} }}"
     return choice if code.endswith(";") else f"({choice})"
 
 
@@ -129,9 +154,35 @@ def missing_tests(checks, allow_none):
         sys.exit("\n".join(errors))
 
 
-def build(sources):
-    """Build the tests of the copy, and return the program of each target."""
-    files = subprocess.check_output(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, text=True).split("\0")
+def tests_run(breaks):
+    """Notice a test that is in another module, that is ignored, or that a feature turns off."""
+    errors = []
+    for provider in providers(breaks):
+        programs = build(ROOT, provider)
+        tests = {name: listed(program) for name, program in programs.items()}
+        for one in breaks:
+            for test in one["tests"] if provider_of(one) == provider else []:
+                target, _, path = test.partition("::")
+                if path not in tests.get(target, ()):
+                    errors.append(f"{one['name']}: {test} does not run with {provider}")
+    if errors:
+        sys.exit("\n".join(errors))
+
+
+def listed(program):
+    """The tests of a program that are not ignored."""
+
+    def tests(*more):
+        command = [program, "--list", "--format", "terse", *more]
+        output = subprocess.check_output(command, cwd=ROOT, text=True)
+        return set(re.findall(r"^(\S+): test$", output, re.M))
+
+    return tests() - tests("--ignored")
+
+
+def write_copy(sources):
+    listing = ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"]
+    files = subprocess.check_output(listing, cwd=ROOT, text=True).split("\0")
     shutil.rmtree(COPY, ignore_errors=True)
     for file in filter(None, files):
         target = COPY / file
@@ -146,13 +197,19 @@ def build(sources):
     for file, before in [("Cargo.toml", ""), ("Cargo.lock", 'name = "dtls-rs"\n')]:
         text = (COPY / file).read_text()
         changed = re.sub(f'^({before}version = "[^"]*)"', r'\1-broken"', text, count=1, flags=re.M)
+        # Those with a path are too, where they are.
+        changed = changed.replace('path = "tests/c-peers"', f'path = "{ROOT / "tests" / "c-peers"}"')
         (COPY / file).write_text(changed)
+
+
+def build(crate, provider):
+    """Build the tests of the crate or of its copy, and return the program of each target."""
     env = os.environ | {"CARGO_TARGET_DIR": str(ROOT / "target")}
     command = ["cargo", "test", "--no-run", "--locked", "--no-default-features"]
-    command += ["--features", FEATURES, "--message-format", "json-render-diagnostics"]
-    built = subprocess.run(command, cwd=COPY, env=env, stdout=subprocess.PIPE, text=True)
+    command += ["--features", FEATURES[provider], "--message-format", "json-render-diagnostics"]
+    built = subprocess.run(command, cwd=crate, env=env, stdout=subprocess.PIPE, text=True)
     if built.returncode != 0:
-        sys.exit("The broken checks do not compile")
+        sys.exit("This does not compile")
     programs = {}
     for line in built.stdout.splitlines():
         message = json.loads(line)
@@ -185,7 +242,7 @@ def run(program, broken, tests=()):
 
 def outcome(check, broken, programs):
     """Those of the tests of a check that passed, that failed, and that did neither."""
-    by_target = {}
+    programs, by_target = programs[provider_of(check)], {}
     for test in check["tests"]:
         target, _, path = test.partition("::")
         by_target.setdefault(target, []).append(path)
@@ -216,13 +273,13 @@ def demand(checks, programs):
             print(f"{'MISSED ' if missed else 'noticed'} {check['name']}", flush=True)
     if errors:
         sys.exit("\n".join(errors))
-    print(f"Each of {len(checks)} broken checks is noticed")
+    print(f"Each of {len(checks)} ways to break a check is noticed")
 
 
 def find(checks, programs):
     def noticed(check):
         found = []
-        for target, program in programs.items():
+        for target, program in programs[provider_of(check)].items():
             found += [f"{target}::{test}" for test in run(program, check["name"])[1]]
         return found
 

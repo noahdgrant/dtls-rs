@@ -3,7 +3,7 @@
 - **What it is**: the [README](README.md) says what works and what does not. The code started as a copy of dimpl.
 - **Checks**: `scripts/check.sh`, the same as CI. The fuzz targets are in `fuzz`, and `.github/workflows/fuzz.yml` runs them when started by hand. So does `.github/workflows/interop.yml` with many seeds of the bad link in `tests/interop`.
 - **Known failures**: a test named `known_failure_…` passes while a handshake hangs that should complete. Repair the cause, and it fails: then turn it into `completes`.
-- **Security checks**: `tests/checks.toml` lists each one with its tests. `scripts/break-checks.py` breaks them in turn, and fails if a test does not notice. CI does that weekly, so run it, or start `.github/workflows/break-checks.yml`, for a pull request that adds or moves a check. With `NAME...` it only breaks those, and with `--find NAME...` it says which tests notice.
+- **Security checks**: `tests/checks.toml` lists each one with its tests, and under `NAME/WEAKER` the ways to leave it but weaken it, such as comparing only the last byte. `scripts/break-checks.py` breaks them in turn, and fails if a test does not notice. CI does that weekly, so run it, or start `.github/workflows/break-checks.yml`, for a pull request that adds or moves a check. With `NAME...` it only breaks those, and with `--find NAME...` it says which tests notice.
 - **Small devices**: `mcu` is a firmware that measures the flash, memory and time of a session ([README](mcu/README.md)).
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 
@@ -15,7 +15,7 @@
 - No `unsafe`.
 - Bytes from the network never panic, and never make memory grow without a limit.
 - Behaviour the specification sets cites its section, such as `RFC 6347, section 4.2.3`.
-- Each security check has a test that fails when the check is broken. Both are in `tests/checks.toml`.
+- Each security check has a test that fails when the check is broken. Both are in `tests/checks.toml`, with the weaker checks that somebody could write by mistake.
 - A test waits for the event it needs, not for time. The time a session is given is the test's own.
 - No committed file, issue, pull request or commit message describes a weakness that is still open. Tell the owner in private.
 - Never log a private key, a pre-shared key, a secret, a traffic key or decrypted data. What a handshake sends in plain text may be logged.

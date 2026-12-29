@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use dtls::SecurityError::FatalAlert;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
 use dtls::{
@@ -224,6 +225,27 @@ fn a_server_refuses_a_certificate_of_somebody_else() {
     let mut peer = honest();
     peer.identity.certificate = Identity::new().certificate;
     assert_refused(&server(peer));
+}
+
+/// The first certificate is the one of the peer (RFC 5246, section 7.4.2), and others only vouch.
+#[test]
+fn neither_side_takes_a_signature_by_another_certificate_of_the_chain() {
+    for start in SIDES {
+        for (is_first, connects) in [(true, false), (false, true)] {
+            let another = with_len::<3>(&Identity::new().certificate);
+            let add = move |body: &mut Vec<u8>| {
+                let ours = &body[3..];
+                let chain = if is_first {
+                    [&another, ours]
+                } else {
+                    [ours, &another]
+                };
+                *body = with_len::<3>(&chain.concat());
+            };
+            let session = start(honest().alter(Part::Message(CERTIFICATE), add));
+            assert_eq!(session.subject.connected, connects);
+        }
+    }
 }
 
 #[test]
@@ -487,6 +509,18 @@ fn neither_side_connects_when_a_message_is_left_out() {
     assert!(!server(anonymous).subject.connected);
 }
 
+/// It waits for the one between them, as anything could be missing.
+#[test]
+fn neither_side_connects_when_a_number_is_left_out() {
+    for start in SIDES {
+        for kind in [CERTIFICATE, FINISHED] {
+            let mut peer = honest();
+            peer.gap_before = Some(kind);
+            assert!(!start(peer).subject.connected, "before message {kind}");
+        }
+    }
+}
+
 /// The keys would be ones that everybody knows if this was taken before the key exchange.
 #[test]
 fn a_change_cipher_spec_that_comes_early_changes_nothing() {
@@ -599,6 +633,18 @@ fn nothing_counts_after_close_notify() {
         assert!(session.subject.close_notify);
         session.give(APPLICATION_DATA, 1, b"late");
         assert!(session.subject.data.is_empty());
+    }
+}
+
+#[test]
+fn a_fatal_alert_ends_the_session() {
+    for mut session in SIDES.map(|start| start(honest())) {
+        session.give(ALERT, 1, &[2, 40]);
+        let error = &session.subject.error;
+        assert!(matches!(
+            error,
+            Some(Error::SecurityError(FatalAlert { .. }))
+        ));
     }
 }
 
