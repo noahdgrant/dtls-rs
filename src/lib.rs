@@ -377,7 +377,6 @@ pub use crypto::{KeyingMaterial, SrtpProfile};
 
 mod timer;
 
-#[cfg_attr(not(test), expect(dead_code))]
 mod reassembly;
 
 mod rng;

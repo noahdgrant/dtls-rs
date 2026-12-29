@@ -40,7 +40,7 @@ pub use extensions::certificate_type::{OfferedTypes, SelectedTypes};
 pub use extensions::server_name::{is_host_name, parse_host_name, serialize_host_name};
 pub use extensions::use_srtp::{SrtpProfileId, SrtpProfileVec};
 pub use finished::Finished;
-pub use handshake::{Body, Handshake, HandshakeFragment, Header, MessageType};
+pub use handshake::{Body, Handshake, Header, MessageType};
 pub use hello_verify::HelloVerifyRequest;
 pub use id::{Cookie, SessionId};
 pub use named_group::CurveType;

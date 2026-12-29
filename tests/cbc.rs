@@ -400,10 +400,10 @@ fn a_repeated_finished_is_encrypted_anew() {
         let (session, polled) = connected.expect("a session");
         let first = records(&polled.packets).pop().expect("Finished");
 
-        // The ClientKeyExchange of the client again, as nobody protects it
-        let mut body = vec![16, 0, 0, 8, 0, 1, 0, 0, 0, 0, 0, 8, 0, 6];
-        body.extend(b"device");
-        let again = cbc_peer::record(HANDSHAKE, 0, 3, &body);
+        // The Finished of the client again, of which only the header counts now
+        let mut again = vec![20, 0, 0, 12, 0, 2, 0, 0, 0, 0, 0, 12];
+        again.extend([0; 12]);
+        let again = session.ours.seal(HANDSHAKE, 1, &again);
         server.handle_packet(&again).expect("no error");
         let second = records(&poll(&mut server).packets).pop();
         let second = second.expect("Finished again");

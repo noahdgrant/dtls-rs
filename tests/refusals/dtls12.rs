@@ -1,11 +1,15 @@
 //! DTLS 1.2, by RFC 5246 and 6347.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dtls::SecurityError::FatalAlert;
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
+use dtls::crypto::{
+    CryptoProvider, Dtls12CipherSuite, HashAlgorithm, HashContext, HashProvider, NamedGroup,
+    SecureRandom,
+};
 use dtls::{
     CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskResolver, SrtpProfile,
 };
@@ -421,6 +425,94 @@ fn a_finished_in_plaintext_is_dropped() {
     assert_eq!(session.subject.error, None);
 }
 
+/// Whenever it comes, with the number that Finished has.
+#[test]
+fn a_plaintext_finished_from_before_there_are_keys_does_no_harm() {
+    let forged = || record(HANDSHAKE, 0, 90, &message(FINISHED, 4, &[0; 12]));
+    let of_server = [SERVER_HELLO, CERTIFICATE, SERVER_HELLO_DONE].map(Part::Message);
+    let of_client = [CERTIFICATE, CLIENT_KEY_EXCHANGE, CERTIFICATE_VERIFY].map(Part::Message);
+    assert_eq!((FINISHED_SEQ_OF_SERVER, FINISHED_SEQ_OF_CLIENT), (4, 4));
+    for (start, parts) in [(client as fn(_) -> _, of_server), (server, of_client)] {
+        for before in parts.into_iter().chain([Part::ChangeCipherSpec]) {
+            let mut peer = honest();
+            peer.forged = vec![(before, forged())];
+            let session: Session = start(peer);
+            assert_eq!(session.subject.error, None, "before {before:?}");
+            assert!(session.subject.connected, "before {before:?}");
+        }
+    }
+}
+
+/// Somebody else may have sent it, so the one of the peer counts.
+#[test]
+fn a_plaintext_message_that_cannot_be_read_makes_way_for_the_real_one() {
+    let of_server = [
+        SERVER_HELLO,
+        CERTIFICATE,
+        SERVER_KEY_EXCHANGE,
+        SERVER_HELLO_DONE,
+    ];
+    let of_client = [
+        CLIENT_HELLO,
+        CERTIFICATE,
+        CLIENT_KEY_EXCHANGE,
+        CERTIFICATE_VERIFY,
+    ];
+    for (start, kinds) in [(client as fn(_) -> _, of_server), (server, of_client)] {
+        for (seq, kind) in (0..).zip(kinds) {
+            let mut peer = honest();
+            let forged = record(HANDSHAKE, 0, 90, &message(kind, seq, &[1]));
+            peer.forged = vec![(Part::Message(kind), forged)];
+            let session: Session = start(peer);
+            assert_eq!(session.subject.error, None, "message {kind}");
+            assert!(session.subject.connected, "message {kind}");
+        }
+    }
+}
+
+/// RFC 6347, section 4.1.2.7. One record has bytes 5 to 25 of a message with 10, and the others are cut
+/// short, in the header of the message or in its body.
+#[test]
+fn a_handshake_record_without_a_fragment_that_can_be_read_is_dropped() {
+    for (start, kind) in [(client as fn(_) -> _, SERVER_HELLO), (server, CLIENT_HELLO)] {
+        let mut outside = vec![kind, 0, 0, 10, 0, 0, 0, 0, 5, 0, 0, 20];
+        outside.extend([0; 20]);
+        let whole = message(kind, 0, &[0; 50]);
+        for content in [&outside[..], &[], &whole[..5], &whole[..40]] {
+            let mut peer = honest();
+            peer.forged = vec![(Part::Message(kind), record(HANDSHAKE, 0, 90, content))];
+            let session: Session = start(peer);
+            assert_eq!(session.subject.error, None);
+            assert!(session.subject.connected);
+        }
+    }
+}
+
+/// A hello without a cookie takes a number, and the answer has the same.
+#[test]
+fn a_message_far_ahead_is_not_kept() {
+    let config = || config().use_server_cookie(true);
+    let hello = with_certificate(config(), true).take().remove(0);
+    let hello = |number: u16| {
+        let mut hello = hello.clone();
+        hello[17..19].copy_from_slice(&number.to_be_bytes());
+        hello
+    };
+    for (first, is_kept) in [(8, true), (9, false)] {
+        let mut server = with_certificate(config(), false);
+        server.give(&hello(first));
+        assert!(server.take().is_empty());
+        for number in 0..first {
+            server.give(&hello(number));
+        }
+        let answers = records(&server.take());
+        let answers: Vec<_> = answers.iter().map(|r| u16::from(r[18])).collect();
+        let answered = first + u16::from(is_kept);
+        assert_eq!(answers, Vec::from_iter(0..answered));
+        assert_eq!(server.error, None);
+    }
+}
+
 /// Nobody can tell who sent it. It is not kept, so it takes no place that ChangeCipherSpec needs.
 #[test]
 fn ciphertext_from_before_there_are_keys_does_no_harm() {
@@ -689,5 +781,102 @@ fn neither_side_gives_data_to_its_application_before_finished() {
         session.give(APPLICATION_DATA, 1, b"too early");
         assert!(session.subject.data.is_empty());
         assert!(!session.subject.connected);
+    }
+}
+
+/// RFC 5246, section 7.4.9: it is of all messages before it, so the endpoint hashes them when Finished
+/// has come. No other record leads to that.
+#[test]
+fn the_finished_to_expect_is_computed_once_when_finished_has_come() {
+    for (is_client, ticket_first) in [(false, false), (true, false), (true, true)] {
+        let counting = CountingHashes::new();
+        let provider = CryptoProvider {
+            hash_provider: counting,
+            ..Config::default().crypto_provider().clone()
+        };
+        let subject = with_psk(config().with_crypto_provider(provider), is_client);
+        let mut peer = honest_psk();
+        peer.without_messages = vec![FINISHED];
+        let mut session = match is_client {
+            true => Session::accept(peer, subject),
+            false => Session::connect(peer, subject),
+        };
+        // The next number of the peer: after ServerHello, ServerKeyExchange and ServerHelloDone, or after
+        // ClientHello and ClientKeyExchange.
+        let mut next = if is_client { 3 } else { 2 };
+        if ticket_first {
+            let ticket = message(NEW_SESSION_TICKET, next, &[0; 6]);
+            session.give(HANDSHAKE, 1, &ticket);
+            next += 1;
+        }
+
+        let before = counting.count();
+        let others = [
+            record(HANDSHAKE, 0, 90, &[]),
+            record(CHANGE_CIPHER_SPEC, 0, 91, &[1]),
+            record(ALERT, 0, 92, &[1, 90]),
+            session.record(HANDSHAKE, 1, &message(FINISHED, next + 2, &[0; 12])),
+        ];
+        session.subject.give(&others.concat().repeat(20));
+        assert_eq!(session.subject.error, None);
+        assert_eq!(counting.count(), before);
+
+        session.give(HANDSHAKE, 1, &message(FINISHED, next, &[0; 12]));
+        assert!(session.subject.error.is_some());
+        assert_eq!(counting.count(), before + 1);
+    }
+}
+
+#[test]
+fn data_that_the_application_does_not_take_has_a_limit() {
+    let config = config().max_queue_rx(3);
+    let mut session = Session::connect(honest_psk(), with_psk(config, false));
+    let datagram: Vec<_> = (0..5)
+        .flat_map(|i| session.record(APPLICATION_DATA, 1, &[i]))
+        .collect();
+    session.subject.give(&datagram);
+    assert_eq!(session.subject.data, [[0], [1], [2]]);
+}
+
+/// Only alerts that are not protected do not count.
+#[test]
+fn protected_alerts_count_as_what_a_peer_has_sent() {
+    let config = config().max_handshake_bytes(3000);
+    let mut peer = honest_psk();
+    peer.without_messages = vec![FINISHED];
+    let mut session = Session::connect(peer, with_psk(config, false));
+    let warning = [1, 90];
+    for _ in 0..100 {
+        session.give(ALERT, 1, &warning);
+    }
+    // It has read all that it may, so a fatal one is not read.
+    session.give(ALERT, 1, &[2, 40]);
+    assert_eq!(session.subject.error, None);
+}
+
+/// Hashes as the default provider does, and counts how often.
+#[derive(Debug)]
+struct CountingHashes {
+    count: AtomicUsize,
+}
+
+impl CountingHashes {
+    /// A provider is for as long as the program runs.
+    fn new() -> &'static Self {
+        Box::leak(Box::new(CountingHashes {
+            count: AtomicUsize::new(0),
+        }))
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::Relaxed)
+    }
+}
+
+impl HashProvider for CountingHashes {
+    fn create_hash(&self, algorithm: HashAlgorithm) -> Box<dyn HashContext> {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        let provider = Config::default().crypto_provider().hash_provider;
+        provider.create_hash(algorithm)
     }
 }

@@ -7,7 +7,7 @@ use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::Dtls12CipherSuite;
 #[cfg(feature = "rust-crypto")]
 use dtls::crypto::rust_crypto;
-use dtls::{Config, Dtls, Output};
+use dtls::{Config, Dtls, Output, SecurityError};
 
 use crate::common::*;
 
@@ -103,7 +103,7 @@ fn dtls12_min_protected_fragment_len(suite: Dtls12CipherSuite) -> usize {
 }
 
 #[test]
-fn dtls12_malformed_datagram_is_discarded_without_processing_alerts() {
+fn dtls12_records_before_one_that_is_cut_short_count() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
@@ -116,16 +116,12 @@ fn dtls12_malformed_datagram_is_discarded_without_processing_alerts() {
     let mut packet = dtls12_alert_record(1, 2, 40);
     packet.push(0xFF); // trailing truncated record header
 
-    server
-        .handle_packet(&packet)
-        .expect("malformed datagram should be discarded");
-
-    let mut buf = [0; 1500];
-    assert!(!matches!(server.poll_output(&mut buf), Output::CloseNotify));
+    let alert = SecurityError::FatalAlert { description: 40 };
+    assert_eq!(server.handle_packet(&packet), Err(alert.into()));
 }
 
 #[test]
-fn dtls12_too_many_control_records_are_discarded() {
+fn dtls12_a_datagram_may_have_many_control_records() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
@@ -142,7 +138,7 @@ fn dtls12_too_many_control_records_are_discarded() {
 
     server
         .handle_packet(&packet)
-        .expect("too many records should be discarded");
+        .expect("a warning ends nothing");
 }
 
 #[test]

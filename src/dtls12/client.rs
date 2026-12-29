@@ -130,7 +130,7 @@ impl Client {
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Client {
         engine.set_client(true);
         let extension_data = engine.pop_buffer();
-        let defragment_buffer = engine.pop_buffer();
+        let defragment_buffer = Buf::new();
 
         Client {
             state: State::SendClientHello,
@@ -177,7 +177,7 @@ impl Client {
         engine.set_client(true);
         engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers);
         let extension_data = engine.pop_buffer();
-        let defragment_buffer = engine.pop_buffer();
+        let defragment_buffer = Buf::new();
 
         Client {
             state: State::AwaitHelloVerifyRequest,
@@ -221,14 +221,13 @@ impl Client {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
-        match self.engine.parse_packet(packet).and_then(|_| {
-            let result = self.make_progress();
-            self.engine.discard_undecryptable();
-            result
-        }) {
-            Ok(()) => Ok(()),
-            Err(e) => e.into_public_error().map_or(Ok(()), Err),
+        let Some(mut datagram) = self.engine.begin_datagram(packet) else {
+            return Ok(());
+        };
+        while self.engine.take_record(&mut datagram, self.last_now)? {
+            self.make_progress()?;
         }
+        Ok(())
     }
 
     /// What the verifier calls the peer, once the peer has proved who it is.
@@ -269,10 +268,7 @@ impl Client {
             self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
         }
         self.engine.handle_timeout(now)?;
-        match self.make_progress() {
-            Ok(()) => Ok(()),
-            Err(e) => e.into_public_error().map_or(Ok(()), Err),
-        }
+        self.make_progress()
     }
 
     /// Send application data when the client is in the Running state
@@ -318,11 +314,14 @@ impl Client {
         Ok(())
     }
 
-    fn make_progress(&mut self) -> Result<(), InternalError> {
+    fn make_progress(&mut self) -> Result<(), Error> {
         loop {
             let prev_state = self.state;
 
-            let new_state = prev_state.make_progress(self)?;
+            let new_state = match prev_state.make_progress(self) {
+                Ok(state) => state,
+                Err(e) => return e.into_public_error().map_or(Ok(()), Err),
+            };
             if prev_state != new_state {
                 self.state = new_state;
                 trace!("{:?} -> {:?}", prev_state, new_state);
@@ -1251,20 +1250,14 @@ impl State {
     }
 
     fn await_change_cipher_spec(self, client: &mut Client) -> Result<Self, InternalError> {
-        let maybe = client.engine.next_record(ContentType::ChangeCipherSpec);
-
-        let Some(_) = maybe else {
+        if !client.engine.has_change_cipher_spec() {
             // Stay in same state
             return Ok(self);
-        };
-
-        // Drop any extra CCS resends to avoid being blocked
-        trace!("Dropping any pending CCS resends from peer");
-        client.engine.drop_pending_ccs();
+        }
 
         // Expect every record to be decrypted from now on.
         trace!("Received ChangeCipherSpec; enabling peer encryption");
-        client.engine.enable_peer_encryption()?;
+        client.engine.enable_peer_encryption();
 
         Ok(Self::AwaitNewSessionTicket)
     }
@@ -1297,6 +1290,11 @@ impl State {
     }
 
     fn await_finished(self, client: &mut Client) -> Result<Self, InternalError> {
+        if !client.engine.has_awaited_handshake() {
+            // stay in same state
+            return Ok(self);
+        }
+
         // Generate expected verify data based on current transcript.
         // This must be done before next_handshake() below since
         // it should not include Finished itself.
@@ -1339,22 +1337,6 @@ impl State {
                 crate::SecurityError::ServerFinishedVerificationFailed,
             ))
             .into());
-        }
-
-        // No records from the handshake epochs may survive into application data.
-        let unexpected_record = client
-            .engine
-            .pending_records()
-            .find(|record| record.record().sequence.epoch != 1);
-        if let Some(record) = unexpected_record {
-            debug!(
-                "Unexpected epoch at handshake completion: record={:?}, handshake={:?}",
-                record.record(),
-                record.first_handshake().map(|handshake| &handshake.header),
-            );
-            return Err(
-                Error::UnexpectedMessage(crate::UnexpectedMessageError::UnexpectedEpoch).into(),
-            );
         }
 
         trace!("Server Finished verified successfully");
@@ -1701,6 +1683,14 @@ mod tests {
     use super::*;
     use crate::dtls12::message::Dtls12CipherSuite;
 
+    /// Take a packet, without the states.
+    fn take(client: &mut Client, packet: &[u8]) {
+        let engine = &mut client.engine;
+        let mut datagram = engine.begin_datagram(packet).expect("no limit of bytes");
+        let mut take = || engine.take_record(&mut datagram, Instant::now());
+        while take().expect("take a record") {}
+    }
+
     fn psk_client() -> Client {
         let engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
         Client::new_with_engine(engine, Instant::now())
@@ -1755,10 +1745,9 @@ mod tests {
         );
         body.push(0); // compression
         body.extend_from_slice(&[0, 13, 0, 23, 0, 0, 0, 14, 0, 5, 0, 2, 0, 7, 0]);
-        client
-            .engine
-            .parse_packet(&epoch0_handshake_packet(MessageType::ServerHello, 0, &body))
-            .expect("queue ServerHello selecting AES-128-GCM");
+        // It selects AES-128-GCM.
+        let hello = epoch0_handshake_packet(MessageType::ServerHello, 0, &body);
+        take(&mut client, &hello);
 
         let err = State::AwaitServerHello
             .await_server_hello(&mut client)
@@ -1772,14 +1761,8 @@ mod tests {
     #[test]
     fn empty_server_certificate_is_certificate_error() {
         let mut client = psk_client();
-        client
-            .engine
-            .parse_packet(&epoch0_handshake_packet(
-                MessageType::Certificate,
-                0,
-                &[0, 0, 0],
-            ))
-            .expect("queue empty Certificate");
+        let empty = epoch0_handshake_packet(MessageType::Certificate, 0, &[0, 0, 0]);
+        take(&mut client, &empty);
 
         let err = State::AwaitCertificate
             .await_certificate(&mut client)

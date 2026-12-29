@@ -54,36 +54,45 @@ fn dtls_13_gets_through_a_bad_link() {
 }
 
 #[test]
-fn known_failure_a_server_with_a_certificate_gets_other_fragments() {
-    PEER.known_failure(
+fn a_server_with_a_certificate_gets_other_fragments() {
+    PEER.completes_and(
         Side::Server,
         Auth::Certificate,
         Kind::OtherFragments,
+        10,
         &[49, 54, 55],
     );
 }
 
 #[test]
-fn known_failure_a_server_with_a_pre_shared_key_gets_other_fragments() {
-    PEER.known_failure(Side::Server, Auth::Psk, Kind::OtherFragments, &[4, 5, 11]);
+fn a_server_with_a_pre_shared_key_gets_other_fragments() {
+    PEER.completes_and(
+        Side::Server,
+        Auth::Psk,
+        Kind::OtherFragments,
+        10,
+        &[4, 5, 11],
+    );
 }
 
 #[test]
-fn known_failure_a_server_with_a_raw_public_key_gets_other_fragments() {
-    PEER.known_failure(
+fn a_server_with_a_raw_public_key_gets_other_fragments() {
+    PEER.completes_and(
         Side::Server,
         Auth::RawPublicKey,
         Kind::OtherFragments,
+        10,
         &[3, 4, 5],
     );
 }
 
 #[test]
-fn known_failure_a_client_with_a_certificate_gets_other_fragments() {
-    PEER.known_failure(
+fn a_client_with_a_certificate_gets_other_fragments() {
+    PEER.completes_and(
         Side::Client,
         Auth::Certificate,
         Kind::OtherFragments,
+        10,
         &[11, 13, 14],
     );
 }
@@ -91,7 +100,7 @@ fn known_failure_a_client_with_a_certificate_gets_other_fragments() {
 /// The server sends ServerHello and ServerHelloDone. The second is lost, and both come again, now with
 /// a ServerHello in two fragments.
 #[test]
-fn known_failure_a_client_with_a_pre_shared_key_gets_other_fragments() {
+fn a_client_with_a_pre_shared_key_gets_other_fragments() {
     let mut faults = Faults {
         lost: vec![(Side::Server, 2)],
         ..Faults::default()
@@ -100,14 +109,14 @@ fn known_failure_a_client_with_a_pre_shared_key_gets_other_fragments() {
 
     // After two hellos, HelloVerifyRequest and the two datagrams of the flight.
     faults.mtu = Some((5, 70));
-    let seen = PEER.known_failure_with(Side::Client, Auth::Psk, 90, faults);
+    let seen = PEER.completes_with(Side::Client, Auth::Psk, 90, faults);
     assert!(seen.is_cut_anew());
 }
 
 /// The certificate comes in 0..575, 575..1150 and 1150..1290. The second is lost, and then it comes in
 /// parts of 475 bytes.
 #[test]
-fn known_failure_a_lost_fragment_comes_again_in_another_size() {
+fn a_lost_fragment_comes_again_in_another_size() {
     let mut faults = Faults {
         lost: vec![(Side::Server, 3)],
         ..Faults::default()
@@ -116,14 +125,14 @@ fn known_failure_a_lost_fragment_comes_again_in_another_size() {
 
     // After two hellos, HelloVerifyRequest and the four datagrams of the flight.
     faults.mtu = Some((7, 500));
-    let seen = PEER.known_failure_with(Side::Client, Auth::Certificate, 600, faults);
+    let seen = PEER.completes_with(Side::Client, Auth::Certificate, 600, faults);
     assert!(seen.is_cut_anew());
 }
 
 /// The same, but only 1150..1290 has arrived. No later part starts there, and the last one, 950..1290,
 /// has it too.
 #[test]
-fn known_failure_fragments_overlap_and_start_elsewhere() {
+fn fragments_overlap_and_start_elsewhere() {
     let mut faults = Faults {
         lost: vec![(Side::Server, 2), (Side::Server, 3)],
         ..Faults::default()
@@ -131,7 +140,7 @@ fn known_failure_fragments_overlap_and_start_elsewhere() {
     PEER.completes_with(Side::Client, Auth::Certificate, 600, faults.clone());
 
     faults.mtu = Some((7, 500));
-    let seen = PEER.known_failure_with(Side::Client, Auth::Certificate, 600, faults);
+    let seen = PEER.completes_with(Side::Client, Auth::Certificate, 600, faults);
     assert!(seen.is_cut_anew());
 }
 
@@ -173,10 +182,9 @@ fn a_client_gets_several_messages_in_a_record_over_a_bad_link() {
 }
 
 /// The last flight of the server is lost, so the client sends its own again. The server has to answer
-/// that with its flight (RFC 6347, section 4.2.4), and does so only if CertificateVerify is the first
-/// message in a record.
+/// that with its flight (RFC 6347, section 4.2.4), however the messages are divided over records.
 #[test]
-fn known_failure_a_flight_comes_again_with_several_messages_in_a_record() {
+fn a_flight_comes_again_with_several_messages_in_a_record() {
     let faults = Faults {
         lost: vec![(Side::Server, 2)],
         ..Faults::default()
@@ -184,19 +192,15 @@ fn known_failure_a_flight_comes_again_with_several_messages_in_a_record() {
     PEER.completes_with(Side::Server, Auth::RawPublicKey, 600, faults.clone());
 
     let peer = PEER_WITH_FULL_RECORDS;
-    let seen = peer.known_failure_with(Side::Server, Auth::RawPublicKey, 600, faults);
+    let seen = peer.completes_with(Side::Server, Auth::RawPublicKey, 600, faults);
     assert!(seen.messages_in_a_record > 1);
 }
 
-/// dtls-rs drops a datagram with more than 8 records in DTLS 1.2, also when all of them belong to the
-/// flight that it waits for.
+/// A flight in small fragments, each in a record of its own, and all of them in one datagram.
 #[test]
-fn known_failure_a_datagram_has_many_records() {
+fn a_datagram_has_many_records() {
     let peer = PEER_WITH_SMALL_PARTS;
-    // Not more than 6 in each.
-    peer.completes_with(Side::Client, Auth::RawPublicKey, 400, Faults::default());
-
-    let seen = peer.known_failure_with(Side::Client, Auth::RawPublicKey, 1150, Faults::default());
+    let seen = peer.completes_with(Side::Client, Auth::RawPublicKey, 1150, Faults::default());
     assert!(seen.records_in_a_datagram > 8);
 }
 

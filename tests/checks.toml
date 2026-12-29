@@ -1201,26 +1201,16 @@ code = 'self.rng.random()?'
 broken = '[7; 16]'
 
 [[check]]
-name = "12-old-epoch"
-what = "No record of the handshake is left when the client connects"
+name = "12-plaintext-before-keys"
+what = "What came in plaintext does not count once there are keys"
 rfc = "RFC 6347, section 4.1"
-tests = ["pre_encryption::dtls12_client_errors_on_old_epoch_at_handshake_completion"]
+tests = ["refusals::dtls12::a_plaintext_finished_from_before_there_are_keys_does_no_harm"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = 'record.record().sequence.epoch != 1'
-broken = 'false'
-
-[[check]]
-name = "12-server-old-epoch"
-what = "No record of the handshake is left when the server connects"
-rfc = "RFC 6347, section 4.1"
-tests = ["pre_encryption::dtls12_server_errors_on_old_epoch_at_handshake_completion"]
-
-[[check.places]]
-file = "src/dtls12/server.rs"
-code = 'record.record().sequence.epoch != 1'
-broken = 'false'
+file = "src/reassembly.rs"
+code = '''self.epoch = epoch;
+        self.parts.clear();'''
+broken = 'self.epoch = epoch;'
 
 [[check]]
 name = "12-epoch"
@@ -1230,7 +1220,7 @@ tests = ["refusals::dtls12::a_record_of_an_epoch_that_does_not_exist_is_dropped"
 
 [[check.places]]
 file = "src/dtls12/incoming.rs"
-code = 'parsed.record.sequence.epoch > 1'
+code = 'sequence.epoch > 1'
 broken = 'false'
 
 [[check]]
@@ -1252,22 +1242,8 @@ rfc = "RFC 6347, section 4.1"
 tests = ["refusals::dtls12::a_finished_in_plaintext_is_dropped"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = '''record.record().content_type == ContentType::Handshake
-            && epoch == 0
-            && self.peer_encryption_enabled'''
-broken = 'false'
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.peer_encryption_enabled && first_record.record().sequence.epoch == 0'
-broken = 'false'
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = '''self.peer_encryption_enabled
-            && seq_current.epoch == 0
-            && first.record().content_type == ContentType::Handshake'''
+file = "src/reassembly.rs"
+code = 'epoch < self.epoch'
 broken = 'false'
 
 [[check]]
@@ -1278,8 +1254,8 @@ tests = ["refusals::dtls12::nothing_in_plaintext_counts_after_the_handshake"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'self.peer_encryption_enabled || self.config.ignore_unprotected_alerts()'
-broken = 'self.config.ignore_unprotected_alerts()'
+code = '!self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts()'
+broken = '!self.config.ignore_unprotected_alerts()'
 
 [[check]]
 name = "12-change-cipher-spec"
@@ -1289,24 +1265,18 @@ tests = ["refusals::dtls12::neither_side_takes_a_change_cipher_spec_that_is_not_
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'record.record().fragment(record.buffer()) != [1]'
-broken = 'false'
+code = 'content == [1]'
+broken = 'true'
 
 [[check]]
 name = "12-ciphertext-before-keys"
 what = "Ciphertext from before there are keys is not kept"
 rfc = "RFC 6347, section 4.1"
-tests = ["refusals::dtls12::ciphertext_from_before_there_are_keys_does_no_harm"]
+tests = ["premature_records::dtls12_premature_short_copy_does_not_block_retransmission"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = '!self.peer_encryption_enabled && incoming.first().record().sequence.epoch != 0'
-broken = 'false'
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-after = 'pub fn discard_undecryptable(&mut self) {'
-code = 'record.record().sequence.epoch != 0'
+file = "src/dtls12/incoming.rs"
+code = '!decrypt.is_peer_encryption_enabled()'
 broken = 'false'
 
 [[check]]
@@ -1317,8 +1287,8 @@ tests = ["premature_records::dtls12_pre_encryption_handshake_ciphertext_cannot_a
 
 [[check.places]]
 file = "src/dtls12/incoming.rs"
-code = '(record.sequence.epoch == 0 || authenticated)'
-broken = '{ let _ = authenticated; true }'
+code = 'sequence.epoch == 0'
+broken = 'sequence.epoch == 0 || !decrypt.is_peer_encryption_enabled()'
 
 [[check]]
 name = "12-renegotiation"
@@ -1328,7 +1298,8 @@ tests = ["refusals::dtls12::another_handshake_is_refused"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'self.release_app_data && handshake.header.message_seq >= self.peer_handshake_seq_no'
+after = '// There is no renegotiation.'
+code = 'self.release_app_data'
 broken = 'false'
 
 [[check]]
@@ -1339,9 +1310,8 @@ tests = ["refusals::dtls12::nothing_counts_after_close_notify"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = '''self.close_notify_received
-            && record.record().content_type == ContentType::ApplicationData'''
-broken = 'false'
+code = 'has_room && !self.close_notify_received'
+broken = 'has_room'
 
 [[check]]
 name = "12-fatal-alert"
@@ -1351,11 +1321,6 @@ tests = [
   "dtls12::edge::dtls12_fatal_alert_during_handshake",
   "refusals::dtls12::a_fatal_alert_ends_the_session",
 ]
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'fragment.len() >= 2 && fragment[0] == 2'
-broken = 'false'
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
@@ -1396,7 +1361,7 @@ tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'first.header.msg_type != wanted'
+code = 'msg_type != wanted'
 broken = 'false'
 
 [[check]]
@@ -1406,9 +1371,9 @@ rfc = "RFC 6347, section 4.2.2"
 tests = ["refusals::dtls12::neither_side_connects_when_a_number_is_left_out"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'first.header.message_seq != expected_seq'
-broken = 'false'
+file = "src/reassembly.rs"
+code = 'self.awaits(first.message.seq) && first.missing == 0'
+broken = 'first.missing == 0'
 
 [[check]]
 name = "12-short-record"
@@ -2656,8 +2621,8 @@ tests = ["cbc::a_datagram_with_wrong_records_is_not_read_to_its_end"]
 
 [[check.places]]
 file = "src/dtls12/incoming.rs"
-code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
-broken = 'false'
+code = 'self.decrypt_failures < MAX_DECRYPT_FAILURES'
+broken = 'true'
 
 [[check]]
 name = "12-decrypt-failures/one-more"
@@ -2667,8 +2632,8 @@ tests = ["cbc::a_datagram_with_wrong_records_is_not_read_to_its_end"]
 
 [[check.places]]
 file = "src/dtls12/incoming.rs"
-code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
-broken = '*decrypt_failures > MAX_DECRYPT_FAILURES'
+code = 'self.decrypt_failures < MAX_DECRYPT_FAILURES'
+broken = 'self.decrypt_failures <= MAX_DECRYPT_FAILURES'
 
 [[check]]
 name = "13-decrypt-failures"
@@ -2693,28 +2658,6 @@ code = '*decrypt_failures >= MAX_DECRYPT_FAILURES'
 broken = '*decrypt_failures > MAX_DECRYPT_FAILURES'
 
 [[check]]
-name = "12-handshake-records"
-what = "A datagram of the handshake has a limit of records"
-rfc = "RFC 6347, section 4.2.3"
-tests = ["client_hello::a_handshake_takes_no_packet_with_more_records_than_it_may_have"]
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'count_records(packet) > self.config.max_handshake_records()'
-broken = 'false'
-
-[[check]]
-name = "12-handshake-records/one-more"
-what = "The limit is one too high"
-rfc = "RFC 6347, section 4.2.3"
-tests = ["client_hello::a_handshake_takes_no_packet_with_more_records_than_it_may_have"]
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'count_records(packet) > self.config.max_handshake_records()'
-broken = 'count_records(packet) > self.config.max_handshake_records().saturating_add(1)'
-
-[[check]]
 name = "12-handshake-bytes"
 what = "A handshake has a limit of bytes"
 rfc = "RFC 6347, section 4.2.3"
@@ -2732,9 +2675,19 @@ rfc = "RFC 6347, section 4.2.3"
 tests = ["held_memory::forged_datagrams_hold_no_more_than_the_limit"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'queued + incoming.memory() <= self.config.max_queue_rx_bytes()'
-broken = '{ let _ = queued; true }'
+file = "src/reassembly.rs"
+code = 'part.cost_when_whole(fragment) > self.max_bytes'
+broken = 'false'
+
+[[check.places]]
+file = "src/reassembly.rs"
+code = 'needed > room'
+broken = 'false'
+
+[[check.places]]
+file = "src/reassembly.rs"
+code = 'needed + sum(&self.parts[first_later..]) > room'
+broken = 'false'
 
 [[check]]
 name = "13-queue-bytes"
@@ -2752,23 +2705,23 @@ broken = 'usize::MAX'
 name = "12-messages-ahead"
 what = "A message far ahead of the next is dropped"
 rfc = "RFC 6347, section 4.2.2"
-tests = ["lib::dtls12::engine::tests::fragment_too_far_ahead_is_not_queued"]
+tests = ["refusals::dtls12::a_message_far_ahead_is_not_kept"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD'
+file = "src/reassembly.rs"
+code = 'ahead > MAX_AHEAD'
 broken = 'false'
 
 [[check]]
 name = "12-messages-ahead/one-more"
 what = "The limit is one too high"
 rfc = "RFC 6347, section 4.2.2"
-tests = ["lib::dtls12::engine::tests::fragment_too_far_ahead_is_not_queued"]
+tests = ["refusals::dtls12::a_message_far_ahead_is_not_kept"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD'
-broken = 'seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD + 1'
+file = "src/reassembly.rs"
+code = 'ahead > MAX_AHEAD'
+broken = 'ahead > MAX_AHEAD + 1'
 
 [[check]]
 name = "13-messages-ahead"
@@ -2796,12 +2749,91 @@ broken = '!self.release_app_data && seq_ahead > MAX_HANDSHAKE_SEQ_AHEAD + 1'
 name = "12-fragment-bounds"
 what = "A fragment is inside its message"
 rfc = "RFC 6347, section 4.2.3"
-tests = ["timing::server_clock_start_depends_on_fragment_structure_not_body_validity"]
+tests = ["refusals::dtls12::a_handshake_record_without_a_fragment_that_can_be_read_is_dropped"]
 
 [[check.places]]
-file = "src/dtls12/message/handshake.rs"
-code = 'fragment_end > header.length'
+file = "src/reassembly.rs"
+code = 'self.end() <= self.total'
+broken = 'true'
+
+[[check]]
+name = "12-unreadable-plaintext"
+what = "A plaintext message that cannot be read does not end the handshake"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::a_plaintext_message_that_cannot_be_read_makes_way_for_the_real_one"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'Ok(handshake) => handshake,'
+code = 'self.peer_encryption_enabled'
+broken = 'true'
+
+[[check]]
+name = "12-another-verify-request"
+what = "A HelloVerifyRequest that is not awaited does not end the handshake"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_client_with_a_cookie_goes_on_after_another_request"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.is_client && is_request && epoch == 0 && fragment.seq != 0'
 broken = 'false'
+
+[[check]]
+name = "12-last-flight"
+what = "After the handshake only a protected Finished asks for the last flight"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::retransmit::dtls12_only_a_repeated_finished_before_peer_confirmed_triggers_resend"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'epoch > 0 && msg_type == MessageType::Finished'
+broken = 'true'
+
+[[check]]
+name = "12-last-flight/confirmed"
+what = "It is sent again though the peer has shown that it has it"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::retransmit::dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'ends_flight && may_ask &&'
+code = '!self.peer_handshake_confirmed'
+broken = 'true'
+
+[[check]]
+name = "12-server-finished-computed-once"
+what = "The server computes the Finished to expect once, when Finished has come"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::the_finished_to_expect_is_computed_once_when_finished_has_come"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!server.engine.has_awaited_handshake()'
+broken = 'false'
+
+[[check]]
+name = "12-client-finished-computed-once"
+what = "The client computes the Finished to expect once, when Finished has come"
+rfc = "RFC 5246, section 7.4.9"
+tests = ["refusals::dtls12::the_finished_to_expect_is_computed_once_when_finished_has_come"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!client.engine.has_awaited_handshake()'
+broken = 'false'
+
+[[check]]
+name = "12-data-waiting"
+what = "Data that the application does not take has a limit"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::data_that_the_application_does_not_take_has_a_limit"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.app_data.len() < self.config.max_queue_rx()'
+broken = 'true'
 
 [[check]]
 name = "13-fragment-bounds"
