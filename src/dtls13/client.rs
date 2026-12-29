@@ -368,10 +368,8 @@ impl Client {
 
     /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), InternalError> {
-        let result = self.run_states();
-        let sent = self.engine.send_flight();
-        result?;
-        sent?;
+        self.run_states()?;
+        self.engine.send_flight()?;
         Ok(())
     }
 

@@ -4664,6 +4664,64 @@ code = '!self.is_client && epoch == HANDSHAKE_EPOCH && !self.release_app_data'
 broken = 'false'
 
 [[check]]
+name = "13-flight-answered/epoch"
+what = "A part of a hello in plaintext ends the flight of the server"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_part_of_a_hello_does_not_end_the_retry"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.is_client && epoch == HANDSHAKE_EPOCH && !self.release_app_data'
+broken = '!self.is_client && !self.release_app_data'
+
+[[check]]
+name = "13-flight-rest"
+what = "A resend begins anew before all of the flight has gone"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["dtls13::rcgen::retransmit::dtls13_a_flight_can_be_longer_than_the_queue"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'What had no room goes first.'
+code = '!self.flight.is_due()'
+broken = 'true'
+
+[[check]]
+name = "13-flight-new-datagram"
+what = "A resend goes in a datagram that still waits"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["lib::dtls13::engine::tests::a_resend_begins_a_datagram"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn flight_resend('
+code = 'self.seal_current_datagram();'
+broken = '{}'
+
+[[check]]
+name = "13-flight-before-data"
+what = "Data goes before a KeyUpdate that had no room"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["dtls13::rcgen::key_update::dtls13_a_key_update_without_room_goes_before_data"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn create_record<F>('
+code = 'self.send_flight()?;'
+broken = '{}'
+
+[[check]]
+name = "13-saved-ack"
+what = "An ACK that had no room does not come again"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["lib::dtls13::engine::tests::a_saved_ack_without_room_is_not_lost"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.saved_ack = Some((epoch, ack));'
+broken = '{ if sent.is_ok() { self.saved_ack = Some((epoch, ack)); } }'
+
+[[check]]
 name = "13-ack-epoch"
 what = "An ACK does not count for a record of a higher epoch"
 rfc = "RFC 9147, section 7"

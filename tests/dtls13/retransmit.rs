@@ -1022,3 +1022,56 @@ fn collect_handshake_outputs(endpoint: &mut Dtls, out: &mut DrainedOutputs) {
     out.connected |= next.connected;
     out.packets.extend(next.packets);
 }
+
+/// What finds no room in the queue goes with the timer, before what has gone already. So a flight that is
+/// longer than the queue comes through, also if nothing else calls.
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls13_a_flight_can_be_longer_than_the_queue() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    for with_long_flight in [0, 1] {
+        let mut now = Instant::now();
+        let mut ends = [0, 1].map(|end| {
+            let mut config = Config::builder().mtu(300).max_queue_tx(8);
+            if end == with_long_flight {
+                config = config.intermediates((0..10).map(|_| vec![1; 300]));
+            }
+            let config = Arc::new(config.build().expect("build config"));
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            Dtls::new_13(config, certificate, now)
+        });
+        ends[0].set_active(true);
+        let mut timeouts = [now; 2];
+        let mut connected = [false; 2];
+        let mut most = 0;
+        for _ in 0..100 {
+            let is_first_due = timeouts[0] <= timeouts[1];
+            let due = usize::from(!is_first_due);
+            now = now.max(timeouts[due]);
+            if connected == [true; 2] {
+                break;
+            }
+            // It says that there was no room.
+            let _ = ends[due].handle_timeout(now);
+            loop {
+                let mut is_quiet = true;
+                for from in [0, 1] {
+                    let sent = drain_outputs(&mut ends[from]);
+                    connected[from] |= sent.connected;
+                    timeouts[from] = sent.timeout.expect("a timeout");
+                    most = most.max(sent.packets.len());
+                    for packet in sent.packets {
+                        is_quiet = false;
+                        let _ = ends[1 - from].handle_packet(&packet);
+                    }
+                }
+                if is_quiet {
+                    break;
+                }
+            }
+        }
+        assert_eq!(connected, [true; 2], "a long flight of {with_long_flight}");
+        assert_eq!(most, 8);
+    }
+}

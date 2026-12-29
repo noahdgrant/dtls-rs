@@ -799,7 +799,10 @@ impl Engine {
         debug!("Resending flight due to {}", reason);
         // Start a new datagram. In one that still waits, the peer would get the same twice.
         self.seal_current_datagram();
-        self.flight.send_again();
+        // What had no room goes first. If it did not, a short queue would only ever have the same beginning.
+        if !self.flight.is_due() {
+            self.flight.send_again();
+        }
         self.send_flight()?;
         if let Some((epoch, ack)) = self.saved_ack.take() {
             let sent = self.create_record(ContentType::Ack, epoch, |content| {
@@ -2771,6 +2774,37 @@ mod tests {
         let ack = ack_for(&[(2, 3), (2, 4), (2, 5)]);
         engine.process_ack(3, &ack).expect("an ACK");
         assert!(engine.flight.is_empty());
+    }
+
+    /// RFC 9147, section 5.8.1: the ACK for the last flight of a client comes again, also if it had no room
+    /// the last time.
+    #[test]
+    fn a_saved_ack_without_room_is_not_lost() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.received_record_numbers.push((2, 0));
+        engine.send_ack_retransmittable().expect("an ACK");
+        engine_packets(&mut engine, now);
+
+        engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
+        engine
+            .create_record(ContentType::ApplicationData, 3, |body| body.push(1))
+            .expect("room for one");
+        let resent = engine.flight_resend("a duplicate");
+        assert_eq!(resent, Err(Error::TransmitQueueFull));
+        assert_eq!(engine_packets(&mut engine, now).len(), 1);
+        engine.flight_resend("a duplicate").expect("room for it");
+        assert_eq!(engine_packets(&mut engine, now).len(), 1);
+    }
+
+    /// The datagrams of a flight that goes again are new ones. In one that still waits, the peer would get
+    /// the same twice, or none if it is lost.
+    #[test]
+    fn a_resend_begins_a_datagram() {
+        let mut engine = protected_test_engine();
+        send_message(&mut engine, 2, 0);
+        engine.flight_resend("a timeout").expect("a resend");
+        assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 2);
     }
 
     /// An ACK under keys is only possible with the ServerHello. It says nothing of the rest.

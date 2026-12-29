@@ -1140,6 +1140,24 @@ fn an_ack_in_plaintext_acknowledges_no_server_hello() {
     assert_eq!(again[0][RECORD_HEADER], SERVER_HELLO);
 }
 
+/// RFC 9147, section 7.1: only what the client itself has sent answers a flight. Anyone can send a part of the
+/// second ClientHello in plaintext.
+#[test]
+fn a_part_of_a_hello_does_not_end_the_retry() {
+    let mut server = subject(config().use_server_cookie(true), false);
+    for hello in subject(config(), true).take() {
+        server.give(&hello);
+    }
+    assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+    let hello = message(CLIENT_HELLO, 1, &[0; 100]);
+    let part = [&hello[..11], &[10], &hello[12..22]].concat();
+    server.give(&record(HANDSHAKE, 0, 9, &part));
+    assert!(server.take().is_empty());
+    server.pass(Duration::from_secs(2));
+    assert_eq!(server.take().len(), 1, "it comes again");
+    assert_eq!(server.error, None);
+}
+
 /// RFC 9147, section 7.1: the flight of a client acknowledges that of the server, from its first message
 /// on. An ACK for a part of it does not, nor an alert, nor a message that came before.
 #[test]
