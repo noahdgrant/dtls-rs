@@ -238,19 +238,15 @@ impl Item {
     }
 }
 
-/// Which record had which piece of our flight, for the ACKs of the peer (RFC 9147, section 7.2).
+/// Which record had which piece of our flight. Any of them counts as acknowledged if it is in any ACK
+/// (RFC 9147, section 7.2), so none is forgotten before the flight ends.
+///
+/// Only we add to it: the records of a flight, as often as `flight_retries` lets it go.
 #[derive(Default)]
 pub struct Sent(Vec<(Sequence, Piece)>);
 
 impl Sent {
-    /// With the defaults, ten datagrams go out five times at most.
-    const MOST: usize = 64;
-
-    /// The oldest makes way for one more. If it is acknowledged later, its bytes go again for nothing.
     pub fn add(&mut self, number: Sequence, piece: Piece) {
-        if self.0.len() == Self::MOST {
-            self.0.remove(0);
-        }
         self.0.push((number, piece));
     }
 

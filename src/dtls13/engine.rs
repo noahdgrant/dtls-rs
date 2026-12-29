@@ -2723,7 +2723,7 @@ mod tests {
         key_update_ack_after_retransmission(true);
     }
 
-    /// There is no limit to how often a flight goes, and the memory for it has one.
+    /// RFC 9147, section 7.2: a record is acknowledged if it is in any ACK. Then nothing is kept of them.
     #[test]
     fn a_flight_that_goes_often_can_be_acknowledged() {
         let now = Instant::now();
@@ -2735,11 +2735,11 @@ mod tests {
             engine_packets(&mut engine, now);
             engine.flight_resend("once more").expect("a resend");
         }
-        assert_eq!(engine.sent.len(), 64);
         engine.process_ack(3, &ack_for(&[(2, 0)])).expect("an ACK");
-        assert_eq!(engine.flight.lacking(), [0, 1], "it is forgotten");
-        let last = [(2, 200), (2, 201)];
-        engine.process_ack(3, &ack_for(&last)).expect("an ACK");
+        assert_eq!(engine.flight.lacking(), [1]);
+        engine
+            .process_ack(3, &ack_for(&[(2, 201)]))
+            .expect("an ACK");
         assert!(engine.flight.is_empty());
         assert_eq!(engine.sent.len(), 0);
     }

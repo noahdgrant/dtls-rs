@@ -4614,14 +4614,29 @@ broken = 'item.acknowledge(0..item.len())'
 
 [[check]]
 name = "13-flight-memory"
-what = "What is known of the records of a flight has a limit"
+what = "The records of a flight are remembered after it has ended"
 rfc = "RFC 9147, section 7.2"
 tests = ["lib::dtls13::engine::tests::a_flight_that_goes_often_can_be_acknowledged"]
 
 [[check.places]]
 file = "src/flight.rs"
-code = 'self.0.len() == Self::MOST'
-broken = 'false'
+after = 'Forget all, and give the memory back.'
+code = 'self.0 = Vec::new();'
+broken = '{}'
+
+[[check]]
+name = "13-flight-any-ack"
+what = "Only an ACK for one of the newest records counts"
+rfc = "RFC 9147, section 7.2"
+tests = [
+  "lib::dtls13::engine::tests::a_flight_that_goes_often_can_be_acknowledged",
+  "dtls13::ack::an_ack_counts_for_the_first_transmission_of_a_long_flight",
+]
+
+[[check.places]]
+file = "src/flight.rs"
+code = 'self.0.push((number, piece));'
+broken = '{ self.0.drain(..self.0.len().saturating_sub(63)); self.0.push((number, piece)); }'
 
 [[check]]
 name = "13-flight-server-hello"
