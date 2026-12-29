@@ -76,7 +76,7 @@ pub struct CryptoContext {
     auth: AuthMode,
 
     /// Resolved PSK value (set during handshake after identity exchange)
-    psk: Option<Vec<u8>>,
+    psk: Option<PreSharedKey>,
 
     /// Client random (needed for SRTP key export per RFC 5705)
     client_random: Option<ArrayVec<u8, 32>>,
@@ -92,6 +92,22 @@ pub enum AuthMode {
     /// Pre-shared key authentication (PSK suites).
     /// The actual PSK value is resolved during the handshake via [`CryptoContext::set_psk`].
     Psk,
+}
+
+/// A pre-shared key, which has at least one byte.
+pub struct PreSharedKey(Vec<u8>);
+
+impl PreSharedKey {
+    /// `None` if it is empty.
+    pub fn new(key: Vec<u8>) -> Option<Self> {
+        (!key.is_empty()).then_some(PreSharedKey(key))
+    }
+}
+
+impl From<[u8; 32]> for PreSharedKey {
+    fn from(key: [u8; 32]) -> Self {
+        PreSharedKey(key.to_vec())
+    }
 }
 
 impl CryptoContext {
@@ -164,7 +180,7 @@ impl CryptoContext {
     }
 
     /// Set the resolved PSK value for this session.
-    pub fn set_psk(&mut self, psk: Vec<u8>) {
+    pub fn set_psk(&mut self, psk: PreSharedKey) {
         self.psk = Some(psk);
     }
 
@@ -173,7 +189,7 @@ impl CryptoContext {
     /// Format: `uint16(N) || zeros(N) || uint16(N) || PSK(N)`
     /// where N is the PSK length.
     pub fn compute_psk_pre_master_secret(&mut self) -> Result<(), CryptoError> {
-        let psk = self.psk.as_ref().ok_or(CryptoError::PskNotSet)?;
+        let PreSharedKey(psk) = self.psk.as_ref().ok_or(CryptoError::PskNotSet)?;
         let n = psk.len();
         // Total: 2 + N + 2 + N = 2N + 4
         // This secret is dropped after deriving the master secret, never pooled.
@@ -193,7 +209,7 @@ impl CryptoContext {
     ///
     /// Format: `uint16(Z) || Z || uint16(N) || PSK(N)`, where Z is the ECDH shared secret.
     pub fn compute_ecdhe_psk_pre_master_secret(&mut self) -> Result<(), CryptoError> {
-        let psk = self.psk.as_ref().ok_or(CryptoError::PskNotSet)?;
+        let PreSharedKey(psk) = self.psk.as_ref().ok_or(CryptoError::PskNotSet)?;
         let z = self
             .pre_master_secret
             .take()

@@ -261,6 +261,7 @@ fn endpoints(suite: Dtls12CipherSuite, identity: &[u8], key: &[u8], now: Instant
     let client = Config::builder()
         .with_crypto_provider(psk_provider(&[suite]))
         .with_psk_client(identity.to_vec(), resolver)
+        .ignore_unprotected_alerts(false)
         .build()
         .expect("build PSK client config");
     let (_, server) = psk_configs_for_suite(suite);

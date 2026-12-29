@@ -299,10 +299,199 @@ fn a_secret_can_change_while_clients_have_cookies() {
         verify_with(&[], ADDRESS, &second),
         HelloVerdict::Ignore
     ));
-    client.handle_packet(&request).expect("ignore it");
+    client.handle_packet(&request).expect("take it");
 }
 
-/// The ServerHello has the number of the request that the client does not take.
+/// The handshake of a client that has sent these hellos, with a server that keeps nothing before the last.
+fn assert_connects(client: &mut Dtls, hello: &[u8], now: dtls::Instant) {
+    let hello = verified(verify(hello));
+    let mut server = new_at(server_config(), now);
+    server.handle_client_hello(&hello, now).expect("start");
+    assert!(connect(client, &mut server));
+}
+
+fn new_at(config: ConfigBuilder, now: dtls::Instant) -> Dtls {
+    let config = Arc::new(config.build().expect("config"));
+    let mut dtls = Dtls::new_12_psk(config, now);
+    dtls.handle_timeout(now).expect("start");
+    dtls
+}
+
+/// A HelloVerifyRequest with this number and cookie.
+fn request(number: u16, cookie: &[u8]) -> Vec<u8> {
+    let body = [&[0xfe, 0xff, cookie.len() as u8], cookie].concat();
+    request_with(number, &body)
+}
+
+fn request_with(number: u16, body: &[u8]) -> Vec<u8> {
+    piece_of_request(number, body, 0..body.len())
+}
+
+/// Some of the body of a HelloVerifyRequest.
+fn piece_of_request(number: u16, body: &[u8], range: std::ops::Range<usize>) -> Vec<u8> {
+    let length = |length: usize| (length as u32).to_be_bytes();
+    let piece = &body[range.clone()];
+    [
+        &[22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 7],
+        &length(12 + piece.len())[2..],
+        &[3],
+        &length(body.len())[1..],
+        &number.to_be_bytes(),
+        &length(range.start)[1..],
+        &length(piece.len())[1..],
+        piece,
+    ]
+    .concat()
+}
+
+/// The number of the message, and the cookie.
+fn number_and_cookie(hello: &[u8]) -> (u16, &[u8]) {
+    let at = cookie_at(hello) + 1;
+    let number = u16::from_be_bytes([hello[17], hello[18]]);
+    (number, &hello[at..at + usize::from(hello[at - 1])])
+}
+
+/// The datagrams that a client sends once its timer has run out, and when that is.
+fn after_timeout(client: &mut Dtls) -> (Vec<Vec<u8>>, dtls::Instant) {
+    let when = match client.poll_output(&mut [0; 2048]) {
+        Output::Timeout(when) => when,
+        output => panic!("not idle: {output:?}"),
+    };
+    client.handle_timeout(when).expect("in time");
+    (drain(client).0, when)
+}
+
+fn take(client: &mut Dtls, request: &[u8]) -> Vec<Vec<u8>> {
+    client.handle_packet(request).expect("take it");
+    drain(client).0
+}
+
+/// RFC 6347, section 4.2.1: a client may get several with different cookies.
+#[test]
+fn a_client_answers_the_newest_verify_request() {
+    for others in [1, 4, 10] {
+        for number in [0, 1, 7] {
+            let mut client = new_client(Instant::now());
+            let first = drain(&mut client).0.remove(0);
+            for i in 0..others {
+                let hellos = take(&mut client, &request(number, &[i; 20]));
+                match i {
+                    0 => assert_eq!(number_and_cookie(&hellos[0]), (1, &[0; 20][..])),
+                    _ => assert!(hellos.is_empty()),
+                }
+            }
+            // The one of the server comes last.
+            assert!(take(&mut client, &cookie_request(verify(&first))).is_empty());
+            let (hellos, now) = after_timeout(&mut client);
+            assert_eq!(hellos.len(), 1);
+            assert_eq!(number_and_cookie(&hellos[0]).0, 2);
+            assert_connects(&mut client, &hellos[0], now);
+        }
+    }
+}
+
+/// The same with a server that has a session from the start, and gives each hello the next number.
+#[test]
+fn a_client_answers_the_newest_verify_request_of_a_server_with_a_session() {
+    let mut client = new_client(Instant::now());
+    let mut server = new(server_config(), Instant::now());
+    let first = drain(&mut client).0.remove(0);
+    let second = take(&mut client, &request(0, b"another")).remove(0);
+    for hello in [first, second] {
+        let answer = take(&mut server, &hello).remove(0);
+        assert!(take(&mut client, &answer).is_empty());
+    }
+    let (hellos, now) = after_timeout(&mut client);
+    server.handle_timeout(now).expect("in time");
+    drain(&mut server);
+    for hello in hellos {
+        server.handle_packet(&hello).expect("take it");
+    }
+    assert!(connect(&mut client, &mut server));
+}
+
+/// As when the server was started again.
+#[test]
+fn a_client_goes_on_with_a_server_that_has_another_secret() {
+    let mut client = new_client(Instant::now());
+    let first = drain(&mut client).0.remove(0);
+    let old = cookie_request(verify_with(&[[2; 32]], ADDRESS, &first));
+    let second = take(&mut client, &old).remove(0);
+    let new = cookie_request(verify(&second));
+    assert_eq!(new[17..19], [0, 1]);
+    assert!(take(&mut client, &new).is_empty());
+    let (hellos, now) = after_timeout(&mut client);
+    assert_eq!(hellos.len(), 1);
+    assert_connects(&mut client, &hellos[0], now);
+}
+
+#[test]
+fn a_client_answers_at_once_only_once_for_each_timeout() {
+    let mut client = new_client(Instant::now());
+    drain(&mut client);
+    let mut number = 0;
+    for round in 0..4 {
+        for i in 0..100 {
+            let hellos = take(&mut client, &request(0, &[round, i]));
+            if i == 0 {
+                number += 1;
+                assert_eq!(number_and_cookie(&hellos[0]), (number, &[round, 0][..]));
+            }
+            assert_eq!(hellos.len(), usize::from(i == 0));
+        }
+        let (hellos, _) = after_timeout(&mut client);
+        number += 1;
+        assert_eq!(hellos.len(), 1);
+        assert_eq!(number_and_cookie(&hellos[0]), (number, &[round, 99][..]));
+    }
+}
+
+/// Only the first cookie begins a flight, so the client gives up when it has sent that often enough.
+#[test]
+fn verify_requests_do_not_give_a_client_more_retries() {
+    let config = Config::builder()
+        .flight_retries(2)
+        .with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+    let mut client = new(config, Instant::now());
+    client.set_active(true);
+    client.handle_timeout(Instant::now()).expect("start");
+    drain(&mut client);
+    for i in 0..3 {
+        take(&mut client, &request(0, &[i, 0]));
+        take(&mut client, &request(0, &[i, 1]));
+        if i < 2 {
+            assert_eq!(after_timeout(&mut client).0.len(), 1);
+        }
+    }
+    let Output::Timeout(when) = client.poll_output(&mut [0; 2048]) else {
+        panic!("not idle");
+    };
+    assert!(matches!(
+        client.handle_timeout(when),
+        Err(Error::Timeout(_))
+    ));
+}
+
+#[test]
+fn a_client_answers_a_repeated_verify_request_once() {
+    let mut client = new_client(Instant::now());
+    let first = drain(&mut client).0.remove(0);
+    let ours = cookie_request(verify(&first));
+    let second = take(&mut client, &ours).remove(0);
+    assert!(take(&mut client, &ours).is_empty());
+    // It is also the newest cookie after another one, whatever its number.
+    assert!(take(&mut client, &request(1, b"another")).is_empty());
+    let mut again = ours.clone();
+    again[18] = 1;
+    assert!(take(&mut client, &again).is_empty());
+    let (hellos, now) = after_timeout(&mut client);
+    assert_eq!(hellos.len(), 1);
+    assert_eq!(hellos[0][13..], second[13..]);
+    assert!(take(&mut client, &ours).is_empty());
+    assert_connects(&mut client, &hellos[0], now);
+}
+
+/// The ServerHello can have the same number.
 #[test]
 fn a_client_with_a_cookie_goes_on_after_another_request() {
     let now = Instant::now();
@@ -316,11 +505,57 @@ fn a_client_with_a_cookie_goes_on_after_another_request() {
             request[11..13].copy_from_slice(&[0, 12 + body_len as u8]);
             request[22..25].copy_from_slice(&[0, 0, body_len as u8]);
         }
-        client.handle_packet(&request).expect("ignore it");
-        let mut server = new(server_config(), now);
-        let hello = verified(verify(&second));
-        server.handle_client_hello(&hello, now).expect("start");
-        assert!(connect(&mut client, &mut server), "{has_all}");
+        assert!(take(&mut client, &request).is_empty());
+        assert_connects(&mut client, &second, now.into());
+    }
+}
+
+/// RFC 6347, section 4.2.3.
+#[test]
+fn a_client_takes_a_verify_request_in_fragments() {
+    let mut client = new_client(Instant::now());
+    let first = drain(&mut client).0.remove(0);
+    let ours = cookie_request(verify(&first));
+    let body = &ours[VERSION..];
+    // Parts of another one, of the same length, do not get into it.
+    let mut other = body.to_vec();
+    other[3..].fill(9);
+    for (number, body, range) in [
+        (4, &other[..], 0..20),
+        (5, body, 20..35),
+        (5, body, 0..5),
+        (5, body, 1..19),
+    ] {
+        let piece = piece_of_request(number, body, range);
+        assert!(take(&mut client, &piece).is_empty());
+    }
+    let hellos = take(&mut client, &piece_of_request(5, body, 19..20));
+    assert_eq!(number_and_cookie(&hellos[0]), (1, &body[3..]));
+    assert_connects(&mut client, &hellos[0], Instant::now().into());
+}
+
+#[test]
+fn a_client_drops_a_verify_request_that_cannot_be_read() {
+    let longest = [&[0xfe, 0xff, 255][..], &[7; 255]].concat();
+    let too_long = [&longest[..], &[0]].concat();
+    for body in [
+        &[][..],
+        &[0xfe, 0xff],
+        &[0xfe, 0xff, 0],
+        &[0xfe, 0xff, 2, 1],
+        &[0xfe, 0xff, 1, 1, 1],
+        &too_long,
+    ] {
+        let mut client = new_client(Instant::now());
+        drain(&mut client);
+        assert!(take(&mut client, &request_with(0, body)).is_empty());
+        assert_eq!(take(&mut client, &request_with(0, &longest)).len(), 1);
+        assert!(take(&mut client, &request_with(0, body)).is_empty());
+        // With a cookie, one of another version is no error.
+        let of_tls = [&[3, 3][..], &longest[2..]].concat();
+        assert!(take(&mut client, &request_with(0, &of_tls)).is_empty());
+        let (hellos, _) = after_timeout(&mut client);
+        assert_eq!(number_and_cookie(&hellos[0]), (1, &longest[3..]));
     }
 }
 
@@ -573,9 +808,7 @@ fn only_a_new_server_starts_with_a_hello() {
 fn alerts_in_plaintext_do_not_count_as_what_a_client_has_sent() {
     let now = Instant::now();
     let (mut client, [_, second]) = hellos(now);
-    let config = server_config()
-        .ignore_unprotected_alerts(true)
-        .max_handshake_bytes(1000);
+    let config = server_config().max_handshake_bytes(1000);
     let mut server = new(config, now);
     let hello = verified(verify(&second));
     server.handle_client_hello(&hello, now).expect("start");

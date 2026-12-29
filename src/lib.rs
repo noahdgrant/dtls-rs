@@ -127,8 +127,8 @@
 //! - `ApplicationData(&[u8])`: plaintext received from peer
 //! - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
 //!
-//! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. With
-//! `ConfigBuilder::ignore_unprotected_alerts` those that anyone can forge end no handshake.
+//! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. Those that anyone can
+//! forge end no handshake, unless `ConfigBuilder::ignore_unprotected_alerts` is false.
 //!
 //! A server for many clients can look at their hellos before it makes a `Dtls`: `verify_client_hello`
 //! checks the cookie, or refuses the client, and keeps nothing. `Dtls::handle_client_hello` starts a
@@ -977,8 +977,7 @@ impl Dtls {
             auto::DetectedVersion::Dtls12 => {
                 let mut client12 =
                     Client12::new_from_hybrid(hybrid, config, certificate, now, timers);
-                // Feed the HVR to Client12 — it enters
-                // AwaitHelloVerifyRequest and processes the cookie.
+                // Feed the HVR to Client12, which awaits it or a ServerHello.
                 if let Err(e) = client12.handle_packet(packet) {
                     self.inner = Some(Inner::Client12(client12));
                     return Err(e);
@@ -1058,8 +1057,8 @@ impl Dtls {
     /// Every alert that arrives is here, also one that ends nothing: a warning, or one that is not
     /// protected although it should be, which is otherwise ignored. One that ends the connection
     /// is here too, after the error or [`Output::CloseNotify`] that says so. Calling this is
-    /// optional. It changes nothing else. With [`ConfigBuilder::ignore_unprotected_alerts`] the
-    /// alerts that are not protected end nothing, and the application decides on them here.
+    /// optional. It changes nothing else. The alerts that are not protected end nothing, unless
+    /// [`ConfigBuilder::ignore_unprotected_alerts`] is false, and the application decides on them here.
     ///
     /// Anyone can send alerts that are not protected, so only the last 8 alerts are kept. Protected
     /// ones do not make way for others. [`ReceivedAlert::is_protected`] tells them apart.

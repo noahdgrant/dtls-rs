@@ -224,7 +224,7 @@ fn a_forged_ciphertext_is_no_alert() {
 fn an_alert_that_ends_the_connection_is_reported_too() {
     for receiver in [0, 1] {
         let now = Instant::now();
-        let mut in_handshake = endpoints(now);
+        let mut in_handshake = endpoints_with(not_ignoring, now);
         let result = in_handshake[receiver].handle_packet(&plain(0, &[2, 115]));
         assert_eq!(result, fatal(115));
         assert_eq!(alerts(&mut in_handshake[receiver]), [(2, 115, false)]);
@@ -262,8 +262,8 @@ fn a_flood_of_forged_alerts_keeps_the_last_and_the_protected_ones() {
     assert_eq!(alerts(&mut endpoints[0]), expected);
 }
 
-fn ignoring() -> ConfigBuilder {
-    Config::builder().ignore_unprotected_alerts(true)
+fn not_ignoring() -> ConfigBuilder {
+    Config::builder().ignore_unprotected_alerts(false)
 }
 
 /// Completes a handshake in which somebody has forged alerts before each datagram, and in it.
@@ -295,17 +295,17 @@ fn connect_among_forged_alerts(endpoints: &mut [Dtls; 2]) {
 }
 
 #[test]
-fn unprotected_alerts_end_no_handshake_that_ignores_them() {
-    let mut endpoints = endpoints_with(ignoring, Instant::now());
+fn unprotected_alerts_end_no_handshake() {
+    let mut endpoints = endpoints(Instant::now());
     connect_among_forged_alerts(&mut endpoints);
-    // The setting is not for protected ones.
+    // Protected ones do.
     let packet = protected(&mut endpoints[1], [2, 80]);
     assert_eq!(endpoints[0].handle_packet(&packet), fatal(80));
 }
 
 #[test]
 fn a_flood_of_unprotected_alerts_in_a_handshake_keeps_the_last() {
-    let mut endpoints = endpoints_with(ignoring, Instant::now());
+    let mut endpoints = endpoints(Instant::now());
     for record_seq in 0..200 {
         endpoints[0]
             .handle_packet(&plain(record_seq, &[2, record_seq]))
@@ -318,11 +318,11 @@ fn a_flood_of_unprotected_alerts_in_a_handshake_keeps_the_last() {
 
 #[cfg(feature = "rcgen")]
 #[test]
-fn unprotected_alerts_end_no_dtls13_handshake_that_ignores_them() {
+fn unprotected_alerts_end_no_dtls13_handshake() {
     let now = Instant::now();
     let mut endpoints = [true, false].map(|is_client| {
         let certificate = dtls::certificate::generate_self_signed_certificate();
-        let config = Arc::new(ignoring().build().expect("config"));
+        let config = Arc::new(Config::default());
         let mut endpoint = Dtls::new_13(config, certificate.expect("certificate"), now);
         endpoint.set_active(is_client);
         endpoint.handle_timeout(now).expect("start");

@@ -142,6 +142,22 @@ fn check_offer(
         .handle_packet(&challenge(dtls13, group))
         .expect("challenge");
     let mut retry = next_hello(&mut client);
+    if !dtls13 {
+        // The next cookie is the only thing that changes, but for the padding.
+        let mut other = challenge(dtls13, group);
+        *other.last_mut().expect("a cookie") = 7;
+        client.handle_packet(&other).expect("another challenge");
+        let when = match client.poll_output(&mut [0; 2048]) {
+            Output::Timeout(when) => when,
+            output => panic!("only with the next timeout: {output:?}"),
+        };
+        client.handle_timeout(when).expect("timeout");
+        let another = next_hello(&mut client);
+        assert_eq!(another.cookie[..19], COOKIE[..19]);
+        assert_eq!(another.cookie[19], 7);
+        assert_eq!(another.parameters, retry.parameters);
+        assert_eq!(another.extensions, retry.extensions);
+    }
     assert_eq!(
         first.parameters, retry.parameters,
         "original offer parameters"

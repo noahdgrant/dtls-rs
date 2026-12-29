@@ -1338,14 +1338,8 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
                 .handle_packet(&packet)
                 .expect("duplicate cookie challenge");
             let output = drain(&mut client);
-            if client.protocol_version() == Some(ProtocolVersion::DTLS1_2) {
-                assert!(!output.0.is_empty());
-                assert!(output.1 >= now + (rto * 2).mul_f64(0.75));
-                assert!(output.1 <= now + (rto * 2).mul_f64(1.25));
-            } else {
-                assert!(output.0.is_empty());
-                assert_eq!(output.1, next_client);
-            }
+            assert!(output.0.is_empty());
+            assert_eq!(output.1, next_client);
         }
 
         let mut server_flight = Vec::new();

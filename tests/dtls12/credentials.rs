@@ -98,7 +98,9 @@ impl Identity {
     }
 }
 
+/// A plaintext alert is an error, so that a test sees what the other end was told.
 fn config(builder: ConfigBuilder) -> Arc<Config> {
+    let builder = builder.ignore_unprotected_alerts(false);
     Arc::new(builder.build().expect("config"))
 }
 

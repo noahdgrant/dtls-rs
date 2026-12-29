@@ -107,7 +107,12 @@ fn dtls12_records_before_one_that_is_cut_short_count() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
-    let config = dtls12_config();
+    let config = Arc::new(
+        Config::builder()
+            .ignore_unprotected_alerts(false)
+            .build()
+            .expect("config"),
+    );
     let now = Instant::now();
 
     let mut server = Dtls::new_12(config, server_cert, now);
@@ -1047,7 +1052,12 @@ fn dtls12_fatal_alert_during_handshake() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
-    let config = dtls12_config();
+    let config = Arc::new(
+        Config::builder()
+            .ignore_unprotected_alerts(false)
+            .build()
+            .expect("config"),
+    );
 
     let now = Instant::now();
 

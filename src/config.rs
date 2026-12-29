@@ -25,7 +25,11 @@ const CBC_MIN_MTU: usize = 13 + 12 + 12 + crate::crypto::cbc::MIN_FRAGMENT_LEN;
 pub trait PskResolver: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// Look up a pre-shared key by the peer's identity.
     ///
-    /// Returns the shared secret bytes, or `None` if the identity is unknown.
+    /// Returns the shared secret bytes, or `None` if the identity is unknown. An empty secret is none:
+    /// it counts as `None`.
+    ///
+    /// Without a secret a client ends the handshake with
+    /// [`ResolverReturnedNoKey`](crate::PskError::ResolverReturnedNoKey).
     ///
     /// The client of a server is not told which it was. For an unknown identity and for a wrong key
     /// it gets the same alert, `decrypt_error`, when the next whole 100 ms have passed since its
@@ -129,7 +133,7 @@ impl Config {
             require_client_certificate: true,
             intermediates: Vec::new(),
             use_server_cookie: true,
-            ignore_unprotected_alerts: false,
+            ignore_unprotected_alerts: true,
             flight_start_rto: Duration::from_secs(1),
             flight_retries: 4,
             handshake_timeout: Duration::from_secs(40),
@@ -566,15 +570,16 @@ impl ConfigBuilder {
     /// Set whether the handshake goes on after an alert that is not protected.
     ///
     /// Until there are keys no alert is protected, so anyone who can send from
-    /// the address of the peer can forge one. When false (the default), a fatal
-    /// one ends the handshake. DTLS 1.3 ignores the level: there any ends it but
-    /// user_canceled, and close_notify, after which later records are dropped.
-    ///
-    /// When true, such an alert ends nothing and changes nothing.
+    /// the address of the peer can forge one. When true (the default), such an
+    /// alert ends nothing and changes nothing (RFC 6347, section 4.1.2.7).
     /// [`Dtls::poll_alert`](crate::Dtls::poll_alert) still gives it, so the
     /// application can end the handshake itself, by dropping the endpoint. If it
     /// does not, a peer that did refuse is only noticed at the
     /// [`handshake_timeout`](Self::handshake_timeout).
+    ///
+    /// When false, a fatal one ends the handshake. DTLS 1.3 ignores the level:
+    /// there any ends it but user_canceled, and close_notify, after which later
+    /// records are dropped.
     ///
     /// Once there are keys, an alert that is not protected never ends anything,
     /// whatever this is.

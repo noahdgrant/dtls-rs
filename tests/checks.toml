@@ -245,7 +245,7 @@ tests = ["refusals::dtls12::a_client_refuses_a_hello_verify_request_of_another_v
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'h.server_version != ProtocolVersion::DTLS1_2'
+code = 'version != ProtocolVersion::DTLS1_2 && version != ProtocolVersion::DTLS1_0'
 broken = 'false'
 
 [[check]]
@@ -928,6 +928,20 @@ after = 'pub fn compute_ecdhe_psk_pre_master_secret'
 code = 'pms.extend_from_slice(psk);'
 broken = '{}'
 
+[[check]]
+name = "12-psk-empty"
+what = "An empty pre-shared key is none"
+rfc = "RFC 4279, section 2"
+tests = [
+  "refusals::dtls12::a_server_refuses_an_empty_key",
+  "refusals::dtls12::a_client_refuses_an_empty_key_before_its_key_exchange",
+]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+code = '!key.is_empty()'
+broken = 'true'
+
 # DTLS 1.2: cookies
 
 [[check]]
@@ -1256,6 +1270,32 @@ tests = ["refusals::dtls12::nothing_in_plaintext_counts_after_the_handshake"]
 file = "src/dtls12/engine.rs"
 code = '!self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts()'
 broken = '!self.config.ignore_unprotected_alerts()'
+
+[[check]]
+name = "12-plaintext-alert/in-handshake"
+what = "One during the handshake ends it, whatever the setting"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::a_fatal_alert_in_plaintext_ends_no_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '!self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts()'
+broken = '!self.peer_encryption_enabled'
+
+[[check]]
+name = "plaintext-alert-default"
+what = "By default an alert in plaintext ends no handshake"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "refusals::dtls12::a_fatal_alert_in_plaintext_ends_no_handshake",
+  "refusals::dtls13::a_fatal_alert_in_plaintext_ends_no_handshake",
+]
+
+[[check.places]]
+file = "src/config.rs"
+after = '''use_server_cookie: true,'''
+code = 'true'
+broken = 'false'
 
 [[check]]
 name = "12-change-cipher-spec"
@@ -2455,6 +2495,17 @@ code = '''epoch == 0
 broken = 'false'
 
 [[check]]
+name = "13-plaintext-alert/in-handshake"
+what = "One during the handshake ends it, whatever the setting"
+rfc = "RFC 9147, section 4.5.2"
+tests = ["refusals::dtls13::a_fatal_alert_in_plaintext_ends_no_handshake"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.config.ignore_unprotected_alerts()'
+broken = 'false'
+
+[[check]]
 name = "13-plaintext-alert/ack"
 what = "An ACK in plaintext counts for protected records"
 rfc = "RFC 9147, section 4.1"
@@ -2770,14 +2821,87 @@ broken = 'true'
 
 [[check]]
 name = "12-another-verify-request"
-what = "A HelloVerifyRequest that is not awaited does not end the handshake"
+what = "A client that has a cookie takes that of another HelloVerifyRequest"
 rfc = "RFC 6347, section 4.2.1"
-tests = ["client_hello::a_client_with_a_cookie_goes_on_after_another_request"]
+tests = [
+  "client_hello::a_client_answers_the_newest_verify_request",
+  "client_hello::a_client_goes_on_with_a_server_that_has_another_secret",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.cookie != Some(request.cookie)'
+broken = 'client.cookie.is_none()'
+
+[[check]]
+name = "12-another-verify-request/first-waits"
+what = "Of those that wait for the timeout the oldest counts"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_client_answers_the_newest_verify_request"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'is_new.then_some(request.cookie)'
+broken = 'client.newest_cookie.or(is_new.then_some(request.cookie))'
+
+[[check]]
+name = "12-another-verify-request/number"
+what = "Only one with the number of the first is taken"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "client_hello::a_client_answers_the_newest_verify_request",
+  "client_hello::a_client_takes_a_verify_request_in_fragments",
+]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'self.is_client && is_request && epoch == 0 && fragment.seq != 0'
-broken = 'false'
+code = 'requests.start_at(fragment.seq);'
+broken = '{ return Ok(()); }'
+
+[[check]]
+name = "12-verify-request-at-once"
+what = "A client answers HelloVerifyRequests at once only once for each timeout"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_client_answers_at_once_only_once_for_each_timeout"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!is_new || client.has_answered_request'
+broken = '!is_new'
+
+[[check]]
+name = "12-verify-request-repeated"
+what = "A client does not answer a repeated HelloVerifyRequest"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_client_answers_a_repeated_verify_request_once"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.cookie != Some(request.cookie)'
+broken = 'true'
+
+[[check]]
+name = "12-verify-request-retries"
+what = "Another cookie does not give a client more retries"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::verify_requests_do_not_give_a_client_more_retries"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.engine.flight_replace()'
+broken = 'client.engine.flight_begin(3)'
+
+[[check]]
+name = "12-hello-transcript"
+what = "The transcript begins with the last ClientHello"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_session_starts_with_a_verified_hello"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '''pub fn create_client_hello<F>'''
+code = 'self.transcript.clear();'
+broken = '{}'
 
 [[check]]
 name = "12-last-flight"

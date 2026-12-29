@@ -11,7 +11,8 @@ use dtls::crypto::{
     SecureRandom,
 };
 use dtls::{
-    CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskResolver, SrtpProfile,
+    CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
+    SrtpProfile,
 };
 
 use crate::peer::dtls12::*;
@@ -35,6 +36,14 @@ impl PskResolver for Keys {
     }
 }
 
+struct EmptyKey;
+
+impl PskResolver for EmptyKey {
+    fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+        Some(Vec::new())
+    }
+}
+
 fn config() -> ConfigBuilder {
     Config::builder()
         .use_server_cookie(false)
@@ -49,10 +58,14 @@ fn with_certificate(config: ConfigBuilder, is_client: bool) -> Subject {
 }
 
 fn with_psk(config: ConfigBuilder, is_client: bool) -> Subject {
+    with_psk_of(Arc::new(Keys), config, is_client)
+}
+
+fn with_psk_of(keys: Arc<dyn PskResolver>, config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = match is_client {
-        true => config.with_psk_client(IDENTITY.to_vec(), Arc::new(Keys)),
-        false => config.with_psk_server(None, Arc::new(Keys)),
+        true => config.with_psk_client(IDENTITY.to_vec(), keys),
+        false => config.with_psk_server(None, keys),
     };
     let config = Arc::new(config.build().expect("config"));
     Subject::new(Dtls::new_12_psk(config, now), is_client, now)
@@ -320,6 +333,36 @@ fn a_server_refuses_an_unknown_identity_with_a_key_of_zeros() {
     }
 }
 
+/// It is as if the identity was not known (RFC 4279, section 2).
+#[test]
+fn a_server_refuses_an_empty_key() {
+    for peer in psk_peers((IDENTITY, b"")) {
+        let subject = with_psk_of(Arc::new(EmptyKey), config(), false);
+        let mut session = Session::connect(peer, subject);
+        assert!(!session.subject.connected);
+        assert_eq!(session.subject.error, None);
+        assert_eq!(session.subject.dtls.peer_psk_identity(), None);
+        session.subject.take();
+        session.subject.wait();
+        let alerts = records(&session.subject.take());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0][0], ALERT);
+        assert_eq!(alerts[0][RECORD_HEADER..], [2, 51]);
+    }
+}
+
+#[test]
+fn a_client_refuses_an_empty_key_before_its_key_exchange() {
+    for peer in psk_peers((IDENTITY, b"")) {
+        let subject = with_psk_of(Arc::new(EmptyKey), config(), true);
+        let mut session = Session::accept(peer, subject);
+        assert_refused_for(&session, PskError::ResolverReturnedNoKey);
+        assert!(session.subject.take().is_empty());
+        let sent = session.received.iter().map(|record| record[RECORD_HEADER]);
+        assert_eq!(Vec::from_iter(sent), [CLIENT_HELLO]);
+    }
+}
+
 #[test]
 fn a_server_refuses_a_cookie_that_it_did_not_make() {
     for damage in DAMAGE {
@@ -510,6 +553,60 @@ fn a_message_far_ahead_is_not_kept() {
         let answered = first + u16::from(is_kept);
         assert_eq!(answers, Vec::from_iter(0..answered));
         assert_eq!(server.error, None);
+    }
+}
+
+/// Anyone can have sent it (RFC 6347, section 4.1.2.7). The application still sees it.
+#[test]
+fn a_fatal_alert_in_plaintext_ends_no_handshake() {
+    let of_server = [
+        SERVER_HELLO,
+        CERTIFICATE,
+        SERVER_KEY_EXCHANGE,
+        SERVER_HELLO_DONE,
+        FINISHED,
+    ];
+    let of_client = [
+        CLIENT_HELLO,
+        CERTIFICATE,
+        CLIENT_KEY_EXCHANGE,
+        CERTIFICATE_VERIFY,
+        FINISHED,
+    ];
+    for (start, kinds) in [(client as fn(_) -> _, of_server), (server, of_client)] {
+        for before in kinds
+            .map(Part::Message)
+            .into_iter()
+            .chain([Part::ChangeCipherSpec])
+        {
+            let mut peer = honest();
+            peer.forged = vec![(before, record(ALERT, 0, 90, &[2, 40]))];
+            let mut session: Session = start(peer);
+            assert_connected(&mut session);
+            let alert = session.subject.dtls.poll_alert().expect("the alert");
+            assert_eq!((alert.level(), alert.description()), (2, 40));
+            assert!(!alert.is_protected());
+        }
+    }
+}
+
+#[test]
+fn a_verify_request_after_the_server_hello_changes_nothing() {
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xff, 1, 7]);
+    for before in [
+        Part::Message(CERTIFICATE),
+        Part::Message(SERVER_KEY_EXCHANGE),
+        Part::Message(SERVER_HELLO_DONE),
+        Part::ChangeCipherSpec,
+        Part::Message(FINISHED),
+    ] {
+        for number in 0..6 {
+            let mut request = request.clone();
+            request[5] = number;
+            let mut peer = honest();
+            peer.forged = vec![(before, record(HANDSHAKE, 0, 90, &request))];
+            assert_connected(&mut client(peer));
+        }
     }
 }
 
@@ -723,7 +820,11 @@ fn a_changed_record_is_dropped_and_changes_nothing() {
 
 #[test]
 fn nothing_in_plaintext_counts_after_the_handshake() {
-    for mut session in [client(honest()), server(honest())] {
+    // Alerts that are not protected can only count before there are keys.
+    let config = || config().ignore_unprotected_alerts(false);
+    let client = Session::accept(honest(), with_certificate(config(), true));
+    let server = Session::connect(honest(), with_certificate(config(), false));
+    for mut session in [client, server] {
         let finished = message(FINISHED, 5, &[0; 12]);
         for (content_type, content) in [
             (APPLICATION_DATA, &b"plaintext"[..]),

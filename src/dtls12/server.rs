@@ -29,7 +29,7 @@ use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::{CertificateAuth, Refusal, proof_alert};
 use crate::dtls12::client::LocalEvent;
-use crate::dtls12::context::AuthMode;
+use crate::dtls12::context::{AuthMode, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
@@ -1605,7 +1605,7 @@ fn select_certificate_request_sig_algs(
 /// On failure we derive a random dummy of fixed length so the handshake proceeds
 /// identically to a valid-identity flow (no timing oracle) and the Finished MAC
 /// is guaranteed to mismatch — not merely likely to.
-fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<Vec<u8>, Error> {
+fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<PreSharedKey, Error> {
     server.engine.note_psk_lookup(server.last_now);
     let identity = &server.defragment_buffer[identity_range];
     trace!("PSK identity ({} bytes)", identity.len());
@@ -1615,7 +1615,8 @@ fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<Vec<
         .config()
         .psk_resolver()
         .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
-        .resolve(identity);
+        .resolve(identity)
+        .and_then(PreSharedKey::new);
 
     server.psk_valid = Some(resolved.is_some());
 
@@ -1624,7 +1625,7 @@ fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<Vec<
         return Ok(psk);
     }
     let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;
-    Ok(dummy.to_vec())
+    Ok(PreSharedKey::from(dummy))
 }
 
 #[cfg(test)]

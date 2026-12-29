@@ -244,7 +244,11 @@ impl HybridClientHello {
 
     /// Apply an HVR cookie after the server has selected DTLS 1.2.
     pub fn set_legacy_cookie(&mut self, cookie: Cookie, config: &Config) {
+        let has_replaced_offer = !self.cookie.is_empty();
         self.cookie = cookie;
+        if has_replaced_offer {
+            return;
+        }
         // DTLS 1.3 requires an empty legacy cookie, so stop advertising it.
         self.extensions.retain(|ext| {
             ext.extension_type != ExtensionType::SupportedVersions
