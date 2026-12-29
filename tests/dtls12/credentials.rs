@@ -16,7 +16,9 @@ use CertificateType::{RawPublicKey, X509};
 
 use crate::common::{DrainedOutputs, SERVER_HELLO, drain_outputs, handshake_body_mut};
 use crate::common::{raw_key_pair, server_key_exchange_body_mut};
-use crate::ossl_helper::{CertificateTypes, DtlsCertOptions, DtlsEvent, OsslDtlsCert};
+use crate::ossl_helper::{
+    CertificateTypes, DtlsCertOptions, DtlsEvent, DtlsPKeyType, OsslDtlsCert,
+};
 use crate::ossl_helper::{OsslDtlsImpl, set_certificate_types};
 
 const CLIENT_HELLO: u8 = 1;
@@ -880,7 +882,14 @@ fn a_raw_public_key_has_to_belong_to_its_private_key() {
 
 /// An identity that OpenSSL has.
 fn ossl_identity() -> (Identity, OsslDtlsCert) {
-    let cert = OsslDtlsCert::new(DtlsCertOptions::default());
+    ossl_identity_with(DtlsPKeyType::EcDsaP256)
+}
+
+fn ossl_identity_with(pkey_type: DtlsPKeyType) -> (Identity, OsslDtlsCert) {
+    let cert = OsslDtlsCert::new(DtlsCertOptions {
+        pkey_type,
+        ..DtlsCertOptions::default()
+    });
     let private_key = cert.pkey.private_key_to_der().expect("private key");
     let identity = Identity {
         public_key: cert.pkey.public_key_to_der().expect("public key"),
@@ -993,6 +1002,62 @@ fn both_types_work_with_openssl_in_both_roles() {
             }
         }
     }
+}
+
+/// Both sign with the only hash that OpenSSL lists. It need not be that of the cipher suite, nor go with
+/// the curve of a key, so the digest can be longer or shorter than the order of the curve (RFC 5246,
+/// section 7.4.8, and RFC 8422, section 5.10).
+#[test]
+fn openssl_and_we_sign_with_each_hash_and_curve() {
+    use DtlsPKeyType::{EcDsaP256, EcDsaP384};
+
+    let suites = [
+        (
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+        ),
+        (
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
+        ),
+    ];
+    let mut passes = 0;
+    for active in [true, false] {
+        for (name, suite) in suites {
+            for (hash, of_hash) in [("ECDSA+SHA256", 256), ("ECDSA+SHA384", 384)] {
+                for (our_curve, theirs) in [
+                    (256, EcDsaP256),
+                    (256, EcDsaP384),
+                    (384, EcDsaP256),
+                    (384, EcDsaP384),
+                ] {
+                    // A key of aws-lc-rs signs with the hash of its own curve only.
+                    if cfg!(feature = "aws-lc-rs") && our_curve != of_hash {
+                        continue;
+                    }
+                    let what = format!("client {active}, {name}, {hash}, {our_curve}, {theirs:?}");
+                    let ours = if our_curve == 256 {
+                        EcDsaP256
+                    } else {
+                        EcDsaP384
+                    };
+                    let (us, _) = ossl_identity_with(ours);
+                    let (peer, cert) = ossl_identity_with(theirs);
+                    let mut ossl = OsslDtlsImpl::new_configured(cert, name, |ctx| {
+                        ctx.set_sigalgs_list(hash).expect("a signature algorithm");
+                    })
+                    .expect("OpenSSL endpoint");
+                    let (credentials, _) = us.credentials(&[X509], &peer);
+                    let config = Config::builder().dtls12_cipher_suites(&[suite]);
+                    let mut dtls_rs = endpoint_with(config, credentials, active);
+                    let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
+                    assert!(passed, "{what}: {outputs:?}");
+                    passes += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(passes, if cfg!(feature = "aws-lc-rs") { 16 } else { 32 });
 }
 
 /// A server that only knows certificates may ask for one that the client does not have. The

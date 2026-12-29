@@ -34,8 +34,8 @@ use crate::dtls12::message::serialize_host_name;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
-use crate::dtls12::message::{DigitallySigned, SelectedTypes};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
+use crate::dtls12::message::{HashAlgorithm, SelectedTypes};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::records::{Datagram, MAX_CONTENT};
 use crate::timer::HandshakeTimers;
@@ -92,12 +92,9 @@ pub struct Client {
     /// What the verifier calls the server.
     peer_name: Option<String>,
 
-    /// Whether we send a CertificateVerify: we have what the server asked for
-    certificate_verify: bool,
-
-    /// Captured session hash for Extended Master Secret (RFC 7627)
-    /// This is captured after ServerHelloDone to include the correct handshake messages
-    captured_session_hash: Option<Buf>,
+    /// The hash of the CertificateVerify that we send. `None` if we send none: the server did not ask, or
+    /// we do not have what it asked for.
+    certificate_verify: Option<HashAlgorithm>,
 
     /// The last now we seen
     last_now: Instant,
@@ -152,8 +149,7 @@ impl Client {
             peer_name: None,
             defragment_buffer,
             certificate_requested: false,
-            certificate_verify: false,
-            captured_session_hash: None,
+            certificate_verify: None,
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
@@ -200,8 +196,7 @@ impl Client {
             peer_name: None,
             defragment_buffer,
             certificate_requested: false,
-            certificate_verify: false,
-            captured_session_hash: None,
+            certificate_verify: None,
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
@@ -632,6 +627,7 @@ impl State {
 
         // PSK suites skip Certificate; go directly to ServerKeyExchange
         if cs.is_psk() {
+            client.engine.run_transcript([]);
             Ok(Self::AwaitServerKeyExchange)
         } else {
             Ok(Self::AwaitCertificate)
@@ -647,6 +643,10 @@ impl State {
         {
             return refuse(client, refusal.alert, refusal.error);
         }
+        // Only now it is known which key signs for us.
+        let crypto = client.engine.crypto_context();
+        let signed = crypto.private_key_supported_hash_algorithms();
+        client.engine.run_transcript(signed);
 
         let maybe = client
             .engine
@@ -826,18 +826,13 @@ impl State {
         // unwrap: is ok because we verify the order of the flight
         let cert_der = client.server_certificates.first().unwrap();
 
-        // Create a temporary DigitallySigned for verification (we only need the algorithm)
-        let temp_signed = DigitallySigned {
-            algorithm: signature_algorithm,
-            signature_range: 0..signature_bytes.len(),
-        };
-
-        let verified = client.engine.crypto_context().verify_signature(
-            &signed_data,
-            &temp_signed,
-            signature_bytes,
-            cert_der,
-        );
+        let provider = client.engine.config().crypto_provider();
+        let digest = provider.digest(signature_algorithm.hash, &signed_data);
+        let verified = digest.and_then(|digest| {
+            let crypto = client.engine.crypto_context();
+            let signature = signature_algorithm.signature;
+            crypto.verify_signature(&digest, signature_bytes, signature, cert_der)
+        });
         if let Err(error) = verified {
             return refuse(client, proof_alert(&error, is_raw), error);
         }
@@ -1006,25 +1001,28 @@ impl State {
 
         client.certificate_requested = true;
 
-        // Check that the hash algorithm that is default fo the PrivateKey in use
-        // is one of the supported by the CertificateRequest
-        let hash_algorithm = client
-            .engine
-            .crypto_context()
-            .private_key_default_hash_algorithm();
-        let Some(hash_algorithm) = hash_algorithm else {
+        // The hash that goes with the curve of our key, or another that the server lists and the key can
+        // sign with (RFC 5246, section 7.4.8).
+        let crypto = client.engine.crypto_context();
+        let Some(own) = crypto.private_key_default_hash_algorithm() else {
             // The server asked for a type that we do not have. It decides what an empty
             // Certificate message means.
             debug!("Received CertificateRequest for a type of certificate we do not have");
             return Ok(Self::AwaitServerHelloDone);
         };
 
-        if !cr.supports_hash_algorithm(hash_algorithm) {
+        let mut usable = crypto.private_key_supported_hash_algorithms();
+        usable.retain(|hash| cr.supports_hash_algorithm(*hash));
+        let hash_algorithm = match usable.contains(&own) {
+            true => Some(own),
+            false => usable.first().copied(),
+        };
+        let Some(hash_algorithm) = hash_algorithm else {
             return Err(Error::CertificateError(
-                crate::CertificateError::UnsupportedHashAlgorithm(hash_algorithm),
+                crate::CertificateError::UnsupportedHashAlgorithm(own),
             )
             .into());
-        }
+        };
 
         debug!(
             "Server supports CertificateVerify hash algorithm: {:?}",
@@ -1032,7 +1030,7 @@ impl State {
         );
 
         debug!("Received CertificateRequest; enabling client authentication path");
-        client.certificate_verify = true;
+        client.certificate_verify = Some(hash_algorithm);
 
         Ok(Self::AwaitServerHelloDone)
     }
@@ -1052,6 +1050,7 @@ impl State {
         };
 
         trace!("Received ServerHelloDone");
+        client.engine.keep_transcript(client.certificate_verify);
 
         let cipher_suite = client.engine.cipher_suite().ok_or(Error::InvalidState(
             crate::InvalidStateError::NoCipherSuiteSelected,
@@ -1112,21 +1111,30 @@ impl State {
             handshake_create_client_key_exchange,
         )?;
 
-        // Capture session hash now for Extended Master Secret (RFC 7627)
-        // At this point, the session hash includes: ClientHello, ServerHello, Certificate,
-        // ServerKeyExchange, CertificateRequest, ServerHelloDone, Certificate, ClientKeyExchange
-        // This is correct per RFC 7627 - session hash should include messages
-        // up to and including ClientKeyExchange
+        // The session hash is of all messages up to and including ClientKeyExchange (RFC 7627, section 3).
         let cipher_suite = client.engine.cipher_suite().ok_or(Error::InvalidState(
             crate::InvalidStateError::NoCipherSuiteSelected,
         ))?;
 
         let suite_hash = cipher_suite.hash_algorithm();
-        let mut buf = Buf::new();
-        client.engine.transcript_hash(suite_hash, &mut buf);
-        client.captured_session_hash = Some(buf);
+        let session_hash = client.engine.transcript_digest(suite_hash);
+        let session_hash = session_hash.map_err(Error::CryptoError)?;
+        let mut out = client.engine.pop_buffer();
+        let mut scratch = client.engine.pop_buffer();
+        client
+            .engine
+            .crypto_context_mut()
+            .derive_extended_master_secret(
+                session_hash.as_ref(),
+                suite_hash,
+                &mut out,
+                &mut scratch,
+            )
+            .map_err(Error::CryptoError)?;
+        client.engine.push_buffer(out);
+        client.engine.push_buffer(scratch);
 
-        if client.certificate_verify {
+        if client.certificate_verify.is_some() {
             Ok(Self::SendCertificateVerify)
         } else {
             Ok(Self::SendChangeCipherSpec)
@@ -1137,10 +1145,15 @@ impl State {
         debug!("Sending CertificateVerify");
 
         // Send the certificate verify message
-        client.engine.create_handshake(
-            MessageType::CertificateVerify,
-            handshake_create_certificate_verify,
-        )?;
+        let hash = client.certificate_verify.ok_or(Error::CryptoError(
+            crate::CryptoError::NoPrivateKeyConfigured,
+        ))?;
+        client
+            .engine
+            .create_handshake(MessageType::CertificateVerify, |body, engine| {
+                handshake_create_certificate_verify(body, engine, hash)
+            })?;
+        client.engine.keep_transcript(None);
 
         Ok(Self::SendChangeCipherSpec)
     }
@@ -1182,28 +1195,8 @@ impl State {
         let client_random_buf = client_random_buf_b;
         let server_random_buf = server_random_buf_b;
 
-        // Derive master secret (use EMS if negotiated)
-        let suite_hash = cipher_suite.hash_algorithm();
-
-        // Use the captured session hash from when ServerHelloDone was received
-        let session_hash = client
-            .captured_session_hash
-            .as_ref()
-            .ok_or(Error::InvalidState(
-                crate::InvalidStateError::ExtendedMasterSecretSessionHashMissing,
-            ))?;
-        trace!(
-            "Using captured session hash for Extended Master Secret (length: {})",
-            session_hash.len()
-        );
         let mut out = client.engine.pop_buffer();
         let mut scratch = client.engine.pop_buffer();
-        client
-            .engine
-            .crypto_context_mut()
-            .derive_extended_master_secret(session_hash, suite_hash, &mut out, &mut scratch)
-            .map_err(Error::CryptoError)?;
-
         // Derive the encryption/decryption keys
         let keys = client
             .engine
@@ -1586,17 +1579,12 @@ fn resolve_psk(engine: &mut Engine) -> Result<Vec<u8>, Error> {
     Ok(identity)
 }
 
-fn handshake_create_certificate_verify(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
-    // The hash algorithm to use is the default for the private key type, not
-    // the one negotiated to use with the selected cipher suite. I.e.
-    // if we negotiate ECDHE_ECDSA_AES256_GCM_SHA384, we are gogin to use
-    // SHA384 for the signature of the main crypto, but not for CertificateVerify
-    // where a private key using P256 curve means we use SHA256.
-    // unwrap: CertificateVerify only sent for certificate-based suites
-    let hash_alg = engine
-        .crypto_context()
-        .private_key_default_hash_algorithm()
-        .unwrap();
+/// `hash_alg` need not be the hash of the cipher suite.
+fn handshake_create_certificate_verify(
+    body: &mut Buf,
+    engine: &mut Engine,
+    hash_alg: HashAlgorithm,
+) -> Result<(), Error> {
     debug!("Using hash algorithm for signature: {:?}", hash_alg);
 
     // Get the signature algorithm type
@@ -1610,10 +1598,12 @@ fn handshake_create_certificate_verify(body: &mut Buf, engine: &mut Engine) -> R
     let mut signature = engine.pop_buffer();
 
     // Sign all handshake messages
-    let handshake_data = &engine.transcript;
+    let digest = engine
+        .transcript_digest(hash_alg)
+        .map_err(Error::CryptoError)?;
     engine
         .crypto_context
-        .sign_data(handshake_data, hash_alg, &mut signature)
+        .sign_digest(&digest, &mut signature)
         .map_err(Error::CryptoError)?;
 
     debug!("Generated signature size: {} bytes", signature.len());
@@ -1927,12 +1917,12 @@ mod tests {
         }
         fn no_proof(state: State, client: &mut Client) -> Result<State, InternalError> {
             let next = certificate_states(state, client)?;
-            client.certificate_verify = false;
+            client.certificate_verify = None;
             Ok(next)
         }
         fn no_certificate(state: State, client: &mut Client) -> Result<State, InternalError> {
             let next = certificate_states(state, client)?;
-            client.certificate_verify = false;
+            client.certificate_verify = None;
             client.certificate_requested = false;
             Ok(next)
         }

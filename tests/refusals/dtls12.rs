@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use dtls::SecurityError::FatalAlert;
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm, NamedGroup, SecureRandom};
+use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
 use dtls::{
     CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
     SecurityError, SrtpProfile,
@@ -52,6 +52,16 @@ fn with_certificate(config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
+    Subject::new(Dtls::new_12(config, certificate, now), is_client, now)
+}
+
+fn with_identity(config: ConfigBuilder, identity: Identity, is_client: bool) -> Subject {
+    let now = Instant::now();
+    let config = Arc::new(config.build().expect("config"));
+    let certificate = dtls::DtlsCertificate {
+        certificate: identity.certificate,
+        private_key: identity.private_key,
+    };
     Subject::new(Dtls::new_12(config, certificate, now), is_client, now)
 }
 
@@ -295,7 +305,7 @@ fn neither_side_lists_or_takes_an_algorithm_whose_hash_the_provider_does_not_hav
     assert_connected(&mut server(honest()));
     let error = CryptoError::SignatureAlgorithmNotOfferedByClient;
     assert_refused_for(&client(honest_with_p384()), error);
-    let error = CryptoError::UnsupportedHash(HashAlgorithm::SHA384);
+    let error = CryptoError::SignatureAlgorithmNotRequested;
     assert_refused_for(&server(honest_with_p384()), error);
 }
 
@@ -304,19 +314,142 @@ fn neither_side_lists_or_takes_an_algorithm_whose_hash_the_provider_does_not_hav
 #[cfg(not(feature = "aws-lc-rs"))]
 #[test]
 fn a_server_signs_with_a_hash_that_its_provider_has() {
-    let builder = config().with_crypto_provider(provider_without_sha384());
-    let config = Arc::new(builder.build().expect("config"));
-    let Identity {
-        certificate,
-        private_key,
-    } = Identity::with_p384();
-    let certificate = dtls::DtlsCertificate {
-        certificate,
-        private_key,
-    };
-    let now = Instant::now();
-    let server = Subject::new(Dtls::new_12(config, certificate, now), false, now);
+    let config = config().with_crypto_provider(provider_without_sha384());
+    let server = with_identity(config, Identity::with_p384(), false);
     assert_connected(&mut Session::connect(honest(), server));
+}
+
+/// Where each hash of a signature goes with each of a suite, and with each curve, so the digest can be
+/// longer or shorter than the order of the curve (RFC 5246, section 7.4.8, and RFC 8422, section 5.10).
+#[test]
+fn the_hash_of_a_signature_is_not_that_of_the_suite_or_the_curve() {
+    let curves: [fn() -> Identity; 2] = [Identity::new, Identity::with_p384];
+    for suite in [ECDHE_ECDSA_AES128_GCM_SHA256, ECDHE_ECDSA_AES256_GCM_SHA384] {
+        for scheme in [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384] {
+            for (theirs, ours) in curves.iter().flat_map(|a| curves.map(|b| (a, b))) {
+                let peer = || Peer {
+                    identity: theirs(),
+                    listed: vec![scheme],
+                    requested: vec![scheme],
+                    signs_with: Some(scheme),
+                    ..honest_with(suite)
+                };
+                // A key of aws-lc-rs signs with the hash of its own curve only.
+                let ours = || {
+                    Some(ours()).filter(|o| !cfg!(feature = "aws-lc-rs") || o.scheme() == scheme)
+                };
+                if let Some(ours) = ours() {
+                    let client = with_identity(config(), ours, true);
+                    assert_connected(&mut Session::accept(peer(), client));
+                }
+                if let Some(ours) = ours() {
+                    let server = with_identity(config(), ours, false);
+                    assert_connected(&mut Session::connect(peer(), server));
+                }
+            }
+        }
+    }
+}
+
+/// Its CertificateVerify begins with the algorithm.
+#[test]
+fn a_client_signs_with_the_hash_of_its_curve_if_the_server_lists_it() {
+    let both = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
+    for requested in [both, [both[1], both[0]]] {
+        for identity in [Identity::new(), Identity::with_p384()] {
+            let scheme = identity.scheme().to_be_bytes();
+            let mut peer = honest();
+            peer.requested = requested.to_vec();
+            let session = Session::accept(peer, with_identity(config(), identity, true));
+            assert!(session.subject.connected);
+            // Certificate, ClientKeyExchange, CertificateVerify and Finished have the numbers from 1.
+            let mut messages = session.transcript.windows(MESSAGE_HEADER + 2);
+            let verify =
+                messages.find(|m| m[0] == CERTIFICATE_VERIFY && m[4..9] == [0, 3, 0, 0, 0]);
+            assert_eq!(
+                verify.expect("a CertificateVerify")[MESSAGE_HEADER..],
+                scheme
+            );
+        }
+    }
+}
+
+/// A server only takes a signature algorithm that it listed (RFC 5246, section 7.4.8).
+#[test]
+fn a_server_refuses_a_signature_algorithm_that_it_did_not_list() {
+    let schemes = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
+    for suite in [ECDHE_ECDSA_AES128_GCM_SHA256, ECDHE_ECDSA_AES256_GCM_SHA384] {
+        for (listed, signs_with) in [(schemes[0], schemes[1]), (schemes[1], schemes[0])] {
+            let peer = Peer {
+                listed: vec![listed],
+                signs_with: Some(signs_with),
+                ..honest_with(suite)
+            };
+            let ours = match listed {
+                ECDSA_SECP256R1_SHA256 => Identity::new(),
+                _ => Identity::with_p384(),
+            };
+            let session = Session::connect(peer, with_identity(config(), ours, false));
+            assert_refused_for(&session, CryptoError::SignatureAlgorithmNotRequested);
+            let refused = session.received.last().expect("an alert");
+            assert_eq!(refused[..], record(ALERT, 0, seq(refused), &[2, 47]));
+        }
+    }
+}
+
+/// With a pre-shared key that of the suite. With certificates two, and one of ServerKeyExchange at the same
+/// time. None after Finished (RFC 5246, sections 7.4.8 and 7.4.9).
+#[test]
+fn the_messages_are_hashed_only_for_as_long_as_somebody_needs_it() {
+    for is_client in [true, false] {
+        let with_certificate = Peer {
+            requested: vec![ECDSA_SECP256R1_SHA256],
+            ..honest()
+        };
+        for (peer, limit) in [(honest_psk(), 1), (with_certificate, 3)] {
+            let counting = CountingHashes::new();
+            let subject = new(
+                &peer,
+                config().with_crypto_provider(counting.provider()),
+                is_client,
+            );
+            assert_eq!(counting.running(), 0, "before the cipher suite is known");
+            counting.most_running();
+            let session = match is_client {
+                true => Session::accept(peer, subject),
+                false => Session::connect(peer, subject),
+            };
+            assert!(session.subject.connected);
+            assert_eq!(counting.running(), 0, "after the handshake");
+            let most = counting.most_running();
+            assert!((1..=limit).contains(&most), "{most}");
+        }
+    }
+}
+
+/// The hash of the suite is SHA-256, and each key can sign with SHA-384. It stops once the server has not
+/// asked for a signature, or the signature is made or checked.
+#[test]
+fn the_hash_for_a_signature_stops_when_nobody_needs_it() {
+    let start = |is_client, requested| {
+        let counting = CountingHashes::new();
+        let config = config().with_crypto_provider(counting.provider());
+        let subject = with_identity(config, Identity::with_p384(), is_client);
+        let peer = Peer {
+            requested,
+            without_messages: vec![FINISHED],
+            ..honest_with_p384()
+        };
+        let session = match is_client {
+            true => Session::accept(peer, subject),
+            false => Session::connect(peer, subject),
+        };
+        assert_eq!(session.subject.error, None);
+        counting.running()
+    };
+    assert_eq!(start(true, vec![]), 1);
+    assert_eq!(start(true, vec![ECDSA_SECP384R1_SHA384]), 1);
+    assert_eq!(start(false, vec![]), 1);
 }
 
 #[test]
@@ -1191,6 +1324,37 @@ fn the_finished_to_expect_is_computed_once_when_finished_has_come() {
         assert!(session.subject.error.is_some());
         assert_eq!(counting.count(), before + 1);
     }
+}
+
+/// RFC 5246, section 7.4.8: it is of all messages before it. No other record leads to a hash of them.
+#[test]
+fn the_hash_of_what_a_client_signs_is_computed_once() {
+    let counting = CountingHashes::new();
+    let config = config().with_crypto_provider(counting.provider());
+    let mut peer = honest();
+    peer.without_messages = vec![CERTIFICATE_VERIFY, FINISHED];
+    let mut session = Session::connect(peer, with_certificate(config, false));
+    let before = counting.count();
+    let others = [
+        record(HANDSHAKE, 0, 90, &[]),
+        record(CHANGE_CIPHER_SPEC, 0, 91, &[1]),
+        // Not the next one: that is 3, after ClientHello, Certificate and ClientKeyExchange.
+        record(
+            HANDSHAKE,
+            0,
+            92,
+            &message(CERTIFICATE_VERIFY, 4, &[4, 3, 0, 1, 0]),
+        ),
+    ];
+    session.subject.give(&others.concat().repeat(20));
+    assert_eq!(session.subject.error, None);
+    assert_eq!(counting.count(), before);
+
+    let forged = message(CERTIFICATE_VERIFY, 3, &[4, 3, 0, 1, 0]);
+    session.give(HANDSHAKE, 0, &forged);
+    assert!(session.subject.error.is_some());
+    // SHA-256 and SHA-384, as only the message says which
+    assert_eq!(counting.count(), before + 2);
 }
 
 #[test]

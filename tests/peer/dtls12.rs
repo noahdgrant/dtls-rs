@@ -139,7 +139,8 @@ pub struct Session {
     pub peer: Peer,
     pub subject: Subject,
     is_client: bool,
-    transcript: Vec<u8>,
+    /// The handshake messages of both sides.
+    pub transcript: Vec<u8>,
     message_seq: u16,
     messages: Messages,
     /// Records of dtls-rs that were not read yet.
@@ -265,11 +266,10 @@ impl Session {
 
     fn send_client_hello(&mut self, cookie: &[u8]) {
         let peer = &self.peer;
-        let schemes = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
         let extensions = peer.extensions(&[
             (EXTENDED_MASTER_SECRET, vec![]),
             (SUPPORTED_GROUPS, with_len::<2>(&SECP256R1.to_be_bytes())),
-            (SIGNATURE_ALGORITHMS, list(&schemes)),
+            (SIGNATURE_ALGORITHMS, list(&peer.listed)),
         ]);
         let mut hello = peer.version.to_be_bytes().to_vec();
         hello.extend(peer.random);
@@ -349,6 +349,8 @@ impl Session {
                 return None;
             }
             assert!(is_signed(&certificate, &signed, &signature));
+            let scheme = u16::from_be_bytes([signature[0], signature[1]]);
+            assert!(self.peer.requested.contains(&scheme));
         }
         self.read_finished(&master)?;
         self.finish(&master);

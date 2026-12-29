@@ -229,6 +229,13 @@ impl Digest {
         fits.then_some(Digest { algorithm, bytes })
     }
 
+    /// The hash of what `context` got so far, which is of this algorithm.
+    pub(crate) fn of(algorithm: HashAlgorithm, context: &dyn HashContext) -> Option<Self> {
+        let mut bytes = Buf::new();
+        context.clone_and_finalize(&mut bytes);
+        Digest::new(algorithm, &bytes)
+    }
+
     /// The hash that this is of.
     pub fn algorithm(&self) -> HashAlgorithm {
         self.algorithm
@@ -797,9 +804,7 @@ impl CryptoProvider {
             .create_hash(algorithm)
             .ok_or(CryptoError::UnsupportedHash(algorithm))?;
         hash.update(data);
-        let mut bytes = Buf::new();
-        hash.clone_and_finalize(&mut bytes);
-        Digest::new(algorithm, &bytes).ok_or(CryptoError::UnsupportedHash(algorithm))
+        Digest::of(algorithm, &*hash).ok_or(CryptoError::UnsupportedHash(algorithm))
     }
 
     pub(crate) fn has_hash(&self, algorithm: HashAlgorithm) -> bool {

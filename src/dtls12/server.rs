@@ -104,9 +104,6 @@ pub struct Server {
     /// Buffer for defragmenting handshakes
     defragment_buffer: Buf,
 
-    /// Captured session hash for Extended Master Secret (RFC 7627)
-    captured_session_hash: Option<Buf>,
-
     /// Whether the PSK identity resolved to a real key.
     ///
     /// `None` until the PSK ClientKeyExchange is processed. Non-PSK handshakes
@@ -199,12 +196,20 @@ impl Server {
             peer_name: None,
             psk_identity: None,
             defragment_buffer,
-            captured_session_hash: None,
             psk_valid: None,
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
         }
+    }
+
+    /// The signature algorithms that a CertificateRequest lists: those of the client that we have, or all
+    /// that we have if there are none.
+    fn requested_signature_algorithms(&self) -> SignatureAndHashAlgorithmVec {
+        let ours = self.engine.crypto_context().signature_algorithms();
+        let theirs = self.client_signature_algorithms.as_ref();
+        let both = select_certificate_request_sig_algs(theirs, &ours);
+        if both.is_empty() { ours } else { both }
     }
 
     pub fn into_client(self) -> Client {
@@ -637,6 +642,13 @@ impl State {
         server.client_supported_groups = client_supported_groups;
         server.client_signature_algorithms = client_signature_algorithms;
 
+        // If the client has to sign, it does so with one of the algorithms that we list.
+        let signed = match cs.is_psk() || !server.engine.config().require_client_certificate() {
+            true => ArrayVec::new(),
+            false => server.requested_signature_algorithms(),
+        };
+        server.engine.run_transcript(signed.iter().map(|a| a.hash));
+
         // Proceed to send the server flight
         trace!("Extended Master Secret enabled");
         Ok(Self::SendServerHello)
@@ -832,10 +844,7 @@ impl State {
 
     fn send_certificate_request(self, server: &mut Server) -> Result<Self, InternalError> {
         debug!("Sending CertificateRequest");
-        // Select CertificateRequest.signature_algorithms as intersection of client's list and our supported
-        let ours = server.engine.crypto_context().signature_algorithms();
-        let sig_algs =
-            select_certificate_request_sig_algs(server.client_signature_algorithms.as_ref(), &ours);
+        let sig_algs = server.requested_signature_algorithms();
         debug!(
             "CertificateRequest will advertise {} signature algorithms",
             sig_algs.len()
@@ -844,7 +853,7 @@ impl State {
         server
             .engine
             .create_handshake(MessageType::CertificateRequest, move |body, _| {
-                handshake_serialize_certificate_request(body, &sig_algs, &ours)
+                handshake_serialize_certificate_request(body, sig_algs)
             })?;
 
         Ok(Self::SendServerHelloDone)
@@ -1034,11 +1043,10 @@ impl State {
                 .map_err(Error::CryptoError)?;
         }
 
-        // Capture session hash for EMS now (up to ClientKeyExchange)
+        // The session hash is of all messages up to and including ClientKeyExchange (RFC 7627, section 3).
         let suite_hash = suite.hash_algorithm();
-        let mut buf = Buf::new();
-        server.engine.transcript_hash(suite_hash, &mut buf);
-        server.captured_session_hash = Some(buf);
+        let session_hash = server.engine.transcript_digest(suite_hash);
+        let session_hash = session_hash.map_err(Error::CryptoError)?;
 
         // Derive master secret and keys (needed to decrypt client's Finished)
         let client_random_buf = {
@@ -1053,19 +1061,17 @@ impl State {
             b
         };
 
-        let session_hash = server
-            .captured_session_hash
-            .as_ref()
-            .ok_or(Error::InvalidState(
-                crate::InvalidStateError::ExtendedMasterSecretSessionHashMissing,
-            ))?;
-
         let mut out = server.engine.pop_buffer();
         let mut scratch = server.engine.pop_buffer();
         server
             .engine
             .crypto_context_mut()
-            .derive_extended_master_secret(session_hash, suite_hash, &mut out, &mut scratch)
+            .derive_extended_master_secret(
+                session_hash.as_ref(),
+                suite_hash,
+                &mut out,
+                &mut scratch,
+            )
             .map_err(Error::CryptoError)?;
 
         let keys = server
@@ -1085,10 +1091,6 @@ impl State {
         server.engine.push_buffer(out);
         server.engine.push_buffer(scratch);
 
-        trace!(
-            "Captured session hash length for EMS: {}",
-            session_hash.len()
-        );
         trace!("Derived session keys (EMS) and ready to verify Finished");
 
         if !server.client_certificates.is_empty() {
@@ -1099,10 +1101,14 @@ impl State {
     }
 
     fn await_certificate_verify(self, server: &mut Server) -> Result<Self, InternalError> {
-        // Get handshake data BEFORE processing CertificateVerify message
-        // According to TLS spec, signature is over all handshake messages
-        // up to but not including CertificateVerify
-        let signed_len = server.engine.transcript().len();
+        if !server.engine.has_awaited_handshake() {
+            // Stay in same state
+            return Ok(self);
+        }
+
+        // The signature is over all handshake messages before this one (RFC 5246, section 7.4.8). Only
+        // the message itself says which hash it is with.
+        let digests: ArrayVec<_, 2> = server.engine.transcript_digests().collect();
 
         let maybe = server.engine.next_handshake(
             MessageType::CertificateVerify,
@@ -1137,24 +1143,27 @@ impl State {
             .into());
         }
 
-        // Create temp DigitallySigned for verification
-        let temp_signed = crate::dtls12::message::DigitallySigned {
-            algorithm: signature_algorithm,
-            signature_range: 0..signature_bytes.len(),
+        let hash = signature_algorithm.hash;
+        let requested = server.requested_signature_algorithms();
+        let verified = if !requested.contains(&signature_algorithm) {
+            Err(crate::CryptoError::SignatureAlgorithmNotRequested)
+        } else if let Some(digest) = digests.iter().find(|d| d.algorithm() == hash) {
+            server.engine.crypto_context().verify_signature(
+                digest,
+                signature_bytes,
+                signature_algorithm.signature,
+                &server.client_certificates[0],
+            )
+        } else {
+            Err(crate::CryptoError::UnsupportedHash(hash))
         };
-
-        let verified = server.engine.crypto_context().verify_signature(
-            &server.engine.transcript()[..signed_len],
-            &temp_signed,
-            signature_bytes,
-            &server.client_certificates[0],
-        );
         if let Err(error) = verified {
             let is_raw = server.engine.crypto_context().peer_has_raw_public_key();
             return refuse(server, proof_alert(&error, is_raw), error);
         }
 
         debug!("Client CertificateVerify verified successfully");
+        server.engine.keep_transcript(None);
 
         let crypto = server.engine.crypto_context();
         if crypto
@@ -1521,9 +1530,12 @@ fn handshake_create_server_key_exchange(
             let mut signature = engine.pop_buffer();
 
             trace!("SKE signature hash: {:?}", hash_alg);
+            let provider = engine.config().crypto_provider();
+            let digest = provider.digest(hash_alg, &signed_data);
+            let digest = digest.map_err(Error::CryptoError)?;
             engine
                 .crypto_context
-                .sign_data(&signed_data, hash_alg, &mut signature)
+                .sign_digest(&digest, &mut signature)
                 .map_err(Error::CryptoError)?;
 
             // unwrap: safe because init_ecdh_server() above sets key_exchange = Some(...).
@@ -1556,29 +1568,15 @@ fn handshake_create_server_key_exchange(
 
 fn handshake_serialize_certificate_request(
     body: &mut Buf,
-    sig_algs: &SignatureAndHashAlgorithmVec,
-    ours: &[SignatureAndHashAlgorithm],
+    sig_algs: SignatureAndHashAlgorithmVec,
 ) -> Result<(), Error> {
     // Only advertise ECDSA_SIGN (the only supported client cert type)
     let mut cert_types = CertificateTypeVec::new();
     cert_types.push(ClientCertificateType::ECDSA_SIGN);
 
-    // If intersection is empty (e.g., client didn't advertise), fall back to our supported set
-    // Build the selected list with the capacity expected by CertificateRequest
-    let mut selected = SignatureAndHashAlgorithmVec::new();
-    if sig_algs.is_empty() {
-        for alg in ours {
-            selected.push(*alg);
-        }
-    } else {
-        for alg in sig_algs.iter() {
-            selected.push(*alg);
-        }
-    }
-
     let cert_auths: ArrayVec<DistinguishedName, 32> = ArrayVec::new();
 
-    let cr = CertificateRequest::new(cert_types, selected, cert_auths);
+    let cr = CertificateRequest::new(cert_types, sig_algs, cert_auths);
     cr.serialize(&[], body);
     Ok(())
 }
