@@ -915,6 +915,43 @@ fn a_record_is_acknowledged_if_all_of_it_was_kept() {
     }
 }
 
+/// RFC 9147, section 7: an ACK has its record numbers in order, and only of protected records. Section
+/// 5.8.4: after the handshake it is for what came after the handshake.
+#[test]
+fn an_ack_has_the_right_records_in_order() {
+    let mut session = client(honest());
+    let [ticket, update] = [(NEW_SESSION_TICKET, &[7; 20][..]), (KEY_UPDATE, &[0])].map(|one| {
+        session.message_seq += 1;
+        let message = message(one.0, session.message_seq - 1, one.1);
+        session.record(HANDSHAKE, DATA_EPOCH, &message)
+    });
+    assert_eq!(acknowledged(&mut session), []);
+    session.subject.give(&update);
+    session.subject.give(&ticket);
+    assert_eq!(acknowledged(&mut session), [(3, 0), (3, 1)]);
+
+    let mut session = server(honest());
+    let last = session.message_seq - 1;
+    let of_flight = acknowledged(&mut session);
+    assert_eq!(of_flight, [(2, 0), (2, 1), (2, 2)]);
+    // A certificate that came before, and then something new.
+    let old = message(CERTIFICATE, last - 2, &[7; 20]);
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &old);
+    session.update_keys();
+    assert_eq!(acknowledged(&mut session)[of_flight.len()..], [(3, 0)]);
+}
+
+/// RFC 9147, section 7.1: what comes after a gap is acknowledged at once.
+#[test]
+fn a_gap_is_answered_with_an_ack_at_once() {
+    let mut peer = honest();
+    peer.gap_before = Some(CERTIFICATE);
+    let mut session = client(peer);
+    assert_eq!(session.subject.error, None);
+    // It has EncryptedExtensions, and no time has passed.
+    assert!(acknowledged(&mut session).contains(&(2, 0)));
+}
+
 /// A KeyUpdate changes the keys and not what waits, as that was acknowledged.
 #[test]
 fn a_ticket_from_before_a_key_update_is_still_there_after_it() {

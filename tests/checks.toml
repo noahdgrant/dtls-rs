@@ -3171,3 +3171,70 @@ tests = [
 file = "src/reassembly.rs"
 code = 'self.missing -= usize::from(*byte & bit(at) == 0);'
 broken = 'self.missing = self.total - end;'
+
+[[check]]
+name = "13-ack-newest"
+what = "A record that comes when the ACK is full takes the place of the oldest"
+rfc = "RFC 9147, section 7.1"
+tests = ["dtls13::ack::the_last_flight_is_acknowledged_however_often_it_came"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.received_record_numbers.remove(0);'
+broken = 'return Ok(());'
+
+[[check]]
+name = "13-ack-order"
+what = "The record numbers of an ACK are in increasing order"
+rfc = "RFC 9147, section 7"
+tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'record_numbers.sort_unstable();'
+broken = '{}'
+
+[[check]]
+name = "13-ack-protected"
+what = "Only protected records are acknowledged"
+rfc = "RFC 9147, section 7"
+tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'epoch >= FIRST_DATA_EPOCH || epoch > 0 && !self.release_app_data'
+broken = 'epoch >= FIRST_DATA_EPOCH || !self.release_app_data'
+
+[[check]]
+name = "13-ack-protected/old-epoch"
+what = "Records of the handshake are listed after it"
+rfc = "RFC 9147, section 5.8.4"
+tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'epoch >= FIRST_DATA_EPOCH || epoch > 0 && !self.release_app_data'
+broken = 'epoch > 0'
+
+[[check]]
+name = "13-ack-of-handshake"
+what = "What is acknowledged after the handshake came after it"
+rfc = "RFC 9147, section 5.8.4"
+tests = ["refusals::dtls13::an_ack_has_the_right_records_in_order"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.received_record_numbers.clear();'
+broken = '{}'
+
+[[check]]
+name = "13-ack-gap"
+what = "What comes after a gap is acknowledged at once"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_gap_is_answered_with_an_ack_at_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'let delay = if '
+code = 'self.handshakes.has_gap()'
+broken = 'false'

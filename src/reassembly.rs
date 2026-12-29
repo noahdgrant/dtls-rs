@@ -480,6 +480,34 @@ mod tests {
     }
 
     #[test]
+    fn a_gap_is_something_missing_before_what_has_come() {
+        // What has come, whether the awaited message is not whole, and whether there is a gap.
+        type Case<'a> = (&'a [Fragment<'a>], bool, bool);
+        let cases: [Case; 8] = [
+            (&[], false, false),
+            (&[fragment(0, 4, 0, b"ab")], true, false),
+            (&[fragment(0, 4, 2, b"cd")], true, true),
+            (
+                &[fragment(0, 4, 0, b"a"), fragment(0, 4, 2, b"c")],
+                true,
+                true,
+            ),
+            (&[whole(0, b"abcd")], false, false),
+            (&[whole(1, b"abcd")], true, true),
+            (&[fragment(0, 4, 0, b"ab"), whole(1, b"abcd")], true, true),
+            (&[whole(0, b"abcd"), whole(2, b"abcd")], false, false),
+        ];
+        for (number, (fragments, is_incomplete, has_gap)) in cases.iter().enumerate() {
+            let mut parts = Reassembly::new(1000);
+            for fragment in *fragments {
+                assert_eq!(parts.insert(2, fragment), Ok(Seen::Kept));
+            }
+            assert_eq!(parts.is_incomplete(), *is_incomplete, "case {number}");
+            assert_eq!(parts.has_gap(), *has_gap, "case {number}");
+        }
+    }
+
+    #[test]
     fn a_discarded_message_is_awaited_again() {
         let mut parts = Reassembly::new(1000);
         parts.insert(0, &whole(0, b"wrong")).expect("take it");

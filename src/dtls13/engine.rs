@@ -474,9 +474,14 @@ impl Engine {
             return Ok(());
         }
         let number = (u64::from(epoch), sequence.sequence_number);
-        let is_listed = self.received_record_numbers.try_push(number).is_ok();
+        if self.received_record_numbers.is_full() {
+            // RFC 9147, section 7.1: those that were not acknowledged yet matter more. A flight can come
+            // several times before its ACK, and each time under new numbers.
+            self.received_record_numbers.remove(0);
+        }
+        self.received_record_numbers.push(number);
         // RFC 9147, section 7: the ACK of a message after the handshake may have been lost.
-        datagram.needs_ack |= is_listed && has_old && self.release_app_data;
+        datagram.needs_ack |= has_old && self.release_app_data;
         Ok(())
     }
 
@@ -1440,11 +1445,6 @@ impl Engine {
             return Ok(());
         }
         let mut record_numbers = self.received_record_numbers.clone();
-        if record_numbers.is_full() {
-            // There has to be room for the next ones. The peer sends again what it does not get to know of,
-            // and that is listed then.
-            self.received_record_numbers.clear();
-        }
         self.create_ack(2, false, &mut record_numbers)
     }
 
@@ -2612,7 +2612,7 @@ mod tests {
     }
 
     #[test]
-    fn a_full_ack_list_keeps_its_entries() {
+    fn the_newest_record_is_always_in_the_ack_list() {
         let mut sender = protected_test_engine();
         let mut peer = protected_test_engine();
         let numbers: ArrayVec<(u64, u64), 32> = (100..132).map(|seq| (3, seq)).collect();
@@ -2622,8 +2622,8 @@ mod tests {
         for packet in engine_packets(&mut sender, Instant::now()) {
             peer.take_datagram(&packet).expect("take the KeyUpdate");
         }
-        assert!(peer.has_complete_handshake(MessageType::KeyUpdate));
-        assert_eq!(peer.received_record_numbers, numbers);
+        assert_eq!(peer.received_record_numbers[..31], numbers[1..]);
+        assert_eq!(peer.received_record_numbers.last(), Some(&(3, 0)));
     }
 
     #[test]

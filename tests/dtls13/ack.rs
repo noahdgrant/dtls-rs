@@ -145,3 +145,67 @@ fn final_flight_recovers_after_lost_ack() {
         assert_connection_survives(&mut client, &mut server, now);
     }
 }
+
+/// A client with a chain of certificates, and a server, over a link that loses the last datagram of the
+/// last flight, which has the Finished, this many times. How many datagrams that flight has.
+fn connect_with_lost_finished(chain: usize, times: usize) -> usize {
+    let mut now = Instant::now();
+    let certificate = || generate_self_signed_certificate().expect("certificate");
+    let config = || Config::builder().mtu(220).max_queue_tx(200);
+    let chain = (0..chain).map(|_| certificate().certificate.to_vec());
+    let client = config().intermediates(chain).build();
+    let server = config().build();
+    let mut client = Dtls::new_13(Arc::new(client.expect("config")), certificate(), now);
+    let mut server = Dtls::new_13(Arc::new(server.expect("config")), certificate(), now);
+    client.set_active(true);
+
+    let (mut client_connected, mut server_connected) = (false, false);
+    let (mut lost, mut len) = (0, 0);
+    for _ in 0..30 {
+        server.handle_timeout(now).expect("the server goes on");
+        client.handle_timeout(now).expect("the client goes on");
+        loop {
+            let mut flights = vec![drain_outputs(&mut client)];
+            let to_client = drain_outputs(&mut server);
+            server_connected |= to_client.connected;
+            let is_quiet = flights[0].packets.is_empty() && to_client.packets.is_empty();
+            for packet in to_client.packets {
+                client.handle_packet(&packet).expect("accept a datagram");
+                flights.push(drain_outputs(&mut client));
+            }
+            for mut flight in flights {
+                client_connected |= flight.connected;
+                if client_connected && !flight.packets.is_empty() && lost < times {
+                    len = len.max(flight.packets.len());
+                    flight.packets.pop();
+                    lost += 1;
+                }
+                for packet in flight.packets {
+                    server.handle_packet(&packet).expect("accept a datagram");
+                }
+            }
+            if is_quiet {
+                break;
+            }
+        }
+        now += Duration::from_secs(2);
+    }
+    assert_eq!(lost, times);
+    assert!(client_connected && server_connected);
+    assert!(drain_outputs(&mut client).packets.is_empty());
+    assert_application_data(&mut client, &mut server);
+    len
+}
+
+/// RFC 9147, section 7.1: an ACK has room for the records that were not acknowledged yet, however often
+/// others came again before them.
+#[test]
+fn the_last_flight_is_acknowledged_however_often_it_came() {
+    let mut longest = 0;
+    for chain in [1, 3, 4, 6] {
+        for times in [2, 3] {
+            longest = longest.max(connect_with_lost_finished(chain, times));
+        }
+    }
+    assert!(longest >= 14);
+}
