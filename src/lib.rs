@@ -379,6 +379,7 @@ pub use crypto::{KeyingMaterial, SrtpProfile};
 mod timer;
 
 mod reassembly;
+mod records;
 
 mod rng;
 pub(crate) use rng::SeededRng;

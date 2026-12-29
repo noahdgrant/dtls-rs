@@ -6,8 +6,9 @@ use subtle::ConstantTimeEq;
 
 use crate::buffer::Buf;
 use crate::crypto::{CryptoProvider, HmacProvider};
-use crate::dtls12::message::{Body, ClientHello, Cookie, DTLSRecord, Dtls12CipherSuite, Handshake};
+use crate::dtls12::message::{Body, ClientHello, Cookie, Dtls12CipherSuite, Handshake};
 use crate::dtls12::message::{Header, HelloVerifyRequest, MessageType};
+use crate::records::{first_plain, push_header};
 use crate::types::{ContentType, ProtocolVersion, Sequence};
 use crate::{CryptoError, CryptoOperation, Error};
 
@@ -45,7 +46,6 @@ pub enum HelloVerdict {
 pub struct VerifiedClientHello {
     random: [u8; 32],
     message_seq: u16,
-    record_seq: u64,
     record: Vec<u8>,
 }
 
@@ -60,10 +60,6 @@ impl VerifiedClientHello {
 
     pub(crate) fn message_seq(&self) -> u16 {
         self.message_seq
-    }
-
-    pub(crate) fn record_seq(&self) -> u64 {
-        self.record_seq
     }
 
     pub(crate) fn record(&self) -> &[u8] {
@@ -115,10 +111,16 @@ pub fn verify_client_hello(
     address: &[u8],
     datagram: &[u8],
 ) -> HelloVerdict {
-    let Some((record, message_seq, hello, body)) = parse(datagram) else {
+    let Some(Parsed {
+        sequence,
+        message_seq,
+        hello,
+        body,
+        record,
+    }) = parse(datagram)
+    else {
         return HelloVerdict::Ignore;
     };
-    let sequence = record.sequence;
     if let Some(version) = hello.version_without_dtls12() {
         return HelloVerdict::Refuse(refuse_version(version, sequence));
     }
@@ -140,8 +142,7 @@ pub fn verify_client_hello(
         return HelloVerdict::Verified(VerifiedClientHello {
             random: hello.random.bytes,
             message_seq,
-            record_seq: sequence.sequence_number,
-            record: datagram[..record.fragment_range.end].to_vec(),
+            record: record.to_vec(),
         });
     }
     if message_seq >= MAX_VERIFY_REQUESTS {
@@ -151,7 +152,7 @@ pub fn verify_client_hello(
         .first()
         .and_then(|secret| compute_cookie(hmac, secret, address, body).ok());
     match cookie {
-        Some(cookie) => HelloVerdict::SendCookie(request_cookie(&record, message_seq, cookie)),
+        Some(cookie) => HelloVerdict::SendCookie(request_cookie(sequence, message_seq, cookie)),
         None => HelloVerdict::Ignore,
     }
 }
@@ -204,14 +205,22 @@ fn around_cookie(body: &[u8]) -> Option<[&[u8]; 2]> {
     Some([body.get(..cookie)?, body.get(suites..behind(methods)?)?])
 }
 
-/// The first record of a datagram, with the number of the message in it, and its body, if it has all of a
-/// ClientHello and nothing else.
-fn parse(datagram: &[u8]) -> Option<(DTLSRecord, u16, ClientHello, &[u8])> {
-    let (_, record) = DTLSRecord::parse(datagram, 0, 0).ok()?;
-    if record.content_type != ContentType::Handshake || record.sequence.epoch != 0 {
+/// A ClientHello, and the record that it came in.
+struct Parsed<'a> {
+    sequence: Sequence,
+    message_seq: u16,
+    hello: ClientHello,
+    body: &'a [u8],
+    record: &'a [u8],
+}
+
+/// Read the first record of a datagram, if it has all of a ClientHello and nothing else.
+fn parse(datagram: &[u8]) -> Option<Parsed<'_>> {
+    let (record, len) = first_plain(datagram)?;
+    if record.kind != ContentType::Handshake {
         return None;
     }
-    let (body, header) = Handshake::parse_header(record.fragment(datagram)).ok()?;
+    let (body, header) = Handshake::parse_header(record.content).ok()?;
     let is_whole = header.fragment_offset == 0
         && header.fragment_length == header.length
         && body.len() == header.length as usize;
@@ -219,8 +228,16 @@ fn parse(datagram: &[u8]) -> Option<(DTLSRecord, u16, ClientHello, &[u8])> {
         return None;
     }
     let (rest, hello) = ClientHello::parse(body, 0).ok()?;
-    rest.is_empty()
-        .then_some((record, header.message_seq, hello, body))
+    rest.is_empty().then_some(Parsed {
+        sequence: Sequence {
+            epoch: 0,
+            sequence_number: record.number,
+        },
+        message_seq: header.message_seq,
+        hello,
+        body,
+        record: &datagram[..len],
+    })
 }
 
 /// The alert for a client that does not have DTLS 1.2, but this version.
@@ -238,7 +255,7 @@ fn refuse(version: ProtocolVersion, sequence: Sequence, alert: u8) -> Vec<u8> {
     record(ContentType::Alert, version, sequence, &[FATAL, alert])
 }
 
-fn request_cookie(hello_record: &DTLSRecord, message_seq: u16, cookie: Cookie) -> Vec<u8> {
+fn request_cookie(sequence: Sequence, message_seq: u16, cookie: Cookie) -> Vec<u8> {
     let mut body = Buf::new();
     // The version is DTLS 1.0 whatever we support (RFC 6347, section 4.2.1).
     HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie).serialize(&mut body);
@@ -256,7 +273,6 @@ fn request_cookie(hello_record: &DTLSRecord, message_seq: u16, cookie: Cookie) -
     let mut fragment = Buf::new();
     handshake.serialize(&body, &mut fragment);
     // The record has the number of the one that it answers (the same section).
-    let sequence = hello_record.sequence;
     record(
         ContentType::Handshake,
         ProtocolVersion::DTLS1_2,
@@ -271,14 +287,8 @@ fn record(
     sequence: Sequence,
     fragment: &[u8],
 ) -> Vec<u8> {
-    let record = DTLSRecord {
-        content_type,
-        version,
-        sequence,
-        length: fragment.len() as u16,
-        fragment_range: 0..fragment.len(),
-    };
     let mut out = Buf::new();
-    record.serialize(fragment, &mut out);
+    push_header(content_type, version, sequence, fragment.len(), &mut out);
+    out.extend_from_slice(fragment);
     out.to_vec()
 }

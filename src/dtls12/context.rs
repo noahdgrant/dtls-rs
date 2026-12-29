@@ -7,17 +7,19 @@ use arrayvec::ArrayVec;
 
 use crate::CryptoError;
 use crate::SeededRng;
-use crate::buffer::{Buf, TmpBuf, ToBuf};
+use crate::buffer::Buf;
 use crate::credentials::CertificateType;
 use crate::crypto;
 use crate::crypto::SrtpProfile;
 #[cfg(feature = "cbc")]
 use crate::crypto::cbc::CbcCipher;
-use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::message::DigitallySigned;
 use crate::dtls12::message::{CurveType, Dtls12CipherSuite, HashAlgorithm};
 use crate::dtls12::message::{NamedGroup, SignatureAlgorithm};
+#[cfg(feature = "cbc")]
+use crate::records::Cbc12;
+use crate::records::{Aead12, Protection};
 use crate::sync::Arc;
 
 /// DTLS 1.2 crypto context holding negotiated keys and ciphers for a session.
@@ -34,39 +36,11 @@ pub struct CryptoContext {
     /// Group info from the key exchange (stored for reuse)
     key_exchange_group: Option<NamedGroup>,
 
-    /// Client write key
-    client_write_key: Option<Buf>,
-
-    /// Server write key
-    server_write_key: Option<Buf>,
-
-    /// Client write IV (4 bytes for AES-GCM, 12 bytes for ChaCha20-Poly1305)
-    client_write_iv: Option<Iv>,
-
-    /// Server write IV (4 bytes for AES-GCM, 12 bytes for ChaCha20-Poly1305)
-    server_write_iv: Option<Iv>,
-
-    /// Client MAC key (not used for AEAD ciphers)
-    client_mac_key: Option<Buf>,
-
-    /// Server MAC key (not used for AEAD ciphers)
-    server_mac_key: Option<Buf>,
-
     /// Master secret
     master_secret: Option<ArrayVec<u8, 128>>,
 
     /// Pre-master secret (temporary)
     pre_master_secret: Option<Buf>,
-
-    /// Client cipher
-    client_cipher: Option<Box<dyn crypto::Cipher>>,
-
-    /// Server cipher
-    server_cipher: Option<Box<dyn crypto::Cipher>>,
-
-    /// The ciphers of the client and the server, for a suite with CBC.
-    #[cfg(feature = "cbc")]
-    cbc_ciphers: Option<Box<[CbcCipher; 2]>>,
 
     /// Whether both sides want encrypt-then-MAC (RFC 7366) for a suite with CBC.
     #[cfg(feature = "cbc")]
@@ -118,18 +92,8 @@ impl CryptoContext {
             key_exchange: None,
             key_exchange_public_key: None,
             key_exchange_group: None,
-            client_write_key: None,
-            server_write_key: None,
-            client_write_iv: None,
-            server_write_iv: None,
-            client_mac_key: None,
-            server_mac_key: None,
             master_secret: None,
             pre_master_secret: None,
-            client_cipher: None,
-            server_cipher: None,
-            #[cfg(feature = "cbc")]
-            cbc_ciphers: None,
             #[cfg(feature = "cbc")]
             encrypt_then_mac: false,
             auth,
@@ -304,7 +268,7 @@ impl CryptoContext {
         Ok(())
     }
 
-    /// Derive keys for encryption/decryption
+    /// Derive the keys: what protects the records of the client, and of the server.
     pub fn derive_keys(
         &mut self,
         cipher_suite: Dtls12CipherSuite,
@@ -312,7 +276,7 @@ impl CryptoContext {
         server_random: &[u8],
         key_block: &mut Buf,
         scratch: &mut Buf,
-    ) -> Result<(), CryptoError> {
+    ) -> Result<[Box<dyn Protection>; 2], CryptoError> {
         let Some(master_secret) = &self.master_secret else {
             return Err(CryptoError::MasterSecretNotAvailable);
         };
@@ -359,49 +323,30 @@ impl CryptoContext {
             cipher_suite.hash_algorithm(),
         )?;
 
-        // Split key material
-        let mut offset = 0;
-
-        // Extract MAC keys (if used)
-        if mac_key_len > 0 {
-            self.client_mac_key = Some(key_block[offset..offset + mac_key_len].to_buf());
-            offset += mac_key_len;
-            self.server_mac_key = Some(key_block[offset..offset + mac_key_len].to_buf());
-            offset += mac_key_len;
+        // For each kind of key, that of the client comes first (RFC 5246, section 6.3)
+        #[cfg_attr(not(feature = "cbc"), allow(unused_variables))]
+        let (mac_keys, rest) = key_block.split_at(2 * mac_key_len);
+        let (keys, ivs) = rest.split_at(2 * enc_key_len);
+        fn of(keys: &[u8], len: usize, side: usize) -> &[u8] {
+            &keys[side * len..][..len]
         }
-
-        // Extract encryption keys
-        self.client_write_key = Some(key_block[offset..offset + enc_key_len].to_buf());
-        offset += enc_key_len;
-        self.server_write_key = Some(key_block[offset..offset + enc_key_len].to_buf());
-        offset += enc_key_len;
-
-        // Extract IVs
-        self.client_write_iv = Some(Iv::new(&key_block[offset..offset + fixed_iv_len]));
-        offset += fixed_iv_len;
-        self.server_write_iv = Some(Iv::new(&key_block[offset..offset + fixed_iv_len]));
-
-        #[cfg(feature = "cbc")]
-        if cipher_suite.is_cbc() {
-            let new = |mac_key: &Option<Buf>, key: &Option<Buf>| {
-                // unwrap: both are set above, as key_lengths() of these suites is not 0
-                let (mac_key, key) = (mac_key.as_ref().unwrap(), key.as_ref().unwrap());
-                CbcCipher::new(mac_key, key, self.encrypt_then_mac)
-            };
-            let client = new(&self.client_mac_key, &self.client_write_key)?;
-            let server = new(&self.server_mac_key, &self.server_write_key)?;
-            self.cbc_ciphers = Some(Box::new([client, server]));
-            return Ok(());
-        }
-
-        // Initialize ciphers using the provider
-        self.client_cipher =
-            Some(supported_cipher_suite.create_cipher(self.client_write_key.as_ref().unwrap())?);
-
-        self.server_cipher =
-            Some(supported_cipher_suite.create_cipher(self.server_write_key.as_ref().unwrap())?);
-
-        Ok(())
+        let new = |side: usize| -> Result<Box<dyn Protection>, CryptoError> {
+            let key = of(keys, enc_key_len, side);
+            #[cfg(feature = "cbc")]
+            if cipher_suite.is_cbc() {
+                let mac_key = of(mac_keys, mac_key_len, side);
+                let cipher = CbcCipher::new(mac_key, key, self.encrypt_then_mac)?;
+                return Ok(Box::new(Cbc12::new(cipher)));
+            }
+            Ok(Box::new(Aead12::new(
+                cipher_suite,
+                supported_cipher_suite.create_cipher(key)?,
+                of(ivs, fixed_iv_len, side),
+                supported_cipher_suite.explicit_nonce_len(),
+                supported_cipher_suite.tag_len(),
+            )?))
+        };
+        Ok([new(0)?, new(1)?])
     }
 
     /// Use encrypt-then-MAC (RFC 7366), if the suite is one with CBC. Before `derive_keys`.
@@ -413,65 +358,6 @@ impl CryptoContext {
     #[cfg(feature = "cbc")]
     pub fn encrypt_then_mac(&self) -> bool {
         self.encrypt_then_mac
-    }
-
-    /// What protects the records that the client, or the server, sends. `None` for an AEAD suite.
-    #[cfg(feature = "cbc")]
-    pub fn cbc_cipher(&self, of_client: bool) -> Option<&CbcCipher> {
-        let [client, server] = &**self.cbc_ciphers.as_ref()?;
-        Some(if of_client { client } else { server })
-    }
-
-    /// Encrypt data (client to server)
-    pub fn encrypt_client_to_server(
-        &mut self,
-        plaintext: &mut Buf,
-        aad: Aad,
-        nonce: Nonce,
-    ) -> Result<(), CryptoError> {
-        match &mut self.client_cipher {
-            Some(cipher) => cipher.encrypt(plaintext, aad, nonce),
-            None => Err(CryptoError::ClientCipherNotInitialized),
-        }
-    }
-
-    /// Decrypt data (server to client)
-    pub fn decrypt_server_to_client(
-        &mut self,
-        ciphertext: &mut TmpBuf,
-        aad: Aad,
-        nonce: Nonce,
-    ) -> Result<(), CryptoError> {
-        match &mut self.server_cipher {
-            Some(cipher) => cipher.decrypt(ciphertext, aad, nonce),
-            None => Err(CryptoError::ServerCipherNotInitialized),
-        }
-    }
-
-    /// Encrypt data (server to client)
-    pub fn encrypt_server_to_client(
-        &mut self,
-        plaintext: &mut Buf,
-        aad: Aad,
-        nonce: Nonce,
-    ) -> Result<(), CryptoError> {
-        match &mut self.server_cipher {
-            Some(cipher) => cipher.encrypt(plaintext, aad, nonce),
-            None => Err(CryptoError::ServerCipherNotInitialized),
-        }
-    }
-
-    /// Decrypt data (client to server)
-    pub fn decrypt_client_to_server(
-        &mut self,
-        ciphertext: &mut TmpBuf,
-        aad: Aad,
-        nonce: Nonce,
-    ) -> Result<(), CryptoError> {
-        match &mut self.client_cipher {
-            Some(cipher) => cipher.decrypt(ciphertext, aad, nonce),
-            None => Err(CryptoError::ClientCipherNotInitialized),
-        }
     }
 
     /// Our certificates and raw public keys. `None` in PSK-only mode.
@@ -660,16 +546,6 @@ impl CryptoContext {
             AuthMode::Certificate(auth) => auth.is_cipher_suite_compatible(cipher_suite),
             AuthMode::Psk => cipher_suite.signature_algorithm().is_none(),
         }
-    }
-
-    /// Get the client write IV if derived.
-    pub fn get_client_write_iv(&self) -> Option<Iv> {
-        self.client_write_iv
-    }
-
-    /// Get the server write IV if derived.
-    pub fn get_server_write_iv(&self) -> Option<Iv> {
-        self.server_write_iv
     }
 
     /// Verify a DigitallySigned structure against the public key of the peer, which is in its

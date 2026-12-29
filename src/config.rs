@@ -113,6 +113,7 @@ pub struct Config {
     crypto_provider: CryptoProvider,
     rng_seed: Option<u64>,
     aead_encryption_limit: u64,
+    authentication_failure_limit: Option<u64>,
     dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
     dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
@@ -140,6 +141,7 @@ impl Config {
             crypto_provider: None,
             rng_seed: None,
             aead_encryption_limit: 1 << 23,
+            authentication_failure_limit: None,
             dtls12_cipher_suites: None,
             dtls13_cipher_suites: None,
             kx_groups: None,
@@ -255,7 +257,7 @@ impl Config {
     /// Optional seed for deterministic random number generation.
     ///
     /// When set, most non-cryptographic randomness (backoff jitter, TLS random bytes,
-    /// AEAD nonces, cookie secrets) will be deterministic based on this seed.
+    /// cookie secrets) will be deterministic based on this seed.
     /// This is useful for testing and reproducibility.
     /// Without a seed, these values come from the crypto provider's `secure_random`.
     ///
@@ -274,6 +276,13 @@ impl Config {
     #[inline(always)]
     pub fn aead_encryption_limit(&self) -> u64 {
         self.aead_encryption_limit
+    }
+
+    /// How many records may fail authentication in a DTLS 1.2 session.
+    ///
+    /// See [`ConfigBuilder::authentication_failure_limit`]. `None` if that was not set.
+    pub fn authentication_failure_limit(&self) -> Option<u64> {
+        self.authentication_failure_limit
     }
 
     /// PSK configuration, if any.
@@ -438,6 +447,7 @@ pub struct ConfigBuilder {
     crypto_provider: Option<CryptoProvider>,
     rng_seed: Option<u64>,
     aead_encryption_limit: u64,
+    authentication_failure_limit: Option<u64>,
     dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
     dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
     kx_groups: Option<Vec<NamedGroup>>,
@@ -473,6 +483,9 @@ impl ConfigBuilder {
     /// this. Once there are keys they can hold half as much again. A message has one
     /// buffer, up to the last byte that has come: a single fragment from its end
     /// reserves all of it, within this limit.
+    ///
+    /// In DTLS 1.2 the newest packet with records that came before their keys waits
+    /// for them, if what waits has room for it within this limit.
     ///
     /// The buffers that wait to be reused have the same limit, and so have the
     /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.
@@ -648,7 +661,7 @@ impl ConfigBuilder {
     /// Set a seed for deterministic random number generation.
     ///
     /// When set, most non-cryptographic randomness (backoff jitter, TLS random bytes,
-    /// AEAD nonces, cookie secrets) will be deterministic based on this seed.
+    /// cookie secrets) will be deterministic based on this seed.
     ///
     /// This is useful for testing and reproducibility.
     /// Without a seed, these values come from the crypto provider's `secure_random`.
@@ -665,6 +678,24 @@ impl ConfigBuilder {
     /// Defaults to 2^23 (8,388,608).
     pub fn aead_encryption_limit(mut self, limit: u64) -> Self {
         self.aead_encryption_limit = limit;
+        self
+    }
+
+    /// Set how many records may fail authentication in a DTLS 1.2 session.
+    ///
+    /// Such a record is dropped, as anyone can have sent it. One more than this many ends the session:
+    /// the peer gets the alert `bad_record_mac` (RFC 6347, section 4.1.2.7), and
+    /// [`handle_packet`](crate::Dtls::handle_packet) the error
+    /// [`AuthenticationFailureLimit`](crate::SecurityError::AuthenticationFailureLimit).
+    ///
+    /// Defaults to 2^32 for the suites with CCM and 2^36 for all others. A lower number can be set.
+    ///
+    /// For AES-GCM, 2^36 is the limit of RFC 9147, section 4.5.3, for DTLS 1.3. RFC 9325, section 4.4,
+    /// has 2^28 for DTLS 1.2, and says that its limits are not mandatory. It gets that number for
+    /// random nonces. Here a nonce has the epoch and the number of the record, so none is random, as in
+    /// DTLS 1.3.
+    pub fn authentication_failure_limit(mut self, limit: u64) -> Self {
+        self.authentication_failure_limit = Some(limit);
         self
     }
 
@@ -973,6 +1004,7 @@ impl ConfigBuilder {
             crypto_provider,
             rng_seed: self.rng_seed,
             aead_encryption_limit: self.aead_encryption_limit,
+            authentication_failure_limit: self.authentication_failure_limit,
             dtls12_cipher_suites: self.dtls12_cipher_suites,
             dtls13_cipher_suites: self.dtls13_cipher_suites,
             kx_groups,
@@ -1028,6 +1060,10 @@ impl fmt::Debug for Config {
             .field("crypto_provider", &self.crypto_provider)
             .field("rng_seed", &self.rng_seed)
             .field("aead_encryption_limit", &self.aead_encryption_limit)
+            .field(
+                "authentication_failure_limit",
+                &self.authentication_failure_limit,
+            )
             .field("dtls12_cipher_suites", &self.dtls12_cipher_suites)
             .field("dtls13_cipher_suites", &self.dtls13_cipher_suites)
             .field("kx_groups", &self.kx_groups)
@@ -1058,6 +1094,10 @@ impl fmt::Debug for ConfigBuilder {
             .field("crypto_provider", &self.crypto_provider)
             .field("rng_seed", &self.rng_seed)
             .field("aead_encryption_limit", &self.aead_encryption_limit)
+            .field(
+                "authentication_failure_limit",
+                &self.authentication_failure_limit,
+            )
             .field("dtls12_cipher_suites", &self.dtls12_cipher_suites)
             .field("dtls13_cipher_suites", &self.dtls13_cipher_suites)
             .field("kx_groups", &self.kx_groups)

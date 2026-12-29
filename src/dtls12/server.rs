@@ -40,9 +40,10 @@ use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgor
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
+use crate::records::{Datagram, MAX_CONTENT};
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, Credentials, Error, InternalError, Output, SeededRng};
+use crate::{Config, Credentials, Error, InternalError, Output, SecurityError, SeededRng};
 
 /// Length of the random dummy PSK used when identity resolution fails.
 /// Fixed so handshake timing does not leak the failure, and long enough
@@ -262,7 +263,7 @@ impl Server {
         self.handle_timeout(now)?;
         self.has_verified_client = true;
         self.engine
-            .continue_after_verify_requests(hello.message_seq(), hello.record_seq());
+            .continue_after_verify_requests(hello.message_seq());
         self.handle_packet(hello.record())?;
         if self.state == State::AwaitClientHello {
             return Err(not_taken);
@@ -275,10 +276,23 @@ impl Server {
         let Some(mut datagram) = self.engine.begin_datagram(packet) else {
             return Ok(());
         };
-        while self.engine.take_record(&mut datagram, self.last_now)? {
-            self.make_progress()?;
+        loop {
+            while self.take_record(&mut datagram)? {
+                self.make_progress()?;
+            }
+            match self.engine.next_datagram(datagram) {
+                Some(waiting) => datagram = waiting,
+                None => return Ok(()),
+            }
         }
-        Ok(())
+    }
+
+    fn take_record(&mut self, datagram: &mut Datagram) -> Result<bool, Error> {
+        let result = self.engine.take_record(datagram, self.last_now);
+        if let Err(Error::SecurityError(SecurityError::AuthenticationFailureLimit)) = result {
+            self.state = State::Closed;
+        }
+        result
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -316,6 +330,10 @@ impl Server {
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed {
             return Err(Error::ConnectionClosed);
+        }
+
+        if data.len() > MAX_CONTENT {
+            return Err(Error::RecordTooLarge);
         }
 
         if self.state != State::AwaitApplicationData {
@@ -425,6 +443,8 @@ impl State {
         let Body::ClientHello(ch) = handshake.body else {
             unreachable!()
         };
+
+        server.engine.answer_client_hello();
 
         if let Some(version) = ch.version_without_dtls12() {
             server.state = State::Closed;
@@ -1037,7 +1057,7 @@ impl State {
             .derive_extended_master_secret(session_hash, suite_hash, &mut out, &mut scratch)
             .map_err(Error::CryptoError)?;
 
-        server
+        let keys = server
             .engine
             .crypto_context_mut()
             .derive_keys(
@@ -1048,6 +1068,8 @@ impl State {
                 &mut scratch,
             )
             .map_err(Error::CryptoError)?;
+
+        server.engine.set_keys(keys);
 
         server.engine.push_buffer(out);
         server.engine.push_buffer(scratch);

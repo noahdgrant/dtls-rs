@@ -72,10 +72,6 @@ impl SupportedDtls12CipherSuite for CbcSuite {
         MAC_LEN
     }
 
-    fn min_protected_fragment_len(&self) -> usize {
-        MIN_FRAGMENT_LEN
-    }
-
     /// The engine uses [`CbcCipher`] for these suites, as they have no AEAD.
     fn create_cipher(&self, _key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError> {
         Err(CryptoError::OperationFailed(CryptoOperation::CreateCipher))

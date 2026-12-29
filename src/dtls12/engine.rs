@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem;
@@ -6,20 +7,18 @@ use core::time::Duration;
 use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
-use crate::buffer::{Buf, BufferPool, TmpBuf};
+use crate::buffer::{Buf, BufferPool};
 use crate::client_hello::refuse_version;
-use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
-use crate::dtls12::incoming::{Datagram, Record, RecordHandler};
 use crate::dtls12::message::HelloVerifyRequest;
-use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion, Sequence};
-use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake};
-use crate::error::bounded_error_len;
+use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion};
+use crate::dtls12::message::{ContentType, Dtls12CipherSuite, Handshake};
 use crate::reassembly::{Fragment, Reassembly, Seen};
+use crate::records::{Datagram, HEADER_LEN, Next, Protection, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
-use crate::window::ReplayWindow;
-use crate::{Config, Error, Output, SeededRng};
+use crate::types::Sequence;
+use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
 
 /// A server tells a client that its Finished does not fit the pre-shared key only when a whole number
 /// of these has passed since the ClientKeyExchange came. The resolver runs in between, and may take
@@ -30,6 +29,10 @@ const DECRYPT_ERROR_STEP: Duration = Duration::from_millis(100);
 
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
+const BAD_RECORD_MAC: u8 = 20;
+
+/// The flight of a server that is only a HelloVerifyRequest.
+const VERIFY_REQUEST_FLIGHT: u8 = 2;
 
 // Using debug_ignore_primary since CryptoContext doesn't implement Debug
 pub struct Engine {
@@ -41,15 +44,20 @@ pub struct Engine {
     /// Pool of buffers
     buffers_free: BufferPool,
 
-    /// Counters for sending DTLSRecord during epoch 0.
-    ///
-    /// This is kept separate since resends might force us to
-    /// "go back" to these sequence number even if we technically
-    /// progressed to epoch 1.
-    sequence_epoch_0: Sequence,
+    /// Reads and makes records.
+    records: Records,
 
-    /// Counters for epoch 1 and beyond.
-    sequence_epoch_n: Sequence,
+    /// What reads the records of the peer once its ChangeCipherSpec has come.
+    peer_epoch: Option<RecvEpoch>,
+
+    /// The newest datagram with records whose keys are not there yet, from the first of these on.
+    waiting: Option<Buf>,
+
+    /// The record number of the last ClientHello that has come, or of its last fragment.
+    hello_number: u64,
+
+    /// Which flight of the handshake we have sent last.
+    flight_no: u8,
 
     /// How much of the peer has been read in the handshake, in bytes, without the alerts that anyone
     /// can forge.
@@ -71,27 +79,14 @@ pub struct Engine {
     /// Whether a ChangeCipherSpec has come. Anyone can send it, so it only counts once there are keys.
     has_change_cipher_spec: bool,
 
-    /// Records with data that the application has not taken. All of them were decrypted.
-    app_data: VecDeque<Record>,
+    /// Data that the application has not taken, of a record each.
+    app_data: VecDeque<Buf>,
 
     /// Queue of outgoing packets.
     queue_tx: QueueTx,
 
     /// The cipher suite in use. Set by ServerHello.
     cipher_suite: Option<Dtls12CipherSuite>,
-
-    /// Per-record explicit nonce length, cached from the provider suite at
-    /// `set_cipher_suite` time. 0 for ChaCha20-Poly1305, 8 for AES-GCM, and
-    /// the 16 bytes of the IV for CBC.
-    explicit_nonce_len: usize,
-
-    /// Minimum length of a protected record's encrypted fragment, cached from
-    /// the provider suite. See
-    /// [`crate::crypto::SupportedDtls12CipherSuite::min_protected_fragment_len`].
-    /// For AEAD suites this is `explicit_nonce + tag`; used both to reject
-    /// short incoming records and to size outgoing record overhead. For CBC
-    /// suites it is the most that a record can add, with a block of padding.
-    min_protected_fragment_len: usize,
 
     /// Cryptographic context for handling encryption/decryption
     pub(crate) crypto_context: CryptoContext,
@@ -109,9 +104,6 @@ pub struct Engine {
     ///
     /// NB: pub(crate) because we need to sign it in client.rs
     pub(crate) transcript: Buf,
-
-    /// Anti-replay window state (per current epoch)
-    replay: ReplayWindow,
 
     /// The records that have been sent in the current flight.
     flight_saved_records: Vec<Entry>,
@@ -168,6 +160,16 @@ enum PollOutput<'a> {
     None(&'a mut [u8]),
 }
 
+/// How many records of a session may fail authentication, unless the configuration says it.
+fn failure_limit(suite: Dtls12CipherSuite) -> u64 {
+    match suite {
+        Dtls12CipherSuite::PSK_AES128_CCM_8 | Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8 => {
+            1 << 32
+        }
+        _ => 1 << 36,
+    }
+}
+
 impl Engine {
     pub fn new(config: Arc<Config>, auth: AuthMode) -> Self {
         let rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
@@ -187,8 +189,11 @@ impl Engine {
             config,
             rng,
             buffers_free,
-            sequence_epoch_0: Sequence::new(0),
-            sequence_epoch_n: Sequence::new(1),
+            records: Records::new(),
+            peer_epoch: None,
+            waiting: None,
+            hello_number: 0,
+            flight_no: 0,
             handshake_bytes: 0,
             handshakes,
             verify_requests: None,
@@ -197,14 +202,11 @@ impl Engine {
             app_data: VecDeque::new(),
             queue_tx: QueueTx::new(),
             cipher_suite: None,
-            explicit_nonce_len: 0,
-            min_protected_fragment_len: 0,
             crypto_context,
             peer_encryption_enabled: false,
             is_client: false,
             next_handshake_seq_no: 0,
             transcript,
-            replay: ReplayWindow::new(),
             flight_saved_records: Vec::new(),
             timers,
             flight_dupe_timeout: Timeout::Disabled,
@@ -239,7 +241,8 @@ impl Engine {
             fragment: saved_fragment,
         });
         self.next_handshake_seq_no = 1;
-        self.sequence_epoch_0.sequence_number += 1;
+        // It was record 0.
+        self.records.answer_as(1);
     }
 
     /// Whether a handshake message of the peer was taken, or a part of one.
@@ -249,12 +252,9 @@ impl Engine {
 
     /// Go on where a server is that has answered the hellos before this message with
     /// HelloVerifyRequests, and has kept nothing.
-    ///
-    /// The ServerHello has the record sequence number of the hello (RFC 6347, section 4.2.1).
-    pub fn continue_after_verify_requests(&mut self, message_seq: u16, record_seq: u64) {
+    pub fn continue_after_verify_requests(&mut self, message_seq: u16) {
         self.handshakes.start_at(message_seq);
         self.next_handshake_seq_no = message_seq;
-        self.sequence_epoch_0.sequence_number = record_seq;
     }
 
     pub fn config(&self) -> &Config {
@@ -264,13 +264,6 @@ impl Engine {
     /// Get a reference to the cipher suite
     pub fn cipher_suite(&self) -> Option<Dtls12CipherSuite> {
         self.cipher_suite
-    }
-
-    /// Minimum length of a protected record's encrypted fragment for the
-    /// negotiated suite. See
-    /// [`crate::crypto::SupportedDtls12CipherSuite::min_protected_fragment_len`].
-    pub fn min_protected_fragment_len(&self) -> usize {
-        self.min_protected_fragment_len
     }
 
     /// Is the given cipher suite allowed by configuration
@@ -291,7 +284,7 @@ impl Engine {
     }
 
     /// Begin to read a datagram of the peer, or drop it if a handshake would read too much with it.
-    pub fn begin_datagram<'a>(&mut self, packet: &'a [u8]) -> Option<Datagram<'a>> {
+    pub fn begin_datagram(&mut self, packet: &[u8]) -> Option<Datagram> {
         if !self.release_app_data {
             let handshake_bytes = self.handshake_bytes.saturating_add(packet.len());
             if handshake_bytes > self.config.max_handshake_bytes() {
@@ -300,49 +293,135 @@ impl Engine {
             }
             self.handshake_bytes = handshake_bytes;
         }
-        Some(Datagram::new(packet))
+        Some(self.datagram(packet))
+    }
+
+    fn datagram(&mut self, packet: &[u8]) -> Datagram {
+        let mut bytes = self.pop_buffer();
+        bytes.reserve_exact(packet.len());
+        bytes.extend_from_slice(packet);
+        Datagram::new(bytes)
+    }
+
+    /// End a datagram. Gives the one that has waited for its keys, once they are there.
+    pub fn next_datagram(&mut self, read: Datagram) -> Option<Datagram> {
+        self.push_buffer(read.into_buffer());
+        if !self.records.is_reading(1) {
+            return None;
+        }
+        let waiting = self.waiting.take()?;
+        let mut datagram = self.datagram(&waiting);
+        datagram.has_waited = true;
+        Some(datagram)
     }
 
     /// Take the next record of a datagram. False if there is none.
     ///
     /// The states have to run after each record, as it can lead to the keys of the next.
-    pub fn take_record(
-        &mut self,
-        datagram: &mut Datagram<'_>,
-        now: Instant,
-    ) -> Result<bool, Error> {
-        let Some(record) = datagram.next_record(self) else {
-            return Ok(false);
+    pub fn take_record(&mut self, datagram: &mut Datagram, now: Instant) -> Result<bool, Error> {
+        let has_waited = datagram.has_waited;
+        let record = loop {
+            match self.records.next(datagram) {
+                Ok(Next::Record(record)) => break record,
+                // One that has waited and cannot be read counts as one that was lost.
+                Ok(Next::Refused(_)) if has_waited => {}
+                Ok(Next::Refused(kind)) => self.note_refused_record(kind),
+                Ok(Next::TooEarly) => {
+                    self.keep_waiting(datagram.rest());
+                    return Ok(false);
+                }
+                Ok(Next::End) => return Ok(false),
+                Err(error) => {
+                    self.end_after_forged_records();
+                    return Err(error);
+                }
+            }
         };
-        let content = record.content();
-        let sequence = record.sequence();
-        let epoch = sequence.epoch;
-        let result = match record.content_type() {
+        let number = record.number;
+        let epoch = number.epoch;
+        let content = record.content;
+        match record.kind {
             ContentType::ChangeCipherSpec => {
                 // RFC 5246, section 7.1: it is a single byte with the value 1.
                 self.has_change_cipher_spec |= content == [1];
-                Ok(())
             }
             ContentType::Alert => {
                 if epoch == 0 {
                     // Or anyone could use up what the peer may send.
-                    self.handshake_bytes = self.handshake_bytes.saturating_sub(record.len());
+                    let len = HEADER_LEN + content.len();
+                    self.handshake_bytes = self.handshake_bytes.saturating_sub(len);
                 }
-                self.take_alert(epoch, content)
+                self.take_alert(epoch, content)?;
             }
-            ContentType::Handshake => self.take_fragments(sequence, content, now),
+            ContentType::Handshake => {
+                if self.is_client || epoch > 0 {
+                    self.take_fragments(number, content, now)?;
+                } else {
+                    self.take_client_fragments(number, content, now)?;
+                }
+                self.limit_waiting();
+            }
             ContentType::ApplicationData => {
+                // The peer only sends data once it has our last flight.
+                self.peer_handshake_confirmed = true;
+                self.flight_dupe_timeout = Timeout::Disabled;
+
                 let has_room = self.app_data.len() < self.config.max_queue_rx();
                 if has_room && !self.close_notify_received {
-                    self.app_data.push_back(record);
-                    return Ok(true);
+                    let mut data = self.pop_buffer();
+                    data.reserve_exact(content.len());
+                    data.extend_from_slice(content);
+                    self.app_data.push_back(data);
                 }
-                Ok(())
             }
-            _ => Ok(()),
-        };
-        self.push_buffer(record.into_buffer());
-        result.map(|()| true)
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// Keep the rest of a datagram until its keys are there, in place of what waits already.
+    fn keep_waiting(&mut self, rest: &[u8]) {
+        let mut waiting = Buf::new();
+        waiting.reserve_exact(rest.len());
+        waiting.extend_from_slice(rest);
+        self.waiting = Some(waiting);
+        self.limit_waiting();
+    }
+
+    /// What waits for its keys only has the room that the handshake messages leave.
+    fn limit_waiting(&mut self) {
+        let used = self.handshakes.memory();
+        let has_room =
+            |waiting: &mut Buf| used + waiting.memory() <= self.config.max_queue_rx_bytes();
+        self.waiting.take_if(|waiting| !has_room(waiting));
+    }
+
+    /// Until the client has proved that it has the key, a handshake record that does not authenticate is
+    /// what a Finished with another key looks like. Data can be of the session that it had before.
+    fn note_refused_record(&mut self, kind: ContentType) {
+        if kind == ContentType::Handshake
+            && self.psk_lookup_began.is_some()
+            && !self.release_app_data
+            && self.decrypt_error_timeout == Timeout::Disabled
+        {
+            self.decrypt_error_timeout = Timeout::Unarmed;
+        }
+    }
+
+    /// End the session, as more records failed to authenticate than it takes, and tell the peer (RFC
+    /// 6347, section 4.1.2.7).
+    fn end_after_forged_records(&mut self) {
+        self.abort();
+        self.records.stop_reading(1);
+        // A server that has not answered Finished yet sends in plaintext.
+        let epoch = u16::from(self.is_client || self.release_app_data);
+        let told = self.create_record(ContentType::Alert, epoch, false, |body| {
+            body.push(2); // fatal
+            body.push(BAD_RECORD_MAC);
+        });
+        if let Err(error) = told {
+            debug!("No alert for the end of the session: {}", error);
+        }
     }
 
     fn take_alert(&mut self, epoch: u16, content: &[u8]) -> Result<(), Error> {
@@ -362,41 +441,60 @@ impl Engine {
         let counts = is_protected
             || !self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts();
         if counts && level == 2 {
-            let alert = crate::SecurityError::FatalAlert { description };
-            return Err(Error::SecurityError(alert));
+            let alert = SecurityError::FatalAlert { description };
+            return Err(alert.into());
         }
         Ok(())
+    }
+
+    /// The same for a plaintext record of a client, which has this number.
+    fn take_client_fragments(
+        &mut self,
+        number: Sequence,
+        content: &[u8],
+        now: Instant,
+    ) -> Result<(), Error> {
+        if content.first() == Some(&MessageType::ClientHello.as_u8()) {
+            self.hello_number = number.sequence_number;
+        }
+        self.take_fragments(number, content, now)
+    }
+
+    /// The next record is the answer to the ClientHello that has come, so it has its number (RFC 6347,
+    /// section 4.2.1).
+    pub fn answer_client_hello(&mut self) {
+        self.records.answer_as(self.hello_number);
     }
 
     /// Take the handshake messages in a record, or parts of them. What is after the last that can be read
     /// is dropped.
     fn take_fragments(
         &mut self,
-        sequence: Sequence,
+        number: Sequence,
         mut content: &[u8],
         now: Instant,
     ) -> Result<(), Error> {
         while let Some((fragment, rest)) = Fragment::split(content) {
             content = rest;
-            self.take_fragment(sequence, &fragment, now)?;
+            self.take_fragment(number, &fragment, now)?;
         }
         Ok(())
     }
 
     fn take_fragment(
         &mut self,
-        sequence: Sequence,
+        number: Sequence,
         fragment: &Fragment<'_>,
         now: Instant,
     ) -> Result<(), Error> {
-        let epoch = sequence.epoch;
+        let epoch = number.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
         if msg_type == MessageType::HelloRequest {
             // It is no part of a handshake, and may be ignored (RFC 5246, section 7.4.1.1).
             return Ok(());
         }
         if self.is_client && msg_type == MessageType::HelloVerifyRequest && epoch == 0 {
-            return self.take_verify_request(sequence.sequence_number, fragment);
+            return self.take_verify_request(number.sequence_number, fragment);
         }
         let is_awaited = self.handshakes.awaits(fragment.seq);
         match self.handshakes.insert(epoch, fragment)? {
@@ -563,19 +661,18 @@ impl Engine {
             return PollOutput::None(buf);
         }
 
-        let Some(record) = self.app_data.pop_front() else {
+        let Some(data) = self.app_data.pop_front() else {
             return PollOutput::None(buf);
         };
-        let content = record.content();
-        let len = content.len();
+        let len = data.len();
 
         if len > buf.len() {
-            self.app_data.push_front(record);
+            self.app_data.push_front(data);
             return PollOutput::BufferTooSmall { needed: len };
         }
 
-        buf[..len].copy_from_slice(content);
-        self.push_buffer(record.into_buffer());
+        buf[..len].copy_from_slice(&data);
+        self.push_buffer(data);
 
         PollOutput::Data(&buf[..len])
     }
@@ -615,6 +712,7 @@ impl Engine {
         debug!("Begin flight {}", flight_no);
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
+        self.flight_no = flight_no;
         self.flight_dupe_timeout = Timeout::Disabled;
         // A server only gets to its next flight with the right Finished.
         self.decrypt_error_timeout = Timeout::Disabled;
@@ -672,6 +770,11 @@ impl Engine {
     fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
 
+        if self.flight_no == VERIFY_REQUEST_FLIGHT {
+            // It answers the last hello, whether that has come again or the timer has run out.
+            self.answer_client_hello();
+        }
+
         let replace_pending_handshake_output = !self.release_app_data;
 
         if replace_pending_handshake_output {
@@ -692,6 +795,12 @@ impl Engine {
                     fragment.extend_from_slice(&entry.fragment);
                 },
             );
+            if let Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 })) =
+                result
+            {
+                // Like one that is lost. The next answer to a hello has the number of the hello.
+                result = Ok(());
+            }
             if result.is_err() {
                 break;
             }
@@ -797,14 +906,6 @@ impl Engine {
     where
         F: FnOnce(&mut Buf),
     {
-        let maybe_suite = if epoch >= 1 {
-            Some(self.cipher_suite().ok_or(Error::InvalidState(
-                crate::InvalidStateError::NoCipherSuiteSelected,
-            ))?)
-        } else {
-            None
-        };
-
         // Prepare the plaintext fragment
         let mut fragment = self.buffers_free.pop();
 
@@ -824,24 +925,13 @@ impl Engine {
             });
         }
 
-        // Compute wire length of the record if serialized into a datagram.
-        // Record header (13) + handshake/change/app data bytes + per-suite
-        // protection overhead (if epoch >= 1). For AEAD suites the protection
-        // overhead equals the min-protected-fragment-len. A CBC suite can add up
-        // to 15 bytes less.
-        let overhead = if maybe_suite.is_some() {
-            self.min_protected_fragment_len()
-        } else {
-            0
-        };
-        let record_wire_len = DTLSRecord::HEADER_LEN + fragment.len() + overhead;
-
         // Decide whether to append to the existing last datagram or create a new one
-        let can_append = self
-            .queue_tx
-            .back()
-            .map(|b| !force_new_datagram && b.len() + record_wire_len <= self.config.mtu())
-            .unwrap_or(false);
+        let can_append = !force_new_datagram
+            && self.queue_tx.back().is_some_and(|datagram| {
+                let room = self.config.mtu().saturating_sub(datagram.len());
+                let most = self.records.max_content(epoch, room);
+                most.is_some_and(|most| fragment.len() <= most)
+            });
 
         // If we cannot append, ensure we have space for a new datagram
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
@@ -853,93 +943,20 @@ impl Engine {
             return Err(Error::TransmitQueueFull);
         }
 
-        // Sequence number to use for this record
-        let sequence = if epoch == 0 {
-            self.sequence_epoch_0
-        } else {
-            self.sequence_epoch_n
-        };
-        let length = fragment.len() as u16;
-
-        // Handle encryption for epochs >= 1
-        if epoch >= 1 && !self.encrypt_cbc(content_type, sequence, &mut fragment)? {
-            let suite = maybe_suite.expect("cipher suite must be set for encrypted epochs");
-
-            // Get the fixed part of the IV
-            let iv = if self.is_client {
-                self.crypto_context.get_client_write_iv()
-            } else {
-                self.crypto_context.get_server_write_iv()
-            };
-
-            let Some(iv) = iv else {
-                return Err(Error::CryptoError(
-                    crate::CryptoError::WriteIvNotAvailable {
-                        is_client: self.is_client,
-                    },
-                ));
-            };
-
-            let explicit_nonce_len = self.explicit_nonce_len;
-            let mut explicit_nonce = [0u8; DTLSRecord::EXPLICIT_NONCE_LEN];
-            let seq64 = ((sequence.epoch as u64) << 48) | sequence.sequence_number;
-            let nonce = match explicit_nonce_len {
-                0 => Nonce::xor(iv.as_12_bytes(), seq64),
-                DTLSRecord::EXPLICIT_NONCE_LEN => {
-                    explicit_nonce = self.rng.random()?;
-                    Nonce::new(iv, &explicit_nonce)
-                }
-                _ => {
-                    return Err(Error::CryptoError(
-                        crate::CryptoError::UnsupportedDtls12RecordIvLen {
-                            len: bounded_error_len(explicit_nonce_len),
-                            suite,
-                        },
-                    ));
-                }
-            };
-
-            // DTLS 1.2 AEAD: AAD uses the plaintext length (DTLSCompressed.length).
-            let aad = Aad::new_dtls12(content_type, sequence, length);
-
-            // Encrypt the fragment in-place
-            self.encrypt_data(&mut fragment, aad, nonce)?;
-            let ctext_len = fragment.len();
-
-            // For suites with a per-record nonce (e.g. AES-GCM), prefix it on the wire.
-            if explicit_nonce_len > 0 {
-                fragment.resize(explicit_nonce_len + ctext_len, 0);
-                fragment.copy_within(0..ctext_len, explicit_nonce_len);
-                fragment[..explicit_nonce_len]
-                    .copy_from_slice(&explicit_nonce[..explicit_nonce_len]);
-            }
-        }
-
-        // Build the record structure referencing the (possibly encrypted) fragment
-        let record = DTLSRecord {
-            content_type,
-            version: ProtocolVersion::DTLS1_2,
-            sequence,
-            length: fragment.len() as u16,
-            fragment_range: 0..fragment.len(),
-        };
-
-        // Increment the sequence number for the next transmission
-        if epoch == 0 {
-            self.sequence_epoch_0.sequence_number += 1;
-        } else {
-            self.sequence_epoch_n.sequence_number += 1;
-        }
-
-        // Serialize the record into the chosen datagram buffer
         if can_append {
-            let last = self.queue_tx.back_mut().unwrap();
-            record.serialize(&fragment, last);
+            let datagram = self.queue_tx.back_mut().expect("there is one to append to");
+            self.records
+                .seal(epoch, content_type, &[&fragment], &mut self.rng, datagram)?;
         } else {
-            let mut buffer = self.buffers_free.pop();
-            buffer.clear();
-            record.serialize(&fragment, &mut buffer);
-            self.queue_tx.push_back(buffer);
+            let mut datagram = self.buffers_free.pop();
+            self.records.seal(
+                epoch,
+                content_type,
+                &[&fragment],
+                &mut self.rng,
+                &mut datagram,
+            )?;
+            self.queue_tx.push_back(datagram);
         }
 
         // Return the fragment buffer to the pool
@@ -957,7 +974,7 @@ impl Engine {
         F: FnOnce(&mut Buf, &mut Self) -> Result<(), Error>,
     {
         self.transcript.clear();
-        self.hello_from = self.sequence_epoch_0.sequence_number;
+        self.hello_from = self.records.next_plain().sequence_number;
         self.handshakes.start_at(self.next_handshake_seq_no);
         self.create_handshake(MessageType::ClientHello, f)
     }
@@ -1011,54 +1028,32 @@ impl Engine {
         let total_len = body_buffer.len();
         let mut offset: usize = 0;
 
-        // Handshake header is 12 bytes
-        let handshake_header_len = 12usize;
-        // Per-record protection overhead on the wire (for AEAD suites this is
-        // explicit_nonce + tag). Used to size fragments to fit the MTU.
-        let protection_overhead = if epoch >= 1 {
-            self.cipher_suite().ok_or(Error::InvalidState(
-                crate::InvalidStateError::NoCipherSuiteSelected,
-            ))?;
-            self.min_protected_fragment_len()
-        } else {
-            0
+        // The most of a message that a record of at most this many bytes can have.
+        let mtu = self.config.mtu();
+        let most_in = |records: &Records, room| {
+            let most = records.max_content(epoch, room)?;
+            most.checked_sub(Handshake::HEADER_LEN)
         };
+        let most_alone = most_in(&self.records, mtu)
+            .ok_or(Error::CryptoError(CryptoError::SendKeysNotAvailable {
+                epoch,
+            }))?
+            .max(1);
 
         // At least one record must be created even if total_len == 0
-        while offset < total_len || (total_len == 0 && offset == 0) {
-            // How many bytes are already used in the current datagram (if any)?
-            let already_used_in_current = self.queue_tx.back().map(|b| b.len()).unwrap_or(0);
-            let available_in_current = self.config.mtu().saturating_sub(already_used_in_current);
-
-            // Fixed overhead per handshake record on the wire:
-            // DTLS record header + handshake header + protection overhead (if epoch >= 1)
-            let fixed_overhead =
-                DTLSRecord::HEADER_LEN + handshake_header_len + protection_overhead;
-
-            // Prefer to pack into the current datagram. If the current one cannot fit even
-            // the fixed overhead, we will start a fresh datagram and compute space again.
-            let available_for_body = if available_in_current > fixed_overhead {
-                // There is room for at least 1 byte of handshake body in the current datagram
-                available_in_current - fixed_overhead
-            } else {
-                // Not enough space in the current datagram for any body bytes; start a fresh datagram
-                self.config.mtu().saturating_sub(fixed_overhead)
-            };
-
-            // Remaining bytes from the handshake body we still need to send.
-            let remaining_body_bytes = total_len.saturating_sub(offset);
-
-            // For empty-body handshakes (e.g., ServerHelloDone), we still send a header-only record.
-            let chunk_len = if total_len == 0 {
-                0
-            } else {
-                remaining_body_bytes.min(available_for_body)
-            };
-
-            let frag_range = if chunk_len == 0 {
-                0..0
-            } else {
-                offset..offset + chunk_len
+        loop {
+            let left = total_len - offset;
+            let room = self
+                .queue_tx
+                .back()
+                .map_or(0, |b| mtu.saturating_sub(b.len()));
+            let most_here = most_in(&self.records, room);
+            // A message that fits in a datagram of its own is not cut to fill up another one.
+            let is_cut_anyway = offset > 0 || total_len > most_alone;
+            let (starts_datagram, chunk_len) = match most_here {
+                Some(most) if left <= most => (false, left),
+                Some(most) if is_cut_anyway && most > 0 => (false, most),
+                _ => (true, left.min(most_alone)),
             };
 
             let frag_handshake = Handshake {
@@ -1069,21 +1064,24 @@ impl Engine {
                     fragment_offset: offset as u32,
                     fragment_length: chunk_len as u32,
                 },
-                body: Body::Fragment(frag_range),
+                body: Body::Fragment(offset..offset + chunk_len),
             };
 
-            // Emit the record; packing into current datagram happens inside create_record
-            self.create_record(ContentType::Handshake, epoch, true, |fragment| {
-                // Serialize with body_buffer as source
-                frag_handshake.serialize(&body_buffer, fragment);
-            })?;
-
-            if total_len == 0 {
-                // Nothing more to send for empty-body handshake
-                break;
-            }
+            self.create_record_inner(
+                ContentType::Handshake,
+                epoch,
+                true,
+                starts_datagram,
+                |fragment| {
+                    // Serialize with body_buffer as source
+                    frag_handshake.serialize(&body_buffer, fragment);
+                },
+            )?;
 
             offset += chunk_len;
+            if offset >= total_len {
+                break;
+            }
         }
 
         // Return the buffer
@@ -1092,8 +1090,9 @@ impl Engine {
         Ok(())
     }
 
-    /// Release application data from the incoming queue
+    /// The handshake is over: release application data from the incoming queue
     pub fn release_application_data(&mut self) {
+        self.records.read_only_alerts_in_plaintext();
         self.release_app_data = true;
     }
 
@@ -1153,7 +1152,7 @@ impl Engine {
     /// The same for a client that does not have DTLS 1.2, but this version.
     pub fn abort_with_version(&mut self, version: ProtocolVersion) {
         self.abort();
-        let alert = refuse_version(version, self.sequence_epoch_0);
+        let alert = refuse_version(version, self.records.next_plain());
         let mut datagram = self.buffers_free.pop();
         datagram.extend_from_slice(&alert);
         self.queue_tx.push_back(datagram);
@@ -1170,59 +1169,6 @@ impl Engine {
     /// Return a buffer to the buffer pool
     pub(crate) fn push_buffer(&mut self, buf: Buf) {
         self.buffers_free.push(buf);
-    }
-
-    /// Encrypt data appropriate for the role (client or server)
-    fn encrypt_data(&mut self, plaintext: &mut Buf, aad: Aad, nonce: Nonce) -> Result<(), Error> {
-        if self.is_client {
-            self.crypto_context
-                .encrypt_client_to_server(plaintext, aad, nonce)
-                .map_err(Error::CryptoError)
-        } else {
-            self.crypto_context
-                .encrypt_server_to_client(plaintext, aad, nonce)
-                .map_err(Error::CryptoError)
-        }
-    }
-
-    /// Protect the content of a record if the suite is one with CBC. False if it is not.
-    #[cfg(feature = "cbc")]
-    fn encrypt_cbc(
-        &mut self,
-        content_type: ContentType,
-        sequence: Sequence,
-        content: &mut Buf,
-    ) -> Result<bool, Error> {
-        let Some(cipher) = self.crypto_context.cbc_cipher(self.is_client) else {
-            return Ok(false);
-        };
-        // The IV must be one that nobody can foresee (RFC 5246, section 6.2.3.2).
-        cipher.encrypt(content_type, sequence, self.rng.random()?, content);
-        Ok(true)
-    }
-
-    #[cfg(not(feature = "cbc"))]
-    #[inline(always)]
-    fn encrypt_cbc(&self, _: ContentType, _: Sequence, _: &mut Buf) -> Result<bool, Error> {
-        Ok(false)
-    }
-
-    /// Decrypt data appropriate for the role (client or server)
-    pub fn decrypt_data(
-        &mut self,
-        ciphertext: &mut TmpBuf,
-        aad: Aad,
-        nonce: Nonce,
-    ) -> Result<(), Error> {
-        if self.is_client {
-            self.crypto_context
-                .decrypt_server_to_client(ciphertext, aad, nonce)
-                .map_err(Error::CryptoError)
-        } else {
-            self.crypto_context
-                .decrypt_client_to_server(ciphertext, aad, nonce)
-                .map_err(Error::CryptoError)
-        }
     }
 
     /// Reset server handshake state after sending HelloVerifyRequest.
@@ -1254,52 +1200,32 @@ impl Engine {
     }
 
     pub fn set_cipher_suite(&mut self, cipher_suite: Dtls12CipherSuite) {
-        // Cache AEAD record parameters from the provider suite. The formula
-        // (explicit_nonce + tag) lives on the suite trait; Engine just stores
-        // the resolved values for hot-path access.
-        let provider_suite = self
-            .config
-            .find_dtls12_cipher_suite(cipher_suite)
-            .expect("cipher suite must be in provider");
-        self.explicit_nonce_len = provider_suite.explicit_nonce_len();
-        self.min_protected_fragment_len = provider_suite.min_protected_fragment_len();
         self.cipher_suite = Some(cipher_suite);
+    }
+
+    /// Protect what we send in epoch 1. Read that of the peer after its ChangeCipherSpec.
+    pub fn set_keys(&mut self, [client, server]: [Box<dyn Protection>; 2]) {
+        let (ours, theirs) = match self.is_client {
+            true => (client, server),
+            false => (server, client),
+        };
+        let limit = self.config.authentication_failure_limit();
+        let limit = limit.unwrap_or_else(|| match self.cipher_suite {
+            Some(suite) => failure_limit(suite),
+            None => 0,
+        });
+        self.records.start_sending(SendEpoch::new(1, ours));
+        self.peer_epoch = Some(RecvEpoch::new(1, limit, theirs));
     }
 
     /// Decrypt what comes in epoch 1, and take no handshake message of epoch 0 from now on.
     pub fn enable_peer_encryption(&mut self) {
         debug!("Peer encryption enabled");
         self.peer_encryption_enabled = true;
-        self.handshakes.raise(1);
-    }
-
-    fn peer_iv(&self) -> Iv {
-        if self.is_client {
-            self.crypto_context
-                .get_server_write_iv()
-                .expect("Server write IV not available - keys not derived yet")
-        } else {
-            self.crypto_context
-                .get_client_write_iv()
-                .expect("Client write IV not available - keys not derived yet")
+        if let Some(epoch) = self.peer_epoch.take() {
+            self.records.start_reading(epoch);
         }
-    }
-
-    pub fn decryption_aad_and_nonce(&self, dtls: &DTLSRecord, buf: &[u8]) -> (Aad, Nonce) {
-        // DTLS 1.2 AEAD: AAD uses the plaintext length. Recover plaintext length
-        // from the record header by subtracting this suite's wire overhead.
-        let plaintext_len = dtls
-            .length
-            .saturating_sub(self.min_protected_fragment_len() as u16);
-        let aad = Aad::new_dtls12(dtls.content_type, dtls.sequence, plaintext_len);
-        let iv = self.peer_iv();
-        let seq64 = ((dtls.sequence.epoch as u64) << 48) | dtls.sequence.sequence_number;
-        let nonce = match self.explicit_nonce_len {
-            0 => Nonce::xor(iv.as_12_bytes(), seq64),
-            DTLSRecord::EXPLICIT_NONCE_LEN => Nonce::new(iv, dtls.nonce(buf)),
-            len => Nonce::new(iv, dtls.nonce_with_len(buf, len)),
-        };
-        (aad, nonce)
+        self.handshakes.raise(1);
     }
 
     pub fn generate_verify_data(&mut self, is_client: bool) -> Result<[u8; 12], Error> {
@@ -1340,87 +1266,6 @@ impl Engine {
         self.buffers_free.push(scratch);
 
         Ok(verify_data)
-    }
-}
-
-impl RecordHandler for Engine {
-    fn pop_buffer(&mut self) -> Buf {
-        Engine::pop_buffer(self)
-    }
-
-    fn push_buffer(&mut self, buffer: Buf) {
-        Engine::push_buffer(self, buffer);
-    }
-
-    fn is_peer_encryption_enabled(&self) -> bool {
-        self.peer_encryption_enabled
-    }
-
-    fn replay_check(&self, seq: Sequence) -> bool {
-        // Only epoch 1 (encrypted) records reach here; epoch 0 records are
-        // returned early by the DTLS 1.2 incoming parser.
-        self.replay.check(seq.sequence_number)
-    }
-
-    fn replay_update(&mut self, seq: Sequence) {
-        self.replay.update(seq.sequence_number);
-    }
-
-    fn note_decrypted_record(&mut self, content_type: ContentType) {
-        // A decrypted (so authenticated) application-data record proves the peer
-        // is past its handshake, which means it received our final flight. Once
-        // that's known, a stale plaintext handshake (unauthenticated, replayable)
-        // must no longer drive a courtesy flight retransmission. The client
-        // confirms separately at its own completion (flight_stop_resend_timers).
-        if content_type == ContentType::ApplicationData {
-            self.peer_handshake_confirmed = true;
-            self.flight_dupe_timeout = Timeout::Disabled;
-        }
-    }
-
-    fn note_undecryptable_record(&mut self, content_type: ContentType) {
-        // Until the client has proved that it has the key, this is what a Finished with another key
-        // looks like. Data can be of the session that the client had before.
-        if content_type == ContentType::Handshake
-            && self.psk_lookup_began.is_some()
-            && !self.release_app_data
-            && self.decrypt_error_timeout == Timeout::Disabled
-        {
-            self.decrypt_error_timeout = Timeout::Unarmed;
-        }
-    }
-
-    fn decryption_aad_and_nonce(&self, dtls: &DTLSRecord, buf: &[u8]) -> (Aad, Nonce) {
-        Engine::decryption_aad_and_nonce(self, dtls, buf)
-    }
-
-    fn explicit_nonce_len(&self) -> usize {
-        self.explicit_nonce_len
-    }
-
-    fn min_protected_fragment_len(&self) -> usize {
-        self.min_protected_fragment_len
-    }
-
-    fn decrypt_data(
-        &mut self,
-        ciphertext: &mut TmpBuf,
-        aad: Aad,
-        nonce: Nonce,
-    ) -> Result<(), Error> {
-        Engine::decrypt_data(self, ciphertext, aad, nonce)
-    }
-
-    #[cfg(feature = "cbc")]
-    fn decrypt_cbc(
-        &self,
-        content_type: ContentType,
-        sequence: Sequence,
-        fragment: &mut [u8],
-    ) -> Option<Result<usize, Error>> {
-        let cipher = self.crypto_context.cbc_cipher(!self.is_client)?;
-        let result = cipher.decrypt(content_type, sequence, fragment);
-        Some(result.map_err(Error::CryptoError))
     }
 }
 
@@ -1488,7 +1333,7 @@ mod tests {
             .build()
             .expect("valid config");
         let mut engine = Engine::new(Arc::new(config), AuthMode::Psk);
-        engine.continue_after_verify_requests(3, 0);
+        engine.continue_after_verify_requests(3);
         engine.flight_begin(4);
         engine
             .create_record(ContentType::ChangeCipherSpec, 0, true, |buf| buf.push(1))
@@ -1503,7 +1348,7 @@ mod tests {
     fn ordered_datagrams_can_arrive_out_of_order() {
         let now = Instant::now();
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.continue_after_verify_requests(2, 0);
+        engine.continue_after_verify_requests(2);
         let later = [duplicate_handshake(3), duplicate_handshake(4)].concat();
         give(&mut engine, &later);
         assert_eq!(poll_packets(&mut engine, now).0, 0);
@@ -1767,7 +1612,7 @@ mod tests {
     #[test]
     fn the_numbers_of_messages_do_not_overflow() {
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.continue_after_verify_requests(u16::MAX - 1, 0);
+        engine.continue_after_verify_requests(u16::MAX - 1);
         let mut send = || engine.create_handshake(MessageType::HelloVerifyRequest, |_, _| Ok(()));
         assert_eq!(send(), Ok(()));
         let error = crate::InvalidStateError::NoHandshakeNumberLeft;

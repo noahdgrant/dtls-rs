@@ -87,6 +87,12 @@ impl Endpoint {
         )
     }
 
+    /// Only DTLS 1.2 keeps what comes before its keys.
+    fn is_12(self) -> bool {
+        let others = [Endpoint::Client13, Endpoint::Server13, Endpoint::AutoServer];
+        !others.contains(&self)
+    }
+
     /// Only the RustCrypto provider has the suite that those with a pre-shared key use here.
     fn is_available(self) -> bool {
         cfg!(feature = "rust-crypto") || !self.is_psk()
@@ -453,6 +459,27 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
     }
 }
 
+/// What waits for its keys has the room that the messages leave.
+#[test]
+fn ciphertext_that_waits_holds_no_more_than_the_limit() {
+    for endpoint in endpoints().filter(|e| e.is_12()) {
+        let config = Config::builder().max_queue_rx_bytes(SMALL_LIMIT);
+        let mut dtls = waiting(endpoint, config);
+        // Up to a part of the limit it is kept, whatever has come before.
+        let sizes = [15_000, SMALL_LIMIT + 1, SMALL_LIMIT / 2, SMALL_LIMIT / 4];
+        let datagrams = (0..200).map(|i| {
+            let ciphertext = vec![7; sizes[i as usize % sizes.len()]];
+            let piece = (SHAPES_THAT_FIT[0].1)(i / 4);
+            [piece, record(HANDSHAKE, 1, i, &ciphertext)].concat()
+        });
+        let most = most_held(&mut dtls, datagrams);
+        // The buffers to be used again have the same limit.
+        let bound = 2 * SMALL_LIMIT + 1024;
+        assert!(most.kept <= bound, "{endpoint:?}: {most:?}, not {bound}");
+        assert!(most.kept > SMALL_LIMIT / 4, "{endpoint:?}: {most:?}");
+    }
+}
+
 /// The buffer of a message ends where the last byte is that has come.
 #[test]
 fn one_forged_datagram_holds_no_more_than_the_message_it_names() {
@@ -472,10 +499,20 @@ fn one_forged_datagram_holds_no_more_than_the_message_it_names() {
     }
 }
 
-/// A whole message in a record of its own.
-fn whole(kind: u8, seq: u16, body: &[u8]) -> Vec<u8> {
-    let whole = message(kind, body.len() as u32, seq, 0, body);
-    record(HANDSHAKE, 0, 1_000_000 + u32::from(seq), &whole)
+/// The most of a message that a record has here. It can have 2^14 bytes (RFC 5246, section 6.2.1).
+const LARGE_PIECE: usize = 16_000;
+
+/// A whole message, in as few records as it can be, each in a datagram of its own.
+fn whole(kind: u8, seq: u16, body: &[u8]) -> Vec<Vec<u8>> {
+    let piece = |(at, piece): (usize, &[u8])| {
+        let offset = (at * LARGE_PIECE) as u32;
+        let piece = message(kind, body.len() as u32, seq, offset, piece);
+        record(HANDSHAKE, 0, 1_000_000 + u32::from(seq), &piece)
+    };
+    if body.is_empty() {
+        return vec![piece((0, body))];
+    }
+    body.chunks(LARGE_PIECE).enumerate().map(piece).collect()
 }
 
 /// A vector with its length before it, in `size` bytes.
@@ -557,7 +594,9 @@ impl Shown {
 /// Here each nearly fills the limit. Before and after each, pieces of later
 /// messages fill what is left in the queue, and the buffers to be used again.
 fn forged_flight(endpoint: Endpoint, shown: Shown, limit: usize) -> Held {
-    let room = limit - 400;
+    // What comes in pieces needs a map of its bytes.
+    let map = if limit > LARGE_PIECE { limit / 8 } else { 0 };
+    let room = limit - 400 - map;
     let psk_suite = [0xc0, 0xa8];
     let ecdsa_suite = [0xc0, 0x2b];
     let certificate = shown.message(room - 20);
@@ -604,7 +643,8 @@ fn forged_flight(endpoint: Endpoint, shown: Shown, limit: usize) -> Held {
     let mut fill = || {
         let pieces = (0..12).map(|i| {
             let offset = 0x00f0_0000 - (later + i);
-            let piece = message(CERTIFICATE, 0x00ff_ffff, count, offset, &vec![0; limit / 3]);
+            let size = LARGE_PIECE.min(limit / 3);
+            let piece = message(CERTIFICATE, 0x00ff_ffff, count, offset, &vec![0; size]);
             record(HANDSHAKE, 0, later + i, &piece)
         });
         let pieces: Vec<_> = pieces.collect();
@@ -613,7 +653,7 @@ fn forged_flight(endpoint: Endpoint, shown: Shown, limit: usize) -> Held {
     };
     let mut datagrams = fill();
     for (seq, (kind, body)) in messages.iter().enumerate() {
-        datagrams.push(whole(*kind, seq as u16, body));
+        datagrams.extend(whole(*kind, seq as u16, body));
         datagrams.extend(fill());
     }
 
