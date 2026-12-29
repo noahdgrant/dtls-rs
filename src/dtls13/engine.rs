@@ -1829,7 +1829,9 @@ impl Engine {
             .config
             .crypto_provider()
             .hash_provider
-            .create_hash(hash);
+            .create_hash(hash)
+            // The configuration was only made with it.
+            .expect("the hash of a cipher suite");
         ctx.update(&self.transcript);
         ctx.clone_and_finalize(out);
     }
@@ -1841,7 +1843,9 @@ impl Engine {
             .config
             .crypto_provider()
             .hash_provider
-            .create_hash(hash);
+            .create_hash(hash)
+            // The configuration was only made with it.
+            .expect("the hash of a cipher suite");
         ctx.update(data);
         let mut out = Buf::new();
         ctx.clone_and_finalize(&mut out);
@@ -1862,7 +1866,9 @@ impl Engine {
             .config
             .crypto_provider()
             .hash_provider
-            .create_hash(hash);
+            .create_hash(hash)
+            // The configuration was only made with it.
+            .expect("the hash of a cipher suite");
         hash_ctx.update(&self.transcript[..split_at]);
         let mut hash_value = Buf::new();
         hash_ctx.clone_and_finalize(&mut hash_value);
@@ -1915,10 +1921,11 @@ impl Engine {
         hash_alg: HashAlgorithm,
         sig_alg: crate::types::SignatureAlgorithm,
     ) -> Result<(), Error> {
-        self.config
-            .crypto_provider()
+        let provider = self.config.crypto_provider();
+        let digest = provider.digest(hash_alg, data)?;
+        provider
             .signature_verification
-            .verify_signature(cert_der, data, signature, hash_alg, sig_alg)
+            .verify_signature(cert_der, &digest, signature, sig_alg)
             .map_err(Error::CryptoError)
     }
 

@@ -805,7 +805,8 @@ impl State {
         let is_raw = client.engine.crypto_context().peer_has_raw_public_key();
 
         // Ensure the server's (hash, signature) pair was offered by the client
-        let offered = SignatureAndHashAlgorithm::supported().contains(&signature_algorithm);
+        let offered = client.engine.crypto_context().signature_algorithms();
+        let offered = offered.contains(&signature_algorithm);
         if !offered {
             let error = crate::CryptoError::SignatureAlgorithmNotOfferedByClient;
             return refuse(client, proof_alert(&error, is_raw), error);

@@ -77,13 +77,13 @@ fn generated_certificates_reload_and_verify() {
             // Every compiled-in provider accepts the self-signature, against the certificate's
             // own public key.
             for (verifier, other) in providers() {
+                let digest = other.digest(hash, tbs).expect("a hash");
                 other
                     .signature_verification
                     .verify_signature(
                         &cert.certificate,
-                        tbs,
+                        &digest,
                         self_signature,
-                        hash,
                         SignatureAlgorithm::ECDSA,
                     )
                     .unwrap_or_else(|e| panic!("{context}: {verifier} self-signature: {e}"));
@@ -96,15 +96,15 @@ fn generated_certificates_reload_and_verify() {
                 .unwrap_or_else(|e| panic!("{context}: reload key: {e}"));
             assert_eq!(key.hash_algorithm(), hash, "{context}");
             let mut signature = Buf::new();
-            key.sign(b"handshake", hash, &mut signature)
+            let digest = provider.digest(hash, b"handshake").expect("a hash");
+            key.sign_digest(&digest, &mut signature)
                 .unwrap_or_else(|e| panic!("{context}: sign: {e}"));
             provider
                 .signature_verification
                 .verify_signature(
                     &cert.certificate,
-                    b"handshake",
+                    &digest,
                     &signature,
-                    hash,
                     SignatureAlgorithm::ECDSA,
                 )
                 .unwrap_or_else(|e| panic!("{context}: key signature: {e}"));

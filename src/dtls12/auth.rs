@@ -75,6 +75,7 @@ pub fn proof_alert(error: &CryptoError, has_raw_public_key: bool) -> u8 {
         // The peer signed in a way that we did not offer.
         CryptoError::SignatureAlgorithmNotOfferedByClient
         | CryptoError::SignatureAlgorithmMismatch { .. }
+        | CryptoError::UnsupportedHash(_)
         | CryptoError::UnsupportedSignatureAlgorithm(_)
         | CryptoError::UnsupportedSignaturePair { .. }
         | CryptoError::UnsupportedSignatureVerification { .. } => ILLEGAL_PARAMETER,
@@ -326,19 +327,14 @@ fn check_key_pair(
     // peer will do.
     let hash = private_key.hash_algorithm();
     let mut signature = Buf::new();
+    let provider = config.crypto_provider();
+    let digest = provider.digest(hash, DATA).map_err(Error::CryptoError)?;
     private_key
-        .sign(DATA, hash, &mut signature)
+        .sign_digest(&digest, &mut signature)
         .map_err(Error::CryptoError)?;
-    let verified = config
-        .crypto_provider()
+    let verified = provider
         .signature_verification
-        .verify_signature_with_public_key(
-            public_key,
-            DATA,
-            &signature,
-            hash,
-            private_key.algorithm(),
-        );
+        .verify_signature_with_public_key(public_key, &digest, &signature, private_key.algorithm());
     verified.map_err(|error| match error {
         CryptoError::SignatureVerificationFailed { .. } | CryptoError::InvalidSignatureFormat => {
             Error::CertificateError(CertificateError::PrivateKeyMismatch)

@@ -15,7 +15,7 @@ use x509_cert::Certificate as X509Certificate;
 use zeroize::Zeroizing;
 
 use super::super::SigningKey as SigningKeyTrait;
-use super::super::check_verify_scheme;
+use super::super::{Digest, check_verify_scheme};
 use super::super::{GeneratedSigningKey, KeyProvider, SignatureVerifier};
 use super::super::{OID_P256, OID_P384};
 use crate::buffer::Buf;
@@ -38,61 +38,32 @@ impl core::fmt::Debug for EcdsaSigningKey {
 }
 
 impl SigningKeyTrait for EcdsaSigningKey {
-    fn sign(
-        &mut self,
-        data: &[u8],
-        hash_alg: HashAlgorithm,
-        out: &mut Buf,
-    ) -> Result<(), CryptoError> {
+    fn sign_digest(&mut self, digest: &Digest, out: &mut Buf) -> Result<(), CryptoError> {
         use ecdsa::signature::hazmat::PrehashSigner;
-        use sha2::Digest;
 
+        let hash = digest.algorithm();
+        if !self.supported_hash_algorithms().contains(&hash) {
+            let group = match self {
+                EcdsaSigningKey::P256(_) => NamedGroup::Secp256r1,
+                EcdsaSigningKey::P384(_) => NamedGroup::Secp384r1,
+            };
+            return Err(CryptoError::SigningKeyUnsupportedHash { group, hash });
+        }
+        let failed = |_| CryptoError::OperationFailed(CryptoOperation::Sign);
+        out.clear();
         match self {
             EcdsaSigningKey::P256(key) => {
-                let signature: Signature<NistP256> = match hash_alg {
-                    HashAlgorithm::SHA256 => {
-                        let hash = sha2::Sha256::digest(data);
-                        key.sign_prehash(&hash)
-                    }
-                    HashAlgorithm::SHA384 => {
-                        let hash = sha2::Sha384::digest(data);
-                        key.sign_prehash(&hash)
-                    }
-                    _ => {
-                        return Err(CryptoError::SigningKeyUnsupportedHash {
-                            group: NamedGroup::Secp256r1,
-                            hash: hash_alg,
-                        });
-                    }
-                }
-                .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
-                out.clear();
+                let signature: Signature<NistP256> =
+                    key.sign_prehash(digest.as_ref()).map_err(failed)?;
                 out.extend_from_slice(signature.to_der().as_bytes());
-                Ok(())
             }
             EcdsaSigningKey::P384(key) => {
-                let signature: Signature<NistP384> = match hash_alg {
-                    HashAlgorithm::SHA256 => {
-                        let hash = sha2::Sha256::digest(data);
-                        key.sign_prehash(&hash)
-                    }
-                    HashAlgorithm::SHA384 => {
-                        let hash = sha2::Sha384::digest(data);
-                        key.sign_prehash(&hash)
-                    }
-                    _ => {
-                        return Err(CryptoError::SigningKeyUnsupportedHash {
-                            group: NamedGroup::Secp384r1,
-                            hash: hash_alg,
-                        });
-                    }
-                }
-                .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
-                out.clear();
+                let signature: Signature<NistP384> =
+                    key.sign_prehash(digest.as_ref()).map_err(failed)?;
                 out.extend_from_slice(signature.to_der().as_bytes());
-                Ok(())
             }
         }
+        Ok(())
     }
 
     fn algorithm(&self) -> SignatureAlgorithm {
@@ -238,28 +209,26 @@ impl SignatureVerifier for RustCryptoSignatureVerifier {
     fn verify_signature(
         &self,
         cert_der: &[u8],
-        data: &[u8],
+        digest: &Digest,
         signature: &[u8],
-        hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         let cert =
             X509Certificate::from_der(cert_der).map_err(|_| CryptoError::CertificateParseFailed)?;
         let spki = cert.tbs_certificate().subject_public_key_info();
-        verify_with_key(spki, data, signature, hash_alg, sig_alg)
+        verify_with_key(spki, digest, signature, sig_alg)
     }
 
     fn verify_signature_with_public_key(
         &self,
         public_key: &[u8],
-        data: &[u8],
+        digest: &Digest,
         signature: &[u8],
-        hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         let spki = SubjectPublicKeyInfoOwned::from_der(public_key)
             .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
-        verify_with_key(&spki, data, signature, hash_alg, sig_alg)
+        verify_with_key(&spki, digest, signature, sig_alg)
     }
 
     fn check_public_key(&self, public_key: &[u8]) -> Result<(), CryptoError> {
@@ -317,9 +286,8 @@ fn read_key(spki: &SubjectPublicKeyInfoOwned) -> Result<PublicKey, CryptoError> 
 
 fn verify_with_key(
     spki: &SubjectPublicKeyInfoOwned,
-    data: &[u8],
+    digest: &Digest,
     signature: &[u8],
-    hash_alg: HashAlgorithm,
     sig_alg: SignatureAlgorithm,
 ) -> Result<(), CryptoError> {
     if sig_alg != SignatureAlgorithm::ECDSA {
@@ -328,29 +296,21 @@ fn verify_with_key(
 
     let key = read_key(spki)?;
     let group = key.group();
+    let hash_alg = digest.algorithm();
     check_verify_scheme(sig_alg, hash_alg, group)?;
 
     use ecdsa::signature::hazmat::PrehashVerifier;
-    use sha2::Digest;
-
-    // Hash the data before verification (PrehashVerifier expects a hash digest)
-    let hash: Box<[u8]> = match hash_alg {
-        HashAlgorithm::SHA256 => Box::from(sha2::Sha256::digest(data).as_slice()),
-        HashAlgorithm::SHA384 => Box::from(sha2::Sha384::digest(data).as_slice()),
-        // unreachable: check_verify_scheme already validated
-        _ => unreachable!(),
-    };
 
     let verified = match key {
         PublicKey::P256(key) => {
             let sig = Signature::<NistP256>::from_der(signature)
                 .map_err(|_| CryptoError::InvalidSignatureFormat)?;
-            key.verify_prehash(&hash, &sig)
+            key.verify_prehash(digest.as_ref(), &sig)
         }
         PublicKey::P384(key) => {
             let sig = Signature::<NistP384>::from_der(signature)
                 .map_err(|_| CryptoError::InvalidSignatureFormat)?;
-            key.verify_prehash(&hash, &sig)
+            key.verify_prehash(digest.as_ref(), &sig)
         }
     };
     verified.map_err(|_| CryptoError::SignatureVerificationFailed {
@@ -377,10 +337,10 @@ mod tests {
         let mut key = KEY_PROVIDER
             .load_private_key(&cert.private_key)
             .expect("load private key");
-        let data = b"signed data";
+        let digest = Digest::new(HashAlgorithm::SHA256, &[7; 32]).expect("a digest");
         let mut signature = Buf::new();
-        key.sign(data, HashAlgorithm::SHA256, &mut signature)
-            .expect("sign data");
+        key.sign_digest(&digest, &mut signature)
+            .expect("sign digest");
 
         let last = signature.len() - 1;
         signature[last] ^= 0x01;
@@ -388,9 +348,8 @@ mod tests {
         let err = SIGNATURE_VERIFIER
             .verify_signature(
                 &cert.certificate,
-                data,
+                &digest,
                 &signature,
-                HashAlgorithm::SHA256,
                 SignatureAlgorithm::ECDSA,
             )
             .expect_err("corrupt signature should fail");
@@ -418,7 +377,9 @@ mod generation_tests {
             .expect("load generated key");
         assert_eq!(key.hash_algorithm(), hash);
         let mut signature = Buf::new();
-        key.sign(b"message", hash, &mut signature).expect("sign");
+        let provider = super::super::default_provider();
+        let digest = provider.digest(hash, b"message").expect("hash");
+        key.sign_digest(&digest, &mut signature).expect("sign");
         signature
     }
 

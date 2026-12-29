@@ -5,13 +5,13 @@ use std::time::Instant;
 
 use dtls::SecurityError::FatalAlert;
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
+use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, HashAlgorithm, NamedGroup, SecureRandom};
 use dtls::{
     CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
     SecurityError, SrtpProfile,
 };
 
-use crate::hashes::CountingHashes;
+use crate::hashes::{CountingHashes, provider_without_sha384};
 use crate::peer::dtls12::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
@@ -263,6 +263,60 @@ fn a_server_refuses_a_signature_for_another_handshake() {
             assert_refused(&server(peer.alter(Part::Signed, damage)));
         }
     }
+}
+
+/// RFC 5246, sections 7.4.1.4.1, 7.4.3, 7.4.4 and 7.4.8.
+#[test]
+fn neither_side_lists_or_takes_an_algorithm_whose_hash_the_provider_does_not_have() {
+    let without_sha384 = || config().with_crypto_provider(provider_without_sha384());
+    let lists = |packets: &[Vec<u8>], list: &[u8]| {
+        let mut packets = packets.iter();
+        packets.any(|packet| packet.windows(list.len()).any(|bytes| bytes == list))
+    };
+    let mut client = with_certificate(without_sha384(), true);
+    let mut server = with_certificate(without_sha384(), false);
+    client.wait();
+    let hello = client.take();
+    // The number of the extension, two lengths, and ecdsa_secp256r1_sha256
+    assert!(lists(&hello, &[0, 13, 0, 4, 0, 2, 4, 3]));
+
+    // A client that lists both
+    let mut client = with_certificate(config(), true);
+    client.wait();
+    for packet in client.take() {
+        server.give(&packet);
+    }
+    // One type of certificate, one algorithm, and any issuer
+    assert!(lists(&server.take(), &[1, 64, 0, 2, 4, 3, 0, 0]));
+
+    let client = |peer| Session::accept(peer, with_certificate(without_sha384(), true));
+    let server = |peer| Session::connect(peer, with_certificate(without_sha384(), false));
+    assert_connected(&mut client(honest()));
+    assert_connected(&mut server(honest()));
+    let error = CryptoError::SignatureAlgorithmNotOfferedByClient;
+    assert_refused_for(&client(honest_with_p384()), error);
+    let error = CryptoError::UnsupportedHash(HashAlgorithm::SHA384);
+    assert_refused_for(&server(honest_with_p384()), error);
+}
+
+/// The client lists SHA-384 first for this key, and SHA-256 too (RFC 5246, section 7.4.1.4.1). A key of
+/// aws-lc-rs signs with the hash of its own curve only.
+#[cfg(not(feature = "aws-lc-rs"))]
+#[test]
+fn a_server_signs_with_a_hash_that_its_provider_has() {
+    let builder = config().with_crypto_provider(provider_without_sha384());
+    let config = Arc::new(builder.build().expect("config"));
+    let Identity {
+        certificate,
+        private_key,
+    } = Identity::with_p384();
+    let certificate = dtls::DtlsCertificate {
+        certificate,
+        private_key,
+    };
+    let now = Instant::now();
+    let server = Subject::new(Dtls::new_12(config, certificate, now), false, now);
+    assert_connected(&mut Session::connect(honest(), server));
 }
 
 #[test]

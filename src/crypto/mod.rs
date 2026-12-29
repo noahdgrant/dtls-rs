@@ -37,7 +37,7 @@ pub use crate::buffer::{Buf, TmpBuf};
 // Re-export all provider traits and types (similar to rustls structure)
 // This allows users to do: use dtls::crypto::{CryptoProvider, SupportedDtls12CipherSuite, ...};
 pub use provider::{
-    ActiveKeyExchange, Cipher, CryptoProvider, CryptoSafe, FillRandom, GeneratedSigningKey,
+    ActiveKeyExchange, Cipher, CryptoProvider, CryptoSafe, Digest, FillRandom, GeneratedSigningKey,
     HashContext, HashProvider, HmacProvider, KeyProvider, SecureRandom, SignatureVerifier,
     SigningKey, SupportedDtls12CipherSuite, SupportedDtls13CipherSuite, SupportedKxGroup,
     check_verify_scheme,

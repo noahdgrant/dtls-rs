@@ -17,6 +17,7 @@ use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::message::DigitallySigned;
 use crate::dtls12::message::{CurveType, Dtls12CipherSuite, HashAlgorithm};
 use crate::dtls12::message::{NamedGroup, SignatureAlgorithm};
+use crate::dtls12::message::{SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec};
 #[cfg(feature = "cbc")]
 use crate::records::Cbc12;
 use crate::records::{Aead12, Protection};
@@ -405,11 +406,12 @@ impl CryptoContext {
         hash_alg: HashAlgorithm,
         out: &mut Buf,
     ) -> Result<(), CryptoError> {
+        let digest = self.provider().digest(hash_alg, data)?;
         let private_key = self
             .certificate_auth_mut()
             .and_then(|auth| auth.private_key_mut())
             .ok_or(CryptoError::NoPrivateKeyConfigured)?;
-        private_key.sign(data, hash_alg, out)
+        private_key.sign_digest(&digest, out)
     }
 
     /// Generate verify data for a Finished message using PRF
@@ -514,16 +516,26 @@ impl CryptoContext {
         self.private_key().map(|key| key.hash_algorithm())
     }
 
-    /// Hash algorithms the private key in use can sign with.
-    /// Returns an empty slice in PSK-only mode, and before the two ends agreed on a type.
-    pub fn private_key_supported_hash_algorithms(&self) -> &[HashAlgorithm] {
-        self.private_key()
-            .map_or(&[], |key| key.supported_hash_algorithms())
+    /// Hash algorithms that the private key in use can sign with, and that the provider has.
+    /// None in PSK-only mode, and before the two ends agreed on a type.
+    pub fn private_key_supported_hash_algorithms(&self) -> Vec<HashAlgorithm> {
+        let of_key = self
+            .private_key()
+            .map(|key| key.supported_hash_algorithms());
+        let of_key = of_key.unwrap_or_default().iter().copied();
+        of_key.filter(|h| self.provider().has_hash(*h)).collect()
     }
 
-    /// Create a hash context for the given algorithm
+    /// Create a hash context for the hash of a cipher suite.
     pub fn create_hash(&self, algorithm: HashAlgorithm) -> Box<dyn crypto::HashContext> {
-        self.provider().hash_provider.create_hash(algorithm)
+        let hash = self.provider().hash_provider.create_hash(algorithm);
+        // expect: the configuration was only made with the hash of each suite
+        hash.expect("the hash of a cipher suite")
+    }
+
+    /// The signature algorithms that we can check, which are all that we offer.
+    pub fn signature_algorithms(&self) -> SignatureAndHashAlgorithmVec {
+        SignatureAndHashAlgorithm::supported_by(self.provider())
     }
 
     /// Get the key exchange group info (curve type and named group).
@@ -560,16 +572,11 @@ impl CryptoContext {
         let verifier = self.provider().signature_verification;
         let sig = signature.signature(signature_buf);
         let algorithm = signature.algorithm;
+        let digest = &self.provider().digest(algorithm.hash, data)?;
         if self.peer_has_raw_public_key() {
-            verifier.verify_signature_with_public_key(
-                peer,
-                data,
-                sig,
-                algorithm.hash,
-                algorithm.signature,
-            )
+            verifier.verify_signature_with_public_key(peer, digest, sig, algorithm.signature)
         } else {
-            verifier.verify_signature(peer, data, sig, algorithm.hash, algorithm.signature)
+            verifier.verify_signature(peer, digest, sig, algorithm.signature)
         }
     }
 }

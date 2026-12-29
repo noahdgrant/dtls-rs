@@ -149,6 +149,8 @@ use core::panic::{RefUnwindSafe, UnwindSafe};
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
+use arrayvec::ArrayVec;
+
 #[cfg(feature = "_crypto-common")]
 use crate::CertificateError;
 use crate::CryptoError;
@@ -212,15 +214,50 @@ pub trait HashContext: CryptoSafe {
     fn clone_and_finalize(&self, out: &mut Buf);
 }
 
+/// The hash of something, and the algorithm that it is of.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Digest {
+    algorithm: HashAlgorithm,
+    bytes: ArrayVec<u8, 64>,
+}
+
+impl Digest {
+    /// `None` if a hash of this algorithm has another length.
+    pub fn new(algorithm: HashAlgorithm, bytes: &[u8]) -> Option<Self> {
+        let bytes = ArrayVec::try_from(bytes).ok()?;
+        let fits = !bytes.is_empty() && bytes.len() == algorithm.output_len();
+        fits.then_some(Digest { algorithm, bytes })
+    }
+
+    /// The hash that this is of.
+    pub fn algorithm(&self) -> HashAlgorithm {
+        self.algorithm
+    }
+}
+
+impl AsRef<[u8]> for Digest {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Debug for Digest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}(", self.algorithm)?;
+        self.bytes.iter().try_for_each(|b| write!(f, "{b:02x}"))?;
+        f.write_str(")")
+    }
+}
+
 /// Signing key for generating digital signatures.
+///
+/// It never gets the text, so it can be in a chip that signs nothing longer than a digest. Ed25519 and
+/// Ed448 cannot be such a key: they hash the text themselves (RFC 8422, section 5.10).
 pub trait SigningKey: CryptoSafe {
-    /// Sign data using the specified hash algorithm and return the signature.
-    fn sign(
-        &mut self,
-        data: &[u8],
-        hash_alg: HashAlgorithm,
-        out: &mut Buf,
-    ) -> Result<(), CryptoError>;
+    /// Sign a digest, whose algorithm is one of
+    /// [`supported_hash_algorithms`](Self::supported_hash_algorithms). `out` gets the signature, which is
+    /// in DER for ECDSA, in place of what it has.
+    fn sign_digest(&mut self, digest: &Digest, out: &mut Buf) -> Result<(), CryptoError>;
 
     /// Signature algorithm used by this key.
     fn algorithm(&self) -> SignatureAlgorithm;
@@ -329,17 +366,16 @@ pub trait SupportedKxGroup: CryptoSafe {
 
 /// Signature verification against certificates.
 pub trait SignatureVerifier: CryptoSafe {
-    /// Verify a signature on data using a DER-encoded X.509 certificate.
+    /// Verify the signature of a digest using a DER-encoded X.509 certificate.
     fn verify_signature(
         &self,
         cert_der: &[u8],
-        data: &[u8],
+        digest: &Digest,
         signature: &[u8],
-        hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError>;
 
-    /// Verify a signature on data using a raw public key (RFC 7250), which is a DER-encoded
+    /// Verify the signature of a digest using a raw public key (RFC 7250), which is a DER-encoded
     /// SubjectPublicKeyInfo.
     ///
     /// The default is for backends that only support certificates: it refuses **every** key, so no
@@ -347,9 +383,8 @@ pub trait SignatureVerifier: CryptoSafe {
     fn verify_signature_with_public_key(
         &self,
         _public_key: &[u8],
-        _data: &[u8],
+        _digest: &Digest,
         _signature: &[u8],
-        _hash_alg: HashAlgorithm,
         _sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         Err(CryptoError::UnsupportedPublicKeyAlgorithm)
@@ -505,8 +540,11 @@ pub trait SecureRandom: CryptoSafe {
 
 /// Hash provider (factory for HashContext).
 pub trait HashProvider: CryptoSafe {
-    /// Create a new hash context for the specified algorithm.
-    fn create_hash(&self, algorithm: HashAlgorithm) -> Box<dyn HashContext>;
+    /// Create a new hash context for the specified algorithm, or `None` if the provider does not have it.
+    ///
+    /// It needs the hash of each of its cipher suites. dtls-rs offers no signature algorithm in DTLS 1.2
+    /// whose hash it does not have.
+    fn create_hash(&self, algorithm: HashAlgorithm) -> Option<Box<dyn HashContext>>;
 }
 
 /// HMAC provider for computing HMAC signatures.
@@ -750,6 +788,22 @@ impl CryptoProvider {
 
         #[cfg(not(any(feature = "std", feature = "critical-section")))]
         None
+    }
+
+    /// Hash `data`. An error if the provider does not have this hash.
+    pub fn digest(&self, algorithm: HashAlgorithm, data: &[u8]) -> Result<Digest, CryptoError> {
+        let mut hash = self
+            .hash_provider
+            .create_hash(algorithm)
+            .ok_or(CryptoError::UnsupportedHash(algorithm))?;
+        hash.update(data);
+        let mut bytes = Buf::new();
+        hash.clone_and_finalize(&mut bytes);
+        Digest::new(algorithm, &bytes).ok_or(CryptoError::UnsupportedHash(algorithm))
+    }
+
+    pub(crate) fn has_hash(&self, algorithm: HashAlgorithm) -> bool {
+        self.hash_provider.create_hash(algorithm).is_some()
     }
 
     /// The installed default provider, else one compiled in by the `aws-lc-rs`

@@ -130,10 +130,16 @@ impl CryptoProvider {
             .iter()
             .map(|cs| cs.suite().hash_algorithm())
             .collect();
+        let of_dtls13 = self.dtls13_cipher_suites.iter();
+        let of_dtls13: Vec<_> = of_dtls13.map(|cs| cs.suite().hash_algorithm()).collect();
 
         // Test each required hash algorithm with known test vectors
-        for hash_alg in &required_hashes {
-            let mut hasher = self.hash_provider.create_hash(*hash_alg);
+        for hash_alg in required_hashes.iter().chain(&of_dtls13) {
+            let Some(mut hasher) = self.hash_provider.create_hash(*hash_alg) else {
+                return Err(provider_error(CryptoProviderValidationError::MissingHash(
+                    *hash_alg,
+                )));
+            };
 
             // Test with empty input - use known hash values
             hasher.update(&[]);
@@ -245,8 +251,11 @@ impl CryptoProvider {
             };
 
             // Verify the signature
-            self.signature_verification
-                .verify_signature(cert_der, test_data, signature, hash_alg, sig_alg)
+            self.digest(hash_alg, test_data)
+                .and_then(|digest| {
+                    self.signature_verification
+                        .verify_signature(cert_der, &digest, signature, sig_alg)
+                })
                 .map_err(|e| {
                     provider_error(CryptoProviderValidationError::SignatureVerificationFailed {
                         hash: hash_alg,

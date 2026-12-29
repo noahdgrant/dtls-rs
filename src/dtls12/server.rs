@@ -740,7 +740,8 @@ impl State {
             server
                 .engine
                 .crypto_context()
-                .private_key_supported_hash_algorithms(),
+                .private_key_supported_hash_algorithms()
+                .as_slice(),
         );
 
         debug!(
@@ -832,8 +833,9 @@ impl State {
     fn send_certificate_request(self, server: &mut Server) -> Result<Self, InternalError> {
         debug!("Sending CertificateRequest");
         // Select CertificateRequest.signature_algorithms as intersection of client's list and our supported
+        let ours = server.engine.crypto_context().signature_algorithms();
         let sig_algs =
-            select_certificate_request_sig_algs(server.client_signature_algorithms.as_ref());
+            select_certificate_request_sig_algs(server.client_signature_algorithms.as_ref(), &ours);
         debug!(
             "CertificateRequest will advertise {} signature algorithms",
             sig_algs.len()
@@ -842,7 +844,7 @@ impl State {
         server
             .engine
             .create_handshake(MessageType::CertificateRequest, move |body, _| {
-                handshake_serialize_certificate_request(body, &sig_algs)
+                handshake_serialize_certificate_request(body, &sig_algs, &ours)
             })?;
 
         Ok(Self::SendServerHelloDone)
@@ -1555,6 +1557,7 @@ fn handshake_create_server_key_exchange(
 fn handshake_serialize_certificate_request(
     body: &mut Buf,
     sig_algs: &SignatureAndHashAlgorithmVec,
+    ours: &[SignatureAndHashAlgorithm],
 ) -> Result<(), Error> {
     // Only advertise ECDSA_SIGN (the only supported client cert type)
     let mut cert_types = CertificateTypeVec::new();
@@ -1564,8 +1567,7 @@ fn handshake_serialize_certificate_request(
     // Build the selected list with the capacity expected by CertificateRequest
     let mut selected = SignatureAndHashAlgorithmVec::new();
     if sig_algs.is_empty() {
-        let fallback = SignatureAndHashAlgorithm::supported();
-        for alg in fallback.iter() {
+        for alg in ours {
             selected.push(*alg);
         }
     } else {
@@ -1614,10 +1616,8 @@ fn select_ske_signature_algorithm(
 
 fn select_certificate_request_sig_algs(
     client_algs: Option<&SignatureAndHashAlgorithmVec>,
+    ours: &[SignatureAndHashAlgorithm],
 ) -> SignatureAndHashAlgorithmVec {
-    // Only select algorithms supported by dtls-rs's signature verifiers.
-    let ours = SignatureAndHashAlgorithm::supported();
-
     // Build intersection preserving client preference order
     let mut out = ArrayVec::new();
     if let Some(list) = client_algs {
@@ -1744,7 +1744,10 @@ mod tests {
             SignatureAlgorithm::RSA,
         ));
 
-        let selected = select_certificate_request_sig_algs(Some(&client));
+        let selected = select_certificate_request_sig_algs(
+            Some(&client),
+            SignatureAndHashAlgorithm::supported(),
+        );
 
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].signature, SignatureAlgorithm::ECDSA);
@@ -1759,7 +1762,10 @@ mod tests {
             SignatureAlgorithm::RSA,
         ));
 
-        let selected = select_certificate_request_sig_algs(Some(&client));
+        let selected = select_certificate_request_sig_algs(
+            Some(&client),
+            SignatureAndHashAlgorithm::supported(),
+        );
 
         assert!(selected.is_empty());
     }

@@ -4,6 +4,8 @@ use core::fmt;
 use core::panic::{RefUnwindSafe, UnwindSafe};
 use core::time::Duration;
 
+#[cfg(feature = "cbc")]
+use crate::CryptoProviderValidationError;
 use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
@@ -945,6 +947,12 @@ impl ConfigBuilder {
             let cbc = cbc_cipher_suites(named).filter(|cs| has_psk || !cs.suite().is_psk());
             let before = dtls12_suites.len();
             dtls12_suites.extend(cbc);
+            // They do not come from the provider, but their hash does.
+            let mut hashes = dtls12_suites.iter().map(|cs| cs.suite().hash_algorithm());
+            if let Some(hash) = hashes.find(|hash| !crypto_provider.has_hash(*hash)) {
+                let error = CryptoProviderValidationError::MissingHash(hash);
+                return Err(ConfigError::CryptoProvider(error).into());
+            }
             if dtls12_suites.len() > before && self.mtu < CBC_MIN_MTU {
                 return Err(Error::ConfigError(ConfigError::MtuTooSmall {
                     mtu: self.mtu as u16,

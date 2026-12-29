@@ -605,17 +605,80 @@ broken = '{ let _ = &mut private_key; }'
 name = "signature-hash"
 what = "A signature with a hash that nobody offered is refused"
 rfc = "RFC 5246, section 7.4.8"
-tests = ["dtls12::credentials::a_proof_with_an_algorithm_that_was_not_offered_is_refused"]
+tests = ["refusals::provider::a_signature_with_a_hash_that_is_never_offered_is_refused"]
 
 [[check.places]]
 file = "src/crypto/provider.rs"
 code = '*s == sig_alg && *h == hash_alg && *g == group'
 broken = '{ let _ = h; *s == sig_alg && *g == group }'
 
+[[check]]
+name = "12-listed-hashes"
+what = "An endpoint lists only signature algorithms whose hash its provider has"
+rfc = "RFC 5246, section 7.4.1.4.1"
+tests = ["refusals::dtls12::neither_side_lists_or_takes_an_algorithm_whose_hash_the_provider_does_not_have"]
+
 [[check.places]]
-file = "src/crypto/rust_crypto/sign.rs"
-code = 'unreachable!()'
-broken = 'Box::from(sha2::Sha256::digest(data).as_slice())'
+file = "src/dtls12/message/mod.rs"
+code = 'provider.has_hash(a.hash)'
+broken = '{ let _ = (provider, a); true }'
+
+[[check]]
+name = "12-server-signing-hash"
+what = "A server signs with a hash that its provider has"
+rfc = "RFC 5246, section 7.4.1.4.1"
+tests = ["refusals::dtls12::a_server_signs_with_a_hash_that_its_provider_has"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+code = 'self.provider().has_hash(*h)'
+broken = '{ let _ = h; true }'
+
+[[check]]
+name = "suite-hash"
+what = "A configuration has the hash of each of its cipher suites"
+rfc = "RFC 5246, section 5"
+tests = ["refusals::hashes::a_provider_has_the_hash_of_each_of_its_suites"]
+
+[[check.places]]
+file = "src/crypto/validation/mod.rs"
+code = '''return Err(provider_error(CryptoProviderValidationError::MissingHash(
+                    *hash_alg,
+                )))'''
+broken = 'continue'
+
+[[check]]
+name = "suite-hash/dtls-1.3"
+what = "The hash of the cipher suites of DTLS 1.3 does not count"
+rfc = "RFC 8446, section 7.1"
+tests = ["refusals::hashes::a_provider_has_the_hash_of_each_of_its_suites"]
+
+[[check.places]]
+file = "src/crypto/validation/mod.rs"
+code = 'required_hashes.iter().chain(&of_dtls13)'
+broken = 'required_hashes.iter().chain(&of_dtls13[..0])'
+
+[[check]]
+name = "suite-hash-cbc"
+what = "A configuration has the hash of the suites with CBC that it names"
+rfc = "RFC 5246, section 5"
+tests = ["refusals::hashes::a_provider_has_the_hash_of_the_suites_with_cbc"]
+
+[[check.places]]
+file = "src/config.rs"
+code = '!crypto_provider.has_hash(*hash)'
+broken = '{ let _ = hash; false }'
+
+[[check]]
+name = "digest-length"
+what = "A digest is as long as its algorithm says"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::hashes::a_digest_is_as_long_as_its_algorithm_says"]
+
+[[check.places]]
+file = "src/crypto/provider.rs"
+code = 'bytes.len() == algorithm.output_len()'
+broken = '{ let _ = algorithm.output_len(); true }'
 
 [[check]]
 name = "provider-signature"
@@ -665,13 +728,13 @@ tests = ["refusals::provider::a_wrong_signature_is_refused"]
 [[check.places]]
 file = "src/crypto/aws_lc_rs/sign.rs"
 code = '''public_key
-        .verify(data, signature)
+        .verify_digest(&import(digest)?, signature)
         .map_err(|_| CryptoError::SignatureVerificationFailed {
             signature: sig_alg,
             hash: hash_alg,
             group,
         })'''
-broken = '{ let _ = public_key.verify(data, signature); Ok(()) }'
+broken = '{ let _ = public_key.verify_digest(&import(digest)?, signature); Ok(()) }'
 
 [[check]]
 name = "aws-lc-rs-signature/p384"
@@ -683,14 +746,14 @@ tests = ["refusals::provider::a_wrong_signature_is_refused"]
 [[check.places]]
 file = "src/crypto/aws_lc_rs/sign.rs"
 code = '''public_key
-        .verify(data, signature)
+        .verify_digest(&import(digest)?, signature)
         .map_err(|_| CryptoError::SignatureVerificationFailed {
             signature: sig_alg,
             hash: hash_alg,
             group,
         })'''
 broken = '''{ if group == NamedGroup::Secp384r1 { return Ok(()); } public_key
-        .verify(data, signature)
+        .verify_digest(&import(digest)?, signature)
         .map_err(|_| CryptoError::SignatureVerificationFailed {
             signature: sig_alg,
             hash: hash_alg,

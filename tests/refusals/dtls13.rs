@@ -738,7 +738,8 @@ fn a_handshake_record_without_a_fragment_that_can_be_read_is_dropped() {
 }
 
 /// RFC 8446, section 4.4: CertificateVerify and Finished are of all messages before them, so the endpoint
-/// hashes those when such a message has come. No other record leads to that.
+/// hashes those when such a message has come. No other record leads to that. The hash of the text that
+/// CertificateVerify signs (section 4.4.3) is one more.
 #[test]
 fn the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come() {
     for (is_client, awaited) in [
@@ -787,7 +788,8 @@ fn the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come(
 
         session.give(HANDSHAKE, HANDSHAKE_EPOCH, &message(awaited, next, &body));
         assert!(session.subject.error.is_some());
-        assert_eq!(counting.count(), before + 1);
+        let hashes = 1 + usize::from(awaited == CERTIFICATE_VERIFY);
+        assert_eq!(counting.count(), before + hashes);
     }
 }
 
