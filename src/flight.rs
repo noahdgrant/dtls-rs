@@ -153,6 +153,7 @@ mod tests {
     use crate::CryptoError;
     use crate::reassembly::{Reassembly, Seen};
     use crate::records::{Datagram, Next};
+    use crate::types::ProtocolVersion;
 
     const KIND: u8 = 11;
     /// Enough for a record in plaintext with one byte of a message, and more.
@@ -186,7 +187,7 @@ mod tests {
 
     /// The numbers of the records. `take` gets each fragment.
     fn read(datagrams: &[Vec<u8>], mut take: impl FnMut(&Fragment<'_>)) -> Vec<u64> {
-        let mut reader = Records::new();
+        let mut reader = Records::new(ProtocolVersion::DTLS1_2);
         let mut numbers = Vec::new();
         for bytes in datagrams {
             let mut buffer = Buf::new();
@@ -230,7 +231,7 @@ mod tests {
             .collect();
         for mtu in LEAST_MTU..900 {
             let mut flight = flight(&bodies);
-            let mut records = Records::new();
+            let mut records = Records::new(ProtocolVersion::DTLS1_2);
             let mut next = 0;
             for most in [mtu, mtu, 900, LEAST_MTU] {
                 let datagrams = send(&mut flight, &mut records, most);
@@ -248,7 +249,11 @@ mod tests {
     fn a_message_is_not_cut_to_fill_up_a_datagram() {
         let fragments = |lens: &[usize], most| {
             let mut fragments = Vec::new();
-            let datagrams = send(&mut flight(&bodies(lens)), &mut Records::new(), most);
+            let datagrams = send(
+                &mut flight(&bodies(lens)),
+                &mut Records::new(ProtocolVersion::DTLS1_2),
+                most,
+            );
             for datagram in datagrams {
                 let mut lens = Vec::new();
                 read(&[datagram], |fragment| lens.push(fragment.bytes.len()));
@@ -267,7 +272,7 @@ mod tests {
     fn after_an_error_the_datagram_has_the_records_before_it() {
         let mut flight = flight(&bodies(&[1, 1, 1]));
         flight.push(1, KIND, 3, &[1]);
-        let mut records = Records::new();
+        let mut records = Records::new(ProtocolVersion::DTLS1_2);
         records.answer_as((1 << 48) - 2);
         let mut datagram = Buf::new();
         let mut fill = |flight: &mut Flight| {
@@ -294,7 +299,11 @@ mod tests {
     fn a_change_cipher_spec_has_a_record_of_its_own() {
         let mut flight = flight(&bodies(&[900 - 25]));
         flight.push_change_cipher_spec();
-        let datagrams = send(&mut flight, &mut Records::new(), 900);
+        let datagrams = send(
+            &mut flight,
+            &mut Records::new(ProtocolVersion::DTLS1_2),
+            900,
+        );
         let expected = [&[20, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1][..]];
         assert_eq!(datagrams[1..], expected);
         assert_eq!(datagrams[0].len(), 900);

@@ -1293,8 +1293,8 @@ tests = ["refusals::dtls12::a_record_of_an_epoch_that_does_not_exist_is_dropped"
 
 [[check.places]]
 file = "src/records.rs"
-code = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch)'
-broken = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch.min(1))'
+code = 'head.is_of(e.epoch)'
+broken = 'e.epoch == head.epoch.min(1)'
 
 [[check]]
 name = "12-version"
@@ -1469,8 +1469,8 @@ tests = ["premature_records::dtls12_pre_encryption_handshake_ciphertext_cannot_a
 
 [[check.places]]
 file = "src/records.rs"
-code = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch)'
-broken = 'self.recv.iter_mut().find(|e| e.epoch == head.epoch || head.epoch > self.newest)'
+code = 'head.is_of(e.epoch)'
+broken = '(head.is_of(e.epoch) || head.epoch > e.epoch)'
 
 [[check]]
 name = "12-renegotiation"
@@ -2406,6 +2406,127 @@ broken = 'false'
 # DTLS 1.3: records
 
 [[check]]
+name = "13-newest-epoch"
+what = "The two bits of an epoch are those of the newest that has them"
+rfc = "RFC 9147, section 4.2.2"
+tests = ["lib::records::tests::a_record_is_of_the_newest_epoch_with_its_two_bits"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'epoch >= self.epoch && (epoch - self.epoch).is_multiple_of(4)'
+broken = 'epoch == self.epoch'
+
+[[check]]
+name = "13-epoch-to-wait-for"
+what = "Only a record of the handshake waits for its keys"
+rfc = "RFC 9147, section 8"
+tests = ["lib::records::tests::only_records_of_the_handshake_wait_for_keys"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'head.epoch <= self.last_of_handshake'
+broken = 'true'
+
+[[check]]
+name = "13-header-of-an-epoch"
+what = "Only epoch 0 has the header of plaintext"
+rfc = "RFC 9147, section 4.1"
+tests = ["lib::records::tests::only_a_record_of_dtls_13_that_cannot_be_read_is_dropped"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'if head.epoch == 0 { 0 } else { u16::MAX }'
+broken = 'head.epoch'
+
+[[check]]
+name = "13-padding"
+what = "A short record has enough ciphertext to hide its number"
+rfc = "RFC 9147, section 4.2.3"
+tests = ["lib::records::tests::a_protected_record_has_at_least_16_bytes_of_ciphertext"]
+
+[[check.places]]
+file = "src/records.rs"
+code = '(len_of(content) + 1).max(Self::SAMPLE_LEN - tag_len)'
+broken = '(len_of(content) + 1)'
+
+[[check]]
+name = "13-hidden-number"
+what = "The number of a record is hidden"
+rfc = "RFC 9147, section 4.2.3"
+tests = ["lib::records::tests::a_number_is_hidden"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.mask_number(&mut header[..3], sample);'
+broken = '{ let _ = sample; }'
+
+[[check]]
+name = "13-hidden-number/other-bytes"
+what = "It is hidden with other bytes of the mask"
+rfc = "RFC 9147, section 4.2.3"
+tests = ["lib::records::tests::a_record_of_dtls_13_has_known_bytes"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.suite.encrypt_sn(&self.number_key, sample)'
+broken = '{ let mut mask = self.suite.encrypt_sn(&self.number_key, sample); mask.rotate_left(1); mask }'
+
+[[check]]
+name = "13-nearest-number"
+what = "A number goes on after those that fit in the header"
+rfc = "RFC 9147, section 4.2.2"
+tests = ["lib::records::tests::numbers_go_on_after_those_in_the_header"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'same_window + window / 2 < expected'
+broken = 'false'
+
+[[check]]
+name = "13-nearest-number/late"
+what = "A late record sets the expected number back"
+rfc = "RFC 9147, section 4.2.2"
+tests = ["lib::records::tests::a_late_record_does_not_set_the_number_back"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.expected.max(sequence_number + 1)'
+broken = 'sequence_number + 1'
+
+[[check]]
+name = "13-forged-type"
+what = "The type of a record that does not authenticate is not known"
+rfc = "RFC 9147, section 4"
+tests = ["lib::records::tests::a_forged_record_has_a_type_only_in_dtls_12"]
+
+[[check.places]]
+file = "src/records.rs"
+code = '(!head.is_unified).then(|| ContentType::from_u8(record[0]))'
+broken = 'Some(ContentType::from_u8(record[0]))'
+
+[[check]]
+name = "13-most-content"
+what = "A record with more than 2^14 bytes ends the session"
+rfc = "RFC 8446, section 5.2"
+tests = ["lib::records::tests::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'text.len() > MAX_CONTENT + 1'
+broken = 'false'
+
+[[check]]
+name = "13-most-content/padding"
+what = "Its padding is not counted"
+rfc = "RFC 8446, section 5.4"
+tests = ["lib::records::tests::padding_counts_for_the_size_of_a_record"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'text.len() > MAX_CONTENT + 1'
+broken = 'text.iter().rposition(|byte| *byte != 0) > Some(MAX_CONTENT)'
+
+[[check]]
 name = "13-replay-handshake"
 what = "A record of the handshake is taken once"
 rfc = "RFC 9147, section 4.5.1"
@@ -2504,6 +2625,17 @@ tests = ["refusals::dtls13::a_record_of_only_zeros_is_dropped"]
 file = "src/dtls13/incoming.rs"
 code = 'recover_inner_content_type(content.as_ref())?'
 broken = 'recover_inner_content_type(content.as_ref()).unwrap_or((ContentType::ApplicationData, 0))'
+
+[[check]]
+name = "13-number-mask-counter"
+what = "With ChaCha20 the mask of a record number comes from the block that the ciphertext says"
+rfc = "RFC 9147, section 4.2.3"
+tests = ["lib::crypto::validation::tests_rust_crypto::test_default_provider_validates"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/cipher_suite.rs"
+code = 'core.set_block_pos(counter);'
+broken = 'core.set_block_pos(counter & 0x7fff_ffff);'
 
 [[check]]
 name = "13-sequence-number-handshake"

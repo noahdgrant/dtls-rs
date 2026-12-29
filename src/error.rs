@@ -465,6 +465,9 @@ pub enum SecurityError {
     UnexpectedUseSrtpExtension,
     /// More records failed authentication than a DTLS 1.2 session takes. It is closed.
     AuthenticationFailureLimit,
+    /// A record of the peer had more than 2^14 bytes in DTLS 1.3, with its padding (RFC 8446, section
+    /// 5.4).
+    RecordOverflow,
     /// A client asked for a server name that is malformed (RFC 6066, section 3).
     MalformedServerName,
     /// DTLS 1.2 extended master secret was required but not negotiated.
@@ -1187,6 +1190,7 @@ impl fmt::Display for SecurityError {
             Self::AuthenticationFailureLimit => {
                 write!(f, "too many records that do not authenticate")
             }
+            Self::RecordOverflow => write!(f, "record of the peer is too large"),
             Self::MalformedServerName => write!(f, "malformed server name in ClientHello"),
             Self::ExtendedMasterSecretNotNegotiated => {
                 write!(f, "extended master secret not negotiated")

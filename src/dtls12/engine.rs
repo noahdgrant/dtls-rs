@@ -181,7 +181,7 @@ impl Engine {
             config,
             rng,
             buffers_free,
-            records: Records::new(),
+            records: Records::new(ProtocolVersion::DTLS1_2),
             peer_epoch: None,
             waiting: None,
             hello_number: 0,
@@ -387,8 +387,8 @@ impl Engine {
 
     /// Until the client has proved that it has the key, a handshake record that does not authenticate is
     /// what a Finished with another key looks like. Data can be of the session that it had before.
-    fn note_refused_record(&mut self, kind: ContentType) {
-        if kind == ContentType::Handshake
+    fn note_refused_record(&mut self, kind: Option<ContentType>) {
+        if kind == Some(ContentType::Handshake)
             && self.psk_lookup_began.is_some()
             && !self.release_app_data
             && self.decrypt_error_timeout == Timeout::Disabled
