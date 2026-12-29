@@ -17,6 +17,8 @@ use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 const IDENTITY: &[u8] = b"device-01";
 const KEY: &[u8] = b"a key that both have";
 
+const PSK_SUITES: [u16; 2] = [PSK_AES128_CCM_8, ECDHE_PSK_CHACHA20_POLY1305_SHA256];
+
 /// The numbers of the last message of each side: Finished.
 const FINISHED_SEQ_OF_CLIENT: u16 = 4;
 const FINISHED_SEQ_OF_SERVER: u16 = 4;
@@ -73,6 +75,20 @@ fn server(peer: Peer) -> Session {
 
 const SIDES: [fn(Peer) -> Session; 2] = [client, server];
 
+/// The peer asks the client for its certificate.
+fn client_with_certificate(mut peer: Peer) -> Session {
+    peer.requested = vec![ECDSA_SECP256R1_SHA256];
+    client(peer)
+}
+
+/// The server under test asks for a cookie itself, as one does that got no verified ClientHello.
+fn server_with_cookie(peer: Peer) -> Session {
+    Session::connect(
+        peer,
+        with_certificate(config().use_server_cookie(true), false),
+    )
+}
+
 fn honest() -> Peer {
     honest_with(ECDHE_ECDSA_AES128_GCM_SHA256)
 }
@@ -81,12 +97,13 @@ fn honest_psk() -> Peer {
     honest_with(ECDHE_PSK_CHACHA20_POLY1305_SHA256)
 }
 
-fn psk_peer(psk: (&[u8], &[u8])) -> Peer {
-    peer(ECDHE_PSK_CHACHA20_POLY1305_SHA256, Some(psk))
+fn psk_peers(psk: (&'static [u8], &'static [u8])) -> impl Iterator<Item = Peer> {
+    let suites = suites().filter(|suite| PSK_SUITES.contains(suite));
+    suites.map(move |suite| peer(suite, Some(psk)))
 }
 
 fn honest_with(suite: u16) -> Peer {
-    let is_psk = [PSK_AES128_CCM_8, ECDHE_PSK_CHACHA20_POLY1305_SHA256].contains(&suite);
+    let is_psk = PSK_SUITES.contains(&suite);
     peer(suite, is_psk.then_some((IDENTITY, KEY)))
 }
 
@@ -144,19 +161,20 @@ fn an_honest_peer_connects() {
         }
         assert_connected(&mut start(honest_with_p384()));
     }
-    let mut peer = honest();
-    peer.requested = vec![ECDSA_SECP256R1_SHA256];
-    assert_connected(&mut client(peer));
+    assert_connected(&mut client_with_certificate(honest()));
     assert_connected(&mut server_with_cookie(honest()));
 }
 
 /// Each part of it counts, whatever the hash of the cipher suite.
-fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session) {
+fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session, other_way: fn(Peer) -> Session) {
     for suite in suites() {
         for damage in DAMAGE {
             let peer = honest_with(suite).alter(Part::Message(FINISHED), damage);
             assert_refused(&start(peer));
         }
+    }
+    for damage in DAMAGE {
+        assert_refused(&other_way(honest().alter(Part::Message(FINISHED), damage)));
     }
     let lengths: [fn(&mut Vec<u8>); 3] = [Vec::clear, |body| body.truncate(4), |body| body.push(0)];
     for change in lengths {
@@ -167,12 +185,12 @@ fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session) {
 
 #[test]
 fn a_client_refuses_a_wrong_finished() {
-    assert_wrong_finished_is_refused(client);
+    assert_wrong_finished_is_refused(client, client_with_certificate);
 }
 
 #[test]
 fn a_server_refuses_a_wrong_finished() {
-    assert_wrong_finished_is_refused(server);
+    assert_wrong_finished_is_refused(server, server_with_cookie);
 }
 
 #[test]
@@ -275,32 +293,27 @@ fn a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_
         secure_random: &Foreseen,
         ..Config::default().crypto_provider().clone()
     };
-    let subject = with_psk(config().with_crypto_provider(provider), false);
-    let session = Session::connect(psk_peer((b"nobody", &[0x42; 32])), subject);
-    assert_refused(&session);
+    for peer in psk_peers((b"nobody", &[0x42; 32])) {
+        let config = config().with_crypto_provider(provider.clone());
+        assert_refused(&Session::connect(peer, with_psk(config, false)));
+    }
 }
 
 #[test]
 fn a_server_refuses_a_known_identity_with_another_key() {
-    let session = server(psk_peer((IDENTITY, b"another key")));
-    assert!(!session.subject.connected);
+    for peer in psk_peers((IDENTITY, b"another key")) {
+        assert!(!server(peer).subject.connected);
+    }
 }
 
 /// The key that stands in is not one that is easy to guess.
 #[test]
 fn a_server_refuses_an_unknown_identity_with_a_key_of_zeros() {
     for len in [0, 16, 32, KEY.len()] {
-        let session = server(psk_peer((b"nobody", &vec![0; len])));
-        assert!(!session.subject.connected);
+        for peer in psk_peers((b"nobody", &[0; 32][..len])) {
+            assert!(!server(peer).subject.connected);
+        }
     }
-}
-
-/// The server under test asks for a cookie itself, as one does that got no verified ClientHello.
-fn server_with_cookie(peer: Peer) -> Session {
-    Session::connect(
-        peer,
-        with_certificate(config().use_server_cookie(true), false),
-    )
 }
 
 #[test]
@@ -359,20 +372,30 @@ fn neither_side_takes_an_extension_twice() {
 /// AES-GCM shows the key of its MAC when a nonce is used again (RFC 5288, section 3).
 #[test]
 fn each_record_has_another_nonce_and_sequence_number() {
-    for mut session in [client(honest()), server(honest())] {
+    let ways = SIDES
+        .iter()
+        .flat_map(|start| suites().map(move |suite| (start, suite)));
+    for (start, suite) in ways {
+        let mut session = start(honest_with(suite));
         assert!(session.subject.connected);
         // More than fit in one byte.
         for _ in 0..300 {
             session.subject.send(b"the same");
         }
+        // Where the record does not have the nonce, opening it shows that it is of the number.
         session.opened();
         let mut protected = session.received.clone();
         protected.retain(|record| record[4] == 1);
         assert!(protected.len() > 300, "Finished and the data");
-        let nonce = |record: &Vec<u8>| record[RECORD_HEADER..][..8].to_vec();
-        for of in [&nonce as &dyn Fn(&Vec<u8>) -> Vec<u8>, &|r| {
-            r[3..11].to_vec()
-        }] {
+        // The epoch and the number, and for some the nonce behind the header.
+        let has_nonce = ![
+            ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
+            ECDHE_PSK_CHACHA20_POLY1305_SHA256,
+        ]
+        .contains(&suite);
+        let places = [3..11, RECORD_HEADER..RECORD_HEADER + 8];
+        for place in places.into_iter().take(1 + usize::from(has_nonce)) {
+            let of = |record: &Vec<u8>| record[place.clone()].to_vec();
             let mut different: Vec<_> = protected.iter().map(of).collect();
             different.sort();
             different.dedup();
@@ -381,9 +404,9 @@ fn each_record_has_another_nonce_and_sequence_number() {
     }
 }
 
-/// Between ChangeCipherSpec and Finished, and with the number that Finished has.
+/// RFC 5246, section 7.4.9: Finished is protected. One in plaintext does not take its place.
 #[test]
-fn a_plaintext_message_does_not_get_in_the_way_once_there_are_keys() {
+fn a_finished_in_plaintext_is_dropped() {
     let forged = |seq| record(HANDSHAKE, 0, 90, &message(FINISHED, seq, &[0; 12]));
     let mut peer = honest();
     peer.forged = vec![(Part::Message(FINISHED), forged(FINISHED_SEQ_OF_SERVER))];

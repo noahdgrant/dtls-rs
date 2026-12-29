@@ -177,7 +177,9 @@ pub struct Peer {
     /// Extensions of its hello that are left out, and those that are added.
     pub without_extensions: Vec<u16>,
     pub more_extensions: Vec<(u16, Vec<u8>)>,
-    /// What a server of DTLS 1.2 takes in a CertificateRequest. It sends none if this is empty.
+    /// Whether a server of DTLS 1.3 sends a HelloRetryRequest first, with a cookie.
+    pub retries: bool,
+    /// What a server takes in a CertificateRequest. It sends none if this is empty.
     pub requested: Vec<u16>,
     /// Messages that it does not send, nor counts in the transcript.
     pub without_messages: Vec<u8>,
@@ -199,6 +201,7 @@ impl Peer {
             random: std::array::from_fn(|i| i as u8),
             without_extensions: Vec::new(),
             more_extensions: Vec::new(),
+            retries: false,
             requested: Vec::new(),
             without_messages: Vec::new(),
             gap_before: None,

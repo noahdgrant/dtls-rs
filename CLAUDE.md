@@ -3,7 +3,7 @@
 - **What it is**: the [README](README.md) says what works and what does not. The code started as a copy of dimpl.
 - **Checks**: `scripts/check.sh`, the same as CI. The fuzz targets are in `fuzz`, and `.github/workflows/fuzz.yml` runs them when started by hand. So does `.github/workflows/interop.yml` with many seeds of the bad link in `tests/interop`.
 - **Known failures**: a test named `known_failure_…` passes while a handshake hangs that should complete. Repair the cause, and it fails: then turn it into `completes`.
-- **Security checks**: `tests/checks.toml` lists each one with its tests, and under `NAME/WEAKER` the ways to leave it but weaken it, such as comparing only the last byte. `scripts/break-checks.py` breaks them in turn, and fails if a test does not notice. CI does that weekly, so run it, or start `.github/workflows/break-checks.yml`, for a pull request that adds or moves a check. With `NAME...` it only breaks those, and with `--find NAME...` it says which tests notice.
+- **Security checks**: `tests/checks.toml` lists each one with its tests, and under `NAME/WEAKER` the ways to leave it but weaken it, such as comparing only the last byte. `scripts/break-checks.py` breaks them in turn, and fails if a test does not notice. `.github/workflows/break-checks.yml` does that weekly, and for a pull request that touches the code or these tests. With `NAME...` it only breaks those, and with `--find NAME...` it says which tests notice.
 - **Small devices**: `mcu` is a firmware that measures the flash, memory and time of a session ([README](mcu/README.md)).
 - **Commits and PRs**: Conventional Commits titles. Every PR needs an issue first, which the PR closes.
 

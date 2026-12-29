@@ -40,6 +40,32 @@ fn server(peer: Peer) -> Session {
 
 const SIDES: [fn(Peer) -> Session; 2] = [client, server];
 
+/// The other ways through a handshake.
+const CLIENTS: [fn(Peer) -> Session; 3] = [client, client_with_retry, client_with_certificate];
+const SERVERS: [fn(Peer) -> Session; 3] = [server, server_with_cookie, server_without_certificate];
+
+fn client_with_retry(mut peer: Peer) -> Session {
+    peer.retries = true;
+    client(peer)
+}
+
+/// The peer asks the client for its certificate.
+fn client_with_certificate(mut peer: Peer) -> Session {
+    peer.requested = vec![ECDSA_SECP256R1_SHA256];
+    client(peer)
+}
+
+fn server_with_cookie(peer: Peer) -> Session {
+    let config = config().use_server_cookie(true);
+    Session::connect(peer, subject(config, false))
+}
+
+/// The server does not ask the peer for a certificate.
+fn server_without_certificate(peer: Peer) -> Session {
+    let config = config().require_client_certificate(false);
+    Session::connect(peer, subject(config, false))
+}
+
 fn honest() -> Peer {
     peer(AES_128_GCM_SHA256)
 }
@@ -60,7 +86,8 @@ fn assert_refused(session: &Session) {
 #[test]
 fn an_honest_peer_connects() {
     let peers = || SUITES.map(peer).into_iter().chain([honest_with_p384()]);
-    let sessions = SIDES.iter().flat_map(|start| peers().map(start));
+    let ways = CLIENTS.iter().chain(&SERVERS);
+    let sessions = ways.flat_map(|start| peers().map(start));
     for (i, mut session) in sessions.enumerate() {
         let subject = &session.subject;
         assert!(subject.connected, "session {i}: {:?}", subject.error);
@@ -78,12 +105,15 @@ fn an_honest_peer_connects() {
 }
 
 /// Each part of it counts, whatever the hash of the cipher suite.
-fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session) {
-    for suite in SUITES {
-        for damage in DAMAGE {
-            assert_refused(&start(peer(suite).alter(Part::Message(FINISHED), damage)));
+fn assert_wrong_finished_is_refused(ways: [fn(Peer) -> Session; 3]) {
+    for start in ways {
+        for suite in SUITES {
+            for damage in DAMAGE {
+                assert_refused(&start(peer(suite).alter(Part::Message(FINISHED), damage)));
+            }
         }
     }
+    let start = ways[0];
     let lengths: [fn(&mut Vec<u8>); 3] = [Vec::clear, |body| body.truncate(4), |body| body.push(0)];
     for change in lengths {
         let session = start(honest().alter(Part::Message(FINISHED), change));
@@ -93,30 +123,32 @@ fn assert_wrong_finished_is_refused(start: fn(Peer) -> Session) {
 
 #[test]
 fn a_client_refuses_a_wrong_finished() {
-    assert_wrong_finished_is_refused(client);
+    assert_wrong_finished_is_refused(CLIENTS);
 }
 
 #[test]
 fn a_server_refuses_a_wrong_finished() {
-    assert_wrong_finished_is_refused(server);
+    assert_wrong_finished_is_refused(SERVERS);
 }
 
-fn assert_wrong_signature_is_refused(start: fn(Peer) -> Session) {
-    for peer in [honest(), honest_with_p384()] {
-        assert_refused(&start(
-            peer.alter(Part::Message(CERTIFICATE_VERIFY), damage),
-        ));
+fn assert_wrong_signature_is_refused(ways: &[fn(Peer) -> Session]) {
+    for start in ways {
+        for peer in [honest(), honest_with_p384()] {
+            assert_refused(&start(
+                peer.alter(Part::Message(CERTIFICATE_VERIFY), damage),
+            ));
+        }
     }
 }
 
 #[test]
 fn a_client_refuses_a_wrong_signature() {
-    assert_wrong_signature_is_refused(client);
+    assert_wrong_signature_is_refused(&CLIENTS);
 }
 
 #[test]
 fn a_server_refuses_a_wrong_signature() {
-    assert_wrong_signature_is_refused(server);
+    assert_wrong_signature_is_refused(&[server, server_with_cookie]);
 }
 
 #[test]
@@ -382,13 +414,9 @@ fn a_server_asks_for_another_hello_only_once() {
 
 #[test]
 fn a_server_refuses_a_cookie_that_it_did_not_make() {
-    let connect = |peer| {
-        let subject = subject(config().use_server_cookie(true), false);
-        Session::connect(peer, subject)
-    };
-    assert!(connect(honest()).subject.connected);
+    assert!(server_with_cookie(honest()).subject.connected);
     for damage in DAMAGE {
-        assert_refused(&connect(honest().alter(Part::Cookie, damage)));
+        assert_refused(&server_with_cookie(honest().alter(Part::Cookie, damage)));
     }
     // It is for the random of one ClientHello.
     let mut has_first = false;
@@ -397,7 +425,7 @@ fn a_server_refuses_a_cookie_that_it_did_not_make() {
             body[2] ^= 1;
         }
     };
-    assert_refused(&connect(
+    assert_refused(&server_with_cookie(
         honest().alter(Part::Message(CLIENT_HELLO), another),
     ));
 }
@@ -437,6 +465,28 @@ fn a_record_is_taken_once() {
             session.seq[usize::from(epoch)] = 5000;
             session.update_keys();
         }
+    }
+}
+
+/// RFC 9147, section 4.5.1: each epoch has a window of its own, which stays as long as its keys do.
+#[test]
+fn a_record_of_the_epoch_before_a_key_update_is_taken_once() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let give = |session: &mut Session, seq| {
+            let record = session
+                .ours(DATA_EPOCH)
+                .seal(APPLICATION_DATA, seq, b"data");
+            session.subject.give(&record);
+            session.subject.data.pop().is_some()
+        };
+        let first = session.seq[usize::from(DATA_EPOCH)];
+        assert!(give(&mut session, first), "a new one");
+        session.seq[usize::from(DATA_EPOCH)] = first + 2;
+        session.update_keys();
+        assert!(give(&mut session, first + 1), "a late one");
+        assert!(!give(&mut session, first + 1), "the late one again");
+        assert!(!give(&mut session, first), "one from before the update");
     }
 }
 
@@ -498,9 +548,9 @@ fn a_changed_record_is_dropped_and_changes_nothing() {
     }
 }
 
-/// Between the ServerHello and Finished, and with the number that Finished has.
+/// RFC 9147, section 6.1: Finished is a message of epoch 2. One in plaintext does not take its place.
 #[test]
-fn a_plaintext_message_does_not_get_in_the_way_once_there_are_keys() {
+fn a_finished_in_plaintext_is_dropped() {
     const FINISHED_SEQ_OF_SERVER: u16 = 4;
     const FINISHED_SEQ_OF_CLIENT: u16 = 3;
     let forged = |seq| record(HANDSHAKE, 0, 90, &message(FINISHED, seq, &[0; 32]));
@@ -553,9 +603,10 @@ fn nothing_in_plaintext_counts_after_the_handshake() {
     }
 }
 
-/// It would stop dtls-rs from sending its last flight again, and the handshake would never end.
+/// RFC 9147, section 7: an ACK has an epoch as high as that of the records in it, or higher. The last
+/// flight is protected, so an ACK for it is too.
 #[test]
-fn an_ack_in_plaintext_does_not_count() {
+fn an_ack_for_the_last_flight_is_protected() {
     let ack = |records: &[(u64, u64)]| {
         let numbers = records.iter().flat_map(|(epoch, seq)| [*epoch, *seq]);
         let numbers: Vec<u8> = numbers.flat_map(u64::to_be_bytes).collect();
@@ -580,7 +631,7 @@ fn an_ack_in_plaintext_does_not_count() {
     for session in waiting() {
         assert!(!with_ack(session, 0).is_empty());
     }
-    // With protection it counts.
+    // This one counts.
     for (session, epoch) in waiting().into_iter().zip([DATA_EPOCH, HANDSHAKE_EPOCH]) {
         assert!(with_ack(session, epoch).is_empty(), "in epoch {epoch}");
     }

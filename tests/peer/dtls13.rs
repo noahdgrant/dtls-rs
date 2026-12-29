@@ -268,10 +268,26 @@ impl Session {
             }
             self.send_client_hello(&ours, cookie.as_deref());
             hello = self.read_server_hello()?;
+            if hello.random == RETRY {
+                return None;
+            }
         }
         let share = hello.extension(KEY_SHARE)?;
         let handshake_secret = self.derive_handshake_keys(&ours.agree(&share[4..]));
 
+        let is_asked = self.read_flight(b"TLS 1.3, server CertificateVerify")?;
+        let data_keys = self.data_keys(&handshake_secret);
+
+        if is_asked {
+            self.send_certificate(b"TLS 1.3, client CertificateVerify");
+        }
+        self.send(FINISHED, self.verify_data(&self.ours[0]));
+        self.set_data_keys(data_keys);
+        Some(())
+    }
+
+    /// The messages up to Finished, which have to be right, and whether they ask for a certificate.
+    fn read_flight(&mut self, context: &[u8]) -> Option<bool> {
         let mut is_asked = false;
         let mut certificate = Vec::new();
         loop {
@@ -284,25 +300,16 @@ impl Session {
                     certificate = take_with_len::<3>(&mut list).to_vec();
                 }
                 CERTIFICATE_VERIFY => {
-                    let signed = self.signed(b"TLS 1.3, server CertificateVerify");
-                    assert!(is_signed(&certificate, &signed, &body));
+                    assert!(is_signed(&certificate, &self.signed(context), &body));
                 }
                 FINISHED => assert_eq!(body, self.verify_data(&self.theirs[0])),
                 _ => {}
             }
             self.count(kind, &body);
             if kind == FINISHED {
-                break;
+                return Some(is_asked);
             }
         }
-        let data_keys = self.data_keys(&handshake_secret);
-
-        if is_asked {
-            self.send_certificate(b"TLS 1.3, client CertificateVerify");
-        }
-        self.send(FINISHED, self.verify_data(&self.ours[0]));
-        self.set_data_keys(data_keys);
-        Some(())
     }
 
     fn send_client_hello(&mut self, ours: &KeyExchange, cookie: Option<&[u8]>) {
@@ -331,47 +338,67 @@ impl Session {
         assert_eq!(kind, SERVER_HELLO);
         let hello = Hello::parse(&body, false);
         if hello.random == RETRY {
-            // RFC 8446, section 4.4.1: the hash stands in for the first ClientHello.
-            let first_hello = self.hash().of(&self.transcript);
-            self.transcript = [&[254][..], &with_len::<3>(&first_hello)].concat();
+            self.replace_first_hello();
         }
         self.count(kind, &body);
         Some(hello)
     }
 
+    /// RFC 8446, section 4.4.1: the hash stands in for the first ClientHello.
+    fn replace_first_hello(&mut self) {
+        let first_hello = self.hash().of(&self.transcript);
+        self.transcript = [&[254][..], &with_len::<3>(&first_hello)].concat();
+    }
+
     fn run_server(&mut self) -> Option<()> {
-        let (kind, body) = self.next()?;
-        assert_eq!(kind, CLIENT_HELLO);
-        let hello = Hello::parse(&body, true);
-        self.count(kind, &body);
+        let version = (SUPPORTED_VERSIONS, DTLS_1_3.to_be_bytes().to_vec());
+        let mut hello = self.read_client_hello()?;
+        if self.peer.retries {
+            self.replace_first_hello();
+            let cookie = (COOKIE, with_len::<2>(b"cookie"));
+            self.send_server_hello(&hello, RETRY, &[version.clone(), cookie]);
+            hello = self.read_client_hello()?;
+        }
         let ours = KeyExchange::new();
-        let peer = &self.peer;
         let share = [&SECP256R1.to_be_bytes()[..], &with_len::<2>(&ours.public())].concat();
-        let extensions = peer.extensions(&[
-            (SUPPORTED_VERSIONS, DTLS_1_3.to_be_bytes().to_vec()),
-            (KEY_SHARE, share),
-        ]);
-        let mut body = peer.version.to_be_bytes().to_vec();
-        body.extend(peer.random);
-        body.extend(with_len::<1>(&hello.session_id));
-        body.extend(peer.suite.to_be_bytes());
-        body.push(peer.compression);
-        body.extend(extensions);
-        self.send(SERVER_HELLO, body);
+        self.send_server_hello(&hello, self.peer.random, &[version, (KEY_SHARE, share)]);
 
         let mut shares = hello.extension(KEY_SHARE)?;
         let share = take_with_len::<2>(&mut shares);
         assert_eq!(share[..2], SECP256R1.to_be_bytes(), "a client with P-256");
         let handshake_secret = self.derive_handshake_keys(&ours.agree(&share[4..]));
         self.send(ENCRYPTED_EXTENSIONS, vec![0, 0]);
+        if !self.peer.requested.is_empty() {
+            let schemes = with_len::<2>(&list(&self.peer.requested));
+            let extension = [&SIGNATURE_ALGORITHMS.to_be_bytes()[..], &schemes].concat();
+            let request = [&[0][..], &with_len::<2>(&extension)].concat(); // no context
+            self.send(CERTIFICATE_REQUEST, request);
+        }
         self.send_certificate(b"TLS 1.3, server CertificateVerify");
         self.send(FINISHED, self.verify_data(&self.ours[0]));
         let data_keys = self.data_keys(&handshake_secret);
 
-        let verify_data = self.verify_data(&self.theirs[0]);
         self.set_data_keys(data_keys);
-        assert_eq!(self.next()?, (FINISHED, verify_data));
+        self.read_flight(b"TLS 1.3, client CertificateVerify")?;
         Some(())
+    }
+
+    fn read_client_hello(&mut self) -> Option<Hello> {
+        let (kind, body) = self.next()?;
+        assert_eq!(kind, CLIENT_HELLO);
+        self.count(kind, &body);
+        Some(Hello::parse(&body, true))
+    }
+
+    fn send_server_hello(&mut self, hello: &Hello, random: [u8; 32], ours: &[(u16, Vec<u8>)]) {
+        let peer = &self.peer;
+        let mut body = peer.version.to_be_bytes().to_vec();
+        body.extend(random);
+        body.extend(with_len::<1>(&hello.session_id));
+        body.extend(peer.suite.to_be_bytes());
+        body.push(peer.compression);
+        body.extend(peer.extensions(ours));
+        self.send(SERVER_HELLO, body);
     }
 
     fn send_certificate(&mut self, context: &[u8]) {
