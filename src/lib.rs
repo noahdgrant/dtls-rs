@@ -383,6 +383,7 @@ mod timer;
 mod flight;
 mod reassembly;
 mod records;
+mod transcript;
 
 mod rng;
 pub(crate) use rng::SeededRng;

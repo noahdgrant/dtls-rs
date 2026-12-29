@@ -186,6 +186,10 @@ pub struct Peer {
     pub more_extensions: Vec<(u16, Vec<u8>)>,
     /// Whether a server of DTLS 1.3 sends a HelloRetryRequest first, with a cookie.
     pub retries: bool,
+    /// What a client of DTLS 1.2 takes, in its ClientHello.
+    pub listed: Vec<u16>,
+    /// The algorithm of its signatures in DTLS 1.2, if not the one that goes with the curve of its key.
+    pub signs_with: Option<u16>,
     /// What a server takes in a CertificateRequest. It sends none if this is empty.
     pub requested: Vec<u16>,
     /// Messages that it does not send, nor counts in the transcript.
@@ -215,6 +219,8 @@ impl Peer {
             without_extensions: Vec::new(),
             more_extensions: Vec::new(),
             retries: false,
+            listed: vec![ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384],
+            signs_with: None,
             requested: Vec::new(),
             without_messages: Vec::new(),
             gap_before: None,
@@ -273,8 +279,9 @@ impl Peer {
     /// A signature of the content, in the form of both versions: the algorithm, and the length.
     fn sign(&mut self, mut content: Vec<u8>) -> Vec<u8> {
         (self.alter)(Part::Signed, &mut content);
-        let mut out = self.identity.scheme().to_be_bytes().to_vec();
-        out.extend(with_len::<2>(&self.identity.sign(&content)));
+        let scheme = self.signs_with.unwrap_or_else(|| self.identity.scheme());
+        let mut out = scheme.to_be_bytes().to_vec();
+        out.extend(with_len::<2>(&self.identity.sign_with(scheme, &content)));
         out
     }
 }
@@ -340,9 +347,9 @@ impl Identity {
         }
     }
 
-    pub fn sign(&self, content: &[u8]) -> Vec<u8> {
+    fn sign_with(&self, scheme: u16, content: &[u8]) -> Vec<u8> {
         let key = self.key();
-        let mut signer = Signer::new(digest_of(self.scheme()), &key).expect("signer");
+        let mut signer = Signer::new(digest_of(scheme), &key).expect("signer");
         signer.sign_oneshot_to_vec(content).expect("sign")
     }
 }

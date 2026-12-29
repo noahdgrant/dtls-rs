@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls::{Dtls, Error, Output, SrtpProfile};
+use dtls::{Config, Dtls, Error, Output, SrtpProfile};
 
 use crate::common::*;
 use crate::shared::{Constructor, SRTP_PROFILE_CASES, handshake_with_srtp};
@@ -560,6 +560,48 @@ fn auto_client_to_dtls12_server_no_cookie() {
         server_connected,
         "DTLS 1.2 server (no cookie) should connect to auto client"
     );
+}
+
+/// The hello of the client is from before it knows the version and the cipher suite. It is in Finished if
+/// the server answers with its own hello, and is not after a HelloVerifyRequest (RFC 6347, section 4.2.1).
+#[test]
+fn auto_client_and_dtls12_server_have_the_same_messages_with_each_hash() {
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::crypto::Dtls12CipherSuite;
+
+    for cookie in [true, false] {
+        for suite in [
+            Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+            Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
+        ] {
+            let config = Config::builder()
+                .use_server_cookie(cookie)
+                .dtls12_cipher_suites(&[suite]);
+            let config = Arc::new(config.build().expect("config"));
+            let certificate = || generate_self_signed_certificate().expect("a certificate");
+            let now = Instant::now();
+            let mut client = Dtls::new_auto(Arc::clone(&config), certificate(), now);
+            client.set_active(true);
+            let mut server = Dtls::new_12(config, certificate(), now);
+            server.set_active(false);
+
+            let mut connected = [false; 2];
+            // Three round trips and the start.
+            for _ in 0..4 {
+                for end in [&mut client, &mut server] {
+                    end.handle_timeout(now).expect("the time");
+                }
+                let from_client = drain_outputs(&mut client);
+                deliver_packets(&from_client.packets, &mut server);
+                let from_server = drain_outputs(&mut server);
+                deliver_packets(&from_server.packets, &mut client);
+                connected[0] |= from_client.connected;
+                connected[1] |= from_server.connected;
+            }
+            connected[0] |= drain_outputs(&mut client).connected;
+            assert_eq!(connected, [true; 2], "cookie {cookie}, {suite:?}");
+        }
+    }
 }
 
 #[test]
