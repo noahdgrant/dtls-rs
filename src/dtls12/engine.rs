@@ -298,6 +298,7 @@ impl Engine {
 
     fn datagram(&mut self, packet: &[u8]) -> Datagram {
         let mut bytes = self.pop_buffer();
+        bytes.reserve_exact(packet.len());
         bytes.extend_from_slice(packet);
         Datagram::new(bytes)
     }
@@ -363,6 +364,7 @@ impl Engine {
                 let has_room = self.app_data.len() < self.config.max_queue_rx();
                 if has_room && !self.close_notify_received {
                     let mut data = self.pop_buffer();
+                    data.reserve_exact(content.len());
                     data.extend_from_slice(content);
                     self.app_data.push_back(data);
                 }
