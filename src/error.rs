@@ -69,9 +69,7 @@ pub enum Error {
 pub enum UnexpectedMessageError {
     /// Auto-detection received a server response that was neither DTLS 1.2 nor DTLS 1.3.
     UnrecognizedAutoServerResponse,
-    /// A record from a handshake epoch remained when entering application data.
-    UnexpectedEpoch,
-    /// A DTLS 1.2 handshake message came where another one belongs.
+    /// A handshake message came where another one belongs.
     HandshakeOutOfOrder,
     /// A protected handshake message could not be read.
     MalformedHandshake,
@@ -719,7 +717,6 @@ pub(crate) enum InternalError {
 pub(crate) enum TransientError {
     ParseIncomplete,
     Parse(nom::error::ErrorKind),
-    TooManyRecords,
 }
 
 impl InternalError {
@@ -729,10 +726,6 @@ impl InternalError {
 
     pub(crate) fn parse(kind: nom::error::ErrorKind) -> Self {
         Self::Transient(TransientError::Parse(kind))
-    }
-
-    pub(crate) fn too_many_records() -> Self {
-        Self::Transient(TransientError::TooManyRecords)
     }
 
     pub(crate) fn into_public_error(self) -> Option<Error> {
@@ -808,7 +801,6 @@ impl fmt::Display for TransientError {
         match self {
             TransientError::ParseIncomplete => write!(f, "parse incomplete"),
             TransientError::Parse(kind) => write!(f, "parse error: {:?}", kind),
-            TransientError::TooManyRecords => write!(f, "too many records in packet"),
         }
     }
 }
@@ -839,12 +831,6 @@ impl fmt::Display for UnexpectedMessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnrecognizedAutoServerResponse => write!(f, "unrecognized response from server"),
-            Self::UnexpectedEpoch => {
-                write!(
-                    f,
-                    "pending record in unexpected epoch at handshake completion"
-                )
-            }
             Self::HandshakeOutOfOrder => {
                 write!(f, "a handshake message came where another one belongs")
             }

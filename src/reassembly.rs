@@ -166,6 +166,21 @@ impl Reassembly {
         Ok(Seen::Kept)
     }
 
+    /// Whether something waits, and the awaited message is not whole.
+    pub fn is_incomplete(&self) -> bool {
+        !self.parts.is_empty() && self.peek().is_none()
+    }
+
+    /// Whether something is missing before the last that has come.
+    pub fn has_gap(&self) -> bool {
+        let has_end = |part: &Part| part.missing + part.message.body.len() == part.total;
+        match self.parts.as_slice() {
+            [] => false,
+            [only] => !self.awaits(only.message.seq) || !has_end(only),
+            _ => self.is_incomplete(),
+        }
+    }
+
     /// The awaited message, once it is whole.
     pub fn peek(&self) -> Option<&Message> {
         let first = self.parts.first()?;
@@ -462,6 +477,34 @@ mod tests {
         assert!(parts.peek().is_none());
         assert_eq!(parts.insert(0, &start), Ok(Seen::Old));
         assert!(parts.awaits(3));
+    }
+
+    #[test]
+    fn a_gap_is_something_missing_before_what_has_come() {
+        // What has come, whether the awaited message is not whole, and whether there is a gap.
+        type Case<'a> = (&'a [Fragment<'a>], bool, bool);
+        let cases: [Case; 8] = [
+            (&[], false, false),
+            (&[fragment(0, 4, 0, b"ab")], true, false),
+            (&[fragment(0, 4, 2, b"cd")], true, true),
+            (
+                &[fragment(0, 4, 0, b"a"), fragment(0, 4, 2, b"c")],
+                true,
+                true,
+            ),
+            (&[whole(0, b"abcd")], false, false),
+            (&[whole(1, b"abcd")], true, true),
+            (&[fragment(0, 4, 0, b"ab"), whole(1, b"abcd")], true, true),
+            (&[whole(0, b"abcd"), whole(2, b"abcd")], false, false),
+        ];
+        for (number, (fragments, is_incomplete, has_gap)) in cases.iter().enumerate() {
+            let mut parts = Reassembly::new(1000);
+            for fragment in *fragments {
+                assert_eq!(parts.insert(2, fragment), Ok(Seen::Kept));
+            }
+            assert_eq!(parts.is_incomplete(), *is_incomplete, "case {number}");
+            assert_eq!(parts.has_gap(), *has_gap, "case {number}");
+        }
     }
 
     #[test]

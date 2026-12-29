@@ -204,7 +204,8 @@ pub struct Session {
     is_client: bool,
     /// What it signs, and Finished, go by the hash of this.
     transcript: Vec<u8>,
-    message_seq: u16,
+    /// The number of our next message.
+    pub message_seq: u16,
     messages: Messages,
     /// Records of dtls-rs that were not read yet.
     arrived: Vec<Vec<u8>>,
@@ -427,7 +428,15 @@ impl Session {
             CLIENT_HELLO | SERVER_HELLO => 0,
             _ => HANDSHAKE_EPOCH,
         };
-        self.give(HANDSHAKE, epoch, &message);
+        for part in self.peer.cut(&message) {
+            self.give(HANDSHAKE, epoch, &part);
+        }
+    }
+
+    /// Send the Finished of a client that was left out so far.
+    pub fn finish(&mut self) {
+        self.peer.without_messages.clear();
+        self.send(FINISHED, self.verify_data(&self.ours[0]));
     }
 
     /// Change our keys (RFC 9147, section 8), without asking dtls-rs to change its own.

@@ -44,6 +44,7 @@ use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
 use crate::dtls13::engine::Engine;
+use crate::dtls13::incoming::Datagram;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::CompressionMethod;
 use crate::dtls13::message::ContentType;
@@ -266,23 +267,14 @@ impl Server {
             self.retain_hello(packet);
         }
 
-        match self
-            .engine
-            .parse_packet(packet)
-            .and_then(|is_client_hello| {
-                if is_client_hello {
-                    self.engine.start_handshake(self.last_now);
-                }
-                let result = self.make_progress();
-                self.engine.discard_undecryptable();
-                result
-            }) {
-            Ok(()) => {}
-            Err(e) => {
-                if let Some(err) = e.into_public_error() {
-                    return Err(err);
-                }
-                return Ok(());
+        let mut datagram = Datagram::new(packet);
+        while self.engine.take_record(&mut datagram, self.last_now)? {
+            if let Some(error) = self
+                .make_progress()
+                .err()
+                .and_then(InternalError::into_public_error)
+            {
+                return Err(error);
             }
         }
 
@@ -465,20 +457,12 @@ impl State {
         // arrives after HelloRetryRequest (no cookie → must discard).
         let transcript_len_before = server.engine.transcript.len();
 
+        let was_whole = server.engine.has_awaited_handshake();
+
         let maybe = if server.auto_mode && !server.hello_retry {
             server
                 .engine
-                .next_client_hello_for_auto_sense(&mut server.defragment_buffer)
-                .inspect_err(|_| {
-                    // Body rejection consumes the fragments; assembly errors
-                    // leave the same candidate queued and still needing replay.
-                    if !server
-                        .engine
-                        .has_complete_handshake(MessageType::ClientHello)
-                    {
-                        server.retained_hello.clear();
-                    }
-                })?
+                .next_client_hello_for_auto_sense(&mut server.defragment_buffer)?
         } else {
             server
                 .engine
@@ -486,6 +470,10 @@ impl State {
         };
 
         let Some(handshake) = maybe else {
+            if was_whole {
+                // It cannot be read, so it is no use for DTLS 1.2 either.
+                server.retained_hello.clear();
+            }
             return Ok(self);
         };
 
@@ -582,7 +570,7 @@ impl State {
         if retry_cookie.is_some() && server.hello_retry {
             // Discard a stale pre-HRR ClientHello and let the flight timer retransmit the HRR.
             debug!("Discarding stale ClientHello retransmission after HRR");
-            server.engine.transcript.resize(transcript_len_before, 0);
+            server.engine.await_again(&handshake, transcript_len_before);
             return Ok(Self::AwaitClientHello);
         }
         if retry_cookie.is_some() || retry_group.is_some() {
@@ -690,8 +678,6 @@ impl State {
             .extend_from_slice(&(pub_key_end as u32).to_be_bytes());
 
         drop(handshake);
-
-        server.engine.advance_peer_handshake_seq();
 
         debug!(
             "ClientHello processed: cipher_suite={:?}, group={:?}",
@@ -868,7 +854,7 @@ impl State {
             .install_application_keys(&c_ap_traffic, &s_ap_traffic)?;
 
         // Enable peer encryption so we can decrypt client's epoch 2 messages
-        server.engine.enable_peer_encryption()?;
+        server.engine.enable_peer_encryption();
 
         if server.client_auth_requested {
             Ok(Self::AwaitCertificate)
@@ -941,11 +927,14 @@ impl State {
         // Client's Certificate means our flight was received; stop retransmitting
         server.engine.flight_stop_resend_timers();
 
-        server.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitCertificateVerify)
     }
 
     fn await_certificate_verify(self, server: &mut Server) -> Result<Self, InternalError> {
+        if !server.engine.has_awaited_handshake() {
+            return Ok(self);
+        }
+
         // Compute transcript hash BEFORE consuming CertificateVerify.
         // Per RFC 8446 §4.4.3, the hash covers all messages up to but NOT
         // including CertificateVerify. next_handshake() will append CV to
@@ -1016,11 +1005,14 @@ impl State {
 
         trace!("Client CertificateVerify verified: {:?}", scheme);
 
-        server.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitFinished)
     }
 
     fn await_finished(self, server: &mut Server) -> Result<Self, InternalError> {
+        if !server.engine.has_awaited_handshake() {
+            return Ok(self);
+        }
+
         // Compute expected verify_data BEFORE consuming Finished
         // (verify_data uses transcript hash up to but not including Finished)
         let client_hs_secret =
@@ -1064,24 +1056,6 @@ impl State {
         trace!("Client Finished verified successfully");
 
         drop(maybe);
-
-        server.engine.advance_peer_handshake_seq();
-
-        // No records from the handshake epochs may survive into application data.
-        let unexpected_record = server
-            .engine
-            .pending_records()
-            .find(|record| record.record().sequence.epoch < 3);
-        if let Some(record) = unexpected_record {
-            debug!(
-                "Unexpected epoch at handshake completion: record={:?}, handshake={:?}",
-                record.record(),
-                record.first_handshake().map(|handshake| &handshake.header),
-            );
-            return Err(
-                Error::UnexpectedMessage(crate::UnexpectedMessageError::UnexpectedEpoch).into(),
-            );
-        }
 
         // ACK the client's epoch-2 flight so it stops retransmitting
         server.engine.send_ack_retransmittable()?;
@@ -1141,8 +1115,9 @@ impl State {
             }
         }
 
-        // Send pending KeyUpdate response before processing new KeyUpdates
-        if server.pending_key_update_response {
+        // Send pending KeyUpdate response before processing new KeyUpdates. RFC 9147, section 8: not until
+        // the one before it is acknowledged.
+        if server.pending_key_update_response && !server.engine.is_key_update_in_flight() {
             server
                 .engine
                 .create_key_update(KeyUpdateRequest::UpdateNotRequested)?;
@@ -1174,7 +1149,6 @@ impl State {
                     server.pending_key_update_response = true;
                 }
 
-                server.engine.advance_peer_handshake_seq();
                 debug!("Received KeyUpdate (request={:?})", request);
             }
         }
@@ -1195,7 +1169,6 @@ impl State {
                     unreachable!()
                 };
                 server.engine.update_recv_keys()?;
-                server.engine.advance_peer_handshake_seq();
             }
         }
 
@@ -1361,7 +1334,6 @@ fn send_hello_retry_request(
             Ok(())
         })?;
 
-    server.engine.advance_peer_handshake_seq();
     server.engine.reset_for_hello_retry();
     server.hello_retry = true;
     Ok(())
@@ -1497,95 +1469,43 @@ fn handshake_create_certificate_request(body: &mut Buf) -> Result<(), Error> {
 mod tests {
     use super::*;
 
+    /// The packets of a hello are kept until it is known which version it is for. One that nobody can
+    /// read is for none.
     #[test]
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn auto_retains_hello_when_assembly_is_incomplete() {
-        // The coverage check sees both bytes, but defragmentation stops at the
-        // different message type, leaving both fragments queued for later.
-        let fragments = [
-            (MessageType::ClientHello, 0, 1),
-            (MessageType::ServerHello, 1, 1),
-        ];
-        let packet = client_hello_fragments(2, &fragments);
-        assert_auto_retains_unconsumed_hello(packet, false);
-    }
-
-    #[test]
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn auto_retains_hello_when_fragment_capacity_is_exceeded() {
-        let fragments: Vec<_> = (0..51)
-            .map(|offset| (MessageType::ClientHello, offset, 1))
-            .collect();
-        let packet = client_hello_fragments(51, &fragments);
-        assert_auto_retains_unconsumed_hello(packet, true);
-    }
-
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn client_hello_fragments(length: u32, fragments: &[(MessageType, u32, u32)]) -> Vec<u8> {
-        let mut packet = Vec::new();
-        // Each record holds at most eight parsed handshake fragments.
-        for (seq, record_fragments) in fragments.chunks(8).enumerate() {
-            let mut record = Vec::new();
-            for &(kind, offset, fragment_len) in record_fragments {
-                record.push(kind.as_u8());
-                record.extend_from_slice(&length.to_be_bytes()[1..]);
-                record.extend_from_slice(&0u16.to_be_bytes());
-                record.extend_from_slice(&offset.to_be_bytes()[1..]);
-                record.extend_from_slice(&fragment_len.to_be_bytes()[1..]);
-                record.resize(record.len() + fragment_len as usize, 0);
-            }
-            packet.push(ContentType::Handshake.as_u8());
-            packet.extend_from_slice(&[0xfe, 0xfd]);
-            packet.extend_from_slice(&0u16.to_be_bytes());
-            packet.extend_from_slice(&(seq as u64).to_be_bytes()[2..]);
-            packet.extend_from_slice(&(record.len() as u16).to_be_bytes());
-            packet.extend_from_slice(&record);
-        }
-        packet
-    }
-
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn assert_auto_retains_unconsumed_hello(packet: Vec<u8>, capacity_error: bool) {
+    fn auto_retains_a_hello_until_it_is_read() {
         use crate::certificate::generate_self_signed_certificate;
-        use crate::error::TransientError;
 
         let now = Instant::now();
         let certificate = generate_self_signed_certificate().expect("certificate");
         let mut server = Server::new_auto(Arc::new(Config::default()), certificate, now);
         server.handle_timeout(now).expect("server clock");
-        let mut output = [0; 2048];
-        while !matches!(server.poll_output(&mut output), Output::Timeout(_)) {}
-
-        server
-            .handle_packet(&packet)
-            .expect("discard transient error");
-        while !matches!(server.poll_output(&mut output), Output::Timeout(_)) {}
-        assert!(server.engine.transcript.is_empty());
-
-        // Reattempting assembly proves that the candidate was not consumed.
-        let error = server
-            .engine
-            .next_client_hello_for_auto_sense(&mut server.defragment_buffer)
-            .expect_err("unconsumed fragments still fail assembly");
-        if capacity_error {
-            assert!(matches!(
-                error,
-                InternalError::Transient(TransientError::TooManyRecords)
-            ));
-        } else {
-            assert!(matches!(
-                error,
-                InternalError::Transient(TransientError::ParseIncomplete)
-            ));
+        // A body of zeros is no hello. It comes in parts of one byte.
+        let parts: Vec<_> = (0..60).map(|at| client_hello_part(60, at)).collect();
+        let (last, first) = parts.split_last().expect("parts");
+        for (count, part) in first.iter().enumerate() {
+            server.handle_packet(part).expect("keep a part");
+            assert_eq!(server.retained_hello.len(), count + 1);
+            assert_eq!(&server.retained_hello[count][..], part.as_slice());
         }
+        server.handle_packet(last).expect("drop what is no hello");
+        assert!(server.retained_hello.is_empty());
+        assert!(server.engine.transcript.is_empty());
+        assert!(server.is_auto_mode());
 
-        let (_, _, _, retained, _) = server.into_parts();
-        assert_eq!(
-            retained.len(),
-            1,
-            "preserve raw packets for DTLS 1.2 fallback"
-        );
-        assert_eq!(&retained[0][..], packet.as_slice());
+        server.handle_packet(&parts[0]).expect("keep a part");
+        assert_eq!(server.retained_hello.len(), 1);
+    }
+
+    /// One byte of a ClientHello of this length.
+    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
+    fn client_hello_part(length: u8, at: u8) -> Vec<u8> {
+        let mut packet = vec![ContentType::Handshake.as_u8(), 0xfe, 0xfd, 0, 0];
+        packet.extend_from_slice(&[0, 0, 0, 0, 0, at]);
+        packet.extend_from_slice(&[0, 13]);
+        packet.extend_from_slice(&[MessageType::ClientHello.as_u8(), 0, 0, length, 0, 0]);
+        packet.extend_from_slice(&[0, 0, at, 0, 0, 1, 0]);
+        packet
     }
 
     #[test]

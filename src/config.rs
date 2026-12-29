@@ -157,13 +157,13 @@ impl Config {
         self.mtu
     }
 
-    /// Max amount of incoming packets to buffer before dropping more input.
+    /// How many records with data are kept until the application takes them.
     #[inline(always)]
     pub fn max_queue_rx(&self) -> usize {
         self.max_queue_rx
     }
 
-    /// Max memory for incoming packets that cannot be authenticated yet, in bytes.
+    /// Max memory for the handshake messages of the peer that wait, in bytes.
     ///
     /// See [`ConfigBuilder::max_queue_rx_bytes`].
     #[inline(always)]
@@ -456,9 +456,7 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the max amount of incoming packets to buffer before dropping more input.
-    ///
-    /// In DTLS 1.2 these are the records with data that the application has not taken.
+    /// Set how many records with data are kept until the application takes them. More are dropped.
     ///
     /// Defaults to 30.
     pub fn max_queue_rx(mut self, max_queue_rx: usize) -> Self {
@@ -466,19 +464,15 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the max memory for incoming packets that cannot be authenticated yet,
-    /// in bytes.
+    /// Set the max memory for the handshake messages of the peer that wait, whole or
+    /// in parts, in bytes.
     ///
-    /// Until the peer's keys are installed, anyone who can forge the peer's
-    /// address can fill the receive queue. This limits what the queue holds,
-    /// with what it has to know of each packet. Beyond it packets are dropped,
-    /// like ones lost in transit. Once there are keys
-    /// [`Self::max_queue_rx`] applies in its place.
-    ///
-    /// In DTLS 1.2 it is the handshake messages of the peer that wait, whole or in
-    /// parts, and none can be larger than this. Once there are keys they can hold
-    /// half as much again. A message has one buffer, up to the last byte that has
-    /// come: a single fragment from its end reserves all of it, within this limit.
+    /// Until there are keys, anyone who can forge the peer's address can send them.
+    /// This limits what is kept, with what has to be known of each message. Beyond
+    /// it they are dropped, like ones lost in transit, and none can be larger than
+    /// this. Once there are keys they can hold half as much again. A message has one
+    /// buffer, up to the last byte that has come: a single fragment from its end
+    /// reserves all of it, within this limit.
     ///
     /// The buffers that wait to be reused have the same limit, and so have the
     /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.

@@ -1,5 +1,7 @@
 //! DTLS 1.3, by RFC 9147 and 8446.
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -7,10 +9,12 @@ use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateRec
 use dtls::SecurityError::{
     FatalAlert, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
+use dtls::UnexpectedMessageError::MalformedHandshake;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup};
 use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
 
+use crate::hashes::CountingHashes;
 use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
@@ -101,6 +105,18 @@ fn an_honest_peer_connects() {
         assert_eq!((*epoch, *content_type), (DATA_EPOCH, APPLICATION_DATA));
         assert_eq!(content, b"to the peer");
         assert_eq!(session.subject.error, None);
+    }
+}
+
+/// What is between two parts of a message has not come yet, so it waits for that.
+#[test]
+fn a_message_in_parts_is_read_once_all_of_it_has_come() {
+    for start in CLIENTS.iter().chain(&SERVERS) {
+        let mut peer = honest();
+        peer.in_parts = true;
+        let session = start(peer);
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
     }
 }
 
@@ -430,6 +446,27 @@ fn a_server_refuses_a_cookie_that_it_did_not_make() {
     ));
 }
 
+/// The first ClientHello can come late, and with the number of the second. It does not take the place
+/// of the one that has the cookie (RFC 9147, section 5.1).
+#[test]
+fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
+    let hello = Rc::new(RefCell::new(Vec::new()));
+    let first = hello.clone();
+    let mut is_first = true;
+    let keep = move |body: &mut Vec<u8>| {
+        if std::mem::take(&mut is_first) {
+            first.borrow_mut().clone_from(body);
+        }
+    };
+    let kept = server_with_cookie(honest().alter(Part::Message(CLIENT_HELLO), keep));
+    assert!(kept.subject.connected);
+
+    let mut peer = honest();
+    let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello.borrow()));
+    peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
+    assert!(server_with_cookie(peer).subject.connected);
+}
+
 /// The nonce is of the sequence number, so neither is ever used again with the same keys.
 #[test]
 fn each_record_has_another_sequence_number() {
@@ -548,11 +585,12 @@ fn a_changed_record_is_dropped_and_changes_nothing() {
     }
 }
 
+const FINISHED_SEQ_OF_SERVER: u16 = 4;
+const FINISHED_SEQ_OF_CLIENT: u16 = 3;
+
 /// RFC 9147, section 6.1: Finished is a message of epoch 2. One in plaintext does not take its place.
 #[test]
 fn a_finished_in_plaintext_is_dropped() {
-    const FINISHED_SEQ_OF_SERVER: u16 = 4;
-    const FINISHED_SEQ_OF_CLIENT: u16 = 3;
     let forged = |seq| record(HANDSHAKE, 0, 90, &message(FINISHED, seq, &[0; 32]));
     for (start, seq) in [
         (client as fn(_) -> _, FINISHED_SEQ_OF_SERVER),
@@ -563,6 +601,134 @@ fn a_finished_in_plaintext_is_dropped() {
         let session: Session = start(peer);
         assert!(session.subject.connected);
         assert_eq!(session.subject.error, None);
+    }
+}
+
+/// The same when it comes before there are keys.
+#[test]
+fn a_plaintext_finished_from_before_there_are_keys_does_no_harm() {
+    for (start, hello, seq) in [
+        (client as fn(_) -> _, SERVER_HELLO, FINISHED_SEQ_OF_SERVER),
+        (server, CLIENT_HELLO, FINISHED_SEQ_OF_CLIENT),
+    ] {
+        let mut peer = honest();
+        let forged = record(HANDSHAKE, 0, 90, &message(FINISHED, seq, &[0; 32]));
+        peer.forged = vec![(Part::Message(hello), forged)];
+        let session: Session = start(peer);
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
+    }
+}
+
+/// Even if it says what the protected one does.
+#[test]
+fn encrypted_extensions_in_plaintext_are_not_taken() {
+    for before in [SERVER_HELLO, CERTIFICATE] {
+        let mut peer = honest();
+        let forged = record(HANDSHAKE, 0, 90, &message(ENCRYPTED_EXTENSIONS, 1, &[0, 0]));
+        peer.forged = vec![(Part::Message(before), forged)];
+        peer.without_messages = vec![ENCRYPTED_EXTENSIONS];
+        // They have number 1, so what comes after them is not awaited yet.
+        peer.gap_before = Some(CERTIFICATE);
+        let session = client(peer);
+        assert!(!session.subject.connected);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// Somebody else may have sent it, so the one of the peer counts.
+#[test]
+fn a_plaintext_message_that_cannot_be_read_makes_way_for_the_real_one() {
+    for (start, kind) in [(client as fn(_) -> _, SERVER_HELLO), (server, CLIENT_HELLO)] {
+        let mut peer = honest();
+        let forged = record(HANDSHAKE, 0, 90, &message(kind, 0, &[1]));
+        peer.forged = vec![(Part::Message(kind), forged)];
+        let session: Session = start(peer);
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
+    }
+}
+
+/// Only the peer can have sent it (RFC 8446, section 6.2).
+#[test]
+fn a_protected_message_that_cannot_be_read_ends_the_handshake() {
+    for start in SIDES {
+        let cut = |body: &mut Vec<u8>| body.truncate(5);
+        let session = start(honest().alter(Part::Message(CERTIFICATE), cut));
+        let malformed = Error::UnexpectedMessage(MalformedHandshake);
+        assert_eq!(session.subject.error, Some(malformed));
+    }
+}
+
+/// One record has bytes 5 to 25 of a message with 10, and the others are cut short, in the header of the
+/// message or in its body.
+#[test]
+fn a_handshake_record_without_a_fragment_that_can_be_read_is_dropped() {
+    for (start, kind) in [(client as fn(_) -> _, SERVER_HELLO), (server, CLIENT_HELLO)] {
+        let mut outside = vec![kind, 0, 0, 10, 0, 0, 0, 0, 5, 0, 0, 20];
+        outside.extend([0; 20]);
+        let whole = message(kind, 0, &[0; 50]);
+        for content in [&outside[..], &[], &whole[..5], &whole[..40]] {
+            let mut peer = honest();
+            peer.forged = vec![(Part::Message(kind), record(HANDSHAKE, 0, 90, content))];
+            let session: Session = start(peer);
+            assert_eq!(session.subject.error, None);
+            assert!(session.subject.connected);
+        }
+    }
+}
+
+/// RFC 8446, section 4.4: CertificateVerify and Finished are of all messages before them, so the endpoint
+/// hashes those when such a message has come. No other record leads to that.
+#[test]
+fn the_messages_so_far_are_hashed_once_when_a_message_that_covers_them_has_come() {
+    for (is_client, awaited) in [
+        (true, CERTIFICATE_VERIFY),
+        (true, FINISHED),
+        (false, CERTIFICATE_VERIFY),
+        (false, FINISHED),
+    ] {
+        let counting = CountingHashes::new();
+        let subject = subject(
+            config().with_crypto_provider(counting.provider()),
+            is_client,
+        );
+        let mut peer = honest();
+        peer.without_messages = match awaited {
+            CERTIFICATE_VERIFY => vec![CERTIFICATE_VERIFY, FINISHED],
+            _ => vec![FINISHED],
+        };
+        let mut session = match is_client {
+            true => Session::accept(peer, subject),
+            false => Session::connect(peer, subject),
+        };
+        // After ServerHello, EncryptedExtensions and Certificate, or after ClientHello and Certificate.
+        let next = 2 + u16::from(is_client) + u16::from(awaited == FINISHED);
+        let body = match awaited {
+            CERTIFICATE_VERIFY => {
+                [&ECDSA_SECP256R1_SHA256.to_be_bytes()[..], &[0, 2, 7, 7]].concat()
+            }
+            _ => vec![0; 32],
+        };
+
+        let before = counting.count();
+        let ahead = message(FINISHED, next + 2, &[0; 32]);
+        for _ in 0..20 {
+            let others = [
+                record(HANDSHAKE, 0, 90, &[]),
+                record(HANDSHAKE, 0, 91, &message(awaited, next, &body)),
+                record(ACK, 0, 92, &[0, 0]),
+                session.record(HANDSHAKE, HANDSHAKE_EPOCH, &ahead),
+                session.record(ACK, HANDSHAKE_EPOCH, &[0, 0]),
+            ];
+            session.subject.give(&others.concat());
+        }
+        assert_eq!(session.subject.error, None);
+        assert_eq!(counting.count(), before);
+
+        session.give(HANDSHAKE, HANDSHAKE_EPOCH, &message(awaited, next, &body));
+        assert!(session.subject.error.is_some());
+        assert_eq!(counting.count(), before + 1);
     }
 }
 
@@ -633,15 +799,261 @@ fn nothing_in_plaintext_counts_after_the_handshake() {
     }
 }
 
+/// The content of an ACK for these records, each with its epoch and its number.
+fn ack(records: &[(u64, u64)]) -> Vec<u8> {
+    let numbers = records.iter().flat_map(|(epoch, seq)| [*epoch, *seq]);
+    let numbers: Vec<u8> = numbers.flat_map(u64::to_be_bytes).collect();
+    with_len::<2>(&numbers)
+}
+
+/// The records that dtls-rs has acknowledged so far.
+fn acknowledged(session: &mut Session) -> Vec<(u64, u64)> {
+    let mut all = Vec::new();
+    for (.., content) in session.opened().iter().filter(|record| record.2 == ACK) {
+        let (length, numbers) = content.split_at(2);
+        assert_eq!(length, (numbers.len() as u16).to_be_bytes());
+        let number = |bytes: &[u8]| u64::from_be_bytes(bytes.try_into().expect("8 bytes"));
+        let numbers = numbers.chunks(16);
+        let numbers: Vec<_> = numbers
+            .map(|one| (number(&one[..8]), number(&one[8..])))
+            .collect();
+        // RFC 9147, section 7: in increasing order.
+        assert!(numbers.is_sorted());
+        all.extend(numbers);
+    }
+    all
+}
+
+/// RFC 9147, section 7.2: the answer to a hello is what acknowledges it. An ACK in plaintext says nothing.
+#[test]
+fn an_ack_in_plaintext_does_not_stand_in_for_an_answer() {
+    for is_acknowledged in [false, true] {
+        let mut client = subject(config().mtu(120), true);
+        let lost = client.take();
+        assert!(lost.len() > 1, "a hello in parts");
+        let acks = if is_acknowledged { lost.len() } else { 0 };
+        for seq in 0..acks as u64 {
+            client.give(&record(ACK, 0, seq, &ack(&[(0, seq)])));
+        }
+        client.wait();
+        // Each part has to come again, or this peer cannot answer.
+        let session = Session::accept(honest(), client);
+        assert!(session.subject.connected);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 9147, section 8: the sender of a KeyUpdate goes on with its keys until that is acknowledged.
+/// Section 7: the ACK has an epoch as high as that of the record.
+#[test]
+fn a_key_update_waits_until_its_record_is_acknowledged() {
+    for is_client in [false, true] {
+        let mut session = SIDES[usize::from(!is_client)](honest());
+        // One that asks for one of dtls-rs.
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        session.give(HANDSHAKE, DATA_EPOCH, &request);
+        let updates = key_updates(&mut session);
+        let &[(epoch, seq)] = &updates[..] else {
+            panic!("one KeyUpdate, not {updates:?}");
+        };
+        assert_eq!(epoch, u64::from(DATA_EPOCH));
+
+        let epoch_of_data = |session: &mut Session| {
+            session.subject.take();
+            session.subject.send(b"data");
+            session.subject.take().concat()[0] & 3
+        };
+        let mut without_effect = vec![
+            (0, (epoch, seq)),
+            (DATA_EPOCH, (epoch, seq + 1)),
+            (DATA_EPOCH, (epoch + 1, seq)),
+        ];
+        if !is_client {
+            // A client has no keys of the handshake any more.
+            without_effect.push((HANDSHAKE_EPOCH, (epoch, seq)));
+        }
+        for (epoch_of_ack, number) in without_effect {
+            session.give(ACK, epoch_of_ack, &ack(&[number]));
+            assert_eq!(epoch_of_data(&mut session), DATA_EPOCH as u8);
+        }
+        session.give(ACK, DATA_EPOCH, &ack(&[(epoch, seq)]));
+        assert_eq!(epoch_of_data(&mut session), (DATA_EPOCH as u8 + 1) & 3);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// The KeyUpdates of dtls-rs so far, each with its epoch and its number.
+fn key_updates(session: &mut Session) -> Vec<(u64, u64)> {
+    let sent = session.opened().iter();
+    sent.filter(|(_, _, kind, content)| *kind == HANDSHAKE && content[0] == KEY_UPDATE)
+        .map(|(epoch, seq, ..)| (u64::from(*epoch), *seq))
+        .collect()
+}
+
+/// RFC 9147, section 8: there is no other KeyUpdate until the one before it is acknowledged. Here the peer
+/// asks for one while the limit of dtls-rs is near.
+#[test]
+fn only_one_key_update_waits_for_its_ack() {
+    const LIMIT: u64 = 8;
+    for is_client in [false, true] {
+        for records in 0..=LIMIT {
+            // The seed sets where below the limit it starts one itself.
+            let config = config()
+                .aead_encryption_limit(LIMIT)
+                .dangerously_set_rng_seed(0);
+            let subject = subject(config, is_client);
+            let mut session = match is_client {
+                true => Session::accept(honest(), subject),
+                false => Session::connect(honest(), subject),
+            };
+            for _ in 0..records {
+                session.subject.send(b"data");
+            }
+            let request = message(KEY_UPDATE, session.message_seq, &[1]);
+            session.give(HANDSHAKE, DATA_EPOCH, &request);
+            session.subject.send(b"data");
+            let updates = key_updates(&mut session);
+            assert_eq!(updates.len(), 1, "after {records} records");
+
+            // What was asked for can still come then, with the next keys.
+            session.give(ACK, DATA_EPOCH, &ack(&updates));
+            session.subject.send(b"data");
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// RFC 9147, section 7: what is acknowledged never comes again.
+#[test]
+fn a_record_is_acknowledged_if_all_of_it_was_kept() {
+    let mut session = client(honest());
+    let next = session.message_seq;
+    let ticket = |seq| message(NEW_SESSION_TICKET, seq, &[7; 20]);
+    // A message can come before those that it follows, but not from any distance.
+    let far = [&ticket(next + 1)[..], &ticket(next + 9)].concat();
+    let cut = [&ticket(next + 1)[..], &ticket(next)[..20]].concat();
+    for (content, is_kept) in [
+        (&ticket(next + 8)[..], true),
+        (&ticket(next + 9), false),
+        (&far, false),
+        (&cut, false),
+        (&[], false),
+        (&ticket(next), true),
+        // They came before.
+        (&ticket(next), true),
+        (&[ticket(next), ticket(next + 1)].concat(), true),
+    ] {
+        let number = (u64::from(DATA_EPOCH), session.seq[usize::from(DATA_EPOCH)]);
+        session.give(HANDSHAKE, DATA_EPOCH, content);
+        // What is kept but not awaited is acknowledged with the next that is.
+        session.give(HANDSHAKE, DATA_EPOCH, &ticket(next - 1));
+        assert_eq!(acknowledged(&mut session).contains(&number), is_kept);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 9147, section 7: an ACK is for the current flight, with its record numbers in order. Here none is
+/// for a record in plaintext.
+#[test]
+fn an_ack_has_the_right_records_in_order() {
+    let mut session = client(honest());
+    let [ticket, update] = [(NEW_SESSION_TICKET, &[7; 20][..]), (KEY_UPDATE, &[0])].map(|one| {
+        session.message_seq += 1;
+        let message = message(one.0, session.message_seq - 1, one.1);
+        session.record(HANDSHAKE, DATA_EPOCH, &message)
+    });
+    assert_eq!(acknowledged(&mut session), []);
+    session.subject.give(&update);
+    session.subject.give(&ticket);
+    assert_eq!(acknowledged(&mut session), [(3, 0), (3, 1)]);
+
+    let mut session = server(honest());
+    let last = session.message_seq - 1;
+    let of_flight = acknowledged(&mut session);
+    assert_eq!(of_flight, [(2, 0), (2, 1), (2, 2)]);
+    // A certificate that came before, and then something new.
+    let old = message(CERTIFICATE, last - 2, &[7; 20]);
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &old);
+    session.update_keys();
+    assert_eq!(acknowledged(&mut session)[of_flight.len()..], [(3, 0)]);
+}
+
+/// RFC 9147, section 7.1: what comes after a gap is acknowledged at once.
+#[test]
+fn a_gap_is_answered_with_an_ack_at_once() {
+    let mut peer = honest();
+    peer.gap_before = Some(CERTIFICATE);
+    let mut session = client(peer);
+    assert_eq!(session.subject.error, None);
+    // It has EncryptedExtensions, and no time has passed.
+    assert!(acknowledged(&mut session).contains(&(2, 0)));
+}
+
+/// A KeyUpdate changes the keys and not what waits, as that was acknowledged.
+#[test]
+fn a_ticket_from_before_a_key_update_is_still_there_after_it() {
+    let mut session = client(honest());
+    let next = session.message_seq;
+    let ticket = message(NEW_SESSION_TICKET, next + 1, &[7; 20]);
+    session.give(HANDSHAKE, DATA_EPOCH, &ticket);
+    session.update_keys();
+    // The next message is awaited only if the ticket was read.
+    session.message_seq += 1;
+    session.update_keys();
+    session.give(APPLICATION_DATA, DATA_EPOCH + 2, b"data");
+    assert_eq!(session.subject.data, [b"data"]);
+    assert_eq!(session.subject.error, None);
+}
+
+/// RFC 9147, section 6.1: messages of epoch 3 come after the handshake. If one overtakes the Finished, it
+/// has to come again, so it is not acknowledged.
+#[test]
+fn a_key_update_from_before_finished_has_to_come_again() {
+    let mut peer = honest();
+    peer.without_messages = vec![FINISHED];
+    let mut session = server(peer);
+    let update = message(KEY_UPDATE, session.message_seq + 1, &[0]);
+    session.give(HANDSHAKE, DATA_EPOCH, &update);
+    session.finish();
+    assert!(session.subject.connected);
+    let early = (u64::from(DATA_EPOCH), 0);
+    assert!(!acknowledged(&mut session).contains(&early));
+    session.update_keys();
+    session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"data");
+    assert_eq!(session.subject.data, [b"data"]);
+}
+
+/// RFC 9147, section 6.1: only epoch 2 has messages of the handshake, and nothing of it counts later.
+#[test]
+fn what_is_left_of_the_handshake_is_dropped_with_finished() {
+    let mut peer = honest();
+    peer.without_messages = vec![FINISHED];
+    let mut session = server(peer);
+    let after_finished = message(CERTIFICATE, session.message_seq + 1, &[7; 20]);
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &after_finished);
+    session.finish();
+    assert!(session.subject.connected);
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &after_finished);
+    session.update_keys();
+    session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"data");
+    assert_eq!(session.subject.error, None);
+    assert_eq!(session.subject.data, [b"data"]);
+}
+
+/// RFC 9147, section 6.1: the keys of the handshake protect no data.
+#[test]
+fn data_with_the_keys_of_the_handshake_is_dropped() {
+    let mut session = server(honest());
+    session.give(APPLICATION_DATA, HANDSHAKE_EPOCH, b"wrong keys");
+    session.give(APPLICATION_DATA, DATA_EPOCH, b"data");
+    assert_eq!(session.subject.data, [b"data"]);
+    assert_eq!(session.subject.error, None);
+}
+
 /// RFC 9147, section 7: an ACK has an epoch as high as that of the records in it, or higher. The last
 /// flight is protected, so an ACK for it is too.
 #[test]
 fn an_ack_for_the_last_flight_is_protected() {
-    let ack = |records: &[(u64, u64)]| {
-        let numbers = records.iter().flat_map(|(epoch, seq)| [*epoch, *seq]);
-        let numbers: Vec<u8> = numbers.flat_map(u64::to_be_bytes).collect();
-        with_len::<2>(&numbers)
-    };
     let all: Vec<_> = (0..4)
         .flat_map(|epoch| (0..20).map(move |seq| (epoch, seq)))
         .collect();

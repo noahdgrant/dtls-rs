@@ -719,3 +719,90 @@ fn dtls13_key_update_retransmission_is_acked_again() {
         assert_eq!(received, [b"recovered".to_vec()]);
     }
 }
+
+/// Two endpoints that are connected, and that change their keys after about this many records.
+fn connected_with_limit(limit: u64, seed: u64) -> ([Dtls; 2], Instant) {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    let now = Instant::now();
+    let [mut client, mut server] = [1, 2].map(|side| {
+        let config = Config::builder()
+            .aead_encryption_limit(limit)
+            .flight_retries(14)
+            .dangerously_set_rng_seed(2 * seed + side)
+            .build()
+            .expect("build config");
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        Dtls::new_13(Arc::new(config), certificate, now)
+    });
+    client.set_active(true);
+    let now = complete_dtls13_handshake(&mut client, &mut server, now);
+    ([client, server], now)
+}
+
+/// Each sends data, and all that is sent then crosses the link, unless it is lost. How much data came
+/// to each.
+fn exchange(ends: &mut [Dtls; 2], now: Instant, mut is_lost: impl FnMut() -> bool) -> [usize; 2] {
+    let mut came = [0; 2];
+    for end in &mut *ends {
+        end.handle_timeout(now).expect("the session goes on");
+        end.send_application_data(b"data").expect("send data");
+    }
+    loop {
+        // Both send before either gets anything.
+        let sent = ends.each_mut().map(drain_outputs);
+        for (count, sent) in came.iter_mut().zip(&sent) {
+            *count += sent.app_data.len();
+        }
+        if sent.iter().all(|sent| sent.packets.is_empty()) {
+            return came;
+        }
+        for (from, sent) in sent.into_iter().enumerate() {
+            for packet in sent.packets {
+                if !is_lost() {
+                    let to = &mut ends[1 - from];
+                    to.handle_packet(&packet).expect("the session goes on");
+                }
+            }
+        }
+    }
+}
+
+/// RFC 9147, section 8: each side changes its keys on its own, also if both start at once.
+#[test]
+fn dtls13_both_update_their_keys_at_once() {
+    for limit in 4..12 {
+        let (mut ends, mut now) = connected_with_limit(limit, 0);
+        for _ in 0..100 {
+            now += Duration::from_millis(1);
+            assert_eq!(exchange(&mut ends, now, || false), [1, 1]);
+        }
+    }
+}
+
+/// The same over a link that loses one datagram of five.
+#[test]
+fn dtls13_both_update_their_keys_over_a_bad_link() {
+    for seed in 0..40 {
+        let (mut ends, mut now) = connected_with_limit(6, seed);
+        let mut dice = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        for _ in 0..40 {
+            now += Duration::from_secs(1);
+            exchange(&mut ends, now, || {
+                dice ^= dice << 13;
+                dice ^= dice >> 7;
+                dice ^= dice << 17;
+                dice % 5 == 0
+            });
+        }
+        // What was lost comes again, and then all of the data gets through.
+        for _ in 0..40 {
+            now += Duration::from_secs(60);
+            exchange(&mut ends, now, || false);
+        }
+        for _ in 0..20 {
+            now += Duration::from_millis(1);
+            assert_eq!(exchange(&mut ends, now, || false), [1, 1], "seed {seed}");
+        }
+    }
+}

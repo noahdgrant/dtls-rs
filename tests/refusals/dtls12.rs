@@ -1,20 +1,17 @@
 //! DTLS 1.2, by RFC 5246 and 6347.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use dtls::SecurityError::FatalAlert;
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{
-    CryptoProvider, Dtls12CipherSuite, HashAlgorithm, HashContext, HashProvider, NamedGroup,
-    SecureRandom,
-};
+use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
 use dtls::{
     CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
     SrtpProfile,
 };
 
+use crate::hashes::CountingHashes;
 use crate::peer::dtls12::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
@@ -181,6 +178,18 @@ fn an_honest_peer_connects() {
     }
     assert_connected(&mut client_with_certificate(honest()));
     assert_connected(&mut server_with_cookie(honest()));
+}
+
+/// What is between two parts of a message has not come yet, so it waits for that.
+#[test]
+fn a_message_in_parts_is_read_once_all_of_it_has_come() {
+    for start in SIDES {
+        let mut peer = honest();
+        peer.in_parts = true;
+        let session = start(peer);
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
+    }
 }
 
 /// Each part of it counts, whatever the hash of the cipher suite.
@@ -911,11 +920,8 @@ fn neither_side_gives_data_to_its_application_before_finished() {
 fn the_finished_to_expect_is_computed_once_when_finished_has_come() {
     for (is_client, ticket_first) in [(false, false), (true, false), (true, true)] {
         let counting = CountingHashes::new();
-        let provider = CryptoProvider {
-            hash_provider: counting,
-            ..Config::default().crypto_provider().clone()
-        };
-        let subject = with_psk(config().with_crypto_provider(provider), is_client);
+        let config = config().with_crypto_provider(counting.provider());
+        let subject = with_psk(config, is_client);
         let mut peer = honest_psk();
         peer.without_messages = vec![FINISHED];
         let mut session = match is_client {
@@ -973,31 +979,4 @@ fn protected_alerts_count_as_what_a_peer_has_sent() {
     // It has read all that it may, so a fatal one is not read.
     session.give(ALERT, 1, &[2, 40]);
     assert_eq!(session.subject.error, None);
-}
-
-/// Hashes as the default provider does, and counts how often.
-#[derive(Debug)]
-struct CountingHashes {
-    count: AtomicUsize,
-}
-
-impl CountingHashes {
-    /// A provider is for as long as the program runs.
-    fn new() -> &'static Self {
-        Box::leak(Box::new(CountingHashes {
-            count: AtomicUsize::new(0),
-        }))
-    }
-
-    fn count(&self) -> usize {
-        self.count.load(Ordering::Relaxed)
-    }
-}
-
-impl HashProvider for CountingHashes {
-    fn create_hash(&self, algorithm: HashAlgorithm) -> Box<dyn HashContext> {
-        self.count.fetch_add(1, Ordering::Relaxed);
-        let provider = Config::default().crypto_provider().hash_provider;
-        provider.create_hash(algorithm)
-    }
 }

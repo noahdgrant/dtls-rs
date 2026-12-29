@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls::Dtls;
+use dtls::{Config, Dtls};
 
 use crate::common::*;
 
@@ -710,4 +710,56 @@ fn dtls13_reorder_app_data_after_handshake() {
         received_sorted, expected_sorted,
         "All message contents should be received"
     );
+}
+
+/// What waits for an earlier message, and was acknowledged, leaves room for that one.
+#[test]
+fn dtls13_the_awaited_message_has_room_however_much_waits() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    for limit in (1100..3000).step_by(100) {
+        let mut now = Instant::now();
+        let certificate = || generate_self_signed_certificate().expect("gen cert");
+        let config = Config::builder().max_queue_rx_bytes(limit).build();
+        let config = Arc::new(config.expect("client config"));
+        let mut client = Dtls::new_13(config, certificate(), now);
+        client.set_active(true);
+        let mut server = Dtls::new_13(dtls13_config_with_mtu(300), certificate(), now);
+        server.handle_timeout(now).expect("start server");
+        client.handle_timeout(now).expect("start client");
+
+        // Up to the datagram with the ServerHello, and with it the start of the protected flight.
+        let mut flight = Vec::new();
+        while flight.len() < 3 {
+            deliver_packets(&collect_packets(&mut client), &mut server);
+            flight = collect_packets(&mut server);
+            if flight.len() < 3 {
+                deliver_packets(&flight, &mut client);
+            }
+        }
+        // EncryptedExtensions is what comes first after the ServerHello. It is lost.
+        let hello_len = 13 + usize::from(u16::from_be_bytes([flight[0][11], flight[0][12]]));
+        client
+            .handle_packet(&flight[0][..hello_len])
+            .expect("hello");
+        for packet in flight[1..].iter().rev() {
+            client.handle_packet(packet).expect("a later message");
+        }
+
+        let (mut client_connected, mut server_connected) = (false, false);
+        for _ in 0..4 {
+            trigger_timeout(&mut client, &mut now);
+            trigger_timeout(&mut server, &mut now);
+            for _ in 0..3 {
+                let out = drain_outputs(&mut server);
+                server_connected |= out.connected;
+                deliver_packets(&out.packets, &mut client);
+                let out = drain_outputs(&mut client);
+                client_connected |= out.connected;
+                deliver_packets(&out.packets, &mut server);
+            }
+        }
+        let connected = client_connected && server_connected;
+        assert!(connected, "with a limit of {limit} bytes");
+    }
 }

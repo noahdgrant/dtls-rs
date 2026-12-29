@@ -175,11 +175,17 @@ fn oversized_application_data_reports_buffer_too_small() {
 }
 
 #[test]
-fn dtls13_malformed_datagram_is_discarded_without_processing_alerts() {
+fn dtls13_a_record_that_is_cut_short_takes_nothing_from_those_before_it() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
-    let config = dtls13_config();
+    // So that the alert shows.
+    let config = Arc::new(
+        Config::builder()
+            .ignore_unprotected_alerts(false)
+            .build()
+            .expect("config"),
+    );
     let now = Instant::now();
 
     let mut server = Dtls::new_13(config, server_cert, now);
@@ -188,16 +194,12 @@ fn dtls13_malformed_datagram_is_discarded_without_processing_alerts() {
     let mut packet = dtls13_alert_record(1, 2, 40);
     packet.push(0xFF); // trailing truncated record header
 
-    server
-        .handle_packet(&packet)
-        .expect("malformed datagram should be discarded");
-
-    let mut buf = [0; 1500];
-    assert!(!matches!(server.poll_output(&mut buf), Output::CloseNotify));
+    let error = dtls::SecurityError::FatalAlert { description: 40 };
+    assert_eq!(server.handle_packet(&packet), Err(error.into()));
 }
 
 #[test]
-fn dtls13_too_many_control_records_are_discarded() {
+fn dtls13_many_control_records_are_ignored() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
@@ -214,7 +216,7 @@ fn dtls13_too_many_control_records_are_discarded() {
 
     server
         .handle_packet(&packet)
-        .expect("too many records should be discarded");
+        .expect("ACKs in plaintext do nothing");
 }
 
 #[test]
@@ -1329,9 +1331,14 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     let server_out = drain_outputs(&mut server);
     deliver_packets(&server_out.packets, &mut client);
 
-    // Send enough messages to trigger at least one KeyUpdate (limit=5).
+    // Send messages until one comes under the keys of the next epoch (limit=5).
     let mut server_received = 0;
-    for i in 0..12 {
+    let mut sent = 0;
+    let mut has_new_keys = false;
+    while !has_new_keys {
+        assert!(sent < 12, "a KeyUpdate");
+        let i = sent;
+        sent += 1;
         let msg = format!("msg-{}", i);
         client
             .send_application_data(msg.as_bytes())
@@ -1342,6 +1349,8 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
         for _ in 0..3 {
             client.handle_timeout(now).expect("client timeout");
             let client_out = drain_outputs(&mut client);
+            // The low bits of the epoch are in the first byte.
+            has_new_keys |= client_out.packets.iter().any(|packet| packet[0] & 3 != 3);
             deliver_packets(&client_out.packets, &mut server);
 
             server.handle_timeout(now).expect("server timeout");
@@ -1353,7 +1362,7 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     }
 
     assert_eq!(
-        server_received, 12,
+        server_received, sent,
         "All regular messages should be received"
     );
 
