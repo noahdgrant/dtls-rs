@@ -1434,10 +1434,12 @@ pub(crate) fn handshake_create_certificate_verify(
     let hash_alg = engine.signing_key().hash_algorithm();
     let sig_alg = engine.signing_key().algorithm();
 
+    let provider = engine.config().crypto_provider();
+    let digest = provider.digest(hash_alg, &signed_content)?;
     let mut signature = Buf::new();
     engine
         .signing_key()
-        .sign(&signed_content, hash_alg, &mut signature)
+        .sign_digest(&digest, &mut signature)
         .map_err(Error::CryptoError)?;
 
     // Determine the SignatureScheme from hash_alg + sig_alg

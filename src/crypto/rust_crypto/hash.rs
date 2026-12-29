@@ -58,12 +58,13 @@ impl HashContext for RustCryptoHashContext {
 pub(super) struct RustCryptoHashProvider;
 
 impl HashProvider for RustCryptoHashProvider {
-    fn create_hash(&self, algorithm: HashAlgorithm) -> Box<dyn HashContext> {
-        match algorithm {
-            HashAlgorithm::SHA256 => Box::new(RustCryptoHashContext::Sha256(Sha256::new())),
-            HashAlgorithm::SHA384 => Box::new(RustCryptoHashContext::Sha384(Sha384::new())),
-            _ => panic!("Unsupported hash algorithm: {:?}", algorithm),
-        }
+    fn create_hash(&self, algorithm: HashAlgorithm) -> Option<Box<dyn HashContext>> {
+        let context = match algorithm {
+            HashAlgorithm::SHA256 => RustCryptoHashContext::Sha256(Sha256::new()),
+            HashAlgorithm::SHA384 => RustCryptoHashContext::Sha384(Sha384::new()),
+            _ => return None,
+        };
+        Some(Box::new(context))
     }
 }
 

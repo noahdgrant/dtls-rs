@@ -98,6 +98,7 @@ pub fn generate_self_signed_certificate_with(
                 _ => CertificateError::GenerationFailed,
             })?;
     let signer = ProviderSigner {
+        provider,
         key: RefCell::new(
             provider
                 .key_provider
@@ -156,17 +157,14 @@ pub fn generate_self_signed_certificate_with(
 /// # Panics
 ///
 /// Panics if there is no crypto provider: none installed as the default, and neither the
-/// `aws-lc-rs` nor the `rust-crypto` feature enabled.
+/// `aws-lc-rs` nor the `rust-crypto` feature enabled. Also if the provider does not have SHA-256.
 pub fn calculate_fingerprint(cert_der: &[u8]) -> Vec<u8> {
     let provider = CryptoProvider::resolve_default().expect(
         "No crypto provider available. Either install a default via \
          CryptoProvider::install_default(), or enable the 'aws-lc-rs' or 'rust-crypto' feature.",
     );
-    let mut hash = provider.hash_provider.create_hash(HashAlgorithm::SHA256);
-    hash.update(cert_der);
-    let mut out = Buf::new();
-    hash.clone_and_finalize(&mut out);
-    out.into_vec()
+    let digest = provider.digest(HashAlgorithm::SHA256, cert_der);
+    digest.expect("SHA-256").as_ref().to_vec()
 }
 
 /// Format a fingerprint as a colon-separated hex string
@@ -202,14 +200,15 @@ impl DtlsCertificate {
 }
 
 /// Signs a certificate for rcgen with a key the crypto provider loaded.
-struct ProviderSigner {
+struct ProviderSigner<'a> {
+    provider: &'a CryptoProvider,
     key: RefCell<Box<dyn SigningKey>>,
     public_key: Vec<u8>,
     algorithm: &'static SignatureAlgorithm,
     hash: HashAlgorithm,
 }
 
-impl PublicKeyData for ProviderSigner {
+impl PublicKeyData for ProviderSigner<'_> {
     fn der_bytes(&self) -> &[u8] {
         &self.public_key
     }
@@ -219,12 +218,12 @@ impl PublicKeyData for ProviderSigner {
     }
 }
 
-impl rcgen::SigningKey for ProviderSigner {
+impl rcgen::SigningKey for ProviderSigner<'_> {
     fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, rcgen::Error> {
         let mut signature = Buf::new();
-        self.key
-            .borrow_mut()
-            .sign(msg, self.hash, &mut signature)
+        self.provider
+            .digest(self.hash, msg)
+            .and_then(|digest| self.key.borrow_mut().sign_digest(&digest, &mut signature))
             .map_err(|_| rcgen::Error::RemoteKeyError)?;
         Ok(signature.into_vec())
     }

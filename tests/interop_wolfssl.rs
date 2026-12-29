@@ -1,5 +1,6 @@
 //! dtls-rs and wolfSSL, over a link that is good or bad. See `tests/interop`.
-#![cfg(all(feature = "rust-crypto", not(windows)))]
+//! Only the provider of rust-crypto has the suites with CCM_8, which the tests of DTLS 1.2 use.
+#![cfg(all(any(feature = "aws-lc-rs", feature = "rust-crypto"), not(windows)))]
 
 mod interop;
 
@@ -110,16 +111,19 @@ impl Endpoint for Wolf {
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_pre_shared_key_works_both_ways_round() {
     PEER.completes_on_a_good_link(Auth::Psk);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn raw_public_keys_work_both_ways_round() {
     PEER.completes_on_a_good_link(Auth::RawPublicKey);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn certificates_work_both_ways_round() {
     PEER.completes_on_a_good_link(Auth::Certificate);
 }
@@ -131,31 +135,37 @@ fn dtls_13_works_both_ways_round() {
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_client_with_a_pre_shared_key_gets_through_a_bad_link() {
     PEER.completes(Side::Client, Auth::Psk, Kind::BadLink, 10);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_server_with_a_pre_shared_key_gets_through_a_bad_link() {
     PEER.completes(Side::Server, Auth::Psk, Kind::BadLink, 10);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_client_with_a_raw_public_key_gets_through_a_bad_link() {
     PEER.completes(Side::Client, Auth::RawPublicKey, Kind::BadLink, 10);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_server_with_a_raw_public_key_gets_through_a_bad_link() {
     PEER.completes(Side::Server, Auth::RawPublicKey, Kind::BadLink, 10);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_client_with_a_certificate_gets_through_a_bad_link() {
     PEER.completes(Side::Client, Auth::Certificate, Kind::BadLink, 10);
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_server_with_a_certificate_gets_through_a_bad_link() {
     PEER.completes(Side::Server, Auth::Certificate, Kind::BadLink, 10);
 }
@@ -197,6 +207,7 @@ fn known_failure_an_acknowledgement_names_an_earlier_server_hello() {
 }
 
 #[test]
+#[cfg(feature = "rust-crypto")]
 fn a_client_gets_through_with_more_than_one_verify_request() {
     interop::verify_requests::complete(new_peer);
 }

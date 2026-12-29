@@ -34,13 +34,13 @@ impl HashContext for AwsLcHashContext {
 pub(super) struct AwsLcHashProvider;
 
 impl HashProvider for AwsLcHashProvider {
-    fn create_hash(&self, algorithm: HashAlgorithm) -> Box<dyn HashContext> {
+    fn create_hash(&self, algorithm: HashAlgorithm) -> Option<Box<dyn HashContext>> {
         let context = match algorithm {
             HashAlgorithm::SHA256 => Context::new(&SHA256),
             HashAlgorithm::SHA384 => Context::new(&SHA384),
-            _ => panic!("Unsupported hash algorithm: {:?}", algorithm),
+            _ => return None,
         };
-        Box::new(AwsLcHashContext { context })
+        Some(Box::new(AwsLcHashContext { context }))
     }
 }
 

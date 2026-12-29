@@ -12,15 +12,6 @@ pub struct SignatureAlgorithmsExtension {
 }
 
 impl SignatureAlgorithmsExtension {
-    /// Create a default SignatureAlgorithmsExtension with standard algorithms
-    pub fn default() -> Self {
-        SignatureAlgorithmsExtension {
-            supported_signature_algorithms: SignatureAndHashAlgorithmVec::from(
-                *SignatureAndHashAlgorithm::supported(),
-            ),
-        }
-    }
-
     pub fn parse(input: &[u8]) -> IResult<&[u8], SignatureAlgorithmsExtension> {
         let (input, list_len) = nom::number::complete::be_u16(input)?;
         if list_len == 0 || list_len % 2 != 0 {
@@ -109,12 +100,9 @@ mod tests {
     }
 
     #[test]
-    fn default_does_not_advertise_rsa() {
-        let extension = SignatureAlgorithmsExtension::default();
-
+    fn rsa_is_not_supported() {
         assert!(
-            extension
-                .supported_signature_algorithms
+            SignatureAndHashAlgorithm::supported()
                 .iter()
                 .all(|algorithm| algorithm.signature != SignatureAlgorithm::RSA)
         );
@@ -122,10 +110,8 @@ mod tests {
 
     #[test]
     fn capacity_matches_supported() {
-        let extension = SignatureAlgorithmsExtension::default();
-
         assert_eq!(
-            extension.supported_signature_algorithms.capacity(),
+            SignatureAndHashAlgorithmVec::new().capacity(),
             SignatureAndHashAlgorithm::supported().len()
         );
     }

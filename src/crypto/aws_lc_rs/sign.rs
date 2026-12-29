@@ -2,6 +2,7 @@
 
 use core::str;
 
+use aws_lc_rs::digest::{SHA256, SHA384};
 use aws_lc_rs::encoding::{AsDer, PublicKeyX509Der};
 use aws_lc_rs::signature::ECDSA_P384_SHA384_ASN1_SIGNING;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA384_ASN1};
@@ -14,7 +15,7 @@ use spki::{ObjectIdentifier, SubjectPublicKeyInfoOwned};
 use x509_cert::Certificate as X509Certificate;
 use zeroize::Zeroizing;
 
-use super::super::check_verify_scheme;
+use super::super::{Digest, check_verify_scheme};
 use super::super::{GeneratedSigningKey, KeyProvider, SignatureVerifier, SigningKey};
 use super::super::{OID_P256, OID_P384};
 use crate::buffer::Buf;
@@ -36,23 +37,17 @@ impl core::fmt::Debug for EcdsaSigningKey {
 }
 
 impl SigningKey for EcdsaSigningKey {
-    fn sign(
-        &mut self,
-        data: &[u8],
-        hash_alg: HashAlgorithm,
-        buf: &mut Buf,
-    ) -> Result<(), CryptoError> {
+    fn sign_digest(&mut self, digest: &Digest, buf: &mut Buf) -> Result<(), CryptoError> {
         let key_hash = self.hash_algorithm();
-        if hash_alg != key_hash {
+        if digest.algorithm() != key_hash {
             return Err(CryptoError::SigningKeyHashMismatch {
                 key_hash,
-                requested: hash_alg,
+                requested: digest.algorithm(),
             });
         }
-        let rng = aws_lc_rs::rand::SystemRandom::new();
         let signature = self
             .key_pair
-            .sign(&rng, data)
+            .sign_digest(&import(digest)?)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Sign))?;
         buf.clear();
         buf.extend_from_slice(signature.as_ref());
@@ -216,28 +211,26 @@ impl SignatureVerifier for AwsLcSignatureVerifier {
     fn verify_signature(
         &self,
         cert_der: &[u8],
-        data: &[u8],
+        digest: &Digest,
         signature: &[u8],
-        hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         let cert =
             X509Certificate::from_der(cert_der).map_err(|_| CryptoError::CertificateParseFailed)?;
         let spki = cert.tbs_certificate().subject_public_key_info();
-        verify_with_key(spki, data, signature, hash_alg, sig_alg)
+        verify_with_key(spki, digest, signature, sig_alg)
     }
 
     fn verify_signature_with_public_key(
         &self,
         public_key: &[u8],
-        data: &[u8],
+        digest: &Digest,
         signature: &[u8],
-        hash_alg: HashAlgorithm,
         sig_alg: SignatureAlgorithm,
     ) -> Result<(), CryptoError> {
         let spki = SubjectPublicKeyInfoOwned::from_der(public_key)
             .map_err(|_| CryptoError::InvalidSubjectPublicKey)?;
-        verify_with_key(&spki, data, signature, hash_alg, sig_alg)
+        verify_with_key(&spki, digest, signature, sig_alg)
     }
 
     fn check_public_key(&self, public_key: &[u8]) -> Result<(), CryptoError> {
@@ -290,11 +283,21 @@ fn read_key(spki: &SubjectPublicKeyInfoOwned) -> Result<(NamedGroup, &[u8]), Cry
     Ok((group, pubkey_bytes))
 }
 
+/// The same digest as aws-lc-rs has it.
+fn import(digest: &Digest) -> Result<aws_lc_rs::digest::Digest, CryptoError> {
+    let algorithm = match digest.algorithm() {
+        HashAlgorithm::SHA256 => &SHA256,
+        HashAlgorithm::SHA384 => &SHA384,
+        other => return Err(CryptoError::UnsupportedHash(other)),
+    };
+    aws_lc_rs::digest::Digest::import_less_safe(digest.as_ref(), algorithm)
+        .map_err(|_| CryptoError::UnsupportedHash(digest.algorithm()))
+}
+
 fn verify_with_key(
     spki: &SubjectPublicKeyInfoOwned,
-    data: &[u8],
+    digest: &Digest,
     signature: &[u8],
-    hash_alg: HashAlgorithm,
     sig_alg: SignatureAlgorithm,
 ) -> Result<(), CryptoError> {
     if sig_alg != SignatureAlgorithm::ECDSA {
@@ -302,6 +305,7 @@ fn verify_with_key(
     }
 
     let (group, pubkey_bytes) = read_key(spki)?;
+    let hash_alg = digest.algorithm();
     check_verify_scheme(sig_alg, hash_alg, group)?;
 
     let algorithm: &EcdsaVerificationAlgorithm = match (group, hash_alg) {
@@ -315,7 +319,7 @@ fn verify_with_key(
 
     let public_key = UnparsedPublicKey::new(algorithm, pubkey_bytes);
     public_key
-        .verify(data, signature)
+        .verify_digest(&import(digest)?, signature)
         .map_err(|_| CryptoError::SignatureVerificationFailed {
             signature: sig_alg,
             hash: hash_alg,
@@ -340,10 +344,10 @@ mod tests {
         let mut key = KEY_PROVIDER
             .load_private_key(&cert.private_key)
             .expect("load private key");
-        let data = b"signed data";
+        let digest = Digest::new(HashAlgorithm::SHA256, &[7; 32]).expect("a digest");
         let mut signature = Buf::new();
-        key.sign(data, HashAlgorithm::SHA256, &mut signature)
-            .expect("sign data");
+        key.sign_digest(&digest, &mut signature)
+            .expect("sign digest");
 
         let last = signature.len() - 1;
         signature[last] ^= 0x01;
@@ -351,9 +355,8 @@ mod tests {
         let err = SIGNATURE_VERIFIER
             .verify_signature(
                 &cert.certificate,
-                data,
+                &digest,
                 &signature,
-                HashAlgorithm::SHA256,
                 SignatureAlgorithm::ECDSA,
             )
             .expect_err("corrupt signature should fail");
@@ -400,7 +403,9 @@ mod generation_tests {
                 .expect("load generated key");
             assert_eq!(key.hash_algorithm(), hash);
             let mut signature = Buf::new();
-            key.sign(b"message", hash, &mut signature).expect("sign");
+            let provider = super::super::default_provider();
+            let digest = provider.digest(hash, b"message").expect("hash");
+            key.sign_digest(&digest, &mut signature).expect("sign");
             UnparsedPublicKey::new(verification, &generated.public_key)
                 .verify(b"message", &signature)
                 .expect("signature verifies");
