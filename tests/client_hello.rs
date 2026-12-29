@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use dtls::crypto::Dtls12CipherSuite;
 use dtls::{Config, ConfigBuilder, CryptoError, Dtls, Error, HelloVerdict, InvalidStateError};
-use dtls::{Output, ProtocolVersion, PskResolver, SecurityError};
+use dtls::{Output, ProtocolVersion, PskResolver, SecurityError, TimeoutError};
 use dtls::{VerifiedClientHello, verify_client_hello};
 
 const ADDRESS: &[u8] = b"192.0.2.1:7";
@@ -284,6 +284,107 @@ fn a_flight_is_not_repeated_after_the_last_record_number() {
         .flat_map(|_| numbers(after_timeout(&mut server).0))
         .collect();
     assert_eq!(repeated, [LAST]);
+}
+
+/// A client of `new_client`, and a server whose hello from it had this record number. The client has taken
+/// what the server has sent, which is the number of records also.
+fn halfway(number: u64, now: Instant) -> (Dtls, Dtls, u64) {
+    let (mut client, [_, mut second]) = hellos(now);
+    second[5..11].copy_from_slice(&number.to_be_bytes()[2..]);
+    let mut server = new(server_config(), now);
+    let hello = verified(verify(&second));
+    server.handle_client_hello(&hello, now).expect("a hello");
+    let flight = drain(&mut server).0;
+    for packet in &flight {
+        client.handle_packet(packet).expect("the server's flight");
+    }
+    let count = numbers(flight).len() as u64;
+    (client, server, count)
+}
+
+/// A server is only connected once its last flight has gone, and has no more time for that than for the
+/// rest of the handshake. ChangeCipherSpec needs a record number (RFC 6347, section 4.1).
+#[test]
+fn a_server_without_a_number_for_its_last_flight_does_not_connect() {
+    const LAST: u64 = (1 << 48) - 1;
+    let now = Instant::now();
+    let flight = halfway(0, now).2;
+    let exhausted: Error = CryptoError::SendSequenceNumberExhausted { epoch: 0 }.into();
+    // With and without a repeated flight that nobody has polled yet when the client answers.
+    for is_repeated in [false, true] {
+        let count = flight * if is_repeated { 2 } else { 1 };
+        let (mut client, mut server, _) = halfway(LAST + 1 - count, now);
+        if is_repeated {
+            let Output::Timeout(when) = server.poll_output(&mut [0; 2048]) else {
+                panic!("not idle");
+            };
+            server.handle_timeout(when).expect("the flight again");
+        }
+        let mut answers = drain(&mut client).0;
+        for _ in 0..2 {
+            let results = answers.iter().map(|packet| server.handle_packet(packet));
+            let results: Vec<_> = results.collect();
+            assert_eq!(results.last(), Some(&Err(exhausted.clone())));
+            assert!(!drain(&mut server).1, "connected");
+            answers = after_timeout(&mut client).0;
+        }
+        // Also when the timer asks for the flight.
+        for _ in 0..8 {
+            let Output::Timeout(when) = server.poll_output(&mut [0; 2048]) else {
+                panic!("not idle");
+            };
+            let error = server.handle_timeout(when).expect_err("it cannot go on");
+            assert!(!drain(&mut server).1, "connected");
+            if error == Error::Timeout(TimeoutError::Connect) {
+                break;
+            }
+            assert_eq!(error, exhausted);
+        }
+        let end = server.handle_timeout(now + Duration::from_secs(40));
+        assert_eq!(end, Err(Error::Timeout(TimeoutError::Connect)));
+    }
+}
+
+/// Its ChangeCipherSpec and Finished are two datagrams here, and only one may wait.
+#[test]
+#[cfg(feature = "rust-crypto")]
+fn a_server_connects_when_all_of_its_last_flight_has_room() {
+    let now = Instant::now();
+    let suites = [Dtls12CipherSuite::PSK_AES128_CCM_8];
+    let config = server_config().dtls12_cipher_suites(&suites);
+    let config = config.mtu(64).max_queue_tx(1).use_server_cookie(false);
+    let mut server = new(config, now);
+    let mut client = new_client(now);
+    for packet in drain(&mut client).0 {
+        // There is more than one datagram in this flight too.
+        let full = server.handle_packet(&packet);
+        assert_eq!(full, Err(Error::TransmitQueueFull));
+    }
+    loop {
+        let packets = drain(&mut server).0;
+        if packets.is_empty() {
+            break;
+        }
+        for packet in packets {
+            client.handle_packet(&packet).expect("the server's flight");
+        }
+        // It makes the next datagram.
+        let _ = server.handle_timeout(now);
+    }
+
+    let answers = drain(&mut client).0;
+    let results = answers.iter().map(|packet| server.handle_packet(packet));
+    let results: Vec<_> = results.collect();
+    assert_eq!(results.last(), Some(&Err(Error::TransmitQueueFull)));
+    let (packets, connected) = drain(&mut server);
+    assert!(!connected && packets.len() == 1 && packets[0][0] == 20);
+    client.handle_packet(&packets[0]).expect("ChangeCipherSpec");
+
+    server.handle_timeout(now).expect("there is room now");
+    let (packets, connected) = drain(&mut server);
+    assert!(connected && packets.len() == 1 && packets[0][0] == 22);
+    client.handle_packet(&packets[0]).expect("Finished");
+    assert!(drain(&mut client).1);
 }
 
 /// RFC 6347, section 4.2.1: also the answers of a server that asks for the cookie itself.

@@ -2913,6 +2913,31 @@ code = 'self.flight.mark_lost(0);'
 broken = 'return Err(CryptoError::SendSequenceNumberExhausted { epoch: 0 }.into());'
 
 [[check]]
+name = "12-connected-after-flight"
+what = "A server is connected once its last flight is made"
+rfc = "RFC 6347, section 4.2.4"
+tests = [
+  "client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect",
+  "client_hello::a_server_connects_when_all_of_its_last_flight_has_room",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.send_flight()?;'
+broken = '{}'
+
+[[check]]
+name = "12-connected-after-flight/lost"
+what = "A flight that has never gone counts as lost"
+rfc = "RFC 6347, section 4.1"
+tests = ["client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = '!self.flight.is_due()'
+broken = 'true'
+
+[[check]]
 name = "12-flight-before-data"
 what = "Data that waited for the end of the handshake goes after our Finished"
 rfc = "RFC 6347, section 4.2.4"
@@ -2922,6 +2947,11 @@ tests = ["dtls12::data::data_that_waited_goes_after_our_finished"]
 file = "src/dtls12/engine.rs"
 after = 'pub fn create_record<F>'
 code = 'self.send_flight()?;'
+broken = '{}'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.send_flight()?;'
 broken = '{}'
 
 [[check]]

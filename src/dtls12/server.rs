@@ -142,6 +142,7 @@ enum State {
     AwaitFinished,
     SendChangeCipherSpec,
     SendFinished,
+    CompleteHandshake,
     AwaitApplicationData,
     Closed,
 }
@@ -411,6 +412,7 @@ impl State {
             State::AwaitFinished => "AwaitFinished",
             State::SendChangeCipherSpec => "SendChangeCipherSpec",
             State::SendFinished => "SendFinished",
+            State::CompleteHandshake => "CompleteHandshake",
             State::AwaitApplicationData => "AwaitApplicationData",
             State::Closed => "Closed",
         }
@@ -431,6 +433,7 @@ impl State {
             State::AwaitFinished => self.await_finished(server),
             State::SendChangeCipherSpec => self.send_change_cipher_spec(server),
             State::SendFinished => self.send_finished(server),
+            State::CompleteHandshake => self.complete_handshake(server),
             State::AwaitApplicationData => self.await_application_data(server),
             State::Closed => Ok(self),
         }
@@ -1280,6 +1283,14 @@ impl State {
                 body.extend_from_slice(&verify_data);
                 Ok(())
             })?;
+
+        Ok(Self::CompleteHandshake)
+    }
+
+    /// The handshake is over once the last flight is made. Until then an error of it comes back with each
+    /// call, and the time for the handshake runs on.
+    fn complete_handshake(self, server: &mut Server) -> Result<Self, InternalError> {
+        server.engine.send_flight()?;
 
         // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
         // If this flight need resending, it relies on the client to resend its last flight.

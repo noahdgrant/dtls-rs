@@ -762,10 +762,13 @@ impl Engine {
             // What is still there is of the same flight.
             self.queue_tx.clear();
         }
+        let has_gone = !self.flight.is_due();
         self.flight.send_again();
         loop {
             match self.send_flight() {
-                Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 })) => {
+                Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 }))
+                    if has_gone =>
+                {
                     // Like one that is lost. The next answer to a hello has the number of the hello.
                     self.flight.mark_lost(0);
                 }
