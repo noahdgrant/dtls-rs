@@ -3070,6 +3070,18 @@ code = '!self.flight.is_due()'
 broken = 'true'
 
 [[check]]
+name = "12-connected-with-finished"
+what = "A server is connected once its Finished is made"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["client_hello::a_server_connects_with_its_finished_after_any_record"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = "self.flight_dupe_timeout = Timeout::Disabled;\n        // A server that has looked"
+code = 'self.psk_lookup_began = None;'
+broken = '{}'
+
+[[check]]
 name = "12-flight-before-data"
 what = "Data that waited for the end of the handshake goes after our Finished"
 rfc = "RFC 6347, section 4.2.4"

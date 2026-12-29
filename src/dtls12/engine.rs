@@ -138,7 +138,7 @@ pub struct Engine {
     alerts: AlertQueue,
 
     /// When the ClientKeyExchange of a client with a pre-shared key came, before its key was looked
-    /// for. `None` in all other handshakes.
+    /// for. `None` in all other handshakes, and once its Finished is right.
     psk_lookup_began: Option<Instant>,
 
     /// When to send `decrypt_error` to a client with a pre-shared key. Unarmed
@@ -703,7 +703,9 @@ impl Engine {
         self.flight.clear();
         self.flight_no = flight_no;
         self.flight_dupe_timeout = Timeout::Disabled;
-        // A server only gets to its next flight with the right Finished.
+        // A server that has looked for a key only gets to its next flight with the right Finished, and no
+        // record after that can be a wrong one.
+        self.psk_lookup_began = None;
         self.decrypt_error_timeout = Timeout::Disabled;
     }
 

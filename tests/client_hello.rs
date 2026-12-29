@@ -345,11 +345,10 @@ fn a_server_without_a_number_for_its_last_flight_does_not_connect() {
     }
 }
 
-/// Its ChangeCipherSpec and Finished are two datagrams here, and only one may wait.
-#[test]
+/// A client, and a server that has made the ChangeCipherSpec of its last flight but not the Finished: they
+/// are two datagrams here, and only one may wait.
 #[cfg(feature = "rust-crypto")]
-fn a_server_connects_when_all_of_its_last_flight_has_room() {
-    let now = Instant::now();
+fn before_the_last_finished(now: Instant) -> (Dtls, Dtls) {
     let suites = [Dtls12CipherSuite::PSK_AES128_CCM_8];
     let config = server_config().dtls12_cipher_suites(&suites);
     let config = config.mtu(64).max_queue_tx(1).use_server_cookie(false);
@@ -379,10 +378,38 @@ fn a_server_connects_when_all_of_its_last_flight_has_room() {
     let (packets, connected) = drain(&mut server);
     assert!(!connected && packets.len() == 1 && packets[0][0] == 20);
     client.handle_packet(&packets[0]).expect("ChangeCipherSpec");
+    (client, server)
+}
 
+#[test]
+#[cfg(feature = "rust-crypto")]
+fn a_server_connects_when_all_of_its_last_flight_has_room() {
+    let now = Instant::now();
+    let (mut client, mut server) = before_the_last_finished(now);
     server.handle_timeout(now).expect("there is room now");
     let (packets, connected) = drain(&mut server);
     assert!(connected && packets.len() == 1 && packets[0][0] == 22);
+    client.handle_packet(&packets[0]).expect("Finished");
+    assert!(drain(&mut client).1);
+}
+
+/// RFC 6347, section 4.2.4: a server is connected once its Finished is made, whatever comes before that.
+#[test]
+#[cfg(feature = "rust-crypto")]
+fn a_server_connects_with_its_finished_after_any_record() {
+    let now = Instant::now();
+    let (mut client, mut server) = before_the_last_finished(now);
+    let mut record = vec![22, 0xfe, 0xfd, 0, 1, 0, 0, 0, 0, 0, 77, 0, 40];
+    record.extend([9; 40]);
+    server.handle_packet(&record).expect("it is dropped");
+    let (packets, connected) = drain(&mut server);
+    assert!(!connected && packets.is_empty());
+
+    let later = now + Duration::from_millis(100);
+    server.handle_timeout(later).expect("there is room now");
+    let (packets, connected) = drain(&mut server);
+    assert!(connected && packets.len() == 1);
+    assert_eq!(packets[0][..5], [22, 0xfe, 0xfd, 0, 1]);
     client.handle_packet(&packets[0]).expect("Finished");
     assert!(drain(&mut client).1);
 }
