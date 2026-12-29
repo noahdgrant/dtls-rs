@@ -1200,6 +1200,34 @@ fn a_record_that_must_not_be_empty_ends_the_session() {
     }
 }
 
+/// RFC 8446, section 6.2: also no ACK, though messages of the server are missing.
+#[test]
+fn nothing_is_sent_after_the_end_of_a_handshake() {
+    for is_closed in [false, true] {
+        let mut peer = honest();
+        peer.gap_before = Some(CERTIFICATE);
+        let mut session = client(peer);
+        assert!(!session.subject.connected);
+        session.subject.take();
+        if is_closed {
+            session.subject.dtls.close().expect("close it");
+        } else {
+            let seq = session.seq[usize::from(HANDSHAKE_EPOCH)];
+            session.seq[usize::from(HANDSHAKE_EPOCH)] += 1;
+            let keys = session.ours(HANDSHAKE_EPOCH);
+            let empty = keys.seal_inner(seq, &[HANDSHAKE]);
+            session.subject.give(&empty);
+            let error = Error::UnexpectedMessage(EmptyRecord);
+            assert_eq!(session.subject.error, Some(error));
+            assert_eq!(session.subject.take().len(), 1, "an alert");
+        }
+        for _ in 0..20 {
+            session.subject.wait();
+            assert!(session.subject.take().is_empty());
+        }
+    }
+}
+
 /// Anyone can send one in plaintext.
 #[test]
 fn an_empty_record_in_plaintext_is_dropped() {

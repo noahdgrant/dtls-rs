@@ -2694,6 +2694,17 @@ code = 'must_have_content && content.is_empty()'
 broken = '{ let _ = must_have_content; false }'
 
 [[check]]
+name = "13-empty-record/ack"
+what = "ACKs follow the alert"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::nothing_is_sent_after_the_end_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.has_ended'
+broken = 'true'
+
+[[check]]
 name = "13-empty-record/plaintext"
 what = "So does one that is not protected"
 rfc = "RFC 9147, section 4.5.2"
@@ -2956,7 +2967,7 @@ what = "What follows it in its datagram waits too"
 rfc = "RFC 9147, section 4.3"
 tests = [
   "refusals::dtls13::a_record_that_is_too_early_holds_back_no_other",
-  "premature_records::dtls12_last_flight_completes_in_one_datagram_in_another_order",
+  "dtls12::reorder::dtls12_a_flight_in_one_datagram_counts_in_any_order",
 ]
 
 [[check.places]]

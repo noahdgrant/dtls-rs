@@ -164,7 +164,7 @@ pub struct Engine {
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
 
-    /// Whether the session was ended for an error, and the peer was told.
+    /// Whether the session is over. Nothing is sent by itself then.
     has_ended: bool,
 
     /// Alerts of the peer that the application has not taken.
@@ -335,7 +335,7 @@ impl Engine {
         }
     }
 
-    /// Whether the session was ended for an error, and the peer was told. Nothing counts any more then.
+    /// Whether the session is over, as [`Self::abort`] or an error has ended it.
     pub fn has_ended(&self) -> bool {
         self.has_ended
     }
@@ -436,7 +436,6 @@ impl Engine {
     /// End the session for this error, and tell the peer.
     fn end_session(&mut self, description: u8, error: Error) -> Error {
         self.abort();
-        self.has_ended = true;
         let epoch = self.newest_send_epoch();
         let told = self.create_record(ContentType::Alert, epoch, false, |body| {
             body.push(2); // legacy level (ignored in DTLS 1.3)
@@ -1078,6 +1077,7 @@ impl Engine {
     /// Abort the connection: flush all queued output, retransmission state, and
     /// disable timers so that no further packets are emitted.
     pub fn abort(&mut self) {
+        self.has_ended = true;
         self.queue_tx.clear();
         self.flight_saved_records.clear();
         self.timers.stop();
@@ -1218,7 +1218,9 @@ impl Engine {
     /// True when handshake keys are installed but application keys are not yet.
     /// This corresponds to the client receiving the server's encrypted flight.
     fn handshake_in_progress(&self) -> bool {
-        self.records.is_reading(HANDSHAKE_EPOCH) && self.app_send_secret.is_none()
+        !self.has_ended
+            && self.records.is_reading(HANDSHAKE_EPOCH)
+            && self.app_send_secret.is_none()
     }
 
     /// Schedule a handshake ACK if we detect gaps or partial flights.
