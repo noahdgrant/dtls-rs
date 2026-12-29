@@ -461,6 +461,12 @@ impl Session {
         self.ours.push(updated);
     }
 
+    /// Read what dtls-rs protects with its next keys too, once it has the ACK of its KeyUpdate.
+    pub fn has_acknowledged_keys(&mut self) {
+        let updated = self.theirs.last().expect("keys").updated();
+        self.theirs.push(updated);
+    }
+
     /// Change our keys (RFC 9147, section 8), without asking dtls-rs to change its own.
     pub fn update_keys(&mut self) {
         let keys = self.ours.last().expect("keys");

@@ -391,12 +391,13 @@ impl Server {
         }
 
         let epoch = self.engine.app_send_epoch();
-        self.engine
+        let sent = self
+            .engine
             .create_record(ContentType::ApplicationData, epoch, false, |body| {
                 body.extend_from_slice(data);
-            })?;
-
-        Ok(())
+            });
+        self.close_if_ended();
+        sent.map(drop)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -1108,7 +1109,7 @@ impl State {
 
         server
             .engine
-            .release_application_data_retaining_handshake_keys();
+            .release_application_data_retaining_handshake_keys()?;
 
         debug!("Handshake complete; ready for application data");
 
@@ -1116,8 +1117,7 @@ impl State {
     }
 
     fn await_application_data(self, server: &mut Server) -> Result<Self, InternalError> {
-        // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if server.engine.needs_key_update() && !server.engine.is_key_update_in_flight() {
+        if server.engine.wants_new_keys() {
             server.initiate_key_update()?;
         }
 

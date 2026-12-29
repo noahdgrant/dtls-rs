@@ -1154,19 +1154,21 @@ impl Engine {
             Some(suite) => failure_limit(suite),
             None => 0,
         });
-        self.records.start_sending(SendEpoch::new(1, ours))?;
+        self.records
+            .start_sending(SendEpoch::new(1, u64::MAX, ours))?;
         self.peer_epoch = Some(RecvEpoch::new(1, limit, theirs));
         Ok(())
     }
 
     /// Decrypt what comes in epoch 1, and take no handshake message of epoch 0 from now on.
-    pub fn enable_peer_encryption(&mut self) {
+    pub fn enable_peer_encryption(&mut self) -> Result<(), Error> {
         debug!("Peer encryption enabled");
         self.peer_encryption_enabled = true;
         if let Some(epoch) = self.peer_epoch.take() {
-            self.records.start_reading(epoch);
+            self.records.start_reading(epoch)?;
         }
         self.handshakes.raise(1);
+        Ok(())
     }
 
     pub fn generate_verify_data(&mut self, is_client: bool) -> Result<[u8; 12], Error> {
@@ -1501,7 +1503,7 @@ mod tests {
     #[test]
     fn a_protected_message_that_cannot_be_read_is_an_error() {
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-        engine.enable_peer_encryption();
+        engine.enable_peer_encryption().expect("a new epoch");
         let done = MessageType::ServerHelloDone;
         engine
             .take_fragments(Sequence::new(1), &message(done, 0, &[1, 2]), Instant::now())
@@ -1543,7 +1545,7 @@ mod tests {
         let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
         engine.set_client(true);
         engine.handshakes.start_at(1);
-        engine.enable_peer_encryption();
+        engine.enable_peer_encryption().expect("a new epoch");
         let request = message(MessageType::HelloVerifyRequest, 1, &[]);
         engine
             .take_fragments(Sequence::new(1), &request, Instant::now())

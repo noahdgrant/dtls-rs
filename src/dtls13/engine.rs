@@ -43,9 +43,6 @@ const HANDSHAKE_EPOCH: u16 = 2;
 /// The epoch of the first keys that protect data. A KeyUpdate leads to the next (RFC 9147, section 6.1).
 const FIRST_DATA_EPOCH: u16 = 3;
 
-/// How many epochs of the peer are read at once. More would not differ in the header.
-const RECV_EPOCHS: u16 = 4;
-
 // Alerts of RFC 8446, section 6, that do not end the connection at once.
 const CLOSE_NOTIFY: u8 = 0;
 const USER_CANCELED: u8 = 90;
@@ -54,6 +51,44 @@ const UNEXPECTED_MESSAGE: u8 = 10;
 const BAD_RECORD_MAC: u8 = 20;
 const RECORD_OVERFLOW: u8 = 22;
 const INTERNAL_ERROR: u8 = 80;
+
+/// What the keys of an epoch may be used for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyLimits {
+    /// How many records may be protected with them.
+    sent: u64,
+    /// How many may fail authentication.
+    refused: u64,
+}
+
+impl KeyLimits {
+    /// RFC 9147, section 4.5.3, and RFC 8446, section 5.5.
+    fn of(suite: Dtls13CipherSuite) -> Self {
+        match suite {
+            Dtls13CipherSuite::AES_128_GCM_SHA256 | Dtls13CipherSuite::AES_256_GCM_SHA384 => {
+                KeyLimits {
+                    sent: 23_726_566, // 2^24.5
+                    refused: 1 << 36,
+                }
+            }
+            // The numbers of the records end before the limit.
+            Dtls13CipherSuite::CHACHA20_POLY1305_SHA256 => KeyLimits {
+                sent: 1 << 48,
+                refused: 1 << 36,
+            },
+            Dtls13CipherSuite::AES_128_CCM_SHA256 => KeyLimits {
+                sent: 1 << 23,
+                refused: 11_863_283, // 2^23.5
+            },
+            // AES-CCM with a short tag (appendix B.3). It has the lowest ones, so a suite that is not known
+            // has them too.
+            _ => KeyLimits {
+                sent: 1 << 23,
+                refused: 1 << 7,
+            },
+        }
+    }
+}
 
 pub struct Engine {
     /// Configuration options.
@@ -141,17 +176,11 @@ pub struct Engine {
     /// Exporter master secret for TLS 1.3 exporters (RFC 8446 Section 7.5).
     exporter_master_secret: Option<Buf>,
 
-    /// Number of AEAD encryptions on the current application send keys.
-    app_send_record_count: u64,
-
-    /// Jittered threshold for the current key epoch. When `app_send_record_count`
-    /// reaches this value, a KeyUpdate is triggered. Randomized to
-    /// `[3/4 * configured_limit, configured_limit]` to prevent both sides from
-    /// initiating KeyUpdate simultaneously when using the same config.
+    /// We begin a KeyUpdate once so many records were sent in the newest epoch.
     aead_encryption_threshold: u64,
 
-    /// Set when app_send_record_count reaches aead_encryption_threshold.
-    needs_key_update: bool,
+    /// The newest epoch of the peer when we last asked it for new keys.
+    asked_in_epoch: Option<u16>,
 
     /// A locally sent KeyUpdate is awaiting its ACK. Send keys are rotated only
     /// after that ACK arrives, so application data continues on the old epoch.
@@ -219,8 +248,6 @@ impl Engine {
             .load_private_key(&certificate.private_key)
             .expect("Failed to load private key");
 
-        let aead_encryption_threshold =
-            jittered_aead_threshold(config.aead_encryption_limit(), &mut rng);
         let mut buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let transcript = buffers_free.pop();
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
@@ -253,9 +280,8 @@ impl Engine {
             timers,
             release_app_data: false,
             exporter_master_secret: None,
-            app_send_record_count: 0,
-            aead_encryption_threshold,
-            needs_key_update: false,
+            aead_encryption_threshold: u64::MAX,
+            asked_in_epoch: None,
             key_update_in_flight: false,
             close_notify_sequence: None,
             close_notify_reported: false,
@@ -329,15 +355,43 @@ impl Engine {
         self.key_update_in_flight
     }
 
-    /// Returns true if the AEAD encryption limit has been reached and a
-    /// KeyUpdate should be initiated. Clears the flag after returning true.
-    pub fn needs_key_update(&mut self) -> bool {
-        if self.needs_key_update {
-            self.needs_key_update = false;
-            true
-        } else {
-            false
+    /// Whether it is time for a KeyUpdate that asks for one of the peer, before a limit is reached (RFC
+    /// 9147, section 4.5.3).
+    pub fn wants_new_keys(&self) -> bool {
+        let is_open = self.release_app_data && !self.has_closed && !self.has_ended;
+        if !is_open || self.key_update_in_flight || !self.can_update_keys() {
+            return false;
         }
+        let has_sent = self.records.sent(self.app_send_epoch) >= self.aead_encryption_threshold;
+        // Only the peer changes the keys that it sends with. It is asked once for each.
+        let peer_epoch = self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch);
+        let refused = peer_epoch.map_or(0, |epoch| self.records.refused(epoch));
+        let has_refused = refused > self.key_limits().refused / 2;
+        has_sent || has_refused && self.asked_in_epoch != peer_epoch
+    }
+
+    /// Whether an epoch and the number of a message are left for a KeyUpdate.
+    fn can_update_keys(&self) -> bool {
+        next_epoch(self.app_send_epoch).is_ok() && self.next_handshake_seq_no != u16::MAX
+    }
+
+    /// Those of the suite, or less if the configuration says so.
+    fn key_limits(&self) -> KeyLimits {
+        // Without a suite there are no keys.
+        let suite = self.cipher_suite.unwrap_or(Dtls13CipherSuite::from_u16(0));
+        let limits = KeyLimits::of(suite);
+        let refused = self.config.authentication_failure_limit();
+        KeyLimits {
+            refused: refused.unwrap_or(u64::MAX).min(limits.refused),
+            ..limits
+        }
+    }
+
+    /// When to ask for new keys: far enough before the limit that the peer can acknowledge them.
+    fn new_threshold(&mut self) -> u64 {
+        let most = self.key_limits().sent / 2;
+        let wanted = self.config.aead_encryption_limit().min(most);
+        jittered_aead_threshold(wanted, &mut self.rng)
     }
 
     /// Whether the session is over, as [`Self::abort`] or an error has ended it.
@@ -475,9 +529,10 @@ impl Engine {
         self.waiting.take_if(|waiting| !has_room(waiting));
     }
 
-    fn start_reading(&mut self, epoch: RecvEpoch) {
-        self.records.start_reading(epoch);
+    fn start_reading(&mut self, epoch: RecvEpoch) -> Result<(), Error> {
+        self.records.start_reading(epoch)?;
         self.has_new_keys = true;
+        Ok(())
     }
 
     /// Its level does not count (RFC 8446, section 6).
@@ -693,6 +748,11 @@ impl Engine {
             && deadline < timeout
         {
             timeout = deadline;
+        }
+
+        // One that only sends may have nothing else to wait for.
+        if self.wants_new_keys() {
+            timeout = now;
         }
 
         timeout
@@ -925,18 +985,19 @@ impl Engine {
         if can_append || sealed.is_ok() {
             self.queue_tx.push_back(datagram);
         }
-        let number = sealed?;
+        let number = match sealed {
+            Err(error @ Error::SecurityError(SecurityError::EncryptionLimit))
+                if content_type != ContentType::Alert =>
+            {
+                return Err(self.end_session(INTERNAL_ERROR, error));
+            }
+            sealed => sealed?,
+        };
         self.datagram_sealed = false;
         self.buffers_free.push(fragment);
 
         if save_fragment && let Some(entry) = self.flight_saved_records.last_mut() {
             entry.send_seq = Some(number.sequence_number);
-        }
-        if epoch >= FIRST_DATA_EPOCH && epoch == self.app_send_epoch {
-            self.app_send_record_count += 1;
-            if self.app_send_record_count >= self.aead_encryption_threshold {
-                self.needs_key_update = true;
-            }
         }
         Ok(number)
     }
@@ -1040,23 +1101,25 @@ impl Engine {
     }
 
     /// The handshake is complete, for a client: it needs no more of what the server sends in it.
-    pub fn release_application_data(&mut self) {
-        self.release_application_data_retaining_handshake_keys();
+    pub fn release_application_data(&mut self) -> Result<(), Error> {
+        self.release_application_data_retaining_handshake_keys()?;
         self.records.stop_reading(HANDSHAKE_EPOCH);
         // The server has all that it needs of them once it has our Finished.
         self.received_record_numbers.clear();
+        Ok(())
     }
 
     /// The handshake is complete, and what the peer sends from now on is read. A server goes on to read
     /// the epoch of the handshake: its client sends Finished again if our ACK was lost.
-    pub fn release_application_data_retaining_handshake_keys(&mut self) {
+    pub fn release_application_data_retaining_handshake_keys(&mut self) -> Result<(), Error> {
         self.release_app_data = true;
         self.handshakes.raise(FIRST_DATA_EPOCH);
         self.records.read_only_alerts_in_plaintext();
         if let Some(epoch) = self.peer_epoch.take() {
-            self.start_reading(epoch);
+            self.start_reading(epoch)?;
         }
         self.timers.finish_handshake();
+        Ok(())
     }
 
     /// Take the oldest alert of the peer that nobody has taken.
@@ -1417,9 +1480,10 @@ impl Engine {
 
         let ours = self.protection(send_secret)?;
         let theirs = self.protection(recv_secret)?;
+        let KeyLimits { sent, refused } = self.key_limits();
         self.records
-            .start_sending(SendEpoch::new(HANDSHAKE_EPOCH, ours))?;
-        self.start_reading(RecvEpoch::new(HANDSHAKE_EPOCH, u64::MAX, theirs));
+            .start_sending(SendEpoch::new(HANDSHAKE_EPOCH, sent, ours))?;
+        self.start_reading(RecvEpoch::new(HANDSHAKE_EPOCH, refused, theirs))?;
 
         Ok(())
     }
@@ -1520,10 +1584,12 @@ impl Engine {
 
         let ours = self.protection(send_secret)?;
         let theirs = self.protection(recv_secret)?;
+        let KeyLimits { sent, refused } = self.key_limits();
         self.records
-            .start_sending(SendEpoch::new(FIRST_DATA_EPOCH, ours))?;
-        self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, u64::MAX, theirs));
+            .start_sending(SendEpoch::new(FIRST_DATA_EPOCH, sent, ours))?;
+        self.peer_epoch = Some(RecvEpoch::new(FIRST_DATA_EPOCH, refused, theirs));
         self.app_send_epoch = FIRST_DATA_EPOCH;
+        self.aead_encryption_threshold = self.new_threshold();
         self.app_send_secret = Some(send_secret.to_buf());
         self.app_recv_secret = Some((FIRST_DATA_EPOCH, recv_secret.to_buf()));
 
@@ -1562,14 +1628,13 @@ impl Engine {
         let next_secret = self.derive_next_traffic_secret(current)?;
         let ours = self.protection(&next_secret)?;
 
-        self.records.start_sending(SendEpoch::new(next, ours))?;
+        let limit = self.key_limits().sent;
+        self.records
+            .start_sending(SendEpoch::new(next, limit, ours))?;
         self.records.stop_sending(self.app_send_epoch);
         self.app_send_epoch = next;
         self.app_send_secret = Some(next_secret);
-        self.app_send_record_count = 0;
-        self.aead_encryption_threshold =
-            jittered_aead_threshold(self.config.aead_encryption_limit(), &mut self.rng);
-        self.needs_key_update = false;
+        self.aead_encryption_threshold = self.new_threshold();
 
         debug!("Send keys updated to epoch {}", self.app_send_epoch);
 
@@ -1589,12 +1654,18 @@ impl Engine {
         let next_secret = self.derive_next_traffic_secret(current)?;
         let theirs = self.protection(&next_secret)?;
 
-        // Of two epochs with the same bits in a header only the newer one can be read. This is also what
-        // ends the epoch of the handshake at a server.
-        if epoch >= HANDSHAKE_EPOCH + RECV_EPOCHS {
-            self.records.stop_reading(epoch - RECV_EPOCHS);
+        // What is late is of the epoch before: the peer has the ACK of its last KeyUpdate before it sends
+        // another.
+        let over = epoch - 2;
+        if over >= FIRST_DATA_EPOCH {
+            self.records.stop_reading(over);
         }
-        self.start_reading(RecvEpoch::new(epoch, u64::MAX, theirs));
+        // A client may send its Finished again until then. The new epoch has the same bits in a header.
+        if epoch == HANDSHAKE_EPOCH + 4 {
+            self.records.stop_reading(HANDSHAKE_EPOCH);
+        }
+        let limit = self.key_limits().refused;
+        self.start_reading(RecvEpoch::new(epoch, limit, theirs))?;
         self.app_recv_secret = Some((epoch, next_secret));
 
         debug!("Recv keys updated to epoch {}", epoch);
@@ -1610,7 +1681,7 @@ impl Engine {
     /// There is none, also if the peer has asked for it, when no epoch or no number of a message is left
     /// (RFC 9147, section 8).
     pub fn create_key_update(&mut self, request: KeyUpdateRequest) -> Result<(), Error> {
-        if next_epoch(self.app_send_epoch).is_err() || self.next_handshake_seq_no == u16::MAX {
+        if !self.can_update_keys() {
             debug!("No KeyUpdate is possible any more");
             return Ok(());
         }
@@ -1622,6 +1693,12 @@ impl Engine {
         let msg_seq = self.take_message_number()?;
 
         let epoch = self.app_send_epoch;
+
+        // Also if there is no room for it now: then the timer sends it.
+        self.key_update_in_flight = true;
+        if request == KeyUpdateRequest::UpdateRequested {
+            self.asked_in_epoch = self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch);
+        }
 
         // Build the handshake message manually (12-byte DTLS header + 1-byte body)
         self.create_record(ContentType::Handshake, epoch, true, |fragment| {
@@ -1635,8 +1712,6 @@ impl Engine {
             // Body: 1 byte
             fragment.push(request.as_u8());
         })?;
-
-        self.key_update_in_flight = true;
 
         debug!(
             "KeyUpdate sent (request={:?}) on epoch {}, awaiting ACK before rotating send keys",
@@ -2316,7 +2391,7 @@ mod tests {
             .install_application_keys(&secret, &secret)
             .expect("application keys");
         engine.enable_peer_encryption();
-        engine.release_application_data();
+        engine.release_application_data().expect("a new epoch");
         engine.flight_stop_resend_timers();
         engine
     }
@@ -2364,7 +2439,7 @@ mod tests {
             engine.update_recv_keys().expect("new keys");
             engine.update_send_keys().expect("new keys");
         }
-        assert_eq!(read(&engine), [0, 40, 41, 42, 43]);
+        assert_eq!(read(&engine), [0, 42, 43]);
 
         let sends = |epoch: &u16| {
             let sent = engine.create_record(ContentType::ApplicationData, *epoch, false, |_| {});
@@ -2372,6 +2447,94 @@ mod tests {
         };
         let epochs: Vec<u16> = (FIRST_DATA_EPOCH..=50).filter(sends).collect();
         assert_eq!(epochs, [43]);
+    }
+
+    /// A server reads the epoch of the handshake until a new one has the same bits in its header (RFC
+    /// 9147, section 4.2.2).
+    #[test]
+    fn a_server_reads_the_epoch_of_the_handshake_until_epoch_6() {
+        let mut engine = protected_test_engine();
+        engine.records = Records::new(ProtocolVersion::DTLS1_3);
+        for epoch in [HANDSHAKE_EPOCH, FIRST_DATA_EPOCH] {
+            let keys = engine.protection(&[7; 32].to_buf());
+            let epoch = RecvEpoch::new(epoch, 9, keys.expect("keys"));
+            engine.start_reading(epoch).expect("a new epoch");
+        }
+        for expected in [&[2, 3, 4][..], &[2, 4, 5], &[5, 6], &[6, 7]] {
+            engine.update_recv_keys().expect("new keys");
+            let is_read = |epoch: &u16| engine.records.is_reading(*epoch);
+            assert_eq!((1..20).filter(is_read).collect::<Vec<u16>>(), expected);
+        }
+    }
+
+    /// RFC 9147, section 4.5.3 and appendix B, and RFC 8446, section 5.5.
+    #[test]
+    fn keys_have_the_limits_of_their_suite() {
+        const AES_GCM: (u64, u64) = (23_726_566, 1 << 36);
+        for (suite, expected) in [
+            (Dtls13CipherSuite::AES_128_GCM_SHA256, AES_GCM),
+            (Dtls13CipherSuite::AES_256_GCM_SHA384, AES_GCM),
+            (
+                Dtls13CipherSuite::CHACHA20_POLY1305_SHA256,
+                (1 << 48, 1 << 36),
+            ),
+            (Dtls13CipherSuite::AES_128_CCM_SHA256, (1 << 23, 11_863_283)),
+            (Dtls13CipherSuite::AES_128_CCM_8_SHA256, (1 << 23, 1 << 7)),
+            (Dtls13CipherSuite::from_u16(0x1399), (1 << 23, 1 << 7)),
+        ] {
+            let KeyLimits { sent, refused } = KeyLimits::of(suite);
+            assert_eq!((sent, refused), expected, "{suite:?}");
+        }
+    }
+
+    /// However high the setting is, there is time for the ACK of a KeyUpdate.
+    #[test]
+    fn new_keys_are_asked_for_at_half_of_the_limit() {
+        let mut engine = protected_test_engine();
+        let half = KeyLimits::of(Dtls13CipherSuite::AES_128_GCM_SHA256).sent / 2;
+        for (setting, most) in [(u64::MAX, half), (half + 1, half), (1000, 1000)] {
+            let config = Config::builder().aead_encryption_limit(setting).build();
+            engine.config = Arc::new(config.expect("a config"));
+            engine.update_send_keys().expect("new keys");
+            let range = most * 3 / 4..=most;
+            assert!(range.contains(&engine.aead_encryption_threshold));
+        }
+    }
+
+    /// RFC 9147, section 4.5.3: with a KeyUpdate that is not acknowledged there are no new keys.
+    #[test]
+    fn the_session_ends_at_the_limit_of_its_keys() {
+        for kind in [
+            ContentType::ApplicationData,
+            ContentType::Ack,
+            ContentType::Handshake,
+        ] {
+            let mut engine = protected_test_engine();
+            let keys = |engine: &Engine| engine.protection(&[7; 32].to_buf()).expect("keys");
+            let ours = SendEpoch::new(4, 3, keys(&engine));
+            engine.records.start_sending(ours).expect("a new epoch");
+            engine.app_send_epoch = 4;
+            let mut send = |kind| engine.create_record(kind, 4, false, |body| body.push(7));
+            assert!(send(kind).is_ok() && send(kind).is_ok());
+            let at_limit = SecurityError::EncryptionLimit;
+            assert_eq!(send(kind), Err(at_limit.into()));
+            assert!(engine.has_ended());
+
+            let packets = engine_packets(&mut engine, Instant::now());
+            let [packet] = &packets[..] else {
+                panic!("one alert, and not {packets:?}");
+            };
+            let mut reader = Records::new(ProtocolVersion::DTLS1_3);
+            let theirs = RecvEpoch::new(4, 0, keys(&engine));
+            reader.start_reading(theirs).expect("a new epoch");
+            let mut datagram = records::Datagram::new(packet.as_slice().to_buf());
+            let next = reader.next(&mut datagram);
+            let Ok(Next::Record(alert)) = next else {
+                panic!("an alert, and not {next:?}");
+            };
+            assert_eq!(alert.kind, ContentType::Alert);
+            assert_eq!(alert.content, [2, INTERNAL_ERROR]);
+        }
     }
 
     #[test]

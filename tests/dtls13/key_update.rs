@@ -806,3 +806,60 @@ fn dtls13_both_update_their_keys_over_a_bad_link() {
         }
     }
 }
+
+/// Who only sends has no other reason to be called (RFC 9147, section 4.5.3).
+#[test]
+fn dtls13_one_that_only_sends_asks_to_be_called_for_its_key_update() {
+    for sender in [0, 1] {
+        let (mut ends, now) = connected_with_limit(4, 0);
+        let end = &mut ends[sender];
+        let mut calls = 0;
+        for _ in 0..4 {
+            end.send_application_data(b"data").expect("send data");
+            let sent = drain_outputs(end);
+            if sent.timeout.is_some_and(|timeout| timeout <= now) {
+                end.handle_timeout(now).expect("a KeyUpdate");
+                let sent = drain_outputs(end);
+                assert_eq!(sent.packets.len(), 1);
+                assert!(sent.timeout.is_some_and(|timeout| timeout > now));
+                calls += 1;
+            }
+        }
+        assert_eq!(calls, 1);
+    }
+}
+
+/// A KeyUpdate that finds no room to be sent comes later, as its number is taken (RFC 9147, section 5.2).
+#[test]
+fn dtls13_a_key_update_without_room_in_the_queue_comes_later() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    let now = Instant::now();
+    let [mut client, mut server] = [1, 2].map(|seed| {
+        let config = Config::builder()
+            .aead_encryption_limit(3)
+            .max_queue_tx(3)
+            .dangerously_set_rng_seed(seed)
+            .build()
+            .expect("build config");
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        Dtls::new_13(Arc::new(config), certificate, now)
+    });
+    client.set_active(true);
+    let mut now = complete_dtls13_handshake(&mut client, &mut server, now);
+    drain_outputs(&mut client);
+    drain_outputs(&mut server);
+    for _ in 0..3 {
+        client.send_application_data(&[7; 1100]).expect("send data");
+    }
+    let full = client.handle_timeout(now);
+    assert_eq!(full, Err(dtls::Error::TransmitQueueFull));
+
+    let mut ends = [client, server];
+    let mut came = 0;
+    for _ in 0..20 {
+        now += Duration::from_secs(2);
+        came += exchange(&mut ends, now, || false)[1];
+    }
+    assert_eq!(came, 23);
+}

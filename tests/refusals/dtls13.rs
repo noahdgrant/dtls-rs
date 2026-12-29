@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
-    FatalAlert, RecordOverflow, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
+    AuthenticationFailureLimit, FatalAlert, RecordOverflow,
+    SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
@@ -542,6 +543,64 @@ fn a_datagram_with_wrong_records_is_not_read_to_its_end() {
             session.subject.give(&datagram);
             assert_eq!(session.subject.data.len(), usize::from(arrives));
         }
+    }
+}
+
+/// RFC 9147, section 4.5.3: the peer is asked for new keys at half of the limit, once, and the session
+/// ends when more records than the limit do not authenticate.
+#[test]
+fn too_many_wrong_records_end_the_session_unless_the_peer_changes_its_keys() {
+    const LIMIT: u64 = 6;
+    const BAD_RECORD_MAC: u8 = 20;
+    for is_client in [false, true] {
+        let subject = subject(config().authentication_failure_limit(LIMIT), is_client);
+        let mut session = match is_client {
+            true => Session::accept(honest(), subject),
+            false => Session::connect(honest(), subject),
+        };
+        let damaged = |session: &mut Session, epoch| {
+            let mut wrong = session.record(APPLICATION_DATA, epoch, b"wrong");
+            damage(&mut wrong);
+            wrong
+        };
+        let old = damaged(&mut session, DATA_EPOCH);
+        for count in 1..=LIMIT {
+            session.subject.give(&old);
+            let updates = key_updates(&mut session);
+            assert_eq!(updates.len(), usize::from(count > LIMIT / 2), "{count}");
+            session.give(ACK, DATA_EPOCH, &ack(&updates));
+        }
+        let mut sent = session.opened().iter();
+        let update =
+            sent.find(|(_, _, kind, content)| *kind == HANDSHAKE && content[0] == KEY_UPDATE);
+        assert_eq!(update.expect("a KeyUpdate").3[12], 1, "update_requested");
+
+        session.has_acknowledged_keys();
+        assert_eq!(key_updates(&mut session).len(), 1, "asked once");
+
+        // The next keys have a limit of their own. The old ones can go.
+        session.update_keys();
+        session.subject.give(&old);
+        session.give(APPLICATION_DATA, DATA_EPOCH, b"late");
+        assert!(session.subject.data.is_empty());
+        let new = damaged(&mut session, DATA_EPOCH + 1);
+        for _ in 0..LIMIT {
+            session.subject.give(&new);
+        }
+        session.give(APPLICATION_DATA, DATA_EPOCH + 1, b"good");
+        assert_eq!(session.subject.data, [b"good"]);
+        assert_eq!(session.subject.error, None);
+        assert_eq!(key_updates(&mut session).len(), 2);
+
+        session.subject.give(&new);
+        assert_eq!(
+            session.subject.error,
+            Some(AuthenticationFailureLimit.into())
+        );
+        let last = session.opened().last().expect("an alert");
+        assert_eq!((last.2, &last.3[..]), (ALERT, &[2, BAD_RECORD_MAC][..]));
+        let sent = session.subject.dtls.send_application_data(b"data");
+        assert_eq!(sent, Err(Error::ConnectionClosed));
     }
 }
 

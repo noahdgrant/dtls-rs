@@ -1176,7 +1176,7 @@ impl State {
 
         // Expect every record to be decrypted from now on.
         trace!("Received ChangeCipherSpec; enabling peer encryption");
-        server.engine.enable_peer_encryption();
+        server.engine.enable_peer_encryption()?;
 
         Ok(Self::AwaitFinished)
     }

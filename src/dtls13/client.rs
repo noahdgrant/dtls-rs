@@ -341,12 +341,13 @@ impl Client {
         }
 
         let epoch = self.engine.app_send_epoch();
-        self.engine
+        let sent = self
+            .engine
             .create_record(ContentType::ApplicationData, epoch, false, |body| {
                 body.extend_from_slice(data);
-            })?;
-
-        Ok(())
+            });
+        self.close_if_ended();
+        sent.map(drop)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -1132,7 +1133,7 @@ impl State {
                 .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
         }
 
-        client.engine.release_application_data();
+        client.engine.release_application_data()?;
 
         debug!("Handshake complete; ready for application data");
 
@@ -1140,8 +1141,7 @@ impl State {
     }
 
     fn await_application_data(self, client: &mut Client) -> Result<Self, InternalError> {
-        // Auto-trigger KeyUpdate when AEAD encryption limit is reached
-        if client.engine.needs_key_update() && !client.engine.is_key_update_in_flight() {
+        if client.engine.wants_new_keys() {
             client.initiate_key_update()?;
         }
 
@@ -1671,7 +1671,7 @@ mod tests {
                     .install_application_keys(&secret, &secret)
                     .expect("application keys");
                 engine.enable_peer_encryption();
-                engine.release_application_data();
+                engine.release_application_data().expect("a new epoch");
             }
             client.state = State::AwaitApplicationData;
             let now = Instant::now();
@@ -1746,7 +1746,7 @@ mod tests {
                     .install_application_keys(&secret, &secret)
                     .expect("application keys");
                 engine.enable_peer_encryption();
-                engine.release_application_data();
+                engine.release_application_data().expect("a new epoch");
             }
             client.state = if half_closed {
                 State::HalfClosedLocal
