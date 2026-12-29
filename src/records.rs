@@ -1700,6 +1700,59 @@ mod tests {
         }
     }
 
+    /// Calculated by another program, from RFC 9147, sections 4 and 4.2.3.
+    #[test]
+    fn a_record_of_dtls_13_has_known_bytes() {
+        for (suite, expected) in [
+            (
+                Dtls13CipherSuite::AES_128_GCM_SHA256,
+                "2f24e000161e04aef2c7820beb9c65c8c4a3aa1d271625c46e4c03",
+            ),
+            (
+                Dtls13CipherSuite::CHACHA20_POLY1305_SHA256,
+                "2f09ef0016a4db97b46e169d98ce8018ce297704ac22e03b1d66e6",
+            ),
+        ] {
+            let mut suites = suites_13().into_iter();
+            let form = suites.find(|s| s.suite() == suite).expect("the suite");
+            let mut sender = records_13();
+            sender.start_sending(SendEpoch::new(3, Box::new(form_13(form, 7))));
+            sender.send[1].next = 1;
+            let record = seal_as(&mut sender, 3, DATA, b"hello");
+            let hex: String = record.iter().map(|byte| format!("{byte:02x}")).collect();
+            assert_eq!(hex, expected, "{suite:?}");
+        }
+    }
+
+    /// Its type is hidden, so nobody knows what a record was that does not authenticate.
+    #[test]
+    fn a_forged_record_has_a_type_only_in_dtls_12() {
+        for (name, mut sender, mut reader) in pairs() {
+            let mut record = seal(&mut sender, b"one record");
+            *record.last_mut().expect("a byte") ^= 1;
+            let kind = (!sender.is_13).then_some(DATA);
+            let next = reader.next(&mut datagram(&record)).map(|next| match next {
+                Next::Refused(kind) => kind,
+                next => panic!("{name}: {next:?}"),
+            });
+            assert_eq!(next, Ok(kind), "{name}");
+        }
+    }
+
+    /// RFC 9147, section 4.2.2: the expected number is after the highest.
+    #[test]
+    fn a_late_record_does_not_set_the_number_back() {
+        for (name, mut sender, mut reader) in pairs_13() {
+            // The last is just less than half a window after the highest.
+            for number in [30_000, 60_000, 59_990, 92_767] {
+                sender.send[1].next = number;
+                let record = seal(&mut sender, b"x");
+                let expected = [(2, number, vec![b'x'])];
+                assert_eq!(read(&mut reader, &record), expected, "{name}");
+            }
+        }
+    }
+
     #[test]
     fn a_number_is_hidden() {
         for (name, mut sender, _) in pairs_13() {

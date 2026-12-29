@@ -2461,6 +2461,17 @@ code = 'self.mask_number(&mut header[..3], sample);'
 broken = '{ let _ = sample; }'
 
 [[check]]
+name = "13-hidden-number/other-bytes"
+what = "It is hidden with other bytes of the mask"
+rfc = "RFC 9147, section 4.2.3"
+tests = ["lib::records::tests::a_record_of_dtls_13_has_known_bytes"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.suite.encrypt_sn(&self.number_key, sample)'
+broken = '{ let mut mask = self.suite.encrypt_sn(&self.number_key, sample); mask.rotate_left(1); mask }'
+
+[[check]]
 name = "13-nearest-number"
 what = "A number goes on after those that fit in the header"
 rfc = "RFC 9147, section 4.2.2"
@@ -2470,6 +2481,28 @@ tests = ["lib::records::tests::numbers_go_on_after_those_in_the_header"]
 file = "src/records.rs"
 code = 'same_window + window / 2 < expected'
 broken = 'false'
+
+[[check]]
+name = "13-nearest-number/late"
+what = "A late record sets the expected number back"
+rfc = "RFC 9147, section 4.2.2"
+tests = ["lib::records::tests::a_late_record_does_not_set_the_number_back"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'self.expected.max(sequence_number + 1)'
+broken = 'sequence_number + 1'
+
+[[check]]
+name = "13-forged-type"
+what = "The type of a record that does not authenticate is not known"
+rfc = "RFC 9147, section 4"
+tests = ["lib::records::tests::a_forged_record_has_a_type_only_in_dtls_12"]
+
+[[check.places]]
+file = "src/records.rs"
+code = '(!head.is_unified).then(|| ContentType::from_u8(record[0]))'
+broken = 'Some(ContentType::from_u8(record[0]))'
 
 [[check]]
 name = "13-most-content"
