@@ -181,3 +181,9 @@ fn a_server_with_a_pre_shared_key_and_other_fragments() {
         &[4, 5, 11],
     );
 }
+
+/// The cookies of mbedTLS differ in each second.
+#[test]
+fn a_client_gets_through_with_more_than_one_verify_request() {
+    interop::verify_requests::complete(new_peer);
+}

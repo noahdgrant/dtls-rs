@@ -12,8 +12,9 @@ use crate::types::{ContentType, ProtocolVersion, Sequence};
 use crate::{CryptoError, CryptoOperation, Error};
 
 /// How many HelloVerifyRequests a client can have had before a ClientHello that is taken. It gets
-/// another when its cookie is too old, or was lost with a server that restarted.
-const MAX_VERIFY_REQUESTS: u16 = 4;
+/// another when its cookie is too old, or was lost with a server that restarted, and it can answer one
+/// with each timeout.
+const MAX_VERIFY_REQUESTS: u16 = 16;
 
 /// The alerts of RFC 5246, section 7.2.
 const PROTOCOL_VERSION: u8 = 70;

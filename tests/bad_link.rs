@@ -6,6 +6,7 @@ mod interop;
 use interop::dtls_rs_endpoint::DtlsRs;
 use interop::refragment::{Packing, Refragment};
 use interop::scenarios::{Kind, Peer};
+use interop::verify_requests::{self, Verifying};
 use interop::{Auth, Endpoint, Faults, Setup, Side};
 
 const PEER: Peer = Peer {
@@ -212,4 +213,11 @@ fn known_failure_a_datagram_of_dtls_13_has_many_records() {
 
     let seen = peer.known_failure_with(Side::Server, Auth::Certificate13, 1150, Faults::default());
     assert!(seen.records_in_a_datagram > 16);
+}
+
+/// With one session from the start, and with a server whose cookies differ in each second.
+#[test]
+fn a_client_gets_through_with_more_than_one_verify_request() {
+    verify_requests::complete(|setup| Box::new(DtlsRs::new(setup)));
+    verify_requests::complete(|setup| Box::new(Verifying::new(setup)));
 }

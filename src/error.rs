@@ -449,8 +449,6 @@ pub enum CertificateError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SecurityError {
-    /// `HelloVerifyRequest` used an unsupported protocol version.
-    UnsupportedHelloVerifyRequestVersion(ProtocolVersion),
     /// A server selected an unsupported protocol version.
     UnsupportedServerVersion(ProtocolVersion),
     /// A client offered an unsupported protocol version.
@@ -1173,12 +1171,6 @@ impl fmt::Display for CertificateError {
 impl fmt::Display for SecurityError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnsupportedHelloVerifyRequestVersion(version) => {
-                write!(
-                    f,
-                    "unsupported DTLS version in HelloVerifyRequest: {version:?}"
-                )
-            }
             Self::UnsupportedServerVersion(version) => {
                 write!(f, "unsupported DTLS version from server: {version:?}")
             }

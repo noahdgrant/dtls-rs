@@ -11,6 +11,9 @@ pub struct HelloVerifyRequest {
 }
 
 impl HelloVerifyRequest {
+    /// The version, and the longest cookie with its length.
+    pub const MAX_LEN: usize = 2 + 1 + 255;
+
     pub fn new(server_version: ProtocolVersion, cookie: Cookie) -> Self {
         HelloVerifyRequest {
             server_version,

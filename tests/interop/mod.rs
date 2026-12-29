@@ -19,6 +19,7 @@ pub mod dtls_rs_endpoint;
 pub mod refragment;
 pub mod scenarios;
 mod trace;
+pub mod verify_requests;
 
 /// No handshake takes this long with a link that gets better after a while.
 const TOO_LONG: Duration = Duration::from_secs(600);
@@ -34,7 +35,7 @@ const TOO_MANY_STEPS: usize = 20_000;
 /// The largest datagram for data, once the handshake is complete.
 const DATA_MTU: u16 = 1150;
 
-/// How long a datagram travels.
+/// How long a datagram travels, unless the faults say otherwise.
 const TRAVEL: Duration = Duration::from_millis(10);
 
 /// The type of a record with handshake messages.
@@ -115,8 +116,13 @@ pub trait Endpoint {
 pub struct Faults {
     /// The datagrams that get lost: the sender, and the number of the datagram, from 0.
     pub lost: Vec<(Side, usize)>,
+    /// How long all datagrams travel, in place of `TRAVEL`.
+    pub travel: Option<Duration>,
     /// The datagrams that travel longer, and how long.
     pub late: Vec<(Side, usize, Duration)>,
+    /// A HelloVerifyRequest of nobody arrives at the client this long after it has sent its datagram
+    /// with this number. Each has another cookie.
+    pub forged: Vec<(usize, Duration)>,
     /// Once the two have sent this many datagrams, this is the largest that they send.
     pub mtu: Option<(usize, u16)>,
     /// From this datagram of this side on, all get lost until it is connected.
@@ -236,7 +242,7 @@ impl Faults {
             return vec![*delay];
         }
         let Some(faults) = self.random.as_mut().filter(|faults| faults.remaining > 0) else {
-            return vec![TRAVEL];
+            return vec![self.travel.unwrap_or(TRAVEL)];
         };
         faults.remaining -= 1;
         let copies = match faults.random.below(100) {
@@ -437,6 +443,9 @@ impl Link {
                 if delays.is_empty() {
                     self.lost.insert((from, number));
                 }
+                if from == Side::Client {
+                    self.forge_after(number);
+                }
                 for delay in delays {
                     self.travelling.push(Travelling {
                         arrives: self.now + delay,
@@ -453,6 +462,19 @@ impl Link {
             self.faults.mtu = None;
             for side in Side::BOTH {
                 self.endpoint(side).set_mtu(mtu);
+            }
+        }
+    }
+
+    fn forge_after(&mut self, number: usize) {
+        for (index, (after, delay)) in self.faults.forged.iter().enumerate() {
+            if *after == number {
+                self.travelling.push(Travelling {
+                    arrives: self.now + *delay,
+                    order: self.sent.iter().sum(),
+                    to: Side::Client,
+                    datagram: verify_requests::forged([200 + index as u8; 32]),
+                });
             }
         }
     }

@@ -11,6 +11,7 @@ use crate::client_hello::refuse_version;
 use crate::crypto::{Aad, Iv, Nonce};
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::incoming::{Datagram, Record, RecordHandler};
+use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{Body, HashAlgorithm, Header, MessageType, ProtocolVersion, Sequence};
 use crate::dtls12::message::{ContentType, DTLSRecord, Dtls12CipherSuite, Handshake};
 use crate::error::bounded_error_len;
@@ -56,6 +57,16 @@ pub struct Engine {
 
     /// Handshake messages of the peer that are not whole, or not awaited yet.
     handshakes: Reassembly,
+
+    /// The newest HelloVerifyRequest, for a client that has no ServerHello yet. `None` in all others.
+    ///
+    /// It has a place of its own, as its number says nothing: a server that keeps nothing may give each
+    /// the same, and the ServerHello can have it too.
+    verify_requests: Option<Reassembly>,
+
+    /// The record number that our last ClientHello began with. A HelloVerifyRequest with a lower one
+    /// answers a hello before it.
+    hello_from: u64,
 
     /// Whether a ChangeCipherSpec has come. Anyone can send it, so it only counts once there are keys.
     has_change_cipher_spec: bool,
@@ -180,6 +191,8 @@ impl Engine {
             sequence_epoch_n: Sequence::new(1),
             handshake_bytes: 0,
             handshakes,
+            verify_requests: None,
+            hello_from: 0,
             has_change_cipher_spec: false,
             app_data: VecDeque::new(),
             queue_tx: QueueTx::new(),
@@ -207,6 +220,7 @@ impl Engine {
 
     pub fn set_client(&mut self, is_client: bool) {
         self.is_client = is_client;
+        self.verify_requests = is_client.then(|| Reassembly::new(self.config.max_queue_rx_bytes()));
     }
 
     pub fn set_handshake_deadline(&mut self, deadline: Timeout) {
@@ -301,7 +315,8 @@ impl Engine {
             return Ok(false);
         };
         let content = record.content();
-        let epoch = record.epoch();
+        let sequence = record.sequence();
+        let epoch = sequence.epoch;
         let result = match record.content_type() {
             ContentType::ChangeCipherSpec => {
                 // RFC 5246, section 7.1: it is a single byte with the value 1.
@@ -315,7 +330,7 @@ impl Engine {
                 }
                 self.take_alert(epoch, content)
             }
-            ContentType::Handshake => self.take_fragments(epoch, content, now),
+            ContentType::Handshake => self.take_fragments(sequence, content, now),
             ContentType::ApplicationData => {
                 let has_room = self.app_data.len() < self.config.max_queue_rx();
                 if has_room && !self.close_notify_received {
@@ -357,34 +372,31 @@ impl Engine {
     /// is dropped.
     fn take_fragments(
         &mut self,
-        epoch: u16,
+        sequence: Sequence,
         mut content: &[u8],
         now: Instant,
     ) -> Result<(), Error> {
         while let Some((fragment, rest)) = Fragment::split(content) {
             content = rest;
-            self.take_fragment(epoch, &fragment, now)?;
+            self.take_fragment(sequence, &fragment, now)?;
         }
         Ok(())
     }
 
     fn take_fragment(
         &mut self,
-        epoch: u16,
+        sequence: Sequence,
         fragment: &Fragment<'_>,
         now: Instant,
     ) -> Result<(), Error> {
+        let epoch = sequence.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
         if msg_type == MessageType::HelloRequest {
             // It is no part of a handshake, and may be ignored (RFC 5246, section 7.4.1.1).
             return Ok(());
         }
-        let is_request = msg_type == MessageType::HelloVerifyRequest;
-        if self.is_client && is_request && epoch == 0 && fragment.seq != 0 {
-            // Only the first message of a server can be the one that a client awaits. Another comes from a
-            // server whose secret changed, or from anyone. The ServerHello can have the same number (RFC
-            // 6347, section 4.2.1), so nothing of it is kept.
-            return Ok(());
+        if self.is_client && msg_type == MessageType::HelloVerifyRequest && epoch == 0 {
+            return self.take_verify_request(sequence.sequence_number, fragment);
         }
         let is_awaited = self.handshakes.awaits(fragment.seq);
         match self.handshakes.insert(epoch, fragment)? {
@@ -401,6 +413,43 @@ impl Engine {
         }
     }
 
+    /// Take a HelloVerifyRequest, or a part of one, whatever its number.
+    ///
+    /// Only what is newest is kept. After the ServerHello all are ignored. One has the record number of
+    /// the hello that it answers (RFC 6347, section 4.2.1), so one for a hello before our last is dropped.
+    fn take_verify_request(
+        &mut self,
+        record_number: u64,
+        fragment: &Fragment<'_>,
+    ) -> Result<(), Error> {
+        let Some(requests) = &mut self.verify_requests else {
+            return Ok(());
+        };
+        if fragment.total > HelloVerifyRequest::MAX_LEN || record_number < self.hello_from {
+            return Ok(());
+        }
+        if !requests.awaits(fragment.seq) {
+            requests.start_at(fragment.seq);
+        }
+        requests.insert(0, fragment).map(|_| ())
+    }
+
+    /// The HelloVerifyRequest that has come, once it is whole. One that cannot be read is dropped.
+    pub fn next_verify_request(&mut self) -> Option<HelloVerifyRequest> {
+        let requests = self.verify_requests.as_mut()?;
+        let request = match HelloVerifyRequest::parse(&requests.peek()?.body) {
+            Ok(([], request)) => Some(request),
+            _ => None,
+        };
+        requests.discard();
+        request
+    }
+
+    /// Take no HelloVerifyRequest from now on, as the ServerHello has come.
+    pub fn ignore_verify_requests(&mut self) {
+        self.verify_requests = None;
+    }
+
     /// Whether a fragment that has come before says that the peer waits for our flight.
     ///
     /// It sends its own again then, and only the first fragment of the last message counts.
@@ -409,8 +458,7 @@ impl Engine {
         let ends_flight = matches!(
             msg_type,
             MessageType::ClientHello           // flights 1 and 3
-                | MessageType::HelloVerifyRequest // flight 2
-                | MessageType::ServerHelloDone    // flight 4
+                | MessageType::ServerHelloDone // flight 4
                 | MessageType::Finished // flights 5 and 6
         );
         // After the handshake only the peer itself can ask for our last flight, as long as it may not
@@ -419,17 +467,18 @@ impl Engine {
         fragment.offset == 0 && ends_flight && may_ask && !self.peer_handshake_confirmed
     }
 
-    pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+    /// True if the current flight goes again because the peer has not answered it in time.
+    pub fn handle_timeout(&mut self, now: Instant) -> Result<bool, Error> {
         if let Timeout::Armed(deadline) = self.flight_dupe_timeout
             && now >= deadline
         {
             self.flight_dupe_timeout = Timeout::Disabled;
         }
-        if self
+        let is_late = self
             .timers
             .handle_timeout(now, &mut self.rng)
-            .map_err(Error::Timeout)?
-        {
+            .map_err(Error::Timeout)?;
+        if is_late {
             self.flight_resend("flight timeout")?;
             self.flight_dupe_timeout = Timeout::Unarmed;
         }
@@ -439,7 +488,7 @@ impl Engine {
             self.send_decrypt_error()?;
         }
 
-        Ok(())
+        Ok(is_late)
     }
 
     /// A server is about to look for the key of a client, whose ClientKeyExchange came at this time.
@@ -569,6 +618,12 @@ impl Engine {
         self.flight_dupe_timeout = Timeout::Disabled;
         // A server only gets to its next flight with the right Finished.
         self.decrypt_error_timeout = Timeout::Disabled;
+    }
+
+    /// Send another flight in place of the current one, with its timer and what is left of its retries.
+    pub fn flight_replace(&mut self) {
+        self.queue_tx.clear();
+        self.flight_clear_resends();
     }
 
     pub fn flight_stop_resend_timers(&mut self) {
@@ -893,6 +948,20 @@ impl Engine {
         Ok(())
     }
 
+    /// Create a ClientHello, with which the handshake begins anew.
+    ///
+    /// The hellos before it and their answers are not in the transcript (RFC 6347, section 4.2.1). The
+    /// answer has its number (section 4.2.2).
+    pub fn create_client_hello<F>(&mut self, f: F) -> Result<(), Error>
+    where
+        F: FnOnce(&mut Buf, &mut Self) -> Result<(), Error>,
+    {
+        self.transcript.clear();
+        self.hello_from = self.sequence_epoch_0.sequence_number;
+        self.handshakes.start_at(self.next_handshake_seq_no);
+        self.create_handshake(MessageType::ClientHello, f)
+    }
+
     /// Create a handshake message and wrap it in a DTLS record
     pub fn create_handshake<F>(&mut self, msg_type: MessageType, f: F) -> Result<(), Error>
     where
@@ -1174,22 +1243,6 @@ impl Engine {
         // clear the old records.
     }
 
-    /// Reset client handshake state after receiving HelloVerifyRequest.
-    ///
-    /// Per RFC 6347 §4.2.2, the client sends the next ClientHello (with cookie) using
-    /// message_seq=1. The transcript is cleared because the initial ClientHello and
-    /// HelloVerifyRequest are not part of the handshake transcript per RFC 6347 §4.2.1.
-    ///
-    /// Note: next_handshake_seq_no is already 1 after sending the first ClientHello,
-    /// so we don't reset it - the next ClientHello will correctly have message_seq=1.
-    pub fn reset_client_for_hello_verify_request(&mut self) {
-        self.transcript.clear();
-        // Note: next_handshake_seq_no stays at 1 - the next ClientHello (with cookie)
-        // will have message_seq=1 per RFC 6347 §4.2.2.
-        // The next message from the server (ServerHello) will have message_seq=1 per
-        // RFC 6347 §4.2.2, and is awaited already.
-    }
-
     pub fn transcript_hash(&self, algorithm: HashAlgorithm, out: &mut Buf) {
         let mut hash = self.crypto_context.create_hash(algorithm);
         hash.update(&self.transcript);
@@ -1425,7 +1478,7 @@ mod tests {
     fn repeat_finished(engine: &mut Engine) {
         let finished = message(MessageType::Finished, 2, &[0; 12]);
         engine
-            .take_fragments(1, &finished, Instant::now())
+            .take_fragments(Sequence::new(1), &finished, Instant::now())
             .expect("take a repeated Finished");
     }
 
@@ -1579,7 +1632,7 @@ mod tests {
         give(&mut engine, &duplicate_handshake(2));
         let key_exchange = message(MessageType::ClientKeyExchange, 1, &[0; 12]);
         engine
-            .take_fragments(1, &key_exchange, now)
+            .take_fragments(Sequence::new(1), &key_exchange, now)
             .expect("take a repeated message");
         assert_eq!(poll_packets(&mut engine, now).0, 0);
 
@@ -1616,7 +1669,6 @@ mod tests {
             );
             let ends_flight = [
                 MessageType::ClientHello,
-                MessageType::HelloVerifyRequest,
                 MessageType::ServerHelloDone,
                 MessageType::Finished,
             ]
@@ -1659,7 +1711,7 @@ mod tests {
         engine.enable_peer_encryption();
         let done = MessageType::ServerHelloDone;
         engine
-            .take_fragments(1, &message(done, 0, &[1, 2]), Instant::now())
+            .take_fragments(Sequence::new(1), &message(done, 0, &[1, 2]), Instant::now())
             .expect("it is whole");
         assert!(matches!(
             engine.next_handshake(done, &mut Buf::new()),
@@ -1674,7 +1726,7 @@ mod tests {
         let wanted = MessageType::ServerHello;
         let done = MessageType::ServerHelloDone;
         let verify = MessageType::HelloVerifyRequest;
-        for (is_client, seq, other) in [(true, 0, done), (true, 0, verify), (false, 1, verify)] {
+        for (is_client, seq, other) in [(true, 0, done), (false, 1, verify)] {
             let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
             engine.set_client(is_client);
             engine.handshakes.start_at(seq);
@@ -1701,7 +1753,7 @@ mod tests {
         engine.enable_peer_encryption();
         let request = message(MessageType::HelloVerifyRequest, 1, &[]);
         engine
-            .take_fragments(1, &request, Instant::now())
+            .take_fragments(Sequence::new(1), &request, Instant::now())
             .expect("it is whole");
         assert!(matches!(
             engine.next_handshake(MessageType::Finished, &mut Buf::new()),

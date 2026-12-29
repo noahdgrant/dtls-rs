@@ -5,6 +5,7 @@
 
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
+#include "mbedtls/platform_time.h"
 #include "mbedtls/ssl.h"
 #include "mbedtls/ssl_cookie.h"
 
@@ -23,6 +24,24 @@ struct mbedtls_peer {
     uint32_t now, intermediate, final;
     int is_timer_on;
 };
+
+/* The time of the link, in seconds. Each test has a thread of its own. */
+static _Thread_local mbedtls_time_t link_time;
+
+/* For the certificates and the cookies. The link starts when the certificates are good. */
+static mbedtls_time_t get_time(mbedtls_time_t *out)
+{
+    const mbedtls_time_t start = 1800000000;
+    if (out != NULL)
+        *out = start + link_time;
+    return start + link_time;
+}
+
+static void set_now(struct mbedtls_peer *peer, uint32_t now)
+{
+    peer->now = now;
+    link_time = now / 1000;
+}
 
 static int receive(void *context, unsigned char *data, size_t capacity)
 {
@@ -139,6 +158,8 @@ struct mbedtls_peer *mbedtls_peer_new(const struct config *config, struct io io,
     struct mbedtls_peer *peer = calloc(1, sizeof(*peer));
     if (peer == NULL)
         return NULL;
+    /* The same function each time. */
+    mbedtls_platform_set_time(get_time);
     peer->io = io;
     mbedtls_ssl_init(&peer->ssl);
     mbedtls_ssl_config_init(&peer->conf);
@@ -160,7 +181,7 @@ struct mbedtls_peer *mbedtls_peer_new(const struct config *config, struct io io,
 int mbedtls_peer_handshake(struct mbedtls_peer *peer, uint32_t now)
 {
     int ret;
-    peer->now = now;
+    set_now(peer, now);
     ret = mbedtls_ssl_handshake(&peer->ssl);
     if (ret == MBEDTLS_ERR_SSL_HELLO_VERIFY_REQUIRED) {
         /* The cookie is sent. The server starts anew with the next hello. */
@@ -179,14 +200,14 @@ int mbedtls_peer_handshake(struct mbedtls_peer *peer, uint32_t now)
 int mbedtls_peer_read(struct mbedtls_peer *peer, uint32_t now, uint8_t *data, size_t capacity)
 {
     int ret;
-    peer->now = now;
+    set_now(peer, now);
     ret = mbedtls_ssl_read(&peer->ssl, data, capacity);
     return ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE ? 0 : ret;
 }
 
 int mbedtls_peer_write(struct mbedtls_peer *peer, uint32_t now, const uint8_t *data, size_t len)
 {
-    peer->now = now;
+    set_now(peer, now);
     return mbedtls_ssl_write(&peer->ssl, data, len);
 }
 

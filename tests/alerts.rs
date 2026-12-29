@@ -224,7 +224,7 @@ fn a_forged_ciphertext_is_no_alert() {
 fn an_alert_that_ends_the_connection_is_reported_too() {
     for receiver in [0, 1] {
         let now = Instant::now();
-        let mut in_handshake = endpoints(now);
+        let mut in_handshake = endpoints_with(not_ignoring, now);
         let result = in_handshake[receiver].handle_packet(&plain(0, &[2, 115]));
         assert_eq!(result, fatal(115));
         assert_eq!(alerts(&mut in_handshake[receiver]), [(2, 115, false)]);
@@ -262,8 +262,8 @@ fn a_flood_of_forged_alerts_keeps_the_last_and_the_protected_ones() {
     assert_eq!(alerts(&mut endpoints[0]), expected);
 }
 
-fn ignoring() -> ConfigBuilder {
-    Config::builder().ignore_unprotected_alerts(true)
+fn not_ignoring() -> ConfigBuilder {
+    Config::builder().ignore_unprotected_alerts(false)
 }
 
 /// Completes a handshake in which somebody has forged alerts before each datagram, and in it.
@@ -295,17 +295,17 @@ fn connect_among_forged_alerts(endpoints: &mut [Dtls; 2]) {
 }
 
 #[test]
-fn unprotected_alerts_end_no_handshake_that_ignores_them() {
-    let mut endpoints = endpoints_with(ignoring, Instant::now());
+fn unprotected_alerts_end_no_handshake() {
+    let mut endpoints = endpoints(Instant::now());
     connect_among_forged_alerts(&mut endpoints);
-    // The setting is not for protected ones.
+    // Protected ones do.
     let packet = protected(&mut endpoints[1], [2, 80]);
     assert_eq!(endpoints[0].handle_packet(&packet), fatal(80));
 }
 
 #[test]
 fn a_flood_of_unprotected_alerts_in_a_handshake_keeps_the_last() {
-    let mut endpoints = endpoints_with(ignoring, Instant::now());
+    let mut endpoints = endpoints(Instant::now());
     for record_seq in 0..200 {
         endpoints[0]
             .handle_packet(&plain(record_seq, &[2, record_seq]))
@@ -318,11 +318,11 @@ fn a_flood_of_unprotected_alerts_in_a_handshake_keeps_the_last() {
 
 #[cfg(feature = "rcgen")]
 #[test]
-fn unprotected_alerts_end_no_dtls13_handshake_that_ignores_them() {
+fn unprotected_alerts_end_no_dtls13_handshake() {
     let now = Instant::now();
     let mut endpoints = [true, false].map(|is_client| {
         let certificate = dtls::certificate::generate_self_signed_certificate();
-        let config = Arc::new(ignoring().build().expect("config"));
+        let config = Arc::new(Config::default());
         let mut endpoint = Dtls::new_13(config, certificate.expect("certificate"), now);
         endpoint.set_active(is_client);
         endpoint.handle_timeout(now).expect("start");
@@ -335,6 +335,67 @@ fn unprotected_alerts_end_no_dtls13_handshake_that_ignores_them() {
         server.handle_packet(&packet).expect("take");
     }
     assert_eq!(alerts(server), [(1, 0, true)]);
+}
+
+#[cfg(feature = "rcgen")]
+type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Dtls;
+
+/// A client that does not know the version yet, and one side or the other that finds it out.
+#[cfg(feature = "rcgen")]
+#[test]
+fn unprotected_alerts_end_no_handshake_of_either_version() {
+    let now = Instant::now();
+    let both: New = Dtls::new_auto;
+    for new in [
+        [both, both],
+        [both, Dtls::new_12],
+        [both, Dtls::new_13],
+        [Dtls::new_12, both],
+        [Dtls::new_13, both],
+    ] {
+        let mut endpoints = [0, 1].map(|side| {
+            let certificate = dtls::certificate::generate_self_signed_certificate();
+            let config = Arc::new(Config::default());
+            let mut endpoint = new[side](config, certificate.expect("certificate"), now);
+            endpoint.set_active(side == 0);
+            endpoint.handle_timeout(now).expect("start");
+            endpoint
+        });
+        connect_among_forged_alerts(&mut endpoints);
+    }
+}
+
+#[cfg(feature = "rcgen")]
+#[test]
+fn a_client_without_an_answer_takes_alerts_as_any_other() {
+    let now = Instant::now();
+    let new = |config: ConfigBuilder| {
+        let certificate = dtls::certificate::generate_self_signed_certificate();
+        let config = Arc::new(config.build().expect("config"));
+        let mut client = Dtls::new_auto(config, certificate.expect("certificate"), now);
+        client.set_active(true);
+        client.handle_timeout(now).expect("start");
+        assert_eq!(drain(&mut client).0.len(), 1);
+        client
+    };
+    let mut client = new(Config::builder());
+    // One that is cut short is none.
+    client.handle_packet(&plain(0, &[1])).expect("ignore it");
+    assert_eq!(alerts(&mut client), []);
+    for record_seq in 0..200 {
+        client
+            .handle_packet(&plain(record_seq, &[2, record_seq]))
+            .expect("ignore it");
+    }
+    let expected = Vec::from_iter((192..200).map(|description| (2, description, false)));
+    assert_eq!(alerts(&mut client), expected);
+
+    let mut client = new(not_ignoring());
+    client
+        .handle_packet(&plain(0, &[1, 90]))
+        .expect("a warning");
+    assert_eq!(client.handle_packet(&plain(1, &[2, 40])), fatal(40));
+    assert_eq!(alerts(&mut client), [(1, 90, false), (2, 40, false)]);
 }
 
 #[cfg(feature = "rcgen")]

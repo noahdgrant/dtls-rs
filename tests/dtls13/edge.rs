@@ -501,7 +501,12 @@ fn dtls13_unknown_warning_level_alert_is_still_fatal() {
     let _ = env_logger::try_init();
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
-    let config = dtls13_config();
+    let config = Arc::new(
+        Config::builder()
+            .ignore_unprotected_alerts(false)
+            .build()
+            .expect("config"),
+    );
     let now = Instant::now();
 
     let mut server = Dtls::new_13(config, server_cert, now);

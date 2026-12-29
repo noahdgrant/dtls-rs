@@ -11,7 +11,8 @@ use dtls::crypto::{
     SecureRandom,
 };
 use dtls::{
-    CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskResolver, SrtpProfile,
+    CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
+    SrtpProfile,
 };
 
 use crate::peer::dtls12::*;
@@ -35,6 +36,15 @@ impl PskResolver for Keys {
     }
 }
 
+/// Gives this key for each identity.
+struct FixedKey(&'static [u8]);
+
+impl PskResolver for FixedKey {
+    fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
+        Some(self.0.to_vec())
+    }
+}
+
 fn config() -> ConfigBuilder {
     Config::builder()
         .use_server_cookie(false)
@@ -49,10 +59,14 @@ fn with_certificate(config: ConfigBuilder, is_client: bool) -> Subject {
 }
 
 fn with_psk(config: ConfigBuilder, is_client: bool) -> Subject {
+    with_psk_of(Arc::new(Keys), config, is_client)
+}
+
+fn with_psk_of(keys: Arc<dyn PskResolver>, config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = match is_client {
-        true => config.with_psk_client(IDENTITY.to_vec(), Arc::new(Keys)),
-        false => config.with_psk_server(None, Arc::new(Keys)),
+        true => config.with_psk_client(IDENTITY.to_vec(), keys),
+        false => config.with_psk_server(None, keys),
     };
     let config = Arc::new(config.build().expect("config"));
     Subject::new(Dtls::new_12_psk(config, now), is_client, now)
@@ -297,9 +311,16 @@ fn a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_
         secure_random: &Foreseen,
         ..Config::default().crypto_provider().clone()
     };
-    for peer in psk_peers((b"nobody", &[0x42; 32])) {
-        let config = config().with_crypto_provider(provider.clone());
-        assert_refused(&Session::connect(peer, with_psk(config, false)));
+    for (identity, keys) in [
+        (&b"nobody"[..], Arc::new(Keys) as Arc<dyn PskResolver>),
+        // An empty key counts as an unknown identity.
+        (IDENTITY, Arc::new(FixedKey(b""))),
+    ] {
+        for peer in psk_peers((identity, &[0x42; 32])) {
+            let config = config().with_crypto_provider(provider.clone());
+            let subject = with_psk_of(Arc::clone(&keys), config, false);
+            assert_refused(&Session::connect(peer, subject));
+        }
     }
 }
 
@@ -317,6 +338,49 @@ fn a_server_refuses_an_unknown_identity_with_a_key_of_zeros() {
         for peer in psk_peers((b"nobody", &[0; 32][..len])) {
             assert!(!server(peer).subject.connected);
         }
+    }
+}
+
+/// It is as if the identity was not known (RFC 4279, section 2).
+#[test]
+fn a_server_refuses_an_empty_key() {
+    for peer in psk_peers((IDENTITY, b"")) {
+        let subject = with_psk_of(Arc::new(FixedKey(b"")), config(), false);
+        let mut session = Session::connect(peer, subject);
+        assert!(!session.subject.connected);
+        assert_eq!(session.subject.error, None);
+        assert_eq!(session.subject.dtls.peer_psk_identity(), None);
+        session.subject.take();
+        session.subject.wait();
+        let alerts = records(&session.subject.take());
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0][0], ALERT);
+        assert_eq!(alerts[0][RECORD_HEADER..], [2, 51]);
+    }
+}
+
+/// How long a key has to be is for the application to say (RFC 4279, section 5.3).
+#[test]
+fn a_key_of_one_byte_is_taken() {
+    for peer in psk_peers((IDENTITY, b"k")) {
+        let subject = with_psk_of(Arc::new(FixedKey(b"k")), config(), false);
+        assert!(Session::connect(peer, subject).subject.connected);
+    }
+    for peer in psk_peers((IDENTITY, b"k")) {
+        let subject = with_psk_of(Arc::new(FixedKey(b"k")), config(), true);
+        assert!(Session::accept(peer, subject).subject.connected);
+    }
+}
+
+#[test]
+fn a_client_refuses_an_empty_key_before_its_key_exchange() {
+    for peer in psk_peers((IDENTITY, b"")) {
+        let subject = with_psk_of(Arc::new(FixedKey(b"")), config(), true);
+        let mut session = Session::accept(peer, subject);
+        assert_refused_for(&session, PskError::ResolverReturnedNoKey);
+        assert!(session.subject.take().is_empty());
+        let sent = session.received.iter().map(|record| record[RECORD_HEADER]);
+        assert_eq!(Vec::from_iter(sent), [CLIENT_HELLO]);
     }
 }
 
@@ -338,20 +402,19 @@ fn a_server_refuses_a_cookie_that_it_did_not_make() {
     assert!(!session.subject.connected);
 }
 
+/// It is not part of choosing the version (RFC 6347, section 4.2.1).
 #[test]
-fn a_client_refuses_a_hello_verify_request_of_another_version() {
-    for (version, is_taken) in [
-        (DTLS_1_2, true),
-        (0xfeff, true),
-        (0x0303, false),
-        (0, false),
-    ] {
+fn a_client_takes_a_hello_verify_request_of_any_version() {
+    for version in [DTLS_1_2, 0xfeff, 0x0303, 0] {
         let mut client = with_certificate(config(), true);
         client.take();
         let body = [&u16::to_be_bytes(version)[..], &[1, 7]].concat();
         let message = message(HELLO_VERIFY_REQUEST, 0, &body);
         client.give(&record(HANDSHAKE, 0, 0, &message));
-        assert_eq!(client.error.is_none(), is_taken, "{version:04x}");
+        assert_eq!(client.error, None, "{version:04x}");
+        let answer = records(&client.take());
+        assert_eq!(answer.len(), 1, "{version:04x}");
+        assert_eq!(answer[0][RECORD_HEADER], CLIENT_HELLO);
     }
 }
 
@@ -510,6 +573,60 @@ fn a_message_far_ahead_is_not_kept() {
         let answered = first + u16::from(is_kept);
         assert_eq!(answers, Vec::from_iter(0..answered));
         assert_eq!(server.error, None);
+    }
+}
+
+/// Anyone can have sent it (RFC 6347, section 4.1.2.7). The application still sees it.
+#[test]
+fn a_fatal_alert_in_plaintext_ends_no_handshake() {
+    let of_server = [
+        SERVER_HELLO,
+        CERTIFICATE,
+        SERVER_KEY_EXCHANGE,
+        SERVER_HELLO_DONE,
+        FINISHED,
+    ];
+    let of_client = [
+        CLIENT_HELLO,
+        CERTIFICATE,
+        CLIENT_KEY_EXCHANGE,
+        CERTIFICATE_VERIFY,
+        FINISHED,
+    ];
+    for (start, kinds) in [(client as fn(_) -> _, of_server), (server, of_client)] {
+        for before in kinds
+            .map(Part::Message)
+            .into_iter()
+            .chain([Part::ChangeCipherSpec])
+        {
+            let mut peer = honest();
+            peer.forged = vec![(before, record(ALERT, 0, 90, &[2, 40]))];
+            let mut session: Session = start(peer);
+            assert_connected(&mut session);
+            let alert = session.subject.dtls.poll_alert().expect("the alert");
+            assert_eq!((alert.level(), alert.description()), (2, 40));
+            assert!(!alert.is_protected());
+        }
+    }
+}
+
+#[test]
+fn a_verify_request_after_the_server_hello_changes_nothing() {
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xff, 1, 7]);
+    for before in [
+        Part::Message(CERTIFICATE),
+        Part::Message(SERVER_KEY_EXCHANGE),
+        Part::Message(SERVER_HELLO_DONE),
+        Part::ChangeCipherSpec,
+        Part::Message(FINISHED),
+    ] {
+        for number in 0..6 {
+            let mut request = request.clone();
+            request[5] = number;
+            let mut peer = honest();
+            peer.forged = vec![(before, record(HANDSHAKE, 0, 90, &request))];
+            assert_connected(&mut client(peer));
+        }
     }
 }
 
@@ -723,7 +840,11 @@ fn a_changed_record_is_dropped_and_changes_nothing() {
 
 #[test]
 fn nothing_in_plaintext_counts_after_the_handshake() {
-    for mut session in [client(honest()), server(honest())] {
+    // Alerts that are not protected can only count before there are keys.
+    let config = || config().ignore_unprotected_alerts(false);
+    let client = Session::accept(honest(), with_certificate(config(), true));
+    let server = Session::connect(honest(), with_certificate(config(), false));
+    for mut session in [client, server] {
         let finished = message(FINISHED, 5, &[0; 12]);
         for (content_type, content) in [
             (APPLICATION_DATA, &b"plaintext"[..]),

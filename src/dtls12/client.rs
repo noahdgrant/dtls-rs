@@ -27,7 +27,7 @@ use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
 use crate::dtls12::auth::{CertificateAuth, proof_alert};
-use crate::dtls12::context::AuthMode;
+use crate::dtls12::context::{AuthMode, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
 use crate::dtls12::message::serialize_host_name;
@@ -57,9 +57,11 @@ pub struct Client {
     /// are reusing a session (key renegotiation).
     session_id: Option<SessionId>,
 
-    /// Cookie is sent by the server in the optional HelloVerifyRequest.
-    /// It might remain null if there is no HelloVerifyRequest.
+    /// The cookie in our last ClientHello. A server may do without one.
     cookie: Option<Cookie>,
+
+    /// The cookie of the newest HelloVerifyRequest, if no ClientHello has it yet.
+    newest_cookie: Option<Cookie>,
 
     /// Original auto-sense offer, retained for cookie retries.
     hybrid: Option<Box<HybridClientHello>>,
@@ -138,6 +140,7 @@ impl Client {
             random: None,
             session_id: None,
             cookie: None,
+            newest_cookie: None,
             hybrid: None,
             extension_data,
             negotiated_srtp_profile: None,
@@ -162,8 +165,8 @@ impl Client {
     /// - The transcript contains the initial ClientHello (needed when the
     ///   server skips HelloVerifyRequest and sends ServerHello directly).
     ///
-    /// If the server does send HVR, `reset_client_for_hello_verify_request`
-    /// clears the transcript anyway, so the injected bytes are harmless.
+    /// If the server does send HVR, the transcript begins anew with the next ClientHello, so the
+    /// injected bytes are harmless.
     pub(crate) fn new_from_hybrid(
         hybrid: HybridClientHello,
         config: Arc<Config>,
@@ -180,11 +183,12 @@ impl Client {
         let defragment_buffer = Buf::new();
 
         Client {
-            state: State::AwaitHelloVerifyRequest,
+            state: State::AwaitServerHello,
             engine,
             random: Some(hybrid.random),
             session_id: None,
             cookie: None,
+            newest_cookie: None,
             hybrid: Some(Box::new(hybrid)),
             extension_data,
             negotiated_srtp_profile: None,
@@ -267,7 +271,10 @@ impl Client {
         if self.random.is_none() {
             self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
         }
-        self.engine.handle_timeout(now)?;
+        let is_late = self.engine.handle_timeout(now)?;
+        if is_late && self.state == State::AwaitServerHello && self.newest_cookie.is_some() {
+            self.state = State::SendClientHello;
+        }
         self.make_progress()
     }
 
@@ -356,7 +363,6 @@ pub(super) fn certificate_states(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
     SendClientHello,
-    AwaitHelloVerifyRequest,
     AwaitServerHello,
     AwaitCertificate,
     AwaitServerKeyExchange,
@@ -378,7 +384,6 @@ impl State {
     fn name(&self) -> &'static str {
         match self {
             State::SendClientHello => "SendClientHello",
-            State::AwaitHelloVerifyRequest => "AwaitHelloVerifyRequest",
             State::AwaitServerHello => "AwaitServerHello",
             State::AwaitCertificate => "AwaitCertificate",
             State::AwaitServerKeyExchange => "AwaitServerKeyExchange",
@@ -400,7 +405,6 @@ impl State {
     fn make_progress(self, client: &mut Client) -> Result<Self, InternalError> {
         match self {
             State::SendClientHello => self.send_client_hello(client),
-            State::AwaitHelloVerifyRequest => self.await_hello_verify_request(client),
             State::AwaitServerHello => self.await_server_hello(client),
             State::AwaitCertificate => self.with_certificates(client),
             State::AwaitServerKeyExchange => self.await_server_key_exchange(client),
@@ -429,90 +433,58 @@ impl State {
 
     fn send_client_hello(self, client: &mut Client) -> Result<Self, InternalError> {
         let session_id = client.session_id.unwrap_or_else(SessionId::empty);
+        let had_cookie = client.cookie.is_some();
+        client.cookie = client.newest_cookie.take().or(client.cookie);
         let cookie = client.cookie.unwrap_or_else(Cookie::empty);
         // unwrap: is ok because we set the random in handle_timeout
         let random = client.random.unwrap();
 
-        // Determine flight number: 1 for initial CH, 3 for retransmit with cookie
-        let flight_no = if client.cookie.is_none() { 1 } else { 3 };
-        client.engine.flight_begin(flight_no);
-
-        client
-            .engine
-            .create_handshake(MessageType::ClientHello, |body, engine| {
-                if let Some(hybrid) = &mut client.hybrid {
-                    hybrid.set_legacy_cookie(cookie, engine.config());
-                    hybrid.serialize(body);
-                    return Ok(());
-                }
-                handshake_create_client_hello(
-                    body,
-                    engine,
-                    cookie,
-                    random,
-                    session_id,
-                    &mut client.extension_data,
-                )
-            })?;
-
-        let can_hello_verify = client.cookie.is_none();
-
-        if can_hello_verify {
-            Ok(Self::AwaitHelloVerifyRequest)
-        } else {
-            Ok(Self::AwaitServerHello)
+        // Determine flight number: 1 for initial CH, 3 for the one with a cookie. Another cookie keeps
+        // the timer and the retries that are left.
+        match client.cookie {
+            None => client.engine.flight_begin(1),
+            Some(_) if !had_cookie => client.engine.flight_begin(3),
+            Some(_) => client.engine.flight_replace(),
         }
+
+        client.engine.create_client_hello(|body, engine| {
+            if let Some(hybrid) = &mut client.hybrid {
+                hybrid.set_legacy_cookie(cookie, engine.config());
+                hybrid.serialize(body);
+                return Ok(());
+            }
+            handshake_create_client_hello(
+                body,
+                engine,
+                cookie,
+                random,
+                session_id,
+                &mut client.extension_data,
+            )
+        })?;
+
+        Ok(Self::AwaitServerHello)
     }
 
-    fn await_hello_verify_request(self, client: &mut Client) -> Result<Self, InternalError> {
-        let has_hello = client
-            .engine
-            .has_complete_handshake(MessageType::ServerHello);
-
-        // Got ServerHello, skip HelloVerifyRequest
-        if has_hello {
-            return Ok(Self::AwaitServerHello);
-        }
-
-        let maybe = client.engine.next_handshake(
-            MessageType::HelloVerifyRequest,
-            &mut client.defragment_buffer,
-        )?;
-
-        let Some(handshake) = maybe else {
+    /// Answer the newest HelloVerifyRequest (RFC 6347, section 4.2.1): the first of the handshake at once,
+    /// and a later one with the next timeout, as the server may be answering our last hello already.
+    ///
+    /// Its version does not count, and says nothing about that of the ServerHello (the same section).
+    fn answer_verify_request(self, client: &mut Client) -> Result<Self, InternalError> {
+        let Some(request) = client.engine.next_verify_request() else {
             // Stay in this state
             return Ok(self);
         };
 
-        let Body::HelloVerifyRequest(h) = handshake.body else {
-            unreachable!()
-        };
-
-        // RFC 6347 4.2.1: The server_version field in the HelloVerifyRequest message MUST be set to DTLS 1.0
-        // https://datatracker.ietf.org/doc/html/rfc6347#section-4.2.1
-        if h.server_version != ProtocolVersion::DTLS1_2
-            && h.server_version != ProtocolVersion::DTLS1_0
-        {
-            return Err(Error::SecurityError(
-                crate::SecurityError::UnsupportedHelloVerifyRequestVersion(h.server_version),
-            )
-            .into());
-        }
-
         debug!(
             "Received HelloVerifyRequest with cookie length: {}",
-            h.cookie.len()
+            request.cookie.len()
         );
-
-        // Set cookie for next ClientHello
-        client.cookie = Some(h.cookie);
-
-        // HelloVerifyRequest exchange must not be part of the handshake transcript.
-        // Per RFC 6347 §4.2.2, the next ClientHello (with cookie) has message_seq=1.
-        trace!("Resetting handshake state after HelloVerifyRequest");
-        client.engine.reset_client_for_hello_verify_request();
-
-        // Redo ClientHello, now with cookie.
+        let is_new = client.cookie != Some(request.cookie);
+        client.newest_cookie = is_new.then_some(request.cookie);
+        if client.cookie.is_some() {
+            return Ok(self);
+        }
         Ok(Self::SendClientHello)
     }
 
@@ -522,9 +494,9 @@ impl State {
             .next_handshake(MessageType::ServerHello, &mut client.defragment_buffer)?;
 
         let Some(handshake) = maybe else {
-            // Stay in same state
-            return Ok(self);
+            return self.answer_verify_request(client);
         };
+        client.engine.ignore_verify_requests();
 
         let Body::ServerHello(server_hello) = &handshake.body else {
             unreachable!()
@@ -1572,6 +1544,8 @@ fn handshake_create_client_key_exchange(body: &mut Buf, engine: &mut Engine) -> 
 }
 
 /// Set the PSK for the configured identity on the crypto context and return the identity.
+///
+/// Without a key it is an error, and there is no ClientKeyExchange.
 fn resolve_psk(engine: &mut Engine) -> Result<Vec<u8>, Error> {
     let identity = engine
         .config()
@@ -1584,6 +1558,7 @@ fn resolve_psk(engine: &mut Engine) -> Result<Vec<u8>, Error> {
         .psk_resolver()
         .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
         .resolve(&identity)
+        .and_then(PreSharedKey::new)
         .ok_or(Error::PskError(crate::PskError::ResolverReturnedNoKey))?;
 
     engine.crypto_context_mut().set_psk(psk);

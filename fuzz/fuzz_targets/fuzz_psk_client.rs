@@ -26,7 +26,7 @@ impl PskResolver for FixedPsk {
 }
 
 struct Configs {
-    /// With little memory and no end by a forged alert, and with the defaults.
+    /// With little memory, and with an end by a forged alert.
     clients: [Arc<Config>; 2],
     server: Arc<Config>,
 }
@@ -48,12 +48,8 @@ fn configs() -> Configs {
     let server = builder().with_psk_server(Some(b"hint".to_vec()), Arc::new(FixedPsk));
     Configs {
         clients: [
-            client(
-                builder()
-                    .max_queue_rx_bytes(2048)
-                    .ignore_unprotected_alerts(true),
-            ),
-            client(builder()),
+            client(builder().max_queue_rx_bytes(2048)),
+            client(builder().ignore_unprotected_alerts(false)),
         ],
         server: Arc::new(server.build().expect("server config")),
     }
@@ -83,7 +79,7 @@ impl<'a> Input<'a> {
 }
 
 /// Up to 9 records.
-fn forged_datagram(input: &mut Input, record_seq: &mut u8) -> Vec<u8> {
+fn forged_datagram(input: &mut Input, record_seq: &mut u8, alerts_end: bool) -> Vec<u8> {
     let mut datagram = Vec::new();
     for _ in 0..1 + input.number() % 9 {
         let content_type = input.choose(&[22, 22, 22, 22, 20, 21, 23, 99]);
@@ -96,8 +92,8 @@ fn forged_datagram(input: &mut Input, record_seq: &mut u8) -> Vec<u8> {
             let length = input.number() % 40;
             fragment.extend_from_slice(input.bytes(length));
         }
-        if content_type == 21 && !fragment.is_empty() {
-            // A fatal alert ends the client, as it should.
+        if content_type == 21 && alerts_end && !fragment.is_empty() {
+            // A fatal alert would end the client, as it should.
             fragment[0] = 1;
         }
 
@@ -177,7 +173,11 @@ fuzz_target!(|data: &[u8]| {
                 let length = input.number();
                 client.handle_packet(input.bytes(length))
             }
-            1..=2 => client.handle_packet(&forged_datagram(&mut input, &mut record_seq)),
+            1..=2 => client.handle_packet(&forged_datagram(
+                &mut input,
+                &mut record_seq,
+                !config.ignore_unprotected_alerts(),
+            )),
             3..=6 if from_server.is_empty() => Ok(()),
             3..=5 => client.handle_packet(&from_server[input.number() % from_server.len()]),
             6 => {

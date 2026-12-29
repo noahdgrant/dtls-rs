@@ -583,9 +583,39 @@ fn ciphertext_from_before_there_are_keys_does_no_harm() {
     }
 }
 
+/// Anyone can have sent it (RFC 9147, section 4.5.2). The application still sees it.
+#[test]
+fn a_fatal_alert_in_plaintext_ends_no_handshake() {
+    let of_server = [
+        SERVER_HELLO,
+        ENCRYPTED_EXTENSIONS,
+        CERTIFICATE,
+        CERTIFICATE_VERIFY,
+        FINISHED,
+    ];
+    let of_client = [CLIENT_HELLO, CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+    let sides = [(client as fn(_) -> _, &of_server[..]), (server, &of_client)];
+    for (start, kinds) in sides {
+        for kind in kinds {
+            let mut peer = honest();
+            peer.forged = vec![(Part::Message(*kind), record(ALERT, 0, 90, &[2, 40]))];
+            let mut session: Session = start(peer);
+            assert_eq!(session.subject.error, None, "before message {kind}");
+            assert!(session.subject.connected, "before message {kind}");
+            let alert = session.subject.dtls.poll_alert().expect("the alert");
+            assert_eq!((alert.level(), alert.description()), (2, 40));
+            assert!(!alert.is_protected());
+        }
+    }
+}
+
 #[test]
 fn nothing_in_plaintext_counts_after_the_handshake() {
-    for mut session in [client(honest()), server(honest())] {
+    // Alerts that are not protected can only count before there are keys.
+    let config = || config().ignore_unprotected_alerts(false);
+    let client = Session::accept(honest(), subject(config(), true));
+    let server = Session::connect(honest(), subject(config(), false));
+    for mut session in [client, server] {
         let finished = message(FINISHED, 5, &[0; 32]);
         for (content_type, content) in [
             (APPLICATION_DATA, &b"plaintext"[..]),
