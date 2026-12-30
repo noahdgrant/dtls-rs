@@ -1370,6 +1370,25 @@ fn nothing_goes_again_after_our_close() {
     }
 }
 
+/// RFC 8446, section 6.1: once both ends have closed, the session is over, also if a KeyUpdate got no ACK.
+#[test]
+fn a_session_that_both_ends_close_is_over() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        session.give(HANDSHAKE, DATA_EPOCH, &request);
+        assert_eq!(key_updates(&mut session).len(), 1);
+        let close_notify = session.record(ALERT, DATA_EPOCH, &[1, 0]);
+        session.subject.dtls.close().expect("close");
+        // Nothing but this happens between the two, so no timer has run out.
+        session.subject.take_output();
+        let taken = session.subject.dtls.handle_packet(&close_notify);
+        taken.expect("a close_notify");
+        session.subject.take_output();
+        assert!(session.subject.dtls.is_closed());
+    }
+}
+
 /// The two go together, so a KeyUpdate has all of its retries, also if the last flight has none left.
 #[test]
 fn a_key_update_beside_the_last_flight_has_all_retries() {
@@ -1517,6 +1536,86 @@ fn an_ack_for_a_part_of_a_flight_sends_the_rest() {
     session.subject.wait();
     let error = Error::Timeout(TimeoutError::Handshake);
     assert_eq!(session.subject.error, Some(error));
+}
+
+/// RFC 9147, section 7.2: a client with keys has the ServerHello, whatever its ACK names.
+#[test]
+fn an_ack_for_only_the_server_hello_sends_the_rest() {
+    for numbers in [&[(0, 0)][..], &[]] {
+        let mut peer = honest();
+        peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+        let mut session = server(peer);
+        let flight = since(&mut session, 0);
+        assert_eq!(flight.len(), 5);
+        for expected in [&flight[..], &[]] {
+            let count = session.opened().len();
+            session.subject.take();
+            session.give(ACK, HANDSHAKE_EPOCH, &ack(numbers));
+            assert_eq!(since(&mut session, count), expected);
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// RFC 9147, section 7.2: that the rest goes at once is no reason to lose what comes with the ACK. What has
+/// no room goes when there is some.
+#[test]
+fn an_ack_for_a_part_takes_no_room_from_what_is_behind_it() {
+    let mut peer = honest_without_ack();
+    peer.requested = vec![ECDSA_SECP256R1_SHA256];
+    let mut session = Session::accept(peer, subject(config().max_queue_tx(3), true));
+    let flight = since(&mut session, 0);
+    assert_eq!(flight.len(), 3);
+    for _ in 0..3 {
+        let sent = session.subject.dtls.send_application_data(&[7; 1100]);
+        sent.expect("room for data");
+    }
+    let count = session.opened().len();
+    let first = session.record(ACK, DATA_EPOCH, &ack(&[(2, 0)]));
+    let data = session.record(APPLICATION_DATA, DATA_EPOCH, b"data");
+    let taken = session.subject.dtls.handle_packet(&[first, data].concat());
+    assert_eq!(taken, Ok(()));
+    session.subject.take_output();
+    assert_eq!(session.subject.data, [b"data"]);
+    session.subject.pass(Duration::ZERO);
+    assert_eq!(session.subject.error, None);
+    let mut expected = vec![(DATA_EPOCH, APPLICATION_DATA, 7); 3];
+    expected.extend(&flight[1..]);
+    assert_eq!(since(&mut session, count), expected);
+}
+
+/// RFC 9147, sections 5.8 and 7.1: while the rest of the flight of the server does not come, a client has
+/// something to send each time that it wakes, until its retries end the handshake. An ACK names no record of
+/// which something was dropped (section 7).
+#[test]
+fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
+    for has_gap in [false, true] {
+        let mut sent = Vec::new();
+        for is_followed in [false, true] {
+            let mut peer = honest();
+            peer.is_followed = is_followed;
+            peer.without_messages = vec![CERTIFICATE_VERIFY, FINISHED];
+            if has_gap {
+                peer.gap_before = Some(ENCRYPTED_EXTENSIONS);
+            } else {
+                peer.without_messages
+                    .extend([ENCRYPTED_EXTENSIONS, CERTIFICATE]);
+            }
+            let mut session = client(peer);
+            let mut wakes = 0;
+            while session.subject.error.is_none() {
+                assert!(session.subject.rests_for() > Duration::ZERO, "{wakes}");
+                session.subject.wait();
+                wakes += 1;
+                assert!(wakes < 100);
+            }
+            let error = Error::Timeout(TimeoutError::Handshake);
+            assert_eq!(session.subject.error, Some(error));
+            assert_eq!(acknowledged(&mut session).is_empty(), is_followed);
+            sent.push(session.opened().len());
+        }
+        assert!(sent[0] > 4 && sent[0] == sent[1], "{sent:?}");
+    }
 }
 
 /// RFC 9147, section 7.2: the ServerHello is the answer to the ClientHello, which does not go again. The

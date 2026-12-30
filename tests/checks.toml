@@ -5453,9 +5453,9 @@ tests = ["refusals::dtls13::an_ack_for_a_part_of_a_flight_sends_the_rest"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'if !self.flight.is_acknowledged() {'
-code = '!self.has_sent_rest'
-broken = 'false'
+after = 'fn send_rest('
+code = 'self.has_sent_rest'
+broken = 'true'
 
 [[check]]
 name = "13-ack-rest/new"
@@ -5477,7 +5477,7 @@ tests = ["refusals::dtls13::an_ack_for_a_part_of_a_flight_sends_the_rest"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'if !self.flight.is_acknowledged() {'
+after = 'fn send_rest('
 code = 'self.has_sent_rest = true;'
 broken = '{}'
 
@@ -5492,6 +5492,75 @@ file = "src/dtls13/engine.rs"
 after = 'Ok(true) => {'
 code = 'self.has_sent_rest = false;'
 broken = '{}'
+
+[[check]]
+name = "13-ack-rest/server-hello"
+what = "An ACK for only the ServerHello says nothing new"
+rfc = "RFC 9147, section 7.2"
+tests = ["refusals::dtls13::an_ack_for_only_the_server_hello_sends_the_rest"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.is_client && self.flight.lacks(0)'
+broken = 'false'
+
+[[check]]
+name = "13-ack-rest/size"
+what = "The rest goes in smaller datagrams, as if there was no answer"
+rfc = "RFC 9147, section 4.4"
+tests = ["lib::dtls13::engine::tests::the_rest_after_an_ack_keeps_its_size"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn send_rest('
+code = 'self.has_sent_rest = true;'
+broken = '{ self.has_sent_rest = true; self.queue_tx.count_resend(&self.config, true); }'
+
+[[check]]
+name = "13-ack-rest/flight"
+what = "The rest goes at once only for one flight of a session"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::dtls13::engine::tests::the_rest_after_an_ack_keeps_its_size"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.queue_tx.begin_flight();'
+code = 'self.has_sent_rest = false;'
+broken = '{}'
+
+[[check]]
+name = "13-ack-rest/room"
+what = "What has no room of the rest waits for the timer"
+rfc = "RFC 9147, section 7.2"
+tests = ["refusals::dtls13::an_ack_for_a_part_takes_no_room_from_what_is_behind_it"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'done_if_full(self.send_what_is_lacking())'
+broken = '{ let result = done_if_full(self.send_what_is_lacking()); self.flight.mark_sent(); result }'
+
+[[check]]
+name = "13-ack-rest/behind"
+what = "What is behind an ACK is lost if the rest has no room"
+rfc = "RFC 9147, section 7.2"
+tests = ["refusals::dtls13::an_ack_for_a_part_takes_no_room_from_what_is_behind_it"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'owed.has_ack_for_part |= self.process_ack(number.epoch, content)?'
+broken = 'if self.process_ack(number.epoch, content)? { self.send_what_is_lacking()? }'
+
+[[check]]
+name = "13-ack-rest/due"
+what = "What waits for room counts as all of the rest"
+rfc = "RFC 9147, section 7.2"
+tests = ["lib::dtls13::engine::tests::an_ack_while_the_flight_waits_for_room_does_not_count"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn send_rest('
+code = 'self.flight.is_due()'
+broken = 'false'
 
 [[check]]
 name = "13-hello-answered"
@@ -5564,6 +5633,53 @@ file = "src/dtls13/engine.rs"
 after = 'let has_new_gap ='
 code = 'self.handshakes.has_gap()'
 broken = 'false'
+
+[[check]]
+name = "13-hello-ack/empty"
+what = "A client sends no ACK if it has no number for one"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_client_that_waits_for_a_flight_goes_on_until_its_retries_end"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.received_record_numbers.is_empty() &&'
+code = '!self.awaits_flight()'
+broken = 'true'
+
+[[check]]
+name = "13-hello-ack/size"
+what = "The ACK for a ServerHello can be larger than a datagram"
+rfc = "RFC 9147, section 7.1"
+tests = ["lib::dtls13::engine::tests::an_ack_for_a_server_hello_fits_in_a_datagram"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'len.saturating_sub(self.most_in_ack())'
+broken = '0'
+
+[[check]]
+name = "13-hello-ack/newest"
+what = "The ACK for a ServerHello has the oldest numbers"
+rfc = "RFC 9147, section 7.1"
+tests = ["lib::dtls13::engine::tests::an_ack_for_a_server_hello_fits_in_a_datagram"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn keep_number_of_hello('
+code = 'self.received_record_numbers.remove(0);'
+broken = 'return;'
+
+[[check]]
+name = "13-hello-ack/room"
+what = "A first ACK that has no room is not sent again"
+rfc = "RFC 9147, section 7.1"
+tests = ["lib::dtls13::engine::tests::a_first_ack_without_room_comes_again"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '            Err(Error::TransmitQueueFull) =>'
+code = 'Ok(false)'
+broken = '{ self.has_acknowledged = true; Ok(false) }'
 
 [[check]]
 name = "13-sending-epochs"
@@ -5683,8 +5799,9 @@ tests = ["refusals::dtls13::the_last_flight_goes_again_after_our_close"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.has_closed = true;'
-broken = '{ self.has_closed = true; self.timers.stop_flight(); }'
+after = 'self.has_closed = true;'
+code = 'self.stop_timer_after_close();'
+broken = 'self.timers.stop_flight();'
 
 [[check]]
 name = "13-last-flight-closed/alert"
@@ -5699,7 +5816,7 @@ code = 'self.send_close_notify()'
 broken = 'Ok(())'
 
 [[check]]
-name = "13-last-flight-closed/key-update"
+name = "13-last-flight-closed/nothing"
 what = "close_notify goes again with nothing before it"
 rfc = "RFC 9147, section 5.10"
 tests = ["refusals::dtls13::the_last_flight_goes_again_after_our_close"]
@@ -5709,6 +5826,18 @@ file = "src/dtls13/engine.rs"
 after = 'if self.has_closed &&'
 code = 'has_more'
 broken = 'true'
+
+[[check]]
+name = "13-last-flight-closed/key-update"
+what = "A KeyUpdate without an ACK keeps a session that both ends have closed"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::a_session_that_both_ends_close_is_over"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.has_closed = true;'
+code = 'self.stop_timer_after_close();'
+broken = '{}'
 
 [[check]]
 name = "13-last-flight-closed/data"
