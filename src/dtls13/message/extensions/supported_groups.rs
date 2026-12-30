@@ -1,5 +1,6 @@
 use crate::buffer::Buf;
 use crate::types::{NamedGroup, ProtocolVersion};
+use crate::util::push_once;
 use arrayvec::ArrayVec;
 use nom::Err;
 use nom::IResult;
@@ -33,8 +34,7 @@ impl SupportedGroupsExtension {
             current_input = rest;
             // Only add supported groups
             if group.is_supported_for(ProtocolVersion::DTLS1_3) {
-                groups
-                    .try_push(group)
+                push_once(&mut groups, group)
                     .map_err(|_| Err::Failure(Error::new(group_input, ErrorKind::LengthValue)))?;
             }
         }
@@ -113,22 +113,15 @@ mod tests {
     }
 
     #[test]
-    fn too_many_supported_groups_are_rejected() {
-        let mut bytes = Vec::new();
-        let count = 6;
-        bytes.extend_from_slice(&(count as u16 * 2).to_be_bytes());
-        for _ in 0..count {
-            bytes.extend_from_slice(&NamedGroup::X25519.as_u16().to_be_bytes());
-        }
-
-        let result = SupportedGroupsExtension::parse(&bytes);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "too many supported groups should fail with LengthValue"
+    fn a_repeated_group_counts_once() {
+        let mut groups = vec![NamedGroup::X25519; 40];
+        groups.push(NamedGroup::Secp256r1);
+        let mut bytes = (groups.len() as u16 * 2).to_be_bytes().to_vec();
+        bytes.extend(groups.iter().flat_map(|group| group.as_u16().to_be_bytes()));
+        let (_, parsed) = SupportedGroupsExtension::parse(&bytes).unwrap();
+        assert_eq!(
+            parsed.groups[..],
+            [NamedGroup::X25519, NamedGroup::Secp256r1]
         );
     }
 

@@ -2,10 +2,8 @@ use super::{Asn1Cert, Extension};
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
 use core::ops::Range;
-use nom::Err;
 use nom::IResult;
 use nom::bytes::complete::take;
-use nom::error::{Error, ErrorKind};
 use nom::number::complete::{be_u8, be_u16, be_u24};
 
 /// TLS 1.3 CertificateEntry (RFC 8446 Section 4.4.2).
@@ -20,6 +18,8 @@ pub struct CertificateEntry {
 pub struct Certificate {
     pub context_range: Range<usize>,
     pub certificate_list: ArrayVec<CertificateEntry, 32>,
+    /// The peer sent more certificates than are in the list.
+    pub is_too_long: bool,
 }
 
 impl Certificate {
@@ -41,6 +41,7 @@ impl Certificate {
             base_offset + (certs_data.as_ptr() as usize - original_input.as_ptr() as usize);
 
         let mut certificate_list = ArrayVec::new();
+        let mut is_too_long = false;
         let mut rest = certs_data;
         while !rest.is_empty() {
             let entry_base =
@@ -56,12 +57,11 @@ impl Certificate {
             let extensions_range = (certs_base_offset + ext_relative)
                 ..(certs_base_offset + ext_relative + ext_slice.len());
 
-            certificate_list
-                .try_push(CertificateEntry {
-                    cert,
-                    extensions_range,
-                })
-                .map_err(|_| Err::Failure(Error::new(rest, ErrorKind::LengthValue)))?;
+            let entry = CertificateEntry {
+                cert,
+                extensions_range,
+            };
+            is_too_long |= certificate_list.try_push(entry).is_err();
             rest = r;
         }
 
@@ -70,13 +70,17 @@ impl Certificate {
             Certificate {
                 context_range,
                 certificate_list,
+                is_too_long,
             },
         ))
     }
 
-    /// Refuse extensions at the certificates: they answer ours, and we ask for none (RFC 8446, section
-    /// 4.4.2).
-    pub fn check_extensions(&self, buf: &[u8]) -> Result<(), crate::Error> {
+    /// Refuse a chain that is too long, and extensions at the certificates: they answer ours, and we ask for
+    /// none (RFC 8446, section 4.4.2).
+    pub fn check(&self, buf: &[u8]) -> Result<(), crate::Error> {
+        if self.is_too_long {
+            return Err(crate::CertificateError::ChainTooLong.into());
+        }
         for entry in &self.certificate_list {
             let extensions = &buf[entry.extensions_range.clone()];
             if extensions.is_empty() {
@@ -153,24 +157,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_too_many_certificates() {
-        let mut message = Vec::new();
-        message.push(0x00); // empty certificate_request_context
-        let total_len = 33 * 6;
-        message.extend_from_slice(&(total_len as u32).to_be_bytes()[1..]);
-        for _ in 0..33 {
-            message.extend_from_slice(&[0x00, 0x00, 0x01, 0xAA]); // cert_data
-            message.extend_from_slice(&[0x00, 0x00]); // empty extensions
+    fn a_chain_that_is_too_long_is_read_and_refused() {
+        for count in [32u32, 33, 40] {
+            let mut message = vec![0]; // no context
+            message.extend_from_slice(&(count * 6).to_be_bytes()[1..]);
+            for _ in 0..count {
+                message.extend_from_slice(&[0, 0, 1, 0xAA, 0, 0]); // a certificate without extensions
+            }
+            let (rest, parsed) = Certificate::parse(&message, 0).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(parsed.certificate_list.len(), 32);
+            assert_eq!(parsed.check(&message).is_err(), count > 32);
         }
-
-        let result = Certificate::parse(&message, 0);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "oversized certificate list should fail with LengthValue"
-        );
     }
 }

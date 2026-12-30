@@ -628,6 +628,10 @@ impl State {
             .map(|groups| groups.as_slice())
             .unwrap_or(&[]);
         // RFC 8446, section 4.2.8
+        if let Some(group) = client_hello.key_share().and_then(|ks| ks.repeated) {
+            let error = crate::SecurityError::RepeatedKeyShare(group);
+            return Err(Error::SecurityError(error).into());
+        }
         let mut shared = key_shares.iter().map(|entry| entry.group);
         if let Some(group) = shared.find(|group| !client_groups.contains(group)) {
             let error = crate::SecurityError::KeyShareOfUnlistedGroup(group);
@@ -644,6 +648,14 @@ impl State {
             .ok_or(Error::SecurityError(
                 crate::SecurityError::NoCommonCipherSuite,
             ))?;
+
+        // RFC 8446, sections 4.1.1 and 4.4.3. A key without a scheme fails when it has to sign.
+        let ours = server.engine.signing_scheme();
+        let listed = client_hello.signature_algorithms();
+        if ours.is_some_and(|ours| !listed.is_some_and(|listed| listed.contains(&ours))) {
+            let error = crate::SecurityError::NoCommonSignatureAlgorithm;
+            return Err(Error::SecurityError(error).into());
+        }
 
         // After a retry it is the group that was asked for (RFC 8446, section 4.1.4).
         let group = server.asked_group.or_else(|| {
@@ -977,7 +989,7 @@ impl State {
             .into());
         }
 
-        certificate.check_extensions(&server.defragment_buffer)?;
+        certificate.check(&server.defragment_buffer)?;
 
         if certificate.certificate_list.is_empty() {
             return Err(Error::CertificateError(

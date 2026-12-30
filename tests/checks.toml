@@ -3338,6 +3338,105 @@ code = '!client_groups.contains(group)'
 broken = '!client_groups.contains(group) && key_shares.first().is_some_and(|first| first.group == *group)'
 
 [[check]]
+name = "13-list-twice-groups"
+what = "A group that is listed twice takes room twice"
+rfc = "RFC 8446, section 4.2.7"
+tests = ["refusals::dtls13::lists::a_value_that_a_client_lists_twice_counts_once"]
+
+[[check.places]]
+file = "src/dtls13/message/extensions/supported_groups.rs"
+code = 'push_once(&mut groups, group)'
+broken = 'groups.try_push(group)'
+
+[[check]]
+name = "13-list-twice-schemes"
+what = "A signature algorithm that is listed twice takes room twice"
+rfc = "RFC 8446, section 4.2.3"
+tests = ["refusals::dtls13::lists::a_value_that_a_client_lists_twice_counts_once"]
+
+[[check.places]]
+file = "src/dtls13/message/extensions/signature_algorithms.rs"
+code = 'push_once(&mut algorithms, scheme)'
+broken = 'algorithms.try_push(scheme)'
+
+[[check]]
+name = "13-list-twice-versions"
+what = "A version that is listed twice takes room twice"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::dtls13::lists::a_value_that_a_client_lists_twice_counts_once"]
+
+[[check.places]]
+file = "src/dtls13/message/extensions/supported_versions.rs"
+code = 'push_once(&mut versions, version)'
+broken = 'versions.try_push(version)'
+
+[[check]]
+name = "13-list-twice-srtp"
+what = "An SRTP profile that is listed twice takes room twice"
+rfc = "RFC 5764, section 4.1.1"
+tests = ["refusals::dtls13::lists::a_value_that_a_client_lists_twice_counts_once"]
+
+[[check.places]]
+file = "src/dtls13/message/extensions/use_srtp.rs"
+code = 'push_once(&mut profiles, profile)'
+broken = 'profiles.try_push(profile)'
+
+[[check]]
+name = "13-server-key-share-twice"
+what = "The server refuses two key shares of one group"
+rfc = "RFC 8446, section 4.2.8"
+tests = ["refusals::dtls13::lists::a_server_refuses_two_key_shares_of_one_group"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.key_share().and_then(|ks| ks.repeated)'
+broken = 'None::<NamedGroup>'
+
+[[check]]
+name = "13-client-one-srtp-profile"
+what = "The client takes one SRTP profile and not more"
+rfc = "RFC 5764, section 4.1.1"
+tests = ["refusals::dtls13::lists::a_client_takes_exactly_one_srtp_profile"]
+
+[[check.places]]
+file = "src/dtls13/message/encrypted_extensions.rs"
+code = 'data.starts_with(&[0, 2])'
+broken = 'true'
+
+[[check]]
+name = "13-client-one-srtp-profile/unknown"
+what = "The client goes on without SRTP after a profile that it does not know"
+rfc = "RFC 5764, section 4.1.1"
+tests = ["refusals::dtls13::lists::a_client_takes_exactly_one_srtp_profile"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'ee.srtp_profile()'
+broken = 'ee.srtp_profile().filter(Option::is_some)'
+
+[[check]]
+name = "13-chain-too-long"
+what = "Neither side takes the first certificates of a chain that is too long"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::lists::neither_side_takes_a_chain_of_more_than_32_certificates"]
+
+[[check.places]]
+file = "src/dtls13/message/certificate.rs"
+code = 'self.is_too_long'
+broken = 'false'
+
+[[check]]
+name = "13-server-signature-listed"
+what = "The server signs only with an algorithm that the client lists"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::lists::a_server_signs_only_with_an_algorithm_that_the_client_lists"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'ours.is_some_and(|ours| !listed.is_some_and(|listed| listed.contains(&ours)))'
+broken = '{ let _ = (ours, listed); false }'
+
+[[check]]
 name = "13-server-version"
 what = "The server refuses a client without DTLS 1.3"
 rfc = "RFC 8446, section 4.2.1"
@@ -4000,7 +4099,7 @@ tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_p
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'certificate.check_extensions(&client.defragment_buffer)?;'
+code = 'certificate.check(&client.defragment_buffer)?;'
 broken = '{}'
 
 [[check]]
@@ -4022,7 +4121,7 @@ tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_p
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'certificate.check_extensions(&server.defragment_buffer)?;'
+code = 'certificate.check(&server.defragment_buffer)?;'
 broken = '{}'
 
 [[check]]

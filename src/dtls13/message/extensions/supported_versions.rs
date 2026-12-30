@@ -1,5 +1,6 @@
 use crate::buffer::Buf;
 use crate::types::ProtocolVersion;
+use crate::util::push_once;
 use arrayvec::ArrayVec;
 use nom::Err;
 use nom::IResult;
@@ -30,8 +31,7 @@ impl SupportedVersionsClientHello {
         while !rest.is_empty() {
             let (r, version) = ProtocolVersion::parse(rest)?;
             if !version.is_unknown() {
-                versions
-                    .try_push(version)
+                push_once(&mut versions, version)
                     .map_err(|_| Err::Failure(Error::new(rest, ErrorKind::LengthValue)))?;
             }
             rest = r;
@@ -127,24 +127,14 @@ mod tests {
     }
 
     #[test]
-    fn too_many_duplicate_client_hello_versions_are_rejected() {
-        let message: &[u8] = &[
-            0x08, // list length (8 bytes = 4 versions)
-            0xFE, 0xFC, // DTLS 1.3
-            0xFE, 0xFC, // DTLS 1.3
-            0xFE, 0xFC, // DTLS 1.3
-            0xFE, 0xFC, // DTLS 1.3
-        ];
-
-        let result = SupportedVersionsClientHello::parse(message);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "too many supported versions should fail with LengthValue"
-        );
+    fn a_repeated_version_counts_once() {
+        let mut versions = vec![ProtocolVersion::DTLS1_2; 40];
+        versions.push(ProtocolVersion::DTLS1_3);
+        let mut bytes = vec![versions.len() as u8 * 2];
+        bytes.extend(versions.iter().flat_map(|one| one.as_u16().to_be_bytes()));
+        let (_, parsed) = SupportedVersionsClientHello::parse(&bytes).unwrap();
+        let once = [ProtocolVersion::DTLS1_2, ProtocolVersion::DTLS1_3];
+        assert_eq!(parsed.versions[..], once);
     }
 
     #[test]

@@ -53,10 +53,20 @@ impl KeyShareEntry {
 /// KeyShare extension in ClientHello (RFC 8446 Section 4.2.8).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyShareClientHello {
+    /// One for each group that we know.
     pub entries: ArrayVec<KeyShareEntry, 5>,
+    /// A group that has another one, which must not be.
+    pub repeated: Option<NamedGroup>,
 }
 
 impl KeyShareClientHello {
+    pub fn new(entries: ArrayVec<KeyShareEntry, 5>) -> Self {
+        KeyShareClientHello {
+            entries,
+            repeated: None,
+        }
+    }
+
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], KeyShareClientHello> {
         let original_input = input;
         let (input, list_len) = be_u16(input)?;
@@ -68,13 +78,16 @@ impl KeyShareClientHello {
         let entries_base_offset =
             base_offset + (entries_data.as_ptr() as usize - original_input.as_ptr() as usize);
 
-        let mut entries = ArrayVec::new();
+        let mut entries: ArrayVec<KeyShareEntry, 5> = ArrayVec::new();
+        let mut repeated = None;
         let mut rest = entries_data;
         while !rest.is_empty() {
             let entry_offset =
                 entries_base_offset + (rest.as_ptr() as usize - entries_data.as_ptr() as usize);
             let (r, entry) = KeyShareEntry::parse(rest, entry_offset)?;
-            if entry.group.is_supported_for(ProtocolVersion::DTLS1_3) {
+            if entries.iter().any(|other| other.group == entry.group) {
+                repeated = Some(entry.group);
+            } else if entry.group.is_supported_for(ProtocolVersion::DTLS1_3) {
                 entries
                     .try_push(entry)
                     .map_err(|_| Err::Failure(Error::new(rest, ErrorKind::LengthValue)))?;
@@ -82,7 +95,7 @@ impl KeyShareClientHello {
             rest = r;
         }
 
-        Ok((input, KeyShareClientHello { entries }))
+        Ok((input, KeyShareClientHello { entries, repeated }))
     }
 
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
@@ -218,25 +231,17 @@ mod tests {
     }
 
     #[test]
-    fn too_many_duplicate_supported_key_shares_are_rejected() {
-        let mut message = Vec::new();
-        let count = 6;
-        message.extend_from_slice(&(count as u16 * 5).to_be_bytes());
-        for _ in 0..count {
-            message.extend_from_slice(&NamedGroup::X25519.as_u16().to_be_bytes());
-            message.extend_from_slice(&1u16.to_be_bytes());
-            message.push(0x42);
+    fn a_second_key_share_of_a_group_is_noticed() {
+        for count in [1u16, 2, 40] {
+            let mut message = (count * 5).to_be_bytes().to_vec();
+            for _ in 0..count {
+                message.extend_from_slice(&NamedGroup::X25519.as_u16().to_be_bytes());
+                message.extend_from_slice(&[0, 1, 0x42]);
+            }
+            let (_, parsed) = KeyShareClientHello::parse(&message, 0).unwrap();
+            assert_eq!(parsed.entries.len(), 1);
+            assert_eq!(parsed.repeated, (count > 1).then_some(NamedGroup::X25519));
         }
-
-        let result = KeyShareClientHello::parse(&message, 0);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "too many duplicate key shares should fail with LengthValue"
-        );
     }
 
     #[test]

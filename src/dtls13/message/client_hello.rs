@@ -2,7 +2,7 @@ use super::parse_cookie_extension;
 use super::{CompressionMethod, Dtls13CipherSuite, ProtocolVersion};
 use super::{Cookie, Extension, Random, SessionId};
 use super::{ExtensionType, KeyShareClientHello, SignatureAlgorithmsExtension};
-use super::{NamedGroup, SrtpProfileId};
+use super::{NamedGroup, SignatureScheme, SrtpProfileId};
 use super::{SupportedGroupsExtension, SupportedVersionsClientHello, UseSrtpExtension};
 use arrayvec::ArrayVec;
 use nom::bytes::complete::take;
@@ -32,6 +32,7 @@ struct ParsedExtensions {
     supported_versions: Option<SupportedVersionsClientHello>,
     key_share: Option<KeyShareClientHello>,
     supported_groups: Option<ArrayVec<NamedGroup, 5>>,
+    signature_algorithms: Option<ArrayVec<SignatureScheme, 2>>,
     srtp_profiles: Option<ArrayVec<SrtpProfileId, 3>>,
 }
 
@@ -152,7 +153,8 @@ impl ClientHello {
                             Some(SupportedGroupsExtension::parse(data)?.1.groups);
                     }
                     ExtensionType::SignatureAlgorithms => {
-                        SignatureAlgorithmsExtension::parse(data)?;
+                        let (_, listed) = SignatureAlgorithmsExtension::parse(data)?;
+                        parsed.signature_algorithms = Some(listed.supported_signature_algorithms);
                     }
                     ExtensionType::UseSrtp => {
                         parsed.srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
@@ -194,6 +196,11 @@ impl ClientHello {
 
     pub fn supported_groups(&self) -> Option<&ArrayVec<NamedGroup, 5>> {
         self.parsed_extensions.supported_groups.as_ref()
+    }
+
+    /// Those that we know.
+    pub fn signature_algorithms(&self) -> Option<&ArrayVec<SignatureScheme, 2>> {
+        self.parsed_extensions.signature_algorithms.as_ref()
     }
 
     pub fn srtp_profiles(&self) -> Option<&ArrayVec<SrtpProfileId, 3>> {

@@ -144,6 +144,7 @@ fn of_certificate(error: &CertificateError) -> u8 {
             ILLEGAL_PARAMETER
         }
         ParseFailed
+        | ChainTooLong
         | MissingEcCurveParameter
         | InvalidEcCurveParameter
         | InvalidSubjectPublicKey => BAD_CERTIFICATE,
@@ -188,7 +189,9 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | ServerSelectedDisallowedDtls13CipherSuite(_)
         | ServerSelectedDisallowedSrtpProfile(_)
         | ClientHelloMustOfferNullCompression
+        | ServerMustSelectOneSrtpProfile
         | KeyShareOfUnlistedGroup(_)
+        | RepeatedKeyShare(_)
         | InvalidCookieInClientHello
         | InvalidLegacyCookieInClientHello
         | CannotSendSecondHelloRetryRequest

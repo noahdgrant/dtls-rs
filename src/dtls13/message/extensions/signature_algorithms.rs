@@ -1,6 +1,7 @@
 use crate::buffer::Buf;
 use crate::crypto::CryptoProvider;
 use crate::types::SignatureScheme;
+use crate::util::push_once;
 use arrayvec::ArrayVec;
 use nom::Err;
 use nom::IResult;
@@ -38,8 +39,7 @@ impl SignatureAlgorithmsExtension {
         while !current_input.is_empty() {
             let (rest, scheme) = SignatureScheme::parse(current_input)?;
             if scheme.is_supported() {
-                algorithms
-                    .try_push(scheme)
+                push_once(&mut algorithms, scheme)
                     .map_err(|_| Err::Failure(Error::new(current_input, ErrorKind::LengthValue)))?;
             }
             current_input = rest;
@@ -107,28 +107,17 @@ mod tests {
     }
 
     #[test]
-    fn too_many_supported_signature_algorithms_are_rejected() {
-        let mut bytes = Vec::new();
-        let supported = SignatureScheme::supported();
-        let count = supported.len() + 1;
-        bytes.extend_from_slice(&(count as u16 * 2).to_be_bytes());
-        for _ in 0..count {
-            bytes.extend_from_slice(
-                &SignatureScheme::ECDSA_SECP256R1_SHA256
-                    .as_u16()
-                    .to_be_bytes(),
-            );
-        }
-
-        let result = SignatureAlgorithmsExtension::parse(&bytes);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "too many supported signature algorithms should fail with LengthValue"
+    fn a_repeated_signature_algorithm_counts_once() {
+        let (p256, p384) = (
+            SignatureScheme::ECDSA_SECP256R1_SHA256,
+            SignatureScheme::ECDSA_SECP384R1_SHA384,
         );
+        let mut schemes = vec![p384; 40];
+        schemes.push(p256);
+        let mut bytes = (schemes.len() as u16 * 2).to_be_bytes().to_vec();
+        bytes.extend(schemes.iter().flat_map(|one| one.as_u16().to_be_bytes()));
+        let (_, parsed) = SignatureAlgorithmsExtension::parse(&bytes).unwrap();
+        assert_eq!(parsed.supported_signature_algorithms[..], [p384, p256]);
     }
 
     #[test]
