@@ -1,5 +1,6 @@
 use super::super::{SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec};
 use crate::buffer::Buf;
+use crate::util::push_once;
 use nom::Err;
 use nom::IResult;
 use nom::bytes::complete::take;
@@ -27,10 +28,9 @@ impl SignatureAlgorithmsExtension {
         // Parse algorithms, filtering to only keep supported ones
         while !current_input.is_empty() {
             let (rest, alg) = SignatureAndHashAlgorithm::parse(current_input)?;
-            // Only keep supported signature+hash combinations
+            // Only keep supported signature+hash combinations, and each of them once
             if alg.is_supported() {
-                algorithms
-                    .try_push(alg)
+                push_once(&mut algorithms, alg)
                     .map_err(|_| Err::Failure(Error::new(current_input, ErrorKind::LengthValue)))?;
             }
             current_input = rest;
@@ -117,7 +117,7 @@ mod tests {
     }
 
     #[test]
-    fn too_many_supported_signature_algorithms_are_rejected() {
+    fn a_supported_signature_algorithm_that_comes_again_counts_once() {
         let mut bytes = Vec::new();
         let count = SignatureAndHashAlgorithm::supported().len() + 1;
         bytes.extend_from_slice(&(count as u16 * 2).to_be_bytes());
@@ -129,14 +129,13 @@ mod tests {
             );
         }
 
-        let result = SignatureAlgorithmsExtension::parse(&bytes);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "too many supported signature algorithms should fail with LengthValue"
+        let (_, extension) = SignatureAlgorithmsExtension::parse(&bytes).unwrap();
+        assert_eq!(
+            extension.supported_signature_algorithms.as_slice(),
+            [SignatureAndHashAlgorithm::new(
+                HashAlgorithm::SHA256,
+                SignatureAlgorithm::ECDSA
+            )]
         );
     }
 

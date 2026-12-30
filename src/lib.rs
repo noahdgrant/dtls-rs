@@ -1859,6 +1859,9 @@ mod test {
             0x00, // Uncompressed.
             0x00, // Uncompressed.
         ]);
+        extensions.extend_from_slice(&[0x00, 0x0D]); // signature_algorithms, which the suite needs
+        extensions.extend_from_slice(&[0x00, 0x04]); // extension body length
+        extensions.extend_from_slice(&[0x00, 0x02, 0x04, 0x03]); // ecdsa_secp256r1_sha256
         extensions.extend_from_slice(&[0x00, 0x17]); // extended_master_secret
         extensions.extend_from_slice(&[0x00, 0x00]); // empty extension body
 
@@ -1907,6 +1910,9 @@ mod test {
             0x00, // Uncompressed.
             0xFF, // Unknown/private point format.
         ]);
+        extensions.extend_from_slice(&[0x00, 0x0D]); // signature_algorithms, which the suite needs
+        extensions.extend_from_slice(&[0x00, 0x04]); // extension body length
+        extensions.extend_from_slice(&[0x00, 0x02, 0x04, 0x03]); // ecdsa_secp256r1_sha256
         extensions.extend_from_slice(&[0x00, 0x17]); // extended_master_secret
         extensions.extend_from_slice(&[0x00, 0x00]); // empty extension body
 

@@ -169,6 +169,7 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         // RFC 8446, section 4.1.1
         NoMutuallyAcceptableCipherSuite
         | NoCommonCipherSuite
+        | NoCommonSignatureAlgorithm
         | NoCommonKeyExchangeGroup
         | UnsupportedKeyExchangeAlgorithm
         | ExtendedMasterSecretNotNegotiated

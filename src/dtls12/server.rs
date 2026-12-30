@@ -27,7 +27,7 @@ use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::client::LocalEvent;
-use crate::dtls12::context::{AuthMode, PreSharedKey};
+use crate::dtls12::context::{AuthMode, CryptoContext, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
@@ -36,7 +36,7 @@ use crate::dtls12::message::{ClientCertificateType, CompressionMethod, ContentTy
 use crate::dtls12::message::{CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
 use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
-use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
+use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
 use crate::failure::ILLEGAL_PARAMETER;
 use crate::records::MAX_CONTENT;
@@ -148,8 +148,8 @@ struct Chosen {
     answer: Answer,
     /// The groups of the client, if it named any
     groups: Option<NamedGroupVec>,
-    /// The signature algorithms of the client, if it named any
-    algorithms: Option<SignatureAndHashAlgorithmVec>,
+    /// What we sign our key share with, if the suite has a certificate or key
+    signature: Option<SignatureAndHashAlgorithm>,
     /// Those that our CertificateRequest lists, if we ask for a certificate
     requested: Option<SignatureAndHashAlgorithmVec>,
 }
@@ -688,9 +688,16 @@ impl AwaitHello {
             .map(|auth| auth.choose_types(ch.certificate_types(), ask_client));
         let has_common_type = !matches!(certificate_types, Some(Err(_)));
 
+        // We also have to sign in a way that the client can check (RFC 5246, section 7.4.3). One that
+        // names none can only check SHA-1 (section 7.4.1.4.1), which we do not have.
+        let crypto = server.engine.crypto_context();
+        let theirs = ch.signature_algorithms();
+        let signature = theirs.and_then(|theirs| choose_signature(theirs, crypto));
+
         // Client offered suites; we pick per client order intersecting allowed and server key compatibility.
         // One with CBC is only taken if there is no other, whatever the client prefers.
         let mut selected: Option<Dtls12CipherSuite> = None;
+        let mut lacks_only_signature = false;
         for s in ch.cipher_suites.iter() {
             if s.is_cbc() && selected.is_some() {
                 continue;
@@ -702,7 +709,12 @@ impl AwaitHello {
                 .is_cipher_suite_compatible(*s);
             let has_usable_kx = !s.has_ecc() || has_common_group;
             let has_usable_type = s.is_psk() || has_common_type;
+            let has_usable_signature = s.is_psk() || signature.is_some();
             if is_allowed && is_compatible && has_usable_kx && has_usable_type {
+                if !has_usable_signature {
+                    lacks_only_signature = true;
+                    continue;
+                }
                 selected = Some(*s);
                 if !s.is_cbc() {
                     break;
@@ -715,7 +727,10 @@ impl AwaitHello {
                 return Err(Failure::with_alert(refusal.alert, refusal.error));
             }
             // RFC 5246, section 7.4.1.3.
-            let error = crate::SecurityError::NoMutuallyAcceptableCipherSuite;
+            let error = match lacks_only_signature {
+                true => crate::SecurityError::NoCommonSignatureAlgorithm,
+                false => crate::SecurityError::NoMutuallyAcceptableCipherSuite,
+            };
             return Err(Failure::with_alert(HANDSHAKE_FAILURE, error));
         };
 
@@ -789,11 +804,10 @@ impl AwaitHello {
         };
 
         // If the client has to sign, it does so with one of the algorithms that we list.
-        let algorithms = ch.signature_algorithms().cloned();
         let asks = !cs.is_psk() && server.engine.config().require_client_certificate();
         let requested = asks.then(|| {
             let ours = server.engine.crypto_context().signature_algorithms();
-            requested_signature_algorithms(algorithms.as_ref(), ours)
+            select_certificate_request_sig_algs(ch.signature_algorithms(), &ours)
         });
         let signed = requested.as_deref().unwrap_or_default();
         server.engine.run_transcript(signed.iter().map(|a| a.hash));
@@ -814,7 +828,7 @@ impl AwaitHello {
                 point_formats,
             },
             groups: ch.supported_groups().cloned(),
-            algorithms,
+            signature,
             requested,
         }))
     }
@@ -877,27 +891,8 @@ impl Chosen {
         let selected_named_group =
             negotiate_named_group(server.engine.config(), self.groups.as_ref())?;
 
-        // Select signature/hash for SKE by intersecting client's list
-        // with our key type, preferring the key's native hash algorithm.
-        // unwrap: ServerKeyExchange signature only needed for certificate-based suites
-        let selected_signature = select_ske_signature_algorithm(
-            self.algorithms.as_ref(),
-            server
-                .engine
-                .crypto_context()
-                .signature_algorithm()
-                .unwrap(),
-            server
-                .engine
-                .crypto_context()
-                .private_key_default_hash_algorithm()
-                .unwrap(),
-            server
-                .engine
-                .crypto_context()
-                .private_key_supported_hash_algorithms()
-                .as_slice(),
-        );
+        // unwrap: a suite with a certificate or key is only chosen with one
+        let selected_signature = self.signature.unwrap();
 
         debug!(
             "ServerKeyExchange params: group={:?}, signature_alg={:?}",
@@ -1439,47 +1434,26 @@ fn handshake_serialize_certificate_request(
     Ok(())
 }
 
-fn select_ske_signature_algorithm(
-    client_algs: Option<&SignatureAndHashAlgorithmVec>,
-    our_sig: SignatureAlgorithm,
-    our_hash: HashAlgorithm,
-    supported_hashes: &[HashAlgorithm],
-) -> SignatureAndHashAlgorithm {
-    // Prefer the key's native hash first, then fall back to the other
-    let hash_pref = match our_hash {
+/// The first of what our key can sign with that the client can check: the hash of the key itself, and then
+/// the other. `None` if there is none, or if we have no key of a type that the client takes.
+fn choose_signature(
+    theirs: &SignatureAndHashAlgorithmVec,
+    crypto: &CryptoContext,
+) -> Option<SignatureAndHashAlgorithm> {
+    let signature = crypto.signature_algorithm()?;
+    let hashes = match crypto.private_key_default_hash_algorithm()? {
         HashAlgorithm::SHA384 => [HashAlgorithm::SHA384, HashAlgorithm::SHA256],
         _ => [HashAlgorithm::SHA256, HashAlgorithm::SHA384],
     };
-
-    if let Some(list) = client_algs {
-        for h in hash_pref.iter() {
-            // Only consider hash algorithms the backend can actually sign with
-            if !supported_hashes.contains(h) {
-                continue;
-            }
-            if let Some(chosen) = list
-                .iter()
-                .find(|alg| alg.signature == our_sig && alg.hash == *h)
-            {
-                return *chosen;
-            }
-        }
-    }
-
-    // Fallback: use the key's native hash
-    SignatureAndHashAlgorithm::new(our_hash, our_sig)
+    let ours = crypto.private_key_supported_hash_algorithms();
+    hashes
+        .into_iter()
+        .filter(|hash| ours.contains(hash))
+        .map(|hash| SignatureAndHashAlgorithm::new(hash, signature))
+        .find(|algorithm| theirs.contains(algorithm))
 }
 
-/// The signature algorithms that a CertificateRequest lists: those of the client that we have, or all that
-/// we have if there are none.
-fn requested_signature_algorithms(
-    theirs: Option<&SignatureAndHashAlgorithmVec>,
-    ours: SignatureAndHashAlgorithmVec,
-) -> SignatureAndHashAlgorithmVec {
-    let both = select_certificate_request_sig_algs(theirs, &ours);
-    if both.is_empty() { ours } else { both }
-}
-
+/// The signature algorithms of the client that we have, for a CertificateRequest.
 fn select_certificate_request_sig_algs(
     client_algs: Option<&SignatureAndHashAlgorithmVec>,
     ours: &[SignatureAndHashAlgorithm],
@@ -1502,6 +1476,7 @@ fn select_certificate_request_sig_algs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dtls12::message::SignatureAlgorithm;
 
     fn named_group_vec(groups: &[NamedGroup]) -> NamedGroupVec {
         let mut out = NamedGroupVec::new();
