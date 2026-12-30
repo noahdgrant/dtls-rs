@@ -216,6 +216,18 @@ broken = '&session_hash[..0]'
 # DTLS 1.2: what the hellos agree on
 
 [[check]]
+name = "12-client-hello-comes-first"
+what = "A client takes nothing before its own hello"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["before_start::a_client_of_12_drops_what_comes_before_its_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'so nothing before that is an answer.'
+code = 'self.state == State::SendClientHello'
+broken = 'false'
+
+[[check]]
 name = "12-client-version"
 what = "The client refuses a ServerHello of another version"
 rfc = "RFC 5246, section 7.4.1.3"
@@ -3040,6 +3052,18 @@ code = 'provider.has_hash(scheme.hash_algorithm())'
 broken = '{ let _ = (provider, scheme); true }'
 
 # DTLS 1.3: what the hellos agree on
+
+[[check]]
+name = "13-client-hello-comes-first"
+what = "A client takes nothing before its own hello"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["before_start::a_client_of_13_drops_what_comes_before_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'so nothing before that is an answer.'
+code = 'self.state == State::SendClientHello'
+broken = 'false'
 
 [[check]]
 name = "13-client-version"
