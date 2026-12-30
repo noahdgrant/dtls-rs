@@ -1,5 +1,6 @@
 use crate::SrtpProfile;
 use crate::buffer::Buf;
+use crate::util::push_once;
 use arrayvec::ArrayVec;
 use nom::bytes::complete::take;
 use nom::error::{Error, ErrorKind};
@@ -106,22 +107,12 @@ impl UseSrtpExtension {
 
         while profiles_rest.len() >= 2 {
             let profile_input = profiles_rest;
-            let (rest, value) = be_u16(profile_input)?;
-            profiles_rest = rest;
-            match value {
-                0x0001 => profiles
-                    .try_push(SrtpProfileId::SRTP_AES128_CM_SHA1_80)
-                    .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?,
-                0x0007 => profiles
-                    .try_push(SrtpProfileId::SRTP_AEAD_AES_128_GCM)
-                    .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?,
-                0x0008 => profiles
-                    .try_push(SrtpProfileId::SRTP_AEAD_AES_256_GCM)
-                    .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?,
-                _ => {
-                    // Unknown SRTP profile: skip
-                }
-            }
+            (profiles_rest, _) = be_u16(profile_input)?;
+            let Ok((_, profile)) = SrtpProfileId::parse(profile_input) else {
+                continue;
+            };
+            push_once(&mut profiles, profile)
+                .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?;
         }
         if !profiles_rest.is_empty() {
             return Err(Err::Failure(Error::new(
@@ -220,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn too_many_supported_srtp_profiles_are_rejected() {
+    fn a_supported_srtp_profile_that_comes_again_counts_once() {
         let bytes = [
             0x00, 0x08, // Four profile IDs.
             0x00, 0x01, // SRTP_AES128_CM_SHA1_80.
@@ -230,15 +221,12 @@ mod tests {
             0x00, // Empty MKI.
         ];
 
-        let err = UseSrtpExtension::parse(&bytes).unwrap_err();
+        let (_, extension) = UseSrtpExtension::parse(&bytes).unwrap();
 
-        assert!(matches!(
-            err,
-            Err::Failure(Error {
-                code: ErrorKind::LengthValue,
-                ..
-            })
-        ));
+        assert_eq!(
+            extension.profiles.as_slice(),
+            [SrtpProfileId::SRTP_AES128_CM_SHA1_80]
+        );
     }
 
     #[test]

@@ -2199,6 +2199,68 @@ code = 'self.has_closed || self.has_ended'
 broken = 'self.has_closed'
 
 [[check]]
+name = "12-signature-in-common"
+what = "A server has a certificate suite only if the client can check its signature"
+rfc = "RFC 5246, section 7.4.3"
+tests = [
+    "refusals::dtls12::signatures::a_server_refuses_a_client_that_cannot_check_its_signature",
+    "refusals::dtls12::signatures::a_client_with_a_pre_shared_key_need_not_check_a_signature",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 's.is_psk() || signature.is_some()'
+broken = 'true'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'self.signature.unwrap()'
+broken = 'self.signature.unwrap_or(SignatureAndHashAlgorithm::from_u16(0x0403))'
+
+[[check]]
+name = "12-signature-in-common/without-extension"
+what = "A client that names no algorithm gets a signature with SHA-256"
+rfc = "RFC 5246, section 7.4.1.4.1"
+tests = [
+    "refusals::dtls12::signatures::a_server_refuses_a_client_that_cannot_check_its_signature",
+    "refusals::dtls12::signatures::a_client_with_a_pre_shared_key_need_not_check_a_signature",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'theirs.and_then(|theirs| choose_signature(theirs, crypto))'
+broken = 'theirs.map_or(Some(SignatureAndHashAlgorithm::from_u16(0x0403)), |theirs| choose_signature(theirs, crypto))'
+
+[[check]]
+name = "12-signature-in-common/any-list"
+what = "Any list will do, whatever is in it"
+rfc = "RFC 5246, section 7.4.1.4.1"
+tests = ["refusals::dtls12::signatures::a_server_refuses_a_client_that_cannot_check_its_signature"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'theirs.contains(algorithm)'
+broken = '(theirs.contains(algorithm) || theirs.is_empty())'
+
+[[check]]
+name = "12-repeated-value"
+what = "A value that comes again in a list counts once"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = [
+    "refusals::dtls12::repeated::a_cipher_suite_of_a_client_may_come_again",
+    "refusals::dtls12::repeated::a_compression_method_of_a_client_may_come_again",
+    "refusals::dtls12::repeated::a_group_of_a_client_may_come_again",
+    "refusals::dtls12::repeated::a_signature_algorithm_of_a_client_may_come_again",
+    "refusals::dtls12::repeated::an_srtp_profile_of_a_client_may_come_again",
+    "refusals::dtls12::repeated::what_a_server_requests_may_come_again",
+]
+
+[[check.places]]
+file = "src/util.rs"
+code = 'list.contains(&value)'
+broken = 'false'
+
+[[check]]
 name = "12-point-formats"
 what = "A client has the uncompressed point format"
 rfc = "RFC 8422, section 5.1.2"

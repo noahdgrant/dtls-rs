@@ -488,6 +488,9 @@ pub enum SecurityError {
     UnaskedExtension(u16),
     /// No mutually acceptable cipher suite was found.
     NoMutuallyAcceptableCipherSuite,
+    /// The client can check no signature that the server can make with its key, and the two have no cipher
+    /// suite in common that goes without (RFC 5246, section 7.4.3, and RFC 8446, section 4.4.3).
+    NoCommonSignatureAlgorithm,
     /// A DTLS 1.3 ClientHello did not contain a recognized DTLS 1.3 version.
     ClientHelloMissingDtls13SupportedVersions,
     /// A DTLS 1.3 ClientHello has more or less than null compression.
@@ -1241,6 +1244,7 @@ impl fmt::Display for SecurityError {
             Self::NoMutuallyAcceptableCipherSuite => {
                 write!(f, "no mutually acceptable cipher suite")
             }
+            Self::NoCommonSignatureAlgorithm => write!(f, "no common signature algorithm"),
             Self::ClientHelloMissingDtls13SupportedVersions => {
                 write!(f, "ClientHello missing DTLS 1.3 supported_versions")
             }
