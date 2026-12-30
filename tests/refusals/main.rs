@@ -3,6 +3,7 @@
 
 #![cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 
+mod both_versions;
 mod dtls12;
 mod dtls13;
 mod hashes;

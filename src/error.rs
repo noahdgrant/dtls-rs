@@ -443,6 +443,9 @@ pub enum SecurityError {
     UnsupportedServerVersion(ProtocolVersion),
     /// A client offered an unsupported protocol version.
     UnsupportedClientVersion(ProtocolVersion),
+    /// The server has DTLS 1.3 as we do, but took 1.2. So the ClientHello that it got is not ours
+    /// (RFC 8446, section 4.1.3).
+    Downgrade,
     /// A server selected an unsupported DTLS 1.2 compression method.
     UnsupportedServerCompression(CompressionMethod),
     /// A client did not offer null compression.
@@ -1164,6 +1167,9 @@ impl fmt::Display for SecurityError {
                     f,
                     "unsupported compression method from server: {compression:?}"
                 )
+            }
+            Self::Downgrade => {
+                write!(f, "the server took DTLS 1.2, though both sides have 1.3")
             }
             Self::UnsupportedClientCompression => {
                 write!(f, "client did not offer null compression")

@@ -626,6 +626,10 @@ impl Dtls {
     /// During the handshake, the peer's leaf certificate is surfaced via
     /// [`Output::PeerCert`]. It is up to the application to validate that
     /// certificate according to its security policy.
+    ///
+    /// Only for an application that has DTLS 1.2 and nothing else. One that takes both versions at
+    /// one address uses [`new_auto`](Self::new_auto): only then does each side notice if both have
+    /// DTLS 1.3 and somebody between them made them take 1.2 (RFC 8446, section 4.1.3).
     pub fn new_12(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -717,6 +721,10 @@ impl Dtls {
     /// Use [`new_13`](Self::new_13) for a hybrid-only group configuration.
     /// If the configuration only enables PSK DTLS 1.2
     /// suites, `new_auto` delegates to the DTLS 1.2 PSK state machine.
+    ///
+    /// Two sides that both have DTLS 1.3 do not connect with 1.2. A server that takes 1.2 says in its
+    /// random that it has 1.3, and a client then ends the handshake with [`SecurityError::Downgrade`]
+    /// (RFC 8446, section 4.1.3).
     pub fn new_auto(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -1079,12 +1087,14 @@ impl Dtls {
         let use_psk =
             config.psk().is_some() && buffered.iter().any(|p| client_hello_wants_psk(p, &config));
 
+        let has_dtls13 = config.dtls13_cipher_suites().next().is_some();
         let mut server12 = if use_psk {
             Server12::new_psk(config, now)
         } else {
             Server12::new(config, cert, now)
         };
         server12.set_handshake_deadline(deadline);
+        server12.set_has_dtls13(has_dtls13);
         server12.handle_timeout(now)?;
 
         self.inner = Some(Inner::Server12(server12));
