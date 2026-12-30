@@ -320,8 +320,11 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt;
+
+use crate::buffer::Buf;
 
 // Shared types used by both DTLS versions
 mod types;
@@ -960,7 +963,10 @@ impl Dtls {
                     Err(Error::Dtls12Fallback) => {
                         // The 1.3 engine cleanly rejected a ClientHello
                         // that did not offer DTLS 1.3 in supported_versions.
-                        self.handle_pending_auto_server()
+                        for datagram in self.become_server_12()? {
+                            self.handle_packet(&datagram)?;
+                        }
+                        Ok(())
                     }
                     Err(e) => Err(e),
                 }
@@ -1042,9 +1048,13 @@ impl Dtls {
         }
     }
 
-    /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, replaying
-    /// all buffered packets from the Server13.
-    fn handle_pending_auto_server(&mut self) -> Result<(), Error> {
+    /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, which
+    /// has to be given the datagrams that this returns: all that the Server13 has buffered.
+    ///
+    /// Not inlined: the parts of a session take kilobytes of stack while they are moved, and
+    /// [`Self::handle_packet`] would need them for every datagram.
+    #[inline(never)]
+    fn become_server_12(&mut self) -> Result<VecDeque<Buf>, Error> {
         // Take buffered packets and last_now from the Server13 before replacing it.
 
         // unwrap: is ok, because we can only be here if the inner is a Server13.
@@ -1071,11 +1081,7 @@ impl Dtls {
         server12.handle_timeout(now)?;
 
         self.inner = Some(Inner::Server12(server12));
-
-        for p in &buffered {
-            self.handle_packet(p)?;
-        }
-        Ok(())
+        Ok(buffered)
     }
 
     /// Poll for pending output from the DTLS engine.
