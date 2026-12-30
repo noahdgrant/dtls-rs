@@ -1775,6 +1775,19 @@ code = 'None'
 broken = 'break'
 
 [[check]]
+name = "auto-unreadable/version-of-the-record"
+what = "A message of DTLS 1.2 tells the version in a record that has another one"
+rfc = "RFC 6347, section 4.1"
+tests = [
+  "refusals::version_unknown::what_cannot_be_read_does_not_tell_the_version",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'first_plain(record, *version).is_some()'
+broken = 'true'
+
+[[check]]
 name = "auto-in-parts"
 what = "The client of the version does not get the parts that came before"
 rfc = "RFC 9147, section 5.5, and RFC 6347, section 4.2.3"
@@ -1903,8 +1916,8 @@ tests = [
 
 [[check.places]]
 file = "src/auto.rs"
-code = 'self.next_number += 1'
-broken = 'self.next_number += 0'
+code = '*next_number += 1'
+broken = '*next_number += 0'
 
 [[check]]
 name = "auto-hello-number/not-sent"
@@ -1918,6 +1931,20 @@ tests = [
 file = "src/timer.rs"
 after = 'if matches!(self.flight, Timeout::Armed(_)) {'
 code = 'self.flight = Timeout::Unarmed'
+broken = '{}'
+
+[[check]]
+name = "auto-hello-number/repeat-at-the-version"
+what = "The client of the version does not repeat a ClientHello whose last repeat had not gone"
+rfc = "RFC 6347, section 4.2.4"
+tests = [
+  "refusals::version_unknown::the_client_of_the_version_goes_on_to_repeat_the_client_hello",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+after = 'timers.start_handshake(last_now);'
+code = 'timers.flight_sent(last_now)'
 broken = '{}'
 
 [[check]]
@@ -2780,17 +2807,6 @@ broken = '{ let _ = (provider, scheme); true }'
 # DTLS 1.3: what the hellos agree on
 
 [[check]]
-name = "13-client-legacy-version"
-what = "The client refuses a ServerHello with another legacy version"
-rfc = "RFC 9147, section 5.4"
-tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
-
-[[check.places]]
-file = "src/dtls13/client.rs"
-code = 'server_hello.legacy_version != ProtocolVersion::DTLS1_2'
-broken = 'false'
-
-[[check]]
 name = "13-client-version"
 what = "The client refuses a ServerHello that does not select DTLS 1.3"
 rfc = "RFC 8446, section 4.2.1"
@@ -2799,7 +2815,7 @@ tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
 [[check.places]]
 file = "src/dtls13/client.rs"
 code = 'check_version(client, server_hello, error)?'
-broken = '{ let _ = error; }'
+broken = '{ if is_retry { check_version(client, server_hello, error)? } }'
 
 [[check]]
 name = "13-client-retry-version"
@@ -2809,8 +2825,8 @@ tests = ["refusals::dtls13::a_client_refuses_a_wrong_retry"]
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'check_version(client, server_hello, SecurityError::HrrDidNotSelectDtls13)?'
-broken = '()'
+code = 'check_version(client, server_hello, error)?'
+broken = '{ if !is_retry { check_version(client, server_hello, error)? } }'
 
 [[check]]
 name = "13-client-compression"
@@ -2855,8 +2871,7 @@ tests = ["refusals::dtls13::a_client_refuses_a_wrong_retry"]
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-after = 'if server_hello.is_hello_retry_request() {'
-code = 'client.hello_retry'
+code = 'is_retry && client.hello_retry'
 broken = 'false'
 
 [[check]]
@@ -2891,6 +2906,139 @@ tests = ["refusals::dtls13::neither_side_takes_an_extension_twice"]
 file = "src/dtls13/message/encrypted_extensions.rs"
 code = 'existing.extension_type == ext.extension_type'
 broken = 'false'
+
+[[check]]
+name = "13-client-ignores-legacy-version"
+what = "The client refuses another legacy version"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::dtls13::a_client_ignores_the_legacy_version"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'is_retry && client.hello_retry'
+broken = '(is_retry && client.hello_retry) || server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+
+[[check]]
+name = "13-client-compression/retry"
+what = "It takes compression in a HelloRetryRequest"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.legacy_compression_method != CompressionMethod::Null'
+broken = '!is_retry && server_hello.legacy_compression_method != CompressionMethod::Null'
+
+[[check]]
+name = "13-client-session-id"
+what = "The client refuses a session ID that it did not send"
+rfc = "RFC 8446, section 4.1.3"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!server_hello.legacy_session_id.is_empty()'
+broken = 'is_retry && !server_hello.legacy_session_id.is_empty()'
+
+[[check]]
+name = "13-client-session-id/retry"
+what = "It takes one in a HelloRetryRequest"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = '!server_hello.legacy_session_id.is_empty()'
+broken = '!is_retry && !server_hello.legacy_session_id.is_empty()'
+
+[[check]]
+name = "13-client-retry-same-group"
+what = "The client refuses a HelloRetryRequest for a key share that it has sent"
+rfc = "RFC 8446, section 4.2.8"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'sent == Some(group)'
+broken = 'false'
+
+[[check]]
+name = "13-client-retry-changes-nothing"
+what = "The client refuses a HelloRetryRequest that changes nothing"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'client.saved_cookie.is_none()'
+broken = 'false'
+
+[[check]]
+name = "13-client-extension"
+what = "The client refuses an extension that a ServerHello must not have"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_extension_that_a_message_must_not_have"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.misplaced()'
+broken = 'server_hello.misplaced().filter(|_| is_retry)'
+
+[[check]]
+name = "13-client-extension/retry"
+what = "It takes one in a HelloRetryRequest"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.misplaced()'
+broken = 'server_hello.misplaced().filter(|_| !is_retry)'
+
+[[check]]
+name = "13-client-extension/cookie"
+what = "It takes a cookie in a ServerHello"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_extension_that_a_message_must_not_have"]
+
+[[check.places]]
+file = "src/dtls13/message/server_hello.rs"
+after = 'let is_right = match ext.extension_type {'
+code = 'random.bytes == HRR_RANDOM'
+broken = 'true'
+
+[[check]]
+name = "13-client-extension/encrypted"
+what = "It takes one that EncryptedExtensions must not have"
+rfc = "RFC 8446, section 4.3.1"
+tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_extension_that_a_message_must_not_have"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'ee.misplaced()'
+broken = 'ee.misplaced().filter(|_| false)'
+
+[[check]]
+name = "13-client-extension/known"
+what = "One that belongs in another message gets the alert for one that was not asked for"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_extension_that_a_message_must_not_have"]
+
+[[check.places]]
+file = "src/dtls13/message/extension.rs"
+code = 'self.is_supported() || is_of_12'
+broken = 'false && is_of_12'
+
+[[check]]
+name = "13-client-extension/known-of-12"
+what = "One of DTLS 1.2 gets it"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_extension_that_a_message_must_not_have"]
+
+[[check.places]]
+file = "src/dtls13/message/extension.rs"
+code = 'self.is_supported() || is_of_12'
+broken = 'self.is_supported() || (is_of_12 && false)'
 
 [[check]]
 name = "13-server-legacy-version"
@@ -3979,7 +4127,7 @@ tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_srtp_profile_that_
 
 [[check.places]]
 file = "src/failure.rs"
-after = 'UnexpectedUseSrtpExtension =>'
+after = 'UnexpectedUseSrtpExtension | ExtensionNotRequested(_) =>'
 code = 'UNSUPPORTED_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
 

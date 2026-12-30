@@ -1,3 +1,4 @@
+use crate::SecurityError;
 use crate::buffer::Buf;
 use core::{fmt, ops::Range};
 use nom::{IResult, bytes::complete::take, number::complete::be_u16};
@@ -116,6 +117,20 @@ impl ExtensionType {
     /// Returns true if this extension type is supported by this implementation.
     pub fn is_supported(&self) -> bool {
         Self::supported().contains(self)
+    }
+
+    /// Refuse this in an answer of the peer that may only have others. One that we know belongs in another
+    /// message, and we have asked for no other (RFC 8446, section 4.2).
+    pub fn refuse(self) -> SecurityError {
+        // An offer of both versions has these three for DTLS 1.2.
+        let is_of_12 = matches!(
+            self,
+            Self::EcPointFormats | Self::ExtendedMasterSecret | Self::RenegotiationInfo
+        );
+        if self.is_supported() || is_of_12 {
+            return SecurityError::ExtensionInWrongMessage(self.0);
+        }
+        SecurityError::ExtensionNotRequested(self.0)
     }
 
     /// Supported extension types that this DTLS 1.3 implementation handles.

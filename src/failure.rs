@@ -177,7 +177,7 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | RenegotiationInfoNotAcknowledged
         | RenegotiationInfoNotEmpty => HANDSHAKE_FAILURE,
         UncompressedPointFormatMissing => ILLEGAL_PARAMETER, // RFC 8422, section 5.1.2
-        // RFC 8446, sections 4.1.2 to 4.1.4, 4.2.8 and 4.4.3, RFC 9147, sections 5.1 and 5.3, and RFC 5764,
+        // RFC 8446, sections 4.1.2 to 4.1.4, 4.2, 4.2.8 and 4.4.3, RFC 9147, sections 5.1 and 5.3, and RFC 5764,
         // section 4.1.1
         Downgrade
         | UnsupportedServerCompression(_)
@@ -192,8 +192,12 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | InvalidLegacyCookieInClientHello
         | CannotSendSecondHelloRetryRequest
         | HrrSelectedDisallowedCipherSuite
+        | HrrChangesNothing
+        | HrrSelectedWrongGroup(_)
         | CipherSuiteChangedAfterRetry(_)
         | ServerHelloCompressionMustBeNull
+        | ServerHelloSessionIdNotEchoed
+        | ExtensionInWrongMessage(_)
         | ServerKeyShareGroupMismatch { .. }
         | SignatureSchemeNotOffered(_)
         | SignatureAlgorithmMismatch { .. }
@@ -208,13 +212,13 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         UnsupportedServerVersion(_)
         | UnsupportedClientVersion(_)
         | ClientHelloLegacyVersionNotDtls12
-        | ServerHelloLegacyVersionNotDtls12
         | ClientHelloMissingDtls13SupportedVersions
         | HrrDidNotSelectDtls13
         | ServerDidNotNegotiateDtls13 => PROTOCOL_VERSION,
         ServerMissingKeyShare => MISSING_EXTENSION, // RFC 8446, section 9.2
-        UnexpectedUseSrtpExtension => UNSUPPORTED_EXTENSION, // RFC 8446, section 4.2
-        UnaskedExtension(_) => UNSUPPORTED_EXTENSION,        // RFC 5246, section 7.4.1.4
+        // RFC 8446, section 4.2
+        UnexpectedUseSrtpExtension | ExtensionNotRequested(_) => UNSUPPORTED_EXTENSION,
+        UnaskedExtension(_) => UNSUPPORTED_EXTENSION, // RFC 5246, section 7.4.1.4
         EncryptionLimit => INTERNAL_ERROR,
     };
     Some(alert)

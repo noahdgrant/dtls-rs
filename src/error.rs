@@ -490,8 +490,6 @@ pub enum SecurityError {
     NoMutuallyAcceptableCipherSuite,
     /// A DTLS 1.3 ClientHello did not use the required DTLS 1.2 legacy version.
     ClientHelloLegacyVersionNotDtls12,
-    /// A DTLS 1.3 ServerHello did not use the required DTLS 1.2 legacy version.
-    ServerHelloLegacyVersionNotDtls12,
     /// A DTLS 1.3 ClientHello did not contain a recognized DTLS 1.3 version.
     ClientHelloMissingDtls13SupportedVersions,
     /// A ClientHello did not offer null compression.
@@ -512,10 +510,21 @@ pub enum SecurityError {
     HrrSelectedDisallowedCipherSuite,
     /// After a HelloRetryRequest, the peer goes on with another cipher suite than the one in it.
     CipherSuiteChangedAfterRetry(Dtls13CipherSuite),
+    /// A HelloRetryRequest asks for nothing that would change the ClientHello.
+    HrrChangesNothing,
+    /// A HelloRetryRequest asks for a key share of a group that the client did not offer, or that it sent a
+    /// key share of.
+    HrrSelectedWrongGroup(NamedGroup),
     /// A HelloRetryRequest did not select DTLS 1.3.
     HrrDidNotSelectDtls13,
-    /// A ServerHello selected a non-null compression method.
+    /// A ServerHello or a HelloRetryRequest selected a non-null compression method.
     ServerHelloCompressionMustBeNull,
+    /// The session ID in a ServerHello or a HelloRetryRequest is not the empty one of the ClientHello.
+    ServerHelloSessionIdNotEchoed,
+    /// The peer answered with an extension that was not asked for. This is its type.
+    ExtensionNotRequested(u16),
+    /// The peer sent an extension in a message that it does not belong in. This is its type.
+    ExtensionInWrongMessage(u16),
     /// A server did not negotiate DTLS 1.3.
     ServerDidNotNegotiateDtls13,
     /// A DTLS 1.3 server did not send a key share.
@@ -1230,9 +1239,6 @@ impl fmt::Display for SecurityError {
             Self::ClientHelloLegacyVersionNotDtls12 => {
                 write!(f, "ClientHello legacy_version must be DTLS 1.2")
             }
-            Self::ServerHelloLegacyVersionNotDtls12 => {
-                write!(f, "ServerHello legacy_version must be DTLS 1.2")
-            }
             Self::ClientHelloMissingDtls13SupportedVersions => {
                 write!(f, "ClientHello missing DTLS 1.3 supported_versions")
             }
@@ -1257,9 +1263,25 @@ impl fmt::Display for SecurityError {
             Self::CipherSuiteChangedAfterRetry(suite) => {
                 write!(f, "cipher suite changed after HelloRetryRequest: {suite:?}")
             }
+            Self::HrrChangesNothing => write!(f, "HRR changes nothing in the ClientHello"),
+            Self::HrrSelectedWrongGroup(group) => {
+                write!(f, "HRR selected a group that it may not: {group:?}")
+            }
             Self::HrrDidNotSelectDtls13 => write!(f, "HRR did not select DTLS 1.3"),
             Self::ServerHelloCompressionMustBeNull => {
                 write!(f, "ServerHello compression must be null")
+            }
+            Self::ServerHelloSessionIdNotEchoed => {
+                write!(f, "ServerHello does not echo the session ID")
+            }
+            Self::ExtensionNotRequested(kind) => {
+                write!(f, "extension {kind} was not requested")
+            }
+            Self::ExtensionInWrongMessage(kind) => {
+                write!(
+                    f,
+                    "extension {kind} is in a message that it does not belong in"
+                )
             }
             Self::ServerDidNotNegotiateDtls13 => {
                 write!(f, "server did not negotiate DTLS 1.3")

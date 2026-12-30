@@ -719,6 +719,8 @@ impl Dtls {
     /// and 1.3 servers and forks into the correct handshake once the
     /// server responds. The probe requires a classical key exchange group.
     /// Use [`new_13`](Self::new_13) for a hybrid-only group configuration.
+    /// If there can be no such ClientHello, the next [`handle_timeout`](Self::handle_timeout) gives the
+    /// error, and the session is over.
     /// If the configuration only enables PSK DTLS 1.2
     /// suites, `new_auto` delegates to the DTLS 1.2 PSK state machine.
     ///
@@ -878,7 +880,8 @@ impl Dtls {
     /// When called on an auto‑sense instance ([`Dtls::new_auto`]) the
     /// client sends a hybrid ClientHello compatible with both DTLS 1.2
     /// and 1.3. The version is determined from the server's first
-    /// response.
+    /// response. If there can be no such ClientHello, for example without random bytes, the next
+    /// [`Self::handle_timeout`] gives the error, and the session is over.
     pub fn set_active(&mut self, active: bool) {
         if active != self.is_active() {
             self.turn(|inner| inner.into_other_role());
@@ -981,13 +984,17 @@ impl Dtls {
     #[inline(never)]
     fn become_client(&mut self, version: ProtocolVersion) {
         self.turn(|inner| match inner {
-            Inner::ClientPending(client) if version == ProtocolVersion::DTLS1_3 => {
-                let client = Client13::new_from_hybrid(client.into_begun());
-                Inner::Client13(client)
-            }
-            Inner::ClientPending(client) => {
-                let client = Client12::new_from_hybrid(client.into_begun());
-                Inner::Client12(client)
+            Inner::ClientPending(mut client) => {
+                // No version is told before there is a ClientHello.
+                let Some(hybrid) = client.take_hello() else {
+                    return Inner::ClientPending(client);
+                };
+                let begun = client.into_begun(hybrid);
+                if version == ProtocolVersion::DTLS1_3 {
+                    Inner::Client13(Client13::new_from_hybrid(begun))
+                } else {
+                    Inner::Client12(Client12::new_from_hybrid(begun))
+                }
             }
             other => other,
         });
@@ -1167,9 +1174,7 @@ impl Inner {
             Inner::Server12(server) => Inner::Client12(server.into_client()),
             Inner::Server13(server) if server.is_auto_mode() => {
                 let (config, certificate, now, _, _) = server.into_parts();
-                let client = ClientPending::new(config, certificate, now)
-                    .expect("failed to build hybrid ClientHello");
-                Inner::ClientPending(client)
+                Inner::ClientPending(ClientPending::new(config, certificate, now))
             }
             // Not auto mode, or already consumed — just convert
             Inner::Server13(server) => Inner::Client13(server.into_client()),

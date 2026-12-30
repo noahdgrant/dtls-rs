@@ -31,6 +31,7 @@ struct ParsedExtensions {
     selected_version: Option<ProtocolVersion>,
     key_share: Option<KeyShareServerHello>,
     retry_group: Option<NamedGroup>,
+    misplaced: Option<ExtensionType>,
 }
 
 impl ServerHello {
@@ -94,6 +95,16 @@ impl ServerHello {
                     let (new_rest, ext) = Extension::parse(current_input, current_offset)?;
                     let parsed_len = before_len - new_rest.len();
                     current_offset += parsed_len;
+                    let is_right = match ext.extension_type {
+                        ExtensionType::SupportedVersions | ExtensionType::KeyShare => true,
+                        ExtensionType::Cookie => random.bytes == HRR_RANDOM,
+                        _ => false,
+                    };
+                    if !is_right {
+                        parsed_extensions
+                            .misplaced
+                            .get_or_insert(ext.extension_type);
+                    }
                     if ext.extension_type.is_supported() {
                         if extensions_vec
                             .iter()
@@ -164,6 +175,12 @@ impl ServerHello {
     }
     pub fn retry_group(&self) -> Option<NamedGroup> {
         self.parsed_extensions.retry_group
+    }
+
+    /// The first extension that this message must not have (RFC 8446, section 4.2). A server of DTLS 1.2 has
+    /// others, so the version counts first.
+    pub fn misplaced(&self) -> Option<ExtensionType> {
+        self.parsed_extensions.misplaced
     }
 
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {

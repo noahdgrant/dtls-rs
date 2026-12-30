@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::aws_lc_rs::default_provider;
-use dtls::crypto::{CryptoProvider, SecureRandom};
+use dtls::crypto::{CryptoProvider, NamedGroup, SecureRandom};
 use dtls::{Config, CryptoError, CryptoOperation, Dtls, Output};
 
 /// Counts the bytes drawn from it, filling them from the aws-lc-rs source.
@@ -178,3 +178,42 @@ fn a_failure_when_the_version_is_found_out_is_an_error_and_no_panic() {
     assert_eq!(server.handle_timeout(now), Ok(()));
     assert!(server.is_closed());
 }
+
+/// Without random bytes, and without a group that can go in a ClientHello for both versions.
+#[test]
+fn a_client_of_both_versions_without_a_client_hello_is_an_error_and_no_panic() {
+    let without_group = Config::builder()
+        .dtls12_cipher_suites(&[])
+        .kx_groups(&[NamedGroup::X25519MLKEM768])
+        .build();
+    let without_group = Arc::new(without_group.expect("valid config"));
+    let failure = CryptoError::OperationFailed(CryptoOperation::FillRandom);
+    for (config, error) in [
+        (config(&Failing), failure),
+        (without_group, CryptoError::NoSupportedKeyExchangeGroups),
+    ] {
+        let now = Instant::now();
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let mut client = Dtls::new_auto(config, certificate, now);
+        client.set_active(true);
+        // Without a ClientHello nothing is an answer.
+        assert_eq!(client.handle_packet(&HELLO_VERIFY_REQUEST), Ok(()));
+        // The next call that can give the error is due at once.
+        let mut buffer = [0; 2048];
+        let output = client.poll_output(&mut buffer);
+        assert!(matches!(output, Output::Timeout(at) if at == now.into()));
+        assert_eq!(client.handle_timeout(now), Err(error.into()));
+
+        assert!(client.is_closed());
+        assert_eq!(client.handle_packet(&HELLO_VERIFY_REQUEST), Ok(()));
+        assert_eq!(client.handle_timeout(now), Ok(()));
+        let output = client.poll_output(&mut buffer);
+        assert!(matches!(output, Output::Timeout(at) if at > now.into()));
+    }
+}
+
+const HELLO_VERIFY_REQUEST: [u8; 29] = [
+    22, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, // the header of the record
+    3, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 4, // the header of the message
+    0xfe, 0xff, 1, 7,
+];
