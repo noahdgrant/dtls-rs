@@ -280,6 +280,7 @@ fn a_flight_of_any_length_is_acknowledged() {
 
         let (mut client_connected, mut server_connected) = (false, false);
         let (mut records, mut acks) = (0, 0);
+        let mut first_answer = None;
         for round in 0..5 {
             client.handle_timeout(now).expect("the client goes on");
             let mut to_server = drain_outputs(&mut client);
@@ -297,6 +298,7 @@ fn a_flight_of_any_length_is_acknowledged() {
                 }
                 assert!(answer.iter().all(|packet| packet.len() <= MTU));
                 if client_connected {
+                    first_answer.get_or_insert(answer.len());
                     answer.retain(|_| {
                         acks += 1;
                         !loses_acks || round > 1 || acks % 2 == 0
@@ -314,6 +316,8 @@ fn a_flight_of_any_length_is_acknowledged() {
         }
         assert!(client_connected && server_connected);
         assert!(records > 32, "{records} records");
+        // An ACK of 220 bytes has less than 14 numbers. All were named at once.
+        assert!(first_answer.is_some_and(|acks| acks > records / 14));
         now += Duration::from_secs(60);
         client.handle_timeout(now).expect("the flight has ended");
         assert!(drain_outputs(&mut client).packets.is_empty());

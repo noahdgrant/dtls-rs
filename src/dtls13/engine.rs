@@ -146,6 +146,12 @@ pub struct Engine {
     /// Whether the remote peer has enabled encryption
     peer_encryption_enabled: bool,
 
+    /// Whether we have sent an ACK since the peer protects what it sends.
+    has_acknowledged: bool,
+
+    /// Whether an ACK has sent the rest of our flight since its timer ran out last.
+    has_sent_rest: bool,
+
     /// Signing key for CertificateVerify
     signing_key: Box<dyn SigningKey>,
 
@@ -223,6 +229,8 @@ struct Owed {
     has_flight: bool,
     /// It has messages that came before, which the peer wants to have acknowledged.
     needs_ack: bool,
+    /// It has an ACK for only a part of our flight.
+    has_ack_for_part: bool,
 }
 
 enum PollOutput<'a> {
@@ -264,6 +272,8 @@ impl Engine {
             app_send_secret: None,
             app_recv_secret: None,
             peer_encryption_enabled: false,
+            has_acknowledged: false,
+            has_sent_rest: false,
             signing_key,
             is_client: false,
             next_handshake_seq_no: 0,
@@ -448,6 +458,10 @@ impl Engine {
                     if mem::take(&mut owed.needs_ack) {
                         self.send_ack()?;
                     }
+                    // Not before, as a full queue ends the datagram.
+                    if mem::take(&mut owed.has_ack_for_part) {
+                        self.send_rest()?;
+                    }
                     return Ok(false);
                 }
             }
@@ -470,7 +484,7 @@ impl Engine {
                 ));
             }
             ContentType::Alert => self.take_alert(number, content)?,
-            ContentType::Ack => self.process_ack(number.epoch, content)?,
+            ContentType::Ack => owed.has_ack_for_part |= self.process_ack(number.epoch, content)?,
             ContentType::Handshake => {
                 self.take_fragments(number, content, owed, now)?;
                 self.limit_waiting();
@@ -617,9 +631,12 @@ impl Engine {
             }
         }
 
-        // An ACK covers the whole record. Records without keys get none: what came in them can still make
-        // way for something else.
-        if has_dropped || epoch == 0 {
+        // An ACK covers the whole record.
+        if has_dropped {
+            return Ok(());
+        }
+        if epoch == 0 {
+            self.keep_number_of_hello(sequence);
             return Ok(());
         }
         if self.received_record_numbers.len() >= self.most_in_ack() {
@@ -635,6 +652,20 @@ impl Engine {
         // RFC 9147, section 7: the ACK of the last flight, or of a message after it, may have been lost.
         owed.needs_ack |= has_old && self.release_app_data;
         Ok(())
+    }
+
+    /// The ACK for a ServerHello names the records that it came in. There is none before we have read it, and
+    /// from then on it is true for each of them, also if somebody else has sent one.
+    fn keep_number_of_hello(&mut self, sequence: Sequence) {
+        if self.peer_encryption_enabled {
+            // Anyone can send these now.
+            return;
+        }
+        if self.received_record_numbers.is_full() {
+            self.received_record_numbers.remove(0);
+        }
+        self.received_record_numbers
+            .push((0, sequence.sequence_number));
     }
 
     fn take_fragment(
@@ -686,7 +717,13 @@ impl Engine {
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         match self.timers.handle_timeout(now, &mut self.rng) {
-            Ok(true) => self.flight_resend("flight timeout")?,
+            Ok(true) => {
+                self.has_sent_rest = false;
+                self.flight_resend("flight timeout")?;
+                if self.awaits_flight() {
+                    self.create_ack()?;
+                }
+            }
             Ok(false) => {}
             // It may have our last flight, and only send no ACK any more.
             Err(TimeoutError::Handshake) if self.is_closing() => self.timers.stop_flight(),
@@ -794,10 +831,9 @@ impl Engine {
         debug!("Begin flight {}", flight_no);
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
-        if flight_no == 5 {
-            // The first answer in the epoch of the handshake is for the ServerHello, so no ClientHello goes
-            // again (RFC 9147, section 7.2).
-            self.records.stop_sending(0);
+        if !self.peer_encryption_enabled {
+            // The numbers of a HelloRetryRequest
+            self.received_record_numbers.clear();
         }
     }
 
@@ -810,10 +846,20 @@ impl Engine {
         self.flight.clear();
         self.sent.clear();
         self.queue_tx.begin_flight();
+        self.has_sent_rest = false;
     }
 
     pub fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
+        if !self.flight.is_due() {
+            // A server that has kept nothing cannot put a ClientHello together from more parts.
+            let can_be_smaller = !self.is_client || !self.records.is_sending(0);
+            self.queue_tx.count_resend(&self.config, can_be_smaller);
+        }
+        self.send_what_is_lacking()
+    }
+
+    fn send_what_is_lacking(&mut self) -> Result<(), Error> {
         // Start a new datagram. In one that still waits, the peer would get the same twice.
         self.queue_tx.begin_datagram();
         // What had no room goes first. If it did not, a short queue would only ever have the same beginning.
@@ -821,13 +867,11 @@ impl Engine {
             if self.is_closing() {
                 self.flight.send_once(self.app_send_epoch);
             }
-            // A server that has kept nothing cannot put a ClientHello together from more parts.
-            let can_be_smaller = !self.is_client || !self.records.is_sending(0);
-            self.queue_tx
-                .send_again(&mut self.flight, &self.config, can_be_smaller);
+            self.flight.send_again();
         }
+        let has_more = self.flight.is_due();
         self.send_flight()?;
-        if self.has_closed {
+        if self.has_closed && has_more {
             // Without our Finished the peer could not read the first one.
             return done_if_full(self.send_close_notify());
         }
@@ -1191,10 +1235,17 @@ impl Engine {
 
     /// Whether there is an ACK now. If the queue is full, its numbers come with the next one. The peer sends
     /// its records again until then.
+    ///
+    /// A client that awaits the flight of the server has nothing else to send, and its timer goes on only
+    /// with what is sent. So it always gets one, if need be without a number (RFC 9147, section 7.1).
     fn create_ack(&mut self) -> Result<bool, Error> {
-        if self.received_record_numbers.is_empty() {
+        if self.received_record_numbers.is_empty() && !self.awaits_flight() {
             return Ok(false);
         }
+        // Those that came before the keys can be more. The newest stay.
+        let len = self.received_record_numbers.len();
+        let excess = len.saturating_sub(self.most_in_ack());
+        self.received_record_numbers.drain(..excess);
         let content = ack_of(&mut self.received_record_numbers);
         // RFC 9147, section 7: the highest that we have.
         let epoch = self.newest_send_epoch();
@@ -1203,7 +1254,10 @@ impl Engine {
         });
         match sent {
             Err(Error::TransmitQueueFull) => Ok(false),
-            sent => sent.map(|_| true),
+            sent => {
+                self.has_acknowledged = true;
+                sent.map(|_| true)
+            }
         }
     }
 
@@ -1235,15 +1289,17 @@ impl Engine {
         }
     }
 
-    /// Take an ACK that came in this epoch, which has keys (RFC 9147, section 7.2).
-    fn process_ack(&mut self, epoch: u16, ack: &[u8]) -> Result<(), Error> {
+    /// Take an ACK that came in this epoch, which has keys (RFC 9147, section 7.2). Whether it says something
+    /// new, and only of a part of our flight.
+    fn process_ack(&mut self, epoch: u16, ack: &[u8]) -> Result<bool, Error> {
         let Some((len, numbers)) = ack.split_first_chunk() else {
-            return Ok(());
+            return Ok(false);
         };
         let len = usize::from(u16::from_be_bytes(*len));
         if numbers.len() != len || !numbers.len().is_multiple_of(16) {
-            return Ok(());
+            return Ok(false);
         }
+        let mut is_new = !self.is_client && self.flight.lacks(0);
         if !self.is_client {
             // A client with keys has the ServerHello, whichever transmission of it this names.
             self.flight.acknowledge_epoch(0);
@@ -1258,6 +1314,7 @@ impl Engine {
                 continue;
             }
             if let Some(piece) = self.sent.take(ack_epoch, number) {
+                is_new = true;
                 self.flight.acknowledge(&piece);
                 if ack_epoch >= u64::from(FIRST_DATA_EPOCH) {
                     // A server reads this epoch only after our Finished.
@@ -1266,8 +1323,11 @@ impl Engine {
             }
         }
 
-        if self.flight.is_empty() || !self.flight.is_acknowledged() {
-            return Ok(());
+        if self.flight.is_empty() {
+            return Ok(false);
+        }
+        if !self.flight.is_acknowledged() {
+            return Ok(is_new);
         }
         debug!("The peer has our flight");
         self.timers.stop_flight();
@@ -1279,7 +1339,21 @@ impl Engine {
         if mem::take(&mut self.key_update_in_flight) {
             self.update_send_keys()?;
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// RFC 9147, section 7.2: after an ACK for a part of our flight, the rest goes at once. That is no retry, as
+    /// the peer is there. More ACKs can come while it is on its way, so it goes once, and then again when the
+    /// timer runs out.
+    ///
+    /// While some of the flight still waits for room, that goes first, and this does not count. What has no
+    /// room here is due, and goes as soon as there is some.
+    fn send_rest(&mut self) -> Result<(), Error> {
+        if self.has_sent_rest || self.flight.is_acknowledged() || self.flight.is_due() {
+            return Ok(());
+        }
+        self.has_sent_rest = true;
+        done_if_full(self.send_what_is_lacking())
     }
 
     // =========================================================================
@@ -1296,6 +1370,12 @@ impl Engine {
             && self.app_send_secret.is_none()
     }
 
+    /// Whether we are a client that has the ServerHello, and not all that comes behind it. No flight of ours
+    /// is on its way then, and an ACK goes in its place (RFC 9147, section 7.2).
+    fn awaits_flight(&self) -> bool {
+        self.is_client && self.handshake_in_progress()
+    }
+
     /// Schedule a handshake ACK if we detect gaps or partial flights.
     fn maybe_schedule_handshake_ack(&mut self, now: Instant) {
         if !self.handshake_in_progress() {
@@ -1303,11 +1383,14 @@ impl Engine {
             return;
         }
 
-        if self.handshake_ack_deadline.is_some() {
+        // Without the first one a server does not know that we have its ServerHello.
+        let is_first = self.awaits_flight() && !self.has_acknowledged;
+        let has_new_gap = is_first && self.handshakes.has_gap();
+        if self.handshake_ack_deadline.is_some() && !has_new_gap {
             return;
         }
 
-        if !self.handshakes.is_incomplete() {
+        if !is_first && !self.handshakes.is_incomplete() {
             return;
         }
 
@@ -1847,6 +1930,12 @@ impl Engine {
         debug!("Peer encryption enabled");
         self.peer_encryption_enabled = true;
         self.handshakes.raise(HANDSHAKE_EPOCH);
+        if self.is_client {
+            // RFC 9147, section 7.2: the ServerHello is the answer to the ClientHello, which does not go again.
+            // Its timer goes on, for our ACK.
+            self.flight_clear_resends();
+            self.records.stop_sending(0);
+        }
     }
 
     // =========================================================================
@@ -2339,8 +2428,9 @@ mod tests {
         client.set_client(true);
         client.flight_begin(1);
         assert!(sends_in(&mut client, 0));
-        client.flight_begin(5);
+        client.enable_peer_encryption();
         assert!(!sends_in(&mut client, 0));
+        client.flight_begin(5);
         send_message(&mut client, 2, 0);
         client.release_application_data().expect("a new epoch");
         assert!(sends_in(&mut client, 2));
@@ -2673,9 +2763,7 @@ mod tests {
         assert_eq!(engine.flight.lacking(), [2]);
         assert!(engine.timers.poll_timeout(now) < now + Duration::from_secs(60));
 
-        engine
-            .flight_resend("selective retransmission")
-            .expect("resend unACKed record");
+        engine.send_rest().expect("room for the rest");
         assert_eq!(
             engine.sent.newest(),
             Some((9, 2)),
@@ -2911,6 +2999,115 @@ mod tests {
         assert_eq!(engine.sent.len(), 0);
     }
 
+    /// Take an ACK for a part of a flight. The lengths of the datagrams that go at once.
+    fn rest_after(engine: &mut Engine, number: u64) -> Vec<usize> {
+        let is_for_part = engine.process_ack(3, &ack_for(&[(2, number)]));
+        assert_eq!(is_for_part, Ok(true));
+        engine.send_rest().expect("no error");
+        let packets = engine_packets(engine, Instant::now());
+        packets.iter().map(Vec::len).collect()
+    }
+
+    /// RFC 9147, sections 4.4 and 7.2: an ACK says that the peer is there, so the rest is no try without an
+    /// answer. Each flight has its own.
+    #[test]
+    fn the_rest_after_an_ack_keeps_its_size() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        // Three messages go three times in the first flight, and then two of them.
+        for (first, seq) in [(0, 0), (11, 3)] {
+            engine.flight_begin(5);
+            send_message(&mut engine, 2, seq);
+            send_message(&mut engine, 2, seq + 1);
+            engine.flight.push(2, 11, seq + 2, &[7; 900]);
+            engine.send_flight().expect("send it");
+            for _ in 0..2 {
+                engine_packets(&mut engine, now);
+                engine.flight_resend("a timeout").expect("send it again");
+            }
+            engine_packets(&mut engine, now);
+            let rest = rest_after(&mut engine, first);
+            assert!(rest.len() == 1 && rest[0] > 900, "{rest:?}");
+            assert_eq!(rest_after(&mut engine, first + 1), []);
+        }
+    }
+
+    /// RFC 9147, section 7.2: what still waits for room is not all of the rest.
+    #[test]
+    fn an_ack_while_the_flight_waits_for_room_does_not_count() {
+        let mut engine = protected_test_engine();
+        let roomy = engine.config.clone();
+        engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
+        engine.flight_begin(5);
+        for seq in 0..4 {
+            engine.flight.push(2, 11, seq, &[7; 1000]);
+        }
+        for _ in 0..3 {
+            assert_eq!(engine.send_flight(), Err(Error::TransmitQueueFull));
+            engine_packets(&mut engine, Instant::now());
+        }
+        assert_eq!(rest_after(&mut engine, 0), []);
+        engine.config = roomy;
+        engine.send_flight().expect("room for the last");
+        assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
+        assert_eq!(rest_after(&mut engine, 1).len(), 2);
+    }
+
+    /// A client that has the ServerHello, and nothing of what comes behind it.
+    fn waiting_client(config: crate::ConfigBuilder) -> Engine {
+        let mut engine = test_engine();
+        engine.config = Arc::new(config.build().expect("a config"));
+        engine.set_client(true);
+        engine.set_cipher_suite(Dtls13CipherSuite::AES_128_GCM_SHA256);
+        engine.flight_begin(1);
+        let mut secret = Buf::new();
+        secret.extend_from_slice(&[0x42; 32]);
+        let installed = engine.install_handshake_keys(&secret, &secret);
+        installed.expect("handshake keys");
+        engine
+    }
+
+    /// RFC 9147, section 7.1: an ACK has as many numbers as there is room for in a datagram, and the newest.
+    #[test]
+    fn an_ack_for_a_server_hello_fits_in_a_datagram() {
+        for mtu in [150, 220, 400, 1150] {
+            let mut engine = waiting_client(Config::builder().mtu(mtu));
+            for sequence_number in 0..40 {
+                engine.keep_number_of_hello(Sequence {
+                    epoch: 0,
+                    sequence_number,
+                });
+            }
+            engine.enable_peer_encryption();
+            assert_eq!(engine.create_ack(), Ok(true));
+            let packets = engine_packets(&mut engine, Instant::now());
+            assert!(packets.len() == 1 && packets[0].len() <= mtu);
+            // The headers of a record in epoch 2 and of the ACK, the type and the tag.
+            let count = ((mtu - 5 - 2 - 1 - 16) / 16).min(32) as u64;
+            let newest: Vec<_> = (40 - count..40).map(|number| (0, number)).collect();
+            assert_eq!(engine.received_record_numbers[..], newest);
+        }
+    }
+
+    /// RFC 9147, section 7.1: the first ACK that has no room goes soon after.
+    #[test]
+    fn a_first_ack_without_room_comes_again() {
+        let mut now = Instant::now();
+        let mut engine = waiting_client(Config::builder().max_queue_tx(1));
+        engine.enable_peer_encryption();
+        engine.handle_timeout(now).expect("nothing yet");
+        let other = engine.create_record(ContentType::Alert, 2, |body| body.push(1));
+        other.expect("something that waits");
+        engine.queue_tx.begin_datagram();
+        now = engine.handshake_ack_deadline.expect("an ACK is due");
+        engine.handle_timeout(now).expect("no room is no error");
+        assert_eq!(engine_packets(&mut engine, now).len(), 1);
+        now = engine.handshake_ack_deadline.expect("it is still due");
+        engine.handle_timeout(now).expect("room for it");
+        assert_eq!(engine_packets(&mut engine, now).len(), 1);
+        assert_eq!(engine.handshake_ack_deadline, None);
+    }
+
     /// What finds no room in the queue goes later, with the next record at the latest.
     #[test]
     fn an_error_in_a_resend_keeps_the_rest() {
@@ -2944,16 +3141,17 @@ mod tests {
     /// ClientHello together, so that keeps its size.
     #[test]
     fn a_flight_is_cut_smaller_after_two_resends_but_no_hello() {
-        // A client that has read the ServerHello has sent no other flight than the ClientHello yet.
-        for (is_client, has_server_hello, flight_no, epoch, is_smaller) in [
-            (true, false, 1, 0, false),
-            (true, true, 1, 0, false),
-            (true, true, 5, 2, true),
-            (false, false, 4, 0, true),
+        const FLIGHT_OF_FINISHED: u8 = 5;
+        for (is_client, flight_no, epoch, is_smaller) in [
+            (true, 1, 0, false),
+            (true, FLIGHT_OF_FINISHED, 2, true),
+            (false, 4, 0, true),
         ] {
             let mut engine = protected_test_engine();
             engine.set_client(is_client);
-            engine.peer_encryption_enabled = has_server_hello;
+            if flight_no == FLIGHT_OF_FINISHED {
+                engine.enable_peer_encryption();
+            }
             engine.flight_begin(flight_no);
             engine.flight.push(epoch, 1, 0, &[7; 900]);
             engine.send_flight().expect("send it");

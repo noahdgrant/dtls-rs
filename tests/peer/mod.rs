@@ -136,6 +136,11 @@ impl Subject {
     fn poll(&mut self) {
         let result = self.dtls.handle_timeout(self.now);
         self.note(result);
+        self.take_output();
+    }
+
+    /// Take what it has to say, and let it do nothing else.
+    pub fn take_output(&mut self) {
         let mut buffer = vec![0; 1 << 16];
         loop {
             match self.dtls.poll_output(&mut buffer) {
@@ -211,6 +216,8 @@ pub struct Peer {
     pub held_back: Option<u8>,
     /// Whether each message comes in three parts. The last one comes before the one in the middle.
     pub in_parts: bool,
+    /// Whether a byte that is no message follows each message in its record.
+    pub is_followed: bool,
     /// Whether a server of DTLS 1.3 leaves out its ACK for the Finished of the client.
     pub without_ack: bool,
     /// Data that a server of DTLS 1.3 sends just before its Finished.
@@ -241,6 +248,7 @@ impl Peer {
             gap_before: None,
             held_back: None,
             in_parts: false,
+            is_followed: false,
             without_ack: false,
             data_before_finished: None,
             forged: Vec::new(),
@@ -264,7 +272,8 @@ impl Peer {
         let (header, body) = message.split_at(MESSAGE_HEADER);
         let len = body.len();
         if !self.in_parts || len < 3 {
-            return vec![message.to_vec()];
+            let after: &[u8] = if self.is_followed { &[0] } else { &[] };
+            return vec![[message, after].concat()];
         }
         let part = |from: usize, to: usize| {
             let place = [from, to - from].map(|n| (n as u32).to_be_bytes());

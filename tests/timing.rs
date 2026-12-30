@@ -971,6 +971,11 @@ fn delayed_auto_client_without_cookie_keeps_deadline_while_waiting_for_server_fl
     }
 }
 
+/// One record in epoch 2, too short for a handshake message of this test.
+fn is_protected_ack(sent: &[Vec<u8>]) -> bool {
+    sent.len() == 1 && sent[0][0] & 0b1110_0011 == 0b0010_0010 && sent[0].len() < 60
+}
+
 #[test]
 fn auto_handoff_preserves_outstanding_flight_retries() {
     let base = Instant::now();
@@ -1021,6 +1026,14 @@ fn auto_handoff_preserves_outstanding_flight_retries() {
             client
                 .handle_packet(&responses[0])
                 .expect("partial server flight handoff");
+            let is_13 = matches!(peer_version, Version::Dtls13);
+            if is_13 {
+                // The ServerHello is whole, so an ACK goes in place of the hello (RFC 9147, section 7.2).
+                let ack_at = drain(&mut client).1;
+                assert!(ack_at > selection && ack_at < retry_at);
+                client.handle_timeout(ack_at).expect("an ACK");
+                assert!(is_protected_ack(&drain(&mut client).0));
+            }
             assert_eq!(
                 drain(&mut client).1,
                 retry_at,
@@ -1032,11 +1045,15 @@ fn auto_handoff_preserves_outstanding_flight_retries() {
                     .expect("remaining retry after handoff");
                 let sent_at = retry_at;
                 let output = drain(&mut client);
-                assert_eq!(output.0.len(), 1);
-                assert_eq!(
-                    &output.0[0][RECORD_HEADER_LEN..],
-                    &hello[0][RECORD_HEADER_LEN..]
-                );
+                if is_13 {
+                    assert!(is_protected_ack(&output.0));
+                } else {
+                    assert_eq!(output.0.len(), 1);
+                    assert_eq!(
+                        &output.0[0][RECORD_HEADER_LEN..],
+                        &hello[0][RECORD_HEADER_LEN..]
+                    );
+                }
                 let nominal = initial_rto * (1 << (attempt + 1));
                 assert!(output.1 >= sent_at + nominal.mul_f64(0.75));
                 assert!(output.1 <= sent_at + nominal.mul_f64(1.25));
