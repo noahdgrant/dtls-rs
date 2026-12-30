@@ -106,6 +106,12 @@ impl Reassembly {
         self.parts.clear();
     }
 
+    /// Await this message, and forget what came before it. What came after it stays.
+    pub fn go_to(&mut self, seq: u16) {
+        self.awaited = u32::from(seq);
+        self.parts.retain(|part| part.message.seq >= seq);
+    }
+
     /// Forget all fragments, and go on to await the same message.
     pub fn forget_parts(&mut self) {
         self.parts.clear();

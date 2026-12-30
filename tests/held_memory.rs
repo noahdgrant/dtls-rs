@@ -61,10 +61,14 @@ impl Endpoint {
     }
 
     /// The same messages, with a type that it keeps. A server that waits for a cookie only keeps parts of a
-    /// hello (RFC 6347, section 4.2.1).
+    /// hello (RFC 6347, section 4.2.1, and RFC 9147, section 5.1).
     fn wants(self, mut packet: Vec<u8>) -> Vec<u8> {
         let mut at = 0;
-        while matches!(self, Endpoint::PskServer12) && at < packet.len() {
+        let awaits_cookie = matches!(
+            self,
+            Endpoint::PskServer12 | Endpoint::Server13 | Endpoint::AutoServer
+        );
+        while awaits_cookie && at < packet.len() {
             packet[at + 13] = CLIENT_HELLO;
             at += 13 + usize::from(u16::from_be_bytes([packet[at + 11], packet[at + 12]]));
         }

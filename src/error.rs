@@ -496,7 +496,8 @@ pub enum SecurityError {
     ClientHelloMissingExtension(u16),
     /// A DTLS 1.3 ClientHello has a key share of a group that is not among its groups.
     KeyShareOfUnlistedGroup(NamedGroup),
-    /// The ClientHello cookie did not match the expected cookie.
+    /// A DTLS 1.3 ClientHello has a cookie, but this server asks for none. One that asks for them waits
+    /// on after a wrong one.
     InvalidCookieInClientHello,
     /// A DTLS 1.3 ClientHello carried a non-empty legacy_cookie field.
     InvalidLegacyCookieInClientHello,

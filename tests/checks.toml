@@ -2802,8 +2802,8 @@ tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
 file = "src/transcript.rs"
-code = 'self.add(hello.as_ref());'
-broken = 'self.add(&[0; 48][..hello.as_ref().len()]);'
+code = 'transcript.add_message(MESSAGE_HASH, hello.as_ref());'
+broken = 'transcript.add_message(MESSAGE_HASH, &[0; 48][..hello.as_ref().len()]);'
 
 [[check]]
 name = "13-hybrid-hello-transcript"
@@ -3290,64 +3290,144 @@ rfc = "RFC 9147, section 5.1"
 tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
+file = "src/dtls13/cookie.rs"
+code = '!bool::from(expected.ct_eq(claimed))'
+broken = '{ let _ = expected; false }'
+
+[[check]]
+name = "13-server-cookie/content"
+what = "What the cookie says can be changed"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/cookie.rs"
+code = 'data.extend_from_slice(content);'
+broken = 'let _ = content;'
+
+[[check]]
+name = "13-server-cookie/no-alert"
+what = "The client is not told that its cookie is wrong"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
 file = "src/dtls13/server.rs"
-code = '!bool::from(cookie.ct_eq(&expected))'
+code = 'server.engine.refuse_cookie()?;'
+broken = ''
+
+[[check]]
+name = "13-server-cookie/end"
+what = "A wrong cookie ends the session"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.engine.refuse_cookie()?;'
+broken = 'server.engine.refuse_cookie()?; server.engine.abort();'
+
+[[check]]
+name = "13-server-cookie/version"
+what = "A client with its cookie can go on with DTLS 1.2"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_client_with_a_cookie_cannot_go_on_with_dtls_12"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.auto_mode && !server.hello_retry'
+broken = 'server.auto_mode'
+
+[[check]]
+name = "13-server-cookie/none-asked"
+what = "A server without cookies ignores one"
+rfc = "RFC 8446, section 4.2.2"
+tests = ["refusals::dtls13::a_server_without_cookies_refuses_any"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'parse_cookie_extension(cookie)'
+code = '!server.engine.awaits_cookie()'
 broken = 'false'
 
 [[check]]
 name = "13-server-late-hello"
-what = "After a HelloRetryRequest, a hello without the cookie does not count as the second one"
+what = "After a HelloRetryRequest, a wrong hello without the cookie ends the session"
 rfc = "RFC 9147, section 5.1"
 tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.engine.await_again(&handshake);'
-broken = ''
+after = 'a first hello that is wrong may be of somebody else.'
+code = 'server.has_sent_cookie'
+broken = 'false'
 
 [[check]]
-name = "13-server-late-hello/another-suite"
-what = "A hello without the cookie counts if it has another cipher suite"
-rfc = "RFC 9147, section 5.1"
-tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+name = "13-server-late-hello/first"
+what = "Before the first one, a wrong hello is dropped without a word"
+rfc = "RFC 8446, section 4.1.1"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
-broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.cipher_suites.iter().any(|suite| server.engine.cipher_suite() == Some(*suite))'
+after = 'a first hello that is wrong may be of somebody else.'
+code = 'server.has_sent_cookie'
+broken = 'true'
 
 [[check]]
-name = "13-server-late-hello/version"
-what = "It counts if it has no version"
+name = "13-server-late-hello/dtls12"
+what = "A hello that had its answer is kept for DTLS 1.2"
 rfc = "RFC 9147, section 5.1"
-tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+tests = ["refusals::both_versions::a_server_takes_a_client_of_dtls_12_after_the_hello_of_one_of_13"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
-broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.supported_versions().is_some()'
+code = 'next.is_ok()'
+broken = 'false'
 
 [[check]]
-name = "13-server-late-hello/compression"
-what = "It counts if it has compression"
+name = "13-server-late-hello/parts"
+what = "A part of a first ClientHello takes the place of the second one"
 rfc = "RFC 9147, section 5.1"
-tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+tests = ["refusals::dtls13::parts_of_both_hellos_can_come_in_any_order"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
-broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
+file = "src/dtls13/engine.rs"
+code = 'self.handshakes.go_to(fragment.seq);'
+broken = 'self.handshakes.start_at(fragment.seq);'
+
+[[check]]
+name = "13-server-late-hello/number"
+what = "A ClientHello can have any number"
+rfc = "RFC 9147, section 5.2"
+tests = ["refusals::dtls13::a_server_that_waits_for_its_cookie_keeps_nothing_of_a_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'fragment.seq > 1'
+broken = 'false'
+
+[[check]]
+name = "13-server-late-hello/waiting"
+what = "What cannot be read yet waits, though there is no cookie"
+rfc = "RFC 9147, section 5.1"
+tests = ["lib::dtls13::engine::tests::nothing_waits_for_its_keys_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'records.take_early().filter(|_| !self.awaits_cookie)'
+broken = 'records.take_early()'
 
 [[check]]
 name = "13-server-late-hello/not-asked"
-what = "It does not count if no cookie was asked for"
+what = "A server waits for a cookie that it did not ask for"
 rfc = "RFC 9147, section 5.1"
-tests = ["auto::handshake::auto_client_to_dtls13_server_no_cookie"]
+tests = ["dtls13_cookie::dtls13_first_server_response_omits_disabled_cookie"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
-broken = 'server.hello_retry && !has_cookie'
+file = "src/dtls13/engine.rs"
+code = '!is_client && self.config.use_server_cookie()'
+broken = '!is_client'
 
 [[check]]
 name = "13-server-cookie/last-byte"
@@ -3356,31 +3436,30 @@ rfc = "RFC 9147, section 5.1"
 tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-code = '!bool::from(cookie.ct_eq(&expected))'
-broken = 'cookie.last() != expected.last()'
+file = "src/dtls13/cookie.rs"
+code = '!bool::from(expected.ct_eq(claimed))'
+broken = 'expected.last() != claimed.last()'
 
 [[check]]
 name = "13-server-cookie/first-byte"
-what = "Only the first byte of the cookie is compared"
+what = "Only the first byte of its tag is compared"
 rfc = "RFC 9147, section 5.1"
 tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-code = '!bool::from(cookie.ct_eq(&expected))'
-broken = 'cookie.first() != expected.first()'
+file = "src/dtls13/cookie.rs"
+code = '!bool::from(expected.ct_eq(claimed))'
+broken = 'expected.first() != claimed.first()'
 
 [[check]]
 name = "13-server-cookie/one-for-all"
-what = "The cookie is the same for every ClientHello"
+what = "The cookie is for every client"
 rfc = "RFC 9147, section 5.1"
 tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-after = 'fn compute_cookie('
-code = '&client_random.bytes'
+file = "src/dtls13/cookie.rs"
+code = '&random.bytes'
 broken = '&[0; 32]'
 
 [[check]]
@@ -3391,9 +3470,32 @@ tests = ["refusals::dtls13::a_server_asks_for_another_hello_only_once"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-after = 'if retry_cookie.is_some() || retry_group.is_some() {'
+after = 'if retry_group.is_some() {'
 code = 'server.hello_retry'
 broken = 'false'
+
+[[check]]
+name = "13-server-second-retry/other-group"
+what = "The server goes on with another group than the one that it asked for"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::a_cookie_has_the_group_that_was_asked_for"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'that was asked for (RFC 8446, section 4.1.4).'
+code = 'server.asked_group'
+broken = 'None'
+
+[[check]]
+name = "13-server-second-retry/timer"
+what = "A HelloRetryRequest goes again by itself"
+rfc = "RFC 9147, section 3.1"
+tests = ["refusals::dtls13::a_retry_goes_again_with_each_repeated_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.engine.flight_stop_resend_timers();'
+broken = ''
 
 # DTLS 1.3: who the peer is
 
@@ -6720,7 +6822,7 @@ broken = 'false'
 name = "13-flight-answered/epoch"
 what = "A part of a hello in plaintext ends the flight of the server"
 rfc = "RFC 9147, section 7.1"
-tests = ["refusals::dtls13::a_part_of_a_hello_does_not_end_the_retry"]
+tests = ["refusals::dtls13::a_retry_goes_again_with_each_repeated_hello"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"

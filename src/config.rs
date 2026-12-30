@@ -589,12 +589,16 @@ impl ConfigBuilder {
     /// When false, the server skips the cookie exchange. A DTLS 1.3 server
     /// can still send a HelloRetryRequest to request a different key share.
     ///
-    /// Until a DTLS 1.2 client has shown its cookie, the server keeps nothing of
-    /// it (RFC 6347, section 4.2.1), but for the parts of a hello that is not yet
-    /// whole, within [`max_queue_rx_bytes`](Self::max_queue_rx_bytes). Each whole
-    /// hello gets an answer, and no timer sends that again. Only the time of
+    /// Until a client has shown its cookie, the server keeps nothing of it (RFC
+    /// 6347, section 4.2.1, and RFC 9147, section 5.1), but for the parts of a
+    /// hello that is not yet whole, within
+    /// [`max_queue_rx_bytes`](Self::max_queue_rx_bytes). Each whole hello gets an
+    /// answer, and no timer sends that again. Only the time of
     /// [`handshake_timeout`](Self::handshake_timeout) runs from the first hello
     /// on, so a session that nobody goes on with ends.
+    ///
+    /// A DTLS 1.3 client with a wrong cookie gets the alert `illegal_parameter`,
+    /// and the server waits on.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
         self

@@ -91,6 +91,18 @@ fn a_server_with_dtls_13_says_so_when_it_takes_12() {
     assert!(beginnings.len() > 4, "{beginnings:?}");
 }
 
+/// A server that keeps nothing of a hello without a cookie does not know its version either (RFC 9147, section
+/// 5.1).
+#[test]
+fn a_server_takes_a_client_of_dtls_12_after_the_hello_of_one_of_13() {
+    let mut server = subject(Dtls::new_auto, config().use_server_cookie(true), false);
+    for datagram in subject(Dtls::new_13, config(), true).take() {
+        server.give(&datagram);
+    }
+    assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+    assert_works(Session::connect(honest(), server));
+}
+
 #[test]
 fn a_server_without_dtls_13_does_not_say_that_it_has_it() {
     for (new, config) in [
