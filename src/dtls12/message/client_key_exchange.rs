@@ -50,10 +50,12 @@ impl ClientEcdhKeys {
         ))
     }
 
+    #[cfg(test)]
     pub fn public_key<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.public_key_range.clone()]
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         // For client key exchange, we only need to include the public key length and value
         // The curve_type and named_group are already established during ServerKeyExchange
@@ -88,6 +90,7 @@ impl ClientKeyExchange {
         Ok((input, ClientKeyExchange { exchange_keys }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         match &self.exchange_keys {
             ExchangeKeys::Ecdh(ecdh_keys) => ecdh_keys.serialize(buf, output),
@@ -112,6 +115,7 @@ pub struct ClientPskKeys {
 }
 
 impl ClientPskKeys {
+    #[cfg(test)]
     pub fn identity<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.identity_range.clone()]
     }
@@ -133,6 +137,7 @@ impl ClientPskKeys {
         ))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         let identity = self.identity(buf);
         output.extend_from_slice(&(identity.len() as u16).to_be_bytes());
@@ -165,6 +170,7 @@ impl ClientEcdhePskKeys {
         Ok((input, ClientEcdhePskKeys { identity, ecdh }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         self.identity.serialize(buf, output);
         self.ecdh.serialize(buf, output);

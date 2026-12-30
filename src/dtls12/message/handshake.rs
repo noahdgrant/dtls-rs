@@ -1,24 +1,15 @@
 use core::fmt;
-use core::ops::Range;
 
-use super::Certificate;
-use super::CertificateRequest;
-use super::CertificateVerify;
-use super::ClientHello;
-use super::ClientKeyExchange;
-use super::Dtls12CipherSuite;
-use super::Finished;
-use super::HelloVerifyRequest;
-use super::ServerHello;
-use super::ServerKeyExchange;
-use crate::buffer::Buf;
-use nom::Err;
 use nom::IResult;
 use nom::bytes::complete::take;
 use nom::error::{Error, ErrorKind};
-use nom::number::complete::be_u8;
-use nom::number::complete::{be_u16, be_u24, be_u32};
+use nom::number::complete::{be_u8, be_u16, be_u24, be_u32};
 
+use super::KeyExchangeAlgorithm;
+use super::{Certificate, CertificateRequest, CertificateVerify, ClientHello, ClientKeyExchange};
+use super::{Dtls12CipherSuite, Finished, ServerHello, ServerKeyExchange};
+
+/// In front of each fragment of a handshake message (RFC 6347, section 4.2.2).
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
 pub struct Header {
     pub msg_type: MessageType,
@@ -29,11 +20,25 @@ pub struct Header {
 }
 
 impl Header {
-    pub fn to_bytes(self) -> [u8; Handshake::HEADER_LEN] {
+    /// Type, length, message_seq, fragment_offset and fragment_length.
+    pub const LEN: usize = 12;
+
+    /// That of a message in one fragment.
+    pub fn of_whole(msg_type: MessageType, message_seq: u16, length: usize) -> Self {
+        Header {
+            msg_type,
+            length: length as u32,
+            message_seq,
+            fragment_offset: 0,
+            fragment_length: length as u32,
+        }
+    }
+
+    pub fn to_bytes(self) -> [u8; Self::LEN] {
         let [_, length @ ..] = self.length.to_be_bytes();
         let [_, offset @ ..] = self.fragment_offset.to_be_bytes();
         let [_, fragment @ ..] = self.fragment_length.to_be_bytes();
-        let mut out = [0; Handshake::HEADER_LEN];
+        let mut out = [0; Self::LEN];
         out[0] = self.msg_type.as_u8();
         out[1..4].copy_from_slice(&length);
         out[4..6].copy_from_slice(&self.message_seq.to_be_bytes());
@@ -41,41 +46,8 @@ impl Header {
         out[9..].copy_from_slice(&fragment);
         out
     }
-}
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Handshake {
-    pub header: Header,
-    pub body: Body,
-}
-
-impl Handshake {
-    /// Handshake header length: type(1) + length(3) + message_seq(2) + fragment_offset(3) +
-    /// fragment_length(3)
-    pub const HEADER_LEN: usize = 12;
-
-    #[cfg(test)]
-    pub fn new(
-        msg_type: MessageType,
-        length: u32,
-        message_seq: u16,
-        fragment_offset: u32,
-        fragment_length: u32,
-        body: Body,
-    ) -> Self {
-        Handshake {
-            header: Header {
-                msg_type,
-                length,
-                message_seq,
-                fragment_offset,
-                fragment_length,
-            },
-            body,
-        }
-    }
-
-    pub fn parse_header(input: &[u8]) -> IResult<&[u8], Header> {
+    pub fn parse(input: &[u8]) -> IResult<&[u8], Header> {
         let (input, msg_type) = MessageType::parse(input)?;
         let (input, length) = be_u24(input)?;
         let (input, message_seq) = be_u16(input)?;
@@ -92,71 +64,6 @@ impl Handshake {
                 fragment_length,
             },
         ))
-    }
-
-    #[cfg(test)]
-    pub fn parse(
-        input: &[u8],
-        base_offset: usize,
-        c: Option<Dtls12CipherSuite>,
-    ) -> IResult<&[u8], Handshake> {
-        let original_input = input;
-        let (input, header) = Self::parse_header(input)?;
-
-        let is_fragment = header.fragment_offset > 0 || header.fragment_length < header.length;
-        if is_fragment {
-            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
-        }
-
-        let (input, body_bytes) = take(header.length as usize)(input)?;
-        // Calculate base_offset for body parsing
-        let consumed = body_bytes.as_ptr() as usize - original_input.as_ptr() as usize;
-        let body_base_offset = base_offset + consumed;
-        let (_, body) = Body::parse(body_bytes, body_base_offset, header.msg_type, c)?;
-
-        Ok((input, Handshake { header, body }))
-    }
-
-    pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
-        output.extend_from_slice(&self.header.to_bytes());
-        self.body.serialize(source_buf, output);
-    }
-
-    /// A whole message of the peer, from its type, number and body. What it has is a range in `body`.
-    ///
-    /// All that can be wrong with the form of a message shows here, also in its extensions. So one that
-    /// this refuses can be dropped as if it never came: no state and no transcript knows of it. What a
-    /// message says is for the states.
-    ///
-    /// `raw_public_key` is whether a Certificate message has one, and no certificates.
-    #[allow(private_interfaces)]
-    pub fn from_body(
-        msg_type: MessageType,
-        message_seq: u16,
-        body: &[u8],
-        cipher_suite: Option<Dtls12CipherSuite>,
-        raw_public_key: bool,
-    ) -> Result<Handshake, crate::InternalError> {
-        let (rest, parsed) = if raw_public_key && msg_type == MessageType::Certificate {
-            let (rest, certificate) = Certificate::parse_raw_public_key(body, 0)?;
-            (rest, Body::Certificate(certificate))
-        } else {
-            Body::parse(body, 0, msg_type, cipher_suite)?
-        };
-        if !rest.is_empty() && !msg_type.is_unknown() {
-            debug!("{msg_type:?} with {} bytes after its end", rest.len());
-            return Err(crate::InternalError::parse_incomplete());
-        }
-        Ok(Handshake {
-            header: Header {
-                msg_type,
-                length: body.len() as u32,
-                message_seq,
-                fragment_offset: 0,
-                fragment_length: body.len() as u32,
-            },
-            body: parsed,
-        })
     }
 }
 
@@ -231,146 +138,138 @@ impl fmt::Debug for MessageType {
     }
 }
 
+/// What the hellos have settled about the form of the messages after them.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Form {
+    pub cipher_suite: Option<Dtls12CipherSuite>,
+    /// Whether the Certificate message of the peer has a raw public key, and no certificates
+    pub has_raw_public_key: bool,
+}
+
+impl Form {
+    fn key_exchange(self, input: &[u8]) -> Result<KeyExchangeAlgorithm, nom::Err<Error<&[u8]>>> {
+        Ok(self.suite(input)?.as_key_exchange_algorithm())
+    }
+
+    fn suite(self, input: &[u8]) -> Result<Dtls12CipherSuite, nom::Err<Error<&[u8]>>> {
+        let failure = || nom::Err::Failure(Error::new(input, ErrorKind::Fail));
+        self.cipher_suite.ok_or_else(failure)
+    }
+}
+
+/// A handshake message that a state can wait for.
+pub trait Message: Sized {
+    const TYPE: MessageType;
+
+    /// Read it from the start of `body`. What it has is a range in `body`.
+    fn read(body: &[u8], form: Form) -> IResult<&[u8], Self>;
+
+    /// Read a whole message of the peer.
+    ///
+    /// All that can be wrong with the form of a message shows here, also in its extensions. So one that
+    /// this refuses can be dropped as if it never came: no state and no transcript knows of it. What a
+    /// message says is for the states.
+    fn read_whole(body: &[u8], form: Form) -> Result<Self, crate::InternalError> {
+        let (rest, message) = Self::read(body, form)?;
+        if !rest.is_empty() {
+            debug!("{:?} with {} bytes after its end", Self::TYPE, rest.len());
+            return Err(crate::InternalError::parse_incomplete());
+        }
+        Ok(message)
+    }
+}
+
+impl Message for ClientHello {
+    const TYPE: MessageType = MessageType::ClientHello;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        ClientHello::parse(body, 0)
+    }
+}
+
+impl Message for ServerHello {
+    const TYPE: MessageType = MessageType::ServerHello;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        ServerHello::parse(body, 0)
+    }
+}
+
+impl Message for Certificate {
+    const TYPE: MessageType = MessageType::Certificate;
+
+    fn read(body: &[u8], form: Form) -> IResult<&[u8], Self> {
+        match form.has_raw_public_key {
+            true => Certificate::parse_raw_public_key(body, 0),
+            false => Certificate::parse(body, 0),
+        }
+    }
+}
+
+impl Message for ServerKeyExchange {
+    const TYPE: MessageType = MessageType::ServerKeyExchange;
+
+    fn read(body: &[u8], form: Form) -> IResult<&[u8], Self> {
+        ServerKeyExchange::parse(body, 0, form.key_exchange(body)?)
+    }
+}
+
+impl Message for CertificateRequest {
+    const TYPE: MessageType = MessageType::CertificateRequest;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        CertificateRequest::parse(body, 0)
+    }
+}
+
+/// It has no body.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(clippy::large_enum_variant)]
-pub enum Body {
-    HelloRequest, // empty
-    ClientHello(ClientHello),
-    HelloVerifyRequest(HelloVerifyRequest),
-    ServerHello(ServerHello),
-    Certificate(Certificate),
-    ServerKeyExchange(ServerKeyExchange),
-    CertificateRequest(CertificateRequest),
-    ServerHelloDone, // empty
-    CertificateVerify(CertificateVerify),
-    ClientKeyExchange(ClientKeyExchange),
-    NewSessionTicket(Range<usize>),
-    Finished(Finished),
-    Unknown(u8),
-    Fragment(Range<usize>),
-}
+pub struct ServerHelloDone;
 
-impl Default for Body {
-    fn default() -> Self {
-        Self::Unknown(0)
+impl Message for ServerHelloDone {
+    const TYPE: MessageType = MessageType::ServerHelloDone;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        Ok((body, ServerHelloDone))
     }
 }
 
-impl Body {
-    pub fn parse(
-        input: &[u8],
-        base_offset: usize,
-        m: MessageType,
-        c: Option<Dtls12CipherSuite>,
-    ) -> IResult<&[u8], Body> {
-        match m {
-            MessageType::HelloRequest => Ok((input, Body::HelloRequest)),
-            MessageType::ClientHello => {
-                let (input, client_hello) = ClientHello::parse(input, base_offset)?;
-                Ok((input, Body::ClientHello(client_hello)))
-            }
-            MessageType::HelloVerifyRequest => {
-                let (input, hello_verify_request) = HelloVerifyRequest::parse(input)?;
-                Ok((input, Body::HelloVerifyRequest(hello_verify_request)))
-            }
-            MessageType::ServerHello => {
-                let (input, server_hello) = ServerHello::parse(input, base_offset)?;
-                Ok((input, Body::ServerHello(server_hello)))
-            }
-            MessageType::Certificate => {
-                let (input, certificate) = Certificate::parse(input, base_offset)?;
-                Ok((input, Body::Certificate(certificate)))
-            }
-            MessageType::ServerKeyExchange => {
-                let cipher_suite =
-                    c.ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
-                let algo = cipher_suite.as_key_exchange_algorithm();
-                let (input, server_key_exchange) =
-                    ServerKeyExchange::parse(input, base_offset, algo)?;
-                Ok((input, Body::ServerKeyExchange(server_key_exchange)))
-            }
-            MessageType::CertificateRequest => {
-                let (input, certificate_request) = CertificateRequest::parse(input, base_offset)?;
-                Ok((input, Body::CertificateRequest(certificate_request)))
-            }
-            MessageType::ServerHelloDone => Ok((input, Body::ServerHelloDone)),
-            MessageType::CertificateVerify => {
-                let (input, certificate_verify) = CertificateVerify::parse(input, base_offset)?;
-                Ok((input, Body::CertificateVerify(certificate_verify)))
-            }
-            MessageType::ClientKeyExchange => {
-                let cipher_suite =
-                    c.ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
-                let algo = cipher_suite.as_key_exchange_algorithm();
-                let (input, client_key_exchange) =
-                    ClientKeyExchange::parse(input, base_offset, algo)?;
-                Ok((input, Body::ClientKeyExchange(client_key_exchange)))
-            }
-            MessageType::NewSessionTicket => {
-                let range = base_offset..(base_offset + input.len());
-                let (input, _lifetime_hint) = be_u32(input)?;
-                let (input, ticket_len) = be_u16(input)?;
-                let (input, _ticket) = take(ticket_len)(input)?;
-                if !input.is_empty() {
-                    return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
-                }
-                Ok((input, Body::NewSessionTicket(range)))
-            }
-            MessageType::Finished => {
-                let cipher_suite =
-                    c.ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
-                let (input, finished) = Finished::parse(input, cipher_suite)?;
-                Ok((input, Body::Finished(finished)))
-            }
-            _ => Ok((input, Body::Unknown(m.as_u8()))),
-        }
-    }
+impl Message for CertificateVerify {
+    const TYPE: MessageType = MessageType::CertificateVerify;
 
-    pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
-        match self {
-            Body::HelloRequest => {
-                // Serialize HelloRequest (empty)
-            }
-            Body::ClientHello(client_hello) => {
-                client_hello.serialize(source_buf, output);
-            }
-            Body::HelloVerifyRequest(hello_verify_request) => {
-                hello_verify_request.serialize(output);
-            }
-            Body::ServerHello(server_hello) => {
-                server_hello.serialize(source_buf, output);
-            }
-            Body::Certificate(certificate) => {
-                certificate.serialize(source_buf, output);
-            }
-            Body::ServerKeyExchange(server_key_exchange) => {
-                server_key_exchange.serialize(source_buf, output, true);
-            }
-            Body::CertificateRequest(certificate_request) => {
-                certificate_request.serialize(source_buf, output);
-            }
-            Body::ServerHelloDone => {
-                // Serialize ServerHelloDone (empty)
-            }
-            Body::CertificateVerify(certificate_verify) => {
-                certificate_verify.serialize(source_buf, output);
-            }
-            Body::ClientKeyExchange(client_key_exchange) => {
-                client_key_exchange.serialize(source_buf, output);
-            }
-            Body::NewSessionTicket(range) => {
-                output.extend_from_slice(&source_buf[range.clone()]);
-            }
-            Body::Finished(finished) => {
-                finished.serialize(source_buf, output);
-            }
-            Body::Unknown(value) => {
-                output.push(*value);
-            }
-            Body::Fragment(range) => {
-                output.extend_from_slice(&source_buf[range.clone()]);
-            }
-        }
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        CertificateVerify::parse(body, 0)
+    }
+}
+
+impl Message for ClientKeyExchange {
+    const TYPE: MessageType = MessageType::ClientKeyExchange;
+
+    fn read(body: &[u8], form: Form) -> IResult<&[u8], Self> {
+        ClientKeyExchange::parse(body, 0, form.key_exchange(body)?)
+    }
+}
+
+/// We do not use the ticket (RFC 5077, section 3.3).
+#[derive(Debug, PartialEq, Eq)]
+pub struct NewSessionTicket;
+
+impl Message for NewSessionTicket {
+    const TYPE: MessageType = MessageType::NewSessionTicket;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        let (rest, _lifetime_hint) = be_u32(body)?;
+        let (rest, ticket_len) = be_u16(rest)?;
+        let (rest, _ticket) = take(ticket_len)(rest)?;
+        Ok((rest, NewSessionTicket))
+    }
+}
+
+impl Message for Finished {
+    const TYPE: MessageType = MessageType::Finished;
+
+    fn read(body: &[u8], form: Form) -> IResult<&[u8], Self> {
+        Finished::parse(body, form.suite(body)?)
     }
 }
 
@@ -411,40 +310,29 @@ mod tests {
         0x00, // CompressionMethod::Null
     ];
 
-    fn check_body(kind: MessageType, body: &[u8], accepted: bool) {
-        let mut source = vec![0; 7];
-        source.extend_from_slice(body);
-        let parsed = Body::parse(&source[7..], 7, kind, None);
-        assert_eq!(parsed.is_ok(), accepted, "{kind:?}: {body:02x?}");
-        if let Ok((rest, parsed)) = parsed {
-            assert!(rest.is_empty());
-            let mut serialized = Buf::new();
-            parsed.serialize(&source, &mut serialized);
-            assert_eq!(&*serialized, body);
-        }
-        let whole = Handshake::from_body(kind, 0, body, None, false);
-        assert_eq!(whole.is_ok(), accepted, "{kind:?}: {body:02x?}");
+    fn is_read<M: Message>(body: &[u8]) -> bool {
+        M::read_whole(body, Form::default()).is_ok()
     }
 
     #[test]
     fn empty_groups_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 10, &[0, 0]);
-        check_body(MessageType::ClientHello, &body, false);
+        assert!(!is_read::<ClientHello>(&body));
     }
 
     #[test]
     fn empty_srtp_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 14, &[0, 0, 0]);
-        check_body(MessageType::ClientHello, &body, false);
+        assert!(!is_read::<ClientHello>(&body));
     }
 
     #[test]
     fn empty_point_formats_are_refused_with_the_body() {
         let mut body = MESSAGE[12..].to_vec();
         append_extension(&mut body, 11, &[0]);
-        check_body(MessageType::ClientHello, &body, false);
+        assert!(!is_read::<ClientHello>(&body));
     }
 
     #[test]
@@ -452,7 +340,7 @@ mod tests {
         for (kind, payload) in [(10, &[0, 2, 0xff, 0xff][..]), (14, &[0, 2, 0xff, 0xff, 0])] {
             let mut body = MESSAGE[12..].to_vec();
             append_extension(&mut body, kind, payload);
-            check_body(MessageType::ClientHello, &body, true);
+            assert!(is_read::<ClientHello>(&body));
         }
     }
 
@@ -471,20 +359,18 @@ mod tests {
             hello.extend_from_slice(&[0; 32]);
             hello.extend_from_slice(&[0, 0xc0, 0x2b, 0]);
             append_extension(&mut hello, 14, &valid_srtp[..len]);
-            check_body(MessageType::ServerHello, &hello, len == valid_srtp.len());
+            let is_whole = len == valid_srtp.len();
+            assert_eq!(is_read::<ServerHello>(&hello), is_whole, "{len} bytes");
         }
         let ticket = [0, 0, 0, 1, 0, 1, 7];
         for len in 0..=ticket.len() {
-            check_body(
-                MessageType::NewSessionTicket,
-                &ticket[..len],
-                len == ticket.len(),
-            );
+            let is_whole = len == ticket.len();
+            assert_eq!(is_read::<NewSessionTicket>(&ticket[..len]), is_whole);
         }
         let mut trailing = ticket.to_vec();
         trailing.push(0);
-        check_body(MessageType::NewSessionTicket, &trailing, false);
-        check_body(MessageType::NewSessionTicket, &[0; 6], true);
+        assert!(!is_read::<NewSessionTicket>(&trailing));
+        assert!(is_read::<NewSessionTicket>(&[0; 6]));
     }
 
     #[test]
@@ -526,27 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_size() {
-        let h = Handshake::new(
-            // ServerHelloDone has a 0 sized body.
-            MessageType::ServerHelloDone,
-            0,
-            0,
-            0,
-            0,
-            Body::ServerHelloDone,
-        );
-
-        let mut v = Buf::new();
-        h.serialize(&[], &mut v);
-
-        assert_eq!(v.len(), 12);
-    }
-
-    #[test]
     fn roundtrip() {
-        let mut serialized = Buf::new();
-
         let random = Random::parse(&MESSAGE[14..46]).unwrap().1;
         let session_id = SessionId::try_new(&[0xAA]).unwrap();
         let cookie = Cookie::try_new(&[0xBB]).unwrap();
@@ -565,24 +431,15 @@ mod tests {
             compression_methods,
         );
 
-        let handshake = Handshake::new(
-            MessageType::ClientHello,
-            0x2E,
-            0,
-            0,
-            0x2E,
-            Body::ClientHello(client_hello),
-        );
+        let mut body = Buf::new();
+        client_hello.serialize(&[], &mut body);
+        let header = Header::of_whole(MessageType::ClientHello, 0, body.len());
+        assert_eq!([&header.to_bytes()[..], &body].concat(), MESSAGE);
 
-        // Serialize and compare to MESSAGE
-        handshake.serialize(&[], &mut serialized);
-        assert_eq!(&*serialized, MESSAGE);
-
-        // Parse and compare with original
-        let (rest, parsed) = Handshake::parse(&serialized, 0, None).unwrap();
-        assert_eq!(parsed, handshake);
-
-        assert!(rest.is_empty());
+        let (rest, parsed) = Header::parse(MESSAGE).expect("a header");
+        assert_eq!(parsed, header);
+        let parsed = ClientHello::read_whole(rest, Form::default()).expect("a body");
+        assert_eq!(parsed, client_hello);
     }
 
     #[test]
@@ -605,37 +462,37 @@ mod tests {
                 body.extend_from_slice(&kind.to_be_bytes());
                 body.extend_from_slice(&(payload.len() as u16).to_be_bytes());
                 body.extend_from_slice(&payload);
-                // The parse path must also work with a nonzero root-buffer offset.
-                let mut source = vec![0; 7];
-                source.extend_from_slice(&body);
                 let accepted = !malformed || kind == 0xffff;
                 assert_eq!(
-                    Body::parse(&source[7..], 7, MessageType::ClientHello, None).is_ok(),
+                    is_read::<ClientHello>(&body),
                     accepted,
                     "extension {kind}, malformed={malformed}"
                 );
-                let whole = Handshake::from_body(MessageType::ClientHello, 0, &body, None, false);
-                assert_eq!(whole.is_ok(), accepted, "extension {kind}");
             }
         }
     }
 
     #[test]
-    fn known_body_rejects_trailing_bytes() {
-        let read = |kind, body| Handshake::from_body(kind, 3, body, None, false);
-        assert!(read(MessageType::HelloRequest, &[0]).is_err());
-        assert!(read(MessageType::ServerHelloDone, &[0]).is_err());
-        let done = read(MessageType::ServerHelloDone, &[]).expect("no body");
-        assert_eq!(done.header.message_seq, 3);
-        assert_eq!(done.body, Body::ServerHelloDone);
-        // One that we do not know has no body to compare with.
-        assert!(read(MessageType::from_u8(0xff), &[0]).is_ok());
+    fn a_body_has_nothing_behind_its_end() {
+        assert!(is_read::<ServerHelloDone>(&[]));
+        assert!(!is_read::<ServerHelloDone>(&[0]));
+        assert!(is_read::<ClientHello>(&MESSAGE[12..]));
+        assert!(!is_read::<ClientHello>(&[&MESSAGE[12..], &[0]].concat()));
     }
 
+    /// Only the cipher suite says what is in these.
     #[test]
-    fn parse_accepts_empty_server_hello_done() {
-        let mut packet = vec![0; 12];
-        packet[0] = MessageType::ServerHelloDone.as_u8();
-        assert!(Handshake::parse(&packet, 0, None).is_ok());
+    fn what_depends_on_the_suite_is_not_read_without_one() {
+        assert!(!is_read::<ServerKeyExchange>(&[0, 0]));
+        assert!(!is_read::<ClientKeyExchange>(&[0, 0]));
+        assert!(!is_read::<Finished>(&[0; 12]));
+        let form = Form {
+            cipher_suite: Some(Dtls12CipherSuite::PSK_AES128_CCM_8),
+            has_raw_public_key: false,
+        };
+        assert!(ServerKeyExchange::read_whole(&[0, 0], form).is_ok());
+        assert!(ClientKeyExchange::read_whole(&[0, 0], form).is_ok());
+        assert!(Finished::read_whole(&[0; 12], form).is_ok());
+        assert!(Finished::read_whole(&[0; 13], form).is_err());
     }
 }

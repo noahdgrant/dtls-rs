@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dtls::SecurityError::FatalAlert;
+use dtls::UnexpectedMessageError::HandshakeOutOfOrder;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
 use dtls::{
@@ -988,6 +989,7 @@ fn neither_side_goes_on_without_a_certificate() {
     assert_refused_for(&server(peer), CertificateError::NoClientCertificateReceived);
 }
 
+/// If another one comes in its place, that ends the handshake (RFC 5246, section 7.4).
 #[test]
 fn neither_side_connects_when_a_message_is_left_out() {
     let of_server = [
@@ -1008,6 +1010,10 @@ fn neither_side_connects_when_a_message_is_left_out() {
             peer.without_messages = vec![kind];
             let session: Session = start(peer);
             assert!(!session.subject.connected, "without message {kind}");
+            // Nothing comes in the flight after the others, or only what the keys protect.
+            if [CERTIFICATE, SERVER_KEY_EXCHANGE, CLIENT_KEY_EXCHANGE].contains(&kind) {
+                assert_refused_for(&session, Error::UnexpectedMessage(HandshakeOutOfOrder));
+            }
         }
     }
     let mut anonymous = honest();

@@ -43,6 +43,7 @@ impl ServerKeyExchange {
         Ok((input, ServerKeyExchange { params }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf, with_signature: bool) {
         match &self.params {
             ServerKeyExchangeParams::Ecdh(ecdh_params) => {
@@ -70,6 +71,7 @@ pub struct EcdhParams {
 }
 
 impl EcdhParams {
+    #[cfg(test)]
     pub fn public_key<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.public_key_range.clone()]
     }
@@ -111,6 +113,7 @@ impl EcdhParams {
         ))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf, with_signature: bool) {
         let public_key = self.public_key(buf);
         output.push(self.curve_type.as_u8());
@@ -133,6 +136,7 @@ pub struct PskParams {
 }
 
 impl PskParams {
+    #[cfg(test)]
     pub fn hint<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.hint_range.clone()]
     }
@@ -154,6 +158,7 @@ impl PskParams {
         ))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         let hint = self.hint(buf);
         output.extend_from_slice(&(hint.len() as u16).to_be_bytes());
@@ -192,6 +197,7 @@ impl EcdhePskParams {
         Ok((input, EcdhePskParams { hint, ecdh }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         self.hint.serialize(buf, output);
         self.ecdh.serialize(buf, output, false);

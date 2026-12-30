@@ -1,4 +1,5 @@
 use super::Dtls12CipherSuite;
+#[cfg(test)]
 use crate::buffer::Buf;
 use core::ops::Range;
 use nom::IResult;
@@ -10,6 +11,7 @@ pub struct Finished {
 }
 
 impl Finished {
+    #[cfg(test)]
     pub fn verify_data<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.verify_data_range.clone()]
     }
@@ -31,6 +33,7 @@ impl Finished {
         ))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         output.extend_from_slice(self.verify_data(buf));
     }

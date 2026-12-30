@@ -55,6 +55,7 @@ impl Certificate {
         Ok((input, Certificate { certificate_list }))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         self.serialize_with_intermediates(buf, &[], output);
     }

@@ -31,11 +31,16 @@ use crate::dtls12::context::{AuthMode, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::ClientCertificateType;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
-use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
+use crate::dtls12::message::{
+    Certificate, CertificateRequest, CipherSuiteVec, ClientHello, ClientKeyExchange,
+};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
-use crate::dtls12::message::{HashAlgorithm, SelectedTypes};
+use crate::dtls12::message::{
+    Finished, HashAlgorithm, NewSessionTicket, SelectedTypes, ServerHello, ServerHelloDone,
+    ServerKeyExchange,
+};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::message::{has_renegotiation_info, serialize_host_name};
 use crate::records::MAX_CONTENT;
@@ -537,18 +542,11 @@ impl State {
     }
 
     fn await_server_hello(self, client: &mut Client) -> Result<Self, InternalError> {
-        let maybe = client
-            .engine
-            .next_handshake(MessageType::ServerHello, &mut client.defragment_buffer)?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(server_hello) = client.engine.next_handshake::<ServerHello>(body)? else {
             return self.answer_verify_request(client);
         };
         client.engine.ignore_verify_requests();
-
-        let Body::ServerHello(server_hello) = &handshake.body else {
-            unreachable!()
-        };
 
         debug!(
             "Received ServerHello with cipher suite: {:?}",
@@ -699,17 +697,10 @@ impl State {
         let signed = crypto.private_key_supported_hash_algorithms();
         client.engine.run_transcript(signed);
 
-        let maybe = client
-            .engine
-            .next_handshake(MessageType::Certificate, &mut client.defragment_buffer)?;
-
-        let Some(ref handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(certificate) = client.engine.next_handshake::<Certificate>(body)? else {
             // Stay in same state
             return Ok(self);
-        };
-
-        let Body::Certificate(certificate) = &handshake.body else {
-            unreachable!()
         };
 
         if certificate.certificate_list.is_empty() {
@@ -724,18 +715,9 @@ impl State {
             certificate.certificate_list.len()
         );
 
-        // Extract certificate ranges before dropping handshake
-        let cert_ranges: ArrayVec<_, 32> = certificate
-            .certificate_list
-            .iter()
-            .map(|cert| cert.0.clone())
-            .collect();
-
-        drop(maybe);
-
         // Convert ASN.1 certificates to byte arrays
-        for (i, range) in cert_ranges.iter().enumerate() {
-            let cert_data = &client.defragment_buffer[range.clone()];
+        for (i, range) in certificate.certificate_list.iter().enumerate() {
+            let cert_data = &client.defragment_buffer[range.0.clone()];
             trace!("Certificate #{} size: {} bytes", i + 1, cert_data.len());
             client.server_certificates.push(cert_data.to_buf());
         }
@@ -768,23 +750,15 @@ impl State {
     }
 
     fn await_server_key_exchange_ecdhe(self, client: &mut Client) -> Result<Self, InternalError> {
-        let maybe = client.engine.next_handshake(
-            MessageType::ServerKeyExchange,
-            &mut client.defragment_buffer,
-        )?;
-
-        if maybe.is_none() {
+        let body = &mut client.defragment_buffer;
+        let Some(server_key_exchange) = client.engine.next_handshake::<ServerKeyExchange>(body)?
+        else {
             // Stay in same state
             return Ok(self);
         };
 
         // Extract all ranges/data we need before accessing buffer
         let (signature_range, signature_algorithm, curve_type, named_group, public_key_range) = {
-            let handshake = maybe.as_ref().unwrap();
-            let Body::ServerKeyExchange(server_key_exchange) = &handshake.body else {
-                unreachable!()
-            };
-
             let Some(d_signed) = server_key_exchange.signature() else {
                 // We do not support anonymous key exchange
                 return Err(Error::UnexpectedMessage(
@@ -831,9 +805,6 @@ impl State {
         // unwrap: is ok because we verify the order of the flight
         let client_random = client.random.unwrap();
         let server_random = client.server_random.unwrap();
-
-        // Drop maybe to release the buffer borrow
-        drop(maybe);
 
         check_group_offered(client, named_group)?;
 
@@ -925,17 +896,9 @@ impl State {
             return Ok(Self::AwaitServerHelloDone);
         }
 
-        let maybe = client.engine.next_handshake(
-            MessageType::ServerKeyExchange,
-            &mut client.defragment_buffer,
-        )?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(ske) = client.engine.next_handshake::<ServerKeyExchange>(body)? else {
             return Ok(self);
-        };
-
-        let Body::ServerKeyExchange(ske) = &handshake.body else {
-            unreachable!()
         };
 
         // PSK ServerKeyExchange contains only an identity hint per RFC 4279 §2
@@ -950,8 +913,6 @@ impl State {
             }
         };
 
-        drop(handshake);
-
         let hint = &client.defragment_buffer[hint_range];
         trace!("PSK identity hint ({} bytes)", hint.len());
         // Hint is informational only; we don't use it for PSK lookup currently
@@ -964,17 +925,9 @@ impl State {
         self,
         client: &mut Client,
     ) -> Result<Self, InternalError> {
-        let maybe = client.engine.next_handshake(
-            MessageType::ServerKeyExchange,
-            &mut client.defragment_buffer,
-        )?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(ske) = client.engine.next_handshake::<ServerKeyExchange>(body)? else {
             return Ok(self);
-        };
-
-        let Body::ServerKeyExchange(ske) = &handshake.body else {
-            unreachable!()
         };
 
         // ECDHE_PSK ServerKeyExchange carries an identity hint and the server's ECDH
@@ -994,8 +947,6 @@ impl State {
                 .into());
             }
         };
-
-        drop(handshake);
 
         // Only named curves are currently supported
         if curve_type != CurveType::NamedCurve {
@@ -1038,18 +989,10 @@ impl State {
             return Ok(Self::AwaitServerHelloDone);
         }
 
-        let maybe = client.engine.next_handshake(
-            MessageType::CertificateRequest,
-            &mut client.defragment_buffer,
-        )?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(cr) = client.engine.next_handshake::<CertificateRequest>(body)? else {
             // stay in same state
             return Ok(self);
-        };
-
-        let Body::CertificateRequest(cr) = &handshake.body else {
-            unreachable!()
         };
 
         client.certificate_requested = true;
@@ -1076,17 +1019,10 @@ impl State {
     }
 
     fn await_server_hello_done(self, client: &mut Client) -> Result<Self, InternalError> {
-        let maybe = client
-            .engine
-            .next_handshake(MessageType::ServerHelloDone, &mut client.defragment_buffer)?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(ServerHelloDone) = client.engine.next_handshake(body)? else {
             // stay in same state
             return Ok(self);
-        };
-
-        let Body::ServerHelloDone = handshake.body else {
-            unreachable!()
         };
 
         trace!("Received ServerHelloDone");
@@ -1301,17 +1237,10 @@ impl State {
             return Ok(Self::AwaitFinished);
         }
 
-        let maybe = client
-            .engine
-            .next_handshake(MessageType::NewSessionTicket, &mut client.defragment_buffer)?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut client.defragment_buffer;
+        let Some(NewSessionTicket) = client.engine.next_handshake(body)? else {
             // Stay in same state
             return Ok(self);
-        };
-
-        let Body::NewSessionTicket(_t) = handshake.body else {
-            unreachable!()
         };
 
         // TODO(martin): handle ticket for restart
@@ -1332,31 +1261,13 @@ impl State {
         // it should not include Finished itself.
         let expected = client.engine.generate_verify_data(false)?;
 
-        let maybe = client
-            .engine
-            .next_handshake(MessageType::Finished, &mut client.defragment_buffer)?;
-
-        if maybe.is_none() {
+        let body = &mut client.defragment_buffer;
+        let Some(finished) = client.engine.next_handshake::<Finished>(body)? else {
             // stay in same state
             return Ok(self);
-        }
-
-        // Extract the range from the handshake
-        let verify_data_range = if let Some(ref handshake) = maybe {
-            if let Body::Finished(finished) = &handshake.body {
-                finished.verify_data_range.clone()
-            } else {
-                panic!("Finished message should have been parsed");
-            }
-        } else {
-            unreachable!()
         };
 
-        // Drop maybe to release the buffer borrow
-        drop(maybe);
-
-        // Now we can access the buffer
-        let verify_data = &client.defragment_buffer[verify_data_range];
+        let verify_data = &client.defragment_buffer[finished.verify_data_range];
         trace!(
             "Finished.verify_data received len={}, expected len={}",
             verify_data.len(),

@@ -22,9 +22,7 @@ use arrayvec::ArrayVec;
 use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::{Buf, ToBuf};
-use crate::client_hello::{
-    HANDSHAKE_FAILURE, VerifiedClientHello, compute_cookie, verify_cookie, verify_request,
-};
+use crate::client_hello::{HANDSHAKE_FAILURE, VerifiedClientHello, compute_cookie, verify_cookie};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::CertificateAuth;
@@ -33,7 +31,10 @@ use crate::dtls12::context::{AuthMode, CryptoContext, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
-use crate::dtls12::message::{Body, CertificateRequest, CertificateTypeVec, Dtls12CipherSuite};
+use crate::dtls12::message::{
+    Certificate, CertificateRequest, CertificateTypeVec, ClientHello, ClientKeyExchange,
+    Dtls12CipherSuite,
+};
 use crate::dtls12::message::{ClientCertificateType, CompressionMethod, ContentType};
 use crate::dtls12::message::{CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
 use crate::dtls12::message::{HashAlgorithm, KeyExchangeAlgorithm};
@@ -610,16 +611,9 @@ impl AwaitHello {
     /// cookie is still to come.
     #[inline(never)]
     fn choose(&mut self, server: &mut Server) -> Result<Option<Chosen>, Failure> {
-        let maybe = server
-            .engine
-            .next_handshake(MessageType::ClientHello, &mut server.defragment_buffer)?;
-
-        let Some(handshake) = maybe else {
+        let body = &mut server.defragment_buffer;
+        let Some(ch) = server.engine.next_handshake::<ClientHello>(body)? else {
             return Ok(None);
-        };
-
-        let Body::ClientHello(ch) = handshake.body else {
-            unreachable!()
         };
 
         server.engine.answer_client_hello();
@@ -645,7 +639,6 @@ impl AwaitHello {
         // One that was verified before this server was made has its cookie from there.
         let needs_cookie = server.engine.awaits_cookie();
         let client_random = ch.random;
-        let message_seq = handshake.header.message_seq;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
         let retry_cookie = if needs_cookie {
             let secret = server_cookie_secret(&mut self.cookie_secret, &mut server.engine.rng)?;
@@ -662,8 +655,7 @@ impl AwaitHello {
 
         if let Some(cookie) = retry_cookie {
             debug!("Invalid/missing cookie; sending HelloVerifyRequest");
-            let request = verify_request(message_seq, cookie);
-            server.engine.send_verify_request(message_seq, &request)?;
+            server.engine.send_verify_request(cookie)?;
             return Ok(None);
         }
 
@@ -999,14 +991,9 @@ fn send_psk_key_share(groups: Option<&NamedGroupVec>, server: &mut Server) -> Re
 impl AwaitCertificate {
     #[inline(never)]
     fn next(self, server: &mut Server) -> Result<Step, Failure> {
-        let maybe = server
-            .engine
-            .next_handshake(MessageType::Certificate, &mut server.defragment_buffer)?;
-        let Some(handshake) = maybe else {
+        let body = &mut server.defragment_buffer;
+        let Some(certificate) = server.engine.next_handshake::<Certificate>(body)? else {
             return Ok(Step::Waiting(State::AwaitCertificate(self)));
-        };
-        let Body::Certificate(certificate) = handshake.body else {
-            unreachable!()
         };
 
         if certificate.certificate_list.is_empty() {
@@ -1035,15 +1022,9 @@ impl AwaitCertificate {
 impl AwaitKeyExchange {
     #[inline(never)]
     fn next(self, server: &mut Server) -> Result<Step, Failure> {
-        let maybe = server.engine.next_handshake(
-            MessageType::ClientKeyExchange,
-            &mut server.defragment_buffer,
-        )?;
-        let Some(handshake) = maybe else {
+        let body = &mut server.defragment_buffer;
+        let Some(ckx) = server.engine.next_handshake::<ClientKeyExchange>(body)? else {
             return Ok(Step::Waiting(State::AwaitKeyExchange(self)));
-        };
-        let Body::ClientKeyExchange(ckx) = handshake.body else {
-            unreachable!()
         };
 
         let (identity, public_key) = match (self.exchange, ckx.exchange_keys) {

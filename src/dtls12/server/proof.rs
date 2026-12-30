@@ -10,7 +10,7 @@ use subtle::ConstantTimeEq;
 use super::{Failure, Hs, Server};
 use crate::buffer::Buf;
 use crate::dtls12::auth::proof_alert;
-use crate::dtls12::message::{Body, MessageType, SignatureAndHashAlgorithmVec};
+use crate::dtls12::message::{CertificateVerify, Finished, SignatureAndHashAlgorithmVec};
 use crate::{CryptoError, Error};
 
 /// The client has shown a certificate or a raw public key that was accepted. Whether it has the private key
@@ -51,15 +51,9 @@ impl Accepted {
         // the message itself says which hash it is with.
         let digests: ArrayVec<_, 2> = server.engine.transcript_digests().collect();
 
-        let maybe = server.engine.next_handshake(
-            MessageType::CertificateVerify,
-            &mut server.defragment_buffer,
-        )?;
-        let Some(handshake) = maybe else {
+        let body = &mut server.defragment_buffer;
+        let Some(verify) = server.engine.next_handshake::<CertificateVerify>(body)? else {
             return Ok(None);
-        };
-        let Body::CertificateVerify(verify) = handshake.body else {
-            unreachable!()
         };
         let signature = &server.defragment_buffer[verify.signed.signature_range];
         let algorithm = verify.signed.algorithm;
@@ -158,14 +152,9 @@ impl Master {
 
         // It is over the messages before it, so this comes first (RFC 5246, section 7.4.9).
         let expected = server.engine.generate_verify_data(true /* client */)?;
-        let maybe = server
-            .engine
-            .next_handshake(MessageType::Finished, &mut server.defragment_buffer)?;
-        let Some(handshake) = maybe else {
+        let body = &mut server.defragment_buffer;
+        let Some(finished) = server.engine.next_handshake::<Finished>(body)? else {
             return Ok(None);
-        };
-        let Body::Finished(finished) = handshake.body else {
-            unreachable!()
         };
 
         let verify_data = &server.defragment_buffer[finished.verify_data_range];

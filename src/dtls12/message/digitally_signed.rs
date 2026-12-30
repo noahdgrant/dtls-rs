@@ -1,4 +1,5 @@
 use super::SignatureAndHashAlgorithm;
+#[cfg(test)]
 use crate::buffer::Buf;
 use core::ops::Range;
 use nom::number::complete::be_u16;
@@ -11,6 +12,7 @@ pub struct DigitallySigned {
 }
 
 impl DigitallySigned {
+    #[cfg(test)]
     pub fn signature<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
         &buf[self.signature_range.clone()]
     }
@@ -35,6 +37,7 @@ impl DigitallySigned {
         ))
     }
 
+    #[cfg(test)]
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
         output.extend_from_slice(&self.algorithm.as_u16().to_be_bytes());
         let signature = self.signature(buf);
