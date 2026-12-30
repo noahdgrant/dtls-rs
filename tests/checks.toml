@@ -2669,6 +2669,17 @@ code = 'message.kind != M::TYPE.as_u8()'
 broken = 'false'
 
 [[check]]
+name = "12-message-type/session-ticket"
+what = "The client reads a NewSessionTicket as Finished"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::unasked::a_client_refuses_a_session_ticket"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'message.kind != M::TYPE.as_u8()'
+broken = 'message.kind != M::TYPE.as_u8() && message.kind != 4'
+
+[[check]]
 name = "12-message-number"
 what = "Only the next message is read"
 rfc = "RFC 6347, section 4.2.2"
@@ -3483,6 +3494,94 @@ tests = ["refusals::dtls13::lists::neither_side_takes_a_chain_of_more_than_32_ce
 file = "src/dtls13/message/certificate.rs"
 code = 'self.is_too_long'
 broken = 'false'
+
+[[check]]
+name = "12-client-one-srtp-profile"
+what = "The client takes one SRTP profile and not more"
+rfc = "RFC 5764, section 4.1.1"
+tests = ["refusals::dtls12::srtp::a_client_takes_exactly_one_srtp_profile"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = 'data.starts_with(&[0, 2])'
+broken = 'true'
+
+[[check]]
+name = "12-client-one-srtp-profile/unknown"
+what = "The client goes on without SRTP after a profile that it does not know"
+rfc = "RFC 5764, section 4.1.1"
+tests = ["refusals::dtls12::srtp::a_client_takes_exactly_one_srtp_profile"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'server_hello.srtp_profile()'
+broken = 'server_hello.srtp_profile().filter(Option::is_some)'
+
+[[check]]
+name = "12-client-chain-too-long"
+what = "The client does not take the first certificates of a chain that is too long"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::dtls12::certificate_events::neither_side_takes_a_chain_of_more_than_32_certificates"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'certificate.is_too_long'
+broken = 'false'
+
+[[check]]
+name = "12-server-chain-too-long"
+what = "The server does not take the first certificates of a chain that is too long"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["refusals::dtls12::certificate_events::neither_side_takes_a_chain_of_more_than_32_certificates"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'certificate.is_too_long'
+broken = 'false'
+
+[[check]]
+name = "12-client-srtp-keys"
+what = "The client connects only with the keys for SRTP"
+rfc = "RFC 5764, section 4.2"
+tests = ["refusals::dtls12::srtp::neither_side_connects_without_the_keys_for_srtp"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.engine.srtp_keying_material(srtp)?'
+broken = 'client.engine.srtp_keying_material(srtp).unwrap_or(None)'
+
+[[check]]
+name = "12-server-srtp-keys"
+what = "The server connects only with the keys for SRTP"
+rfc = "RFC 5764, section 4.2"
+tests = ["refusals::dtls12::srtp::neither_side_connects_without_the_keys_for_srtp"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.srtp_keying_material(self.hs.srtp_profile)?'
+broken = 'server.engine.srtp_keying_material(self.hs.srtp_profile).unwrap_or(None)'
+
+[[check]]
+name = "13-client-srtp-keys"
+what = "The client connects only with the keys for SRTP"
+rfc = "RFC 5764, section 4.2"
+tests = ["refusals::dtls13::lists::neither_side_connects_without_the_keys_for_srtp"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'Some(client.engine.extract_srtp_keying_material(profile)?)'
+broken = 'client.engine.extract_srtp_keying_material(profile).ok()'
+
+[[check]]
+name = "13-server-srtp-keys"
+what = "The server connects only with the keys for SRTP"
+rfc = "RFC 5764, section 4.2"
+tests = ["refusals::dtls13::lists::neither_side_connects_without_the_keys_for_srtp"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'Some(server.engine.extract_srtp_keying_material(profile)?)'
+broken = 'server.engine.extract_srtp_keying_material(profile).ok()'
 
 [[check]]
 name = "13-server-signature-listed"

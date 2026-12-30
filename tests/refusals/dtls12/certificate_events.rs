@@ -134,3 +134,21 @@ fn a_client_shows_what_it_got_once_the_server_has_proven_its_key() {
 fn a_server_shows_what_it_got_once_the_client_has_proven_its_key() {
     assert_shown_after(CERTIFICATE_VERIFY, FINISHED, SERVERS, true);
 }
+
+/// Those that come after the 32nd would be left out otherwise (RFC 5246, section 7.4.2).
+#[test]
+fn neither_side_takes_a_chain_of_more_than_32_certificates() {
+    const BAD_CERTIFICATE: u8 = 42;
+    for start in SIDES {
+        for count in [32, 33, 40] {
+            let repeat = move |body: &mut Vec<u8>| *body = with_len::<3>(&body[3..].repeat(count));
+            let mut session = start(honest().alter(Part::Message(CERTIFICATE), repeat));
+            if count > 32 {
+                let error = CertificateError::ChainTooLong;
+                assert_refused_with(&mut session, error, BAD_CERTIFICATE);
+            } else {
+                assert_connected(&mut session);
+            }
+        }
+    }
+}

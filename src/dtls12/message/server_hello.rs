@@ -1,4 +1,3 @@
-use super::SrtpProfileVec;
 use super::extension::ExtensionVec;
 use super::extensions::certificate_type::{SelectedTypes, parse_selected};
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
@@ -21,7 +20,7 @@ pub struct ServerHello {
     pub compression_method: CompressionMethod,
     pub extensions: Option<ExtensionVec>,
     // Receive-side values; outbound serialization uses the raw extensions above.
-    srtp_profiles: Option<SrtpProfileVec>,
+    srtp_profile: Option<Option<SrtpProfileId>>,
     certificate_types: SelectedTypes,
     /// Whether the uncompressed point format is in ec_point_formats, if the server sends that
     has_uncompressed: Option<bool>,
@@ -45,7 +44,7 @@ impl ServerHello {
             cipher_suite,
             compression_method,
             extensions,
-            srtp_profiles: None,
+            srtp_profile: None,
             certificate_types: SelectedTypes::default(),
             has_uncompressed: None,
             extension_block: 0..0,
@@ -141,7 +140,7 @@ impl ServerHello {
 
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], ServerHello> {
         let original_input = input;
-        let mut srtp_profiles = None;
+        let mut srtp_profile = None;
         let mut certificate_types = SelectedTypes::default();
         let mut has_uncompressed = None;
         let mut extension_block = 0..0;
@@ -199,7 +198,10 @@ impl ServerHello {
                             &original_input[range.start - base_offset..range.end - base_offset];
                         match ext.extension_type {
                             ExtensionType::UseSrtp => {
-                                srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
+                                let (_, listed) = UseSrtpExtension::parse(data)?;
+                                let is_one = data.starts_with(&[0, 2]);
+                                srtp_profile =
+                                    Some(listed.profiles.first().copied().filter(|_| is_one));
                             }
                             ExtensionType::EcPointFormats => {
                                 has_uncompressed = Some(parse_has_uncompressed(data)?.1);
@@ -241,7 +243,7 @@ impl ServerHello {
                 cipher_suite,
                 compression_method,
                 extensions,
-                srtp_profiles,
+                srtp_profile,
                 certificate_types,
                 has_uncompressed,
                 extension_block,
@@ -249,8 +251,10 @@ impl ServerHello {
         ))
     }
 
-    pub fn srtp_profiles(&self) -> Option<&SrtpProfileVec> {
-        self.srtp_profiles.as_ref()
+    /// The profile in `use_srtp`, if there is that extension. `Some(None)` if it does not have exactly one
+    /// profile, or has one that we do not know (RFC 5764, section 4.1.1).
+    pub fn srtp_profile(&self) -> Option<Option<SrtpProfileId>> {
+        self.srtp_profile
     }
 
     /// Whether the server leaves the uncompressed format out of its ec_point_formats, where it has to be (RFC

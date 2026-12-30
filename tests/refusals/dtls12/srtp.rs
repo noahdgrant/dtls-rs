@@ -1,0 +1,77 @@
+//! The profile that a server selects, and the keys for it (RFC 5764).
+
+use dtls::SecurityError::{ServerMustSelectOneSrtpProfile, ServerSelectedDisallowedSrtpProfile};
+
+use super::*;
+use crate::srtp::{AES_128_GCM, ERROR, provider_without_srtp_keys};
+
+const ILLEGAL_PARAMETER: u8 = 47;
+const INTERNAL_ERROR: u8 = 80;
+
+/// `SRTP_AES128_CM_HMAC_SHA1_80`
+const AES_128_CM: u16 = 1;
+const UNKNOWN: u16 = 0xfafa;
+
+/// The peer has these profiles in its hello, and no MKI.
+fn with_profiles(mut peer: Peer, profiles: &[u16]) -> Peer {
+    let profiles: Vec<u8> = profiles.iter().flat_map(|one| one.to_be_bytes()).collect();
+    let data = [with_len::<2>(&profiles), vec![0]].concat();
+    peer.more_extensions = vec![(USE_SRTP, data)];
+    peer
+}
+
+/// Section 4.1.1: the client may list many profiles, but the server selects one of them.
+#[test]
+fn a_client_takes_exactly_one_srtp_profile() {
+    for suite in suites() {
+        let select = |profiles| client(with_profiles(honest_with(suite), profiles));
+        assert_connected(&mut select(&[AES_128_GCM]));
+        for profiles in [
+            &[AES_128_GCM, AES_128_CM][..],
+            &[AES_128_GCM, AES_128_GCM],
+            &[AES_128_GCM, UNKNOWN],
+            &[UNKNOWN, AES_128_GCM],
+            &[UNKNOWN],
+        ] {
+            let mut session = select(profiles);
+            assert_refused_with(
+                &mut session,
+                ServerMustSelectOneSrtpProfile,
+                ILLEGAL_PARAMETER,
+            );
+        }
+    }
+    let config = config().srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80]);
+    let peer = with_profiles(honest(), &[AES_128_GCM]);
+    let mut session = Session::accept(peer, with_certificate(config, true));
+    let error = ServerSelectedDisallowedSrtpProfile(SrtpProfile::AEAD_AES_128_GCM);
+    assert_refused_with(&mut session, error, ILLEGAL_PARAMETER);
+}
+
+/// Section 4.2: SRTP has no other keys, so the session is not complete without them.
+#[test]
+fn neither_side_connects_without_the_keys_for_srtp() {
+    for is_client in [true, false] {
+        for has_srtp in [true, false] {
+            let config = config().with_crypto_provider(provider_without_srtp_keys());
+            let subject = with_certificate(config, is_client);
+            let peer = match has_srtp {
+                true => with_profiles(honest(), &[AES_128_GCM]),
+                false => honest(),
+            };
+            let mut session = match is_client {
+                true => Session::accept(peer, subject),
+                false => Session::connect(peer, subject),
+            };
+            if has_srtp {
+                assert_refused_for(&session, ERROR);
+                // The Finished of the server is still in its queue then, and does not go.
+                let epoch = u16::from(is_client);
+                assert_eq!(session.alerts(), [(epoch, vec![2, INTERNAL_ERROR])]);
+                assert!(session.subject.dtls.is_closed());
+            } else {
+                assert_connected(&mut session);
+            }
+        }
+    }
+}

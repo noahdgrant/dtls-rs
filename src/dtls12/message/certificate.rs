@@ -3,19 +3,22 @@ use alloc::vec::Vec;
 use super::Asn1Cert;
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
-use nom::Err;
 use nom::bytes::complete::take;
-use nom::error::{Error, ErrorKind};
 use nom::{IResult, number::complete::be_u24};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Certificate {
     pub certificate_list: ArrayVec<Asn1Cert, 32>,
+    /// The peer sent more certificates than are in the list.
+    pub is_too_long: bool,
 }
 
 impl Certificate {
     pub fn new(certificate_list: ArrayVec<Asn1Cert, 32>) -> Self {
-        Certificate { certificate_list }
+        Certificate {
+            certificate_list,
+            is_too_long: false,
+        }
     }
 
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], Certificate> {
@@ -29,18 +32,23 @@ impl Certificate {
 
         // Parse certificates manually with dynamic base_offset
         let mut certificate_list = ArrayVec::new();
+        let mut is_too_long = false;
         let mut rest = certs_data;
         while !rest.is_empty() {
             let offset =
                 certs_base_offset + (rest.as_ptr() as usize - certs_data.as_ptr() as usize);
             let (new_rest, cert) = Asn1Cert::parse(rest, offset)?;
-            certificate_list
-                .try_push(cert)
-                .map_err(|_| Err::Failure(Error::new(rest, ErrorKind::LengthValue)))?;
+            is_too_long |= certificate_list.try_push(cert).is_err();
             rest = new_rest;
         }
 
-        Ok((input, Certificate { certificate_list }))
+        Ok((
+            input,
+            Certificate {
+                certificate_list,
+                is_too_long,
+            },
+        ))
     }
 
     /// Parse the body with a raw public key, which has a length and no list (RFC 7250, section 3).
@@ -52,7 +60,7 @@ impl Certificate {
             .filter(|key| !key.0.is_empty())
             .into_iter()
             .collect();
-        Ok((input, Certificate { certificate_list }))
+        Ok((input, Certificate::new(certificate_list)))
     }
 
     #[cfg(test)]
@@ -119,22 +127,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_too_many_certificates() {
-        let mut message = Vec::new();
-        let total_len = 33 * 4;
-        message.extend_from_slice(&(total_len as u32).to_be_bytes()[1..]);
-        for _ in 0..33 {
-            message.extend_from_slice(&[0x00, 0x00, 0x01, 0xAA]);
+    fn a_chain_that_is_too_long_is_read_and_marked() {
+        for count in [32u32, 33, 40] {
+            let mut message = (count * 4).to_be_bytes()[1..].to_vec();
+            message.extend([0, 0, 1, 0xAA].repeat(count as usize));
+            let (rest, parsed) = Certificate::parse(&message, 0).unwrap();
+            assert!(rest.is_empty());
+            assert_eq!(parsed.certificate_list.len(), 32);
+            assert_eq!(parsed.is_too_long, count > 32);
         }
-
-        let result = Certificate::parse(&message, 0);
-        assert!(
-            matches!(
-                result,
-                Err(nom::Err::Failure(error))
-                    if error.code == nom::error::ErrorKind::LengthValue
-            ),
-            "oversized certificate list should fail with LengthValue"
-        );
     }
 }

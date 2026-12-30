@@ -1,7 +1,9 @@
-//! Extensions of a ServerHello that the ClientHello did not have (RFC 5246, section 7.4.1.4).
+//! Extensions of a ServerHello that the ClientHello did not have (RFC 5246, section 7.4.1.4), and a
+//! NewSessionTicket.
 
 use super::*;
 
+const UNEXPECTED_MESSAGE: u8 = 10;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 
 const SERVER_NAME: u16 = 0;
@@ -118,5 +120,34 @@ fn the_newest_hello_of_a_client_of_both_versions_counts() {
             let error = (!is_asked).then_some(SecurityError::UnaskedExtension(extension));
             assert_eq!(client.error, error.map(Into::into), "{extension}");
         }
+    }
+}
+
+/// RFC 5077, section 3.3: a server sends it only if both have the extension for it in their hellos. This
+/// client never does. One in plaintext can be of somebody else, and is forgotten.
+#[test]
+fn a_client_refuses_a_session_ticket() {
+    for suite in suites() {
+        // After ServerHello and ServerHelloDone, with ServerKeyExchange or Certificate too in most suites
+        let number = match suite {
+            PSK_AES128_CCM_8 => 2,
+            ECDHE_PSK_CHACHA20_POLY1305_SHA256 => 3,
+            _ => 4,
+        };
+        let ticket = message(NEW_SESSION_TICKET, number, &[0, 0, 0, 1, 0, 1, 7]);
+
+        let mut peer = honest_with(suite);
+        peer.without_messages = vec![FINISHED];
+        let mut session = client(peer);
+        assert_eq!(session.subject.error, None);
+        session.give(HANDSHAKE, 1, &ticket);
+        assert_refused_for(&session, Error::UnexpectedMessage(HandshakeOutOfOrder));
+        assert_eq!(session.alerts(), [(1, vec![2, UNEXPECTED_MESSAGE])]);
+        assert!(session.subject.dtls.is_closed());
+
+        let mut peer = honest_with(suite);
+        let forged = record(HANDSHAKE, 0, 50, &ticket);
+        peer.forged = vec![(Part::ChangeCipherSpec, forged)];
+        assert_connected(&mut client(peer));
     }
 }

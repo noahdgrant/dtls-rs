@@ -1172,22 +1172,14 @@ impl State {
         // ACK the client's epoch-2 flight so it stops retransmitting
         server.engine.send_ack()?;
 
-        // Emit Connected event
+        let srtp_keys = match server.negotiated_srtp_profile {
+            Some(profile) => Some(server.engine.extract_srtp_keying_material(profile)?),
+            None => None,
+        };
         server.local_events.push_back(LocalEvent::Connected);
-
-        // Extract and emit SRTP keying material if negotiated
-        if let Some(profile) = server.negotiated_srtp_profile
-            && let Ok((keying_material, profile)) =
-                server.engine.extract_srtp_keying_material(profile)
-        {
-            debug!(
-                "SRTP keying material extracted ({} bytes) for profile: {:?}",
-                keying_material.len(),
-                profile
-            );
-            server
-                .local_events
-                .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
+        if let Some((keys, profile)) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(keys, profile);
+            server.local_events.push_back(event);
         }
 
         server

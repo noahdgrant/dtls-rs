@@ -1,11 +1,10 @@
 //! A value that comes more than once in a list. RFC 5246 does not forbid it, so it counts once.
 
 use super::*;
+use crate::srtp::AES_128_GCM;
 
 const NULL: u8 = 0;
 const ECDSA_SIGN: u8 = 64;
-/// `SRTP_AEAD_AES_128_GCM`
-const AES_128_GCM: u16 = 7;
 
 /// More often than any of these lists has room for what we know.
 const TIMES: usize = 20;

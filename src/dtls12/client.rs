@@ -38,8 +38,7 @@ use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchang
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{
-    Finished, HashAlgorithm, NewSessionTicket, SelectedTypes, ServerHello, ServerHelloDone,
-    ServerKeyExchange,
+    Finished, HashAlgorithm, SelectedTypes, ServerHello, ServerHelloDone, ServerKeyExchange,
 };
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::message::{has_renegotiation_info, serialize_host_name};
@@ -425,7 +424,6 @@ pub enum State {
     SendChangeCipherSpec,
     SendFinished,
     AwaitChangeCipherSpec,
-    AwaitNewSessionTicket,
     AwaitFinished,
     AwaitApplicationData,
     Closed,
@@ -446,7 +444,6 @@ impl State {
             State::SendChangeCipherSpec => "SendChangeCipherSpec",
             State::SendFinished => "SendFinished",
             State::AwaitChangeCipherSpec => "AwaitChangeCipherSpec",
-            State::AwaitNewSessionTicket => "AwaitNewSessionTicket",
             State::AwaitFinished => "AwaitFinished",
             State::AwaitApplicationData => "AwaitApplicationData",
             State::Closed => "Closed",
@@ -467,7 +464,6 @@ impl State {
             State::SendChangeCipherSpec => self.send_change_cipher_spec(client),
             State::SendFinished => self.send_finished(client),
             State::AwaitChangeCipherSpec => self.await_change_cipher_spec(client),
-            State::AwaitNewSessionTicket => self.await_new_session_ticket(client),
             State::AwaitFinished => self.await_finished(client),
             State::AwaitApplicationData => self.await_application_data(client),
             State::Closed => Ok(self),
@@ -631,13 +627,14 @@ impl State {
             let crypto_context = client.engine.crypto_context_mut();
             crypto_context.set_encrypt_then_mac(encrypt_then_mac);
         }
-        let profiles = server_hello.srtp_profiles();
+        let selected = server_hello.srtp_profile();
         let config = client.engine.config();
-        config.validate_use_srtp(profiles.is_some())?;
-        let selected = profiles.and_then(|profiles| profiles.first());
+        config.validate_use_srtp(selected.is_some())?;
         if let Some(profile) = selected {
-            config.validate_srtp_profile((*profile).into())?;
-            client.negotiated_srtp_profile = Some((*profile).into());
+            let error = Error::SecurityError(crate::SecurityError::ServerMustSelectOneSrtpProfile);
+            let profile = profile.ok_or(error)?.into();
+            config.validate_srtp_profile(profile)?;
+            client.negotiated_srtp_profile = Some(profile);
         }
 
         // Without extended master secret, in DTLS1.2 a security attack
@@ -703,6 +700,9 @@ impl State {
             return Ok(self);
         };
 
+        if certificate.is_too_long {
+            return Err(Error::CertificateError(crate::CertificateError::ChainTooLong).into());
+        }
         if certificate.certificate_list.is_empty() {
             return Err((Error::CertificateError(
                 crate::CertificateError::NoServerCertificateReceived,
@@ -1227,26 +1227,9 @@ impl State {
         trace!("Received ChangeCipherSpec; enabling peer encryption");
         client.engine.enable_peer_encryption()?;
 
-        Ok(Self::AwaitNewSessionTicket)
-    }
-
-    fn await_new_session_ticket(self, client: &mut Client) -> Result<Self, InternalError> {
-        let has_finished = client.engine.has_complete_handshake(MessageType::Finished);
-
-        if has_finished {
-            return Ok(Self::AwaitFinished);
-        }
-
-        let body = &mut client.defragment_buffer;
-        let Some(NewSessionTicket) = client.engine.next_handshake(body)? else {
-            // Stay in same state
-            return Ok(self);
-        };
-
-        // TODO(martin): handle ticket for restart
-
-        trace!("Received NewSessionTicket");
-
+        // Finished comes next, as we never ask for a NewSessionTicket (RFC 5077, section 3.3). One in plaintext
+        // was forgotten just now: anybody can send that, and one datagram must not end the handshake (RFC 6347,
+        // section 4.1.2.7). A protected one is of the server, and is refused.
         Ok(Self::AwaitFinished)
     }
 
@@ -1287,39 +1270,12 @@ impl State {
         // Receiving server Finished implicitly acks our Flight 5; stop resends
         client.engine.flight_stop_resend_timers(client.last_now);
 
-        // Emit Connected event
+        let srtp = client.negotiated_srtp_profile;
+        let srtp_keys = client.engine.srtp_keying_material(srtp)?;
         client.local_events.push_back(LocalEvent::Connected);
-
-        // Extract and emit SRTP keying material if we have a negotiated profile
-        if let Some(profile) = client.negotiated_srtp_profile {
-            let suite_hash = client.engine.cipher_suite().unwrap().hash_algorithm();
-
-            let mut out = client.engine.pop_buffer();
-            let mut scratch = client.engine.pop_buffer();
-            if let Ok(keying_material) = client
-                .engine
-                .crypto_context()
-                .extract_srtp_keying_material(profile, suite_hash, &mut out, &mut scratch)
-            {
-                client.engine.push_buffer(out);
-                client.engine.push_buffer(scratch);
-                // Emit the keying material event with the negotiated profile
-                debug!(
-                    "SRTP keying material extracted ({} bytes) for profile: {:?}",
-                    keying_material.len(),
-                    profile
-                );
-                // expect should be correct here since we negotiated the profile
-                let profile = client
-                    .negotiated_srtp_profile
-                    .expect("SRTP profile should be negotiated");
-                client
-                    .local_events
-                    .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
-            } else {
-                client.engine.push_buffer(out);
-                client.engine.push_buffer(scratch);
-            }
+        if let Some((keys, profile)) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(keys, profile);
+            client.local_events.push_back(event);
         }
 
         client.engine.release_application_data();

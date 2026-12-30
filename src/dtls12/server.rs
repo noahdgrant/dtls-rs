@@ -531,7 +531,8 @@ impl Server {
                         self.state = State::Finishing(state);
                         return Err(error);
                     }
-                    Ok(Step::Ready(State::Open(state.complete(self))))
+                    let client = state.complete(self);
+                    client.map(|client| Step::Ready(State::Open(client)))
                 }
                 State::Open(client) => {
                     self.state = State::Open(client);
@@ -996,6 +997,9 @@ impl AwaitCertificate {
             return Ok(Step::Waiting(State::AwaitCertificate(self)));
         };
 
+        if certificate.is_too_long {
+            return Err(crate::CertificateError::ChainTooLong.into());
+        }
         if certificate.certificate_list.is_empty() {
             let error = crate::CertificateError::NoClientCertificateReceived;
             return Err(Failure::with_alert(HANDSHAKE_FAILURE, error));
@@ -1183,43 +1187,21 @@ fn send_last_flight(server: &mut Server) -> Result<(), Error> {
 impl Finishing {
     /// Our last flight is made, so the handshake is over.
     #[inline(never)]
-    fn complete(self, server: &mut Server) -> Authenticated {
+    fn complete(self, server: &mut Server) -> Result<Authenticated, Failure> {
         // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
         // If this flight need resending, it relies on the client to resend its last flight.
         server.engine.flight_stop_resend_timers(server.last_now);
 
-        // Handshake complete
+        let srtp_keys = server.engine.srtp_keying_material(self.hs.srtp_profile)?;
         debug!("Handshake complete; ready for application data");
         server.local_events.push_back(LocalEvent::Connected);
-
-        // Emit SRTP keying material if negotiated
-        if let Some(profile) = self.hs.srtp_profile {
-            let suite_hash = self.hs.suite.hash_algorithm();
-            let mut out = server.engine.pop_buffer();
-            let mut scratch = server.engine.pop_buffer();
-            if let Ok(keying_material) = server
-                .engine
-                .crypto_context()
-                .extract_srtp_keying_material(profile, suite_hash, &mut out, &mut scratch)
-            {
-                server.engine.push_buffer(out);
-                server.engine.push_buffer(scratch);
-                debug!(
-                    "SRTP keying material extracted ({} bytes) for profile: {:?}",
-                    keying_material.len(),
-                    profile
-                );
-                server
-                    .local_events
-                    .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
-            } else {
-                server.engine.push_buffer(out);
-                server.engine.push_buffer(scratch);
-            }
+        if let Some((keys, profile)) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(keys, profile);
+            server.local_events.push_back(event);
         }
 
         server.engine.release_application_data();
-        self.client
+        Ok(self.client)
     }
 }
 
