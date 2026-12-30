@@ -1143,6 +1143,28 @@ fn dtls13_alert_bad_certificate() {
     // and assert the handshake fails with an appropriate error.
 }
 
+/// The data of an extension, if a ClientHello that is whole in this datagram has it. The type can also
+/// come by chance in the random or in a key, so the bytes before the extensions are not looked at.
+fn extension_of_client_hello(datagram: &[u8], kind: u16) -> Option<&[u8]> {
+    let number = |bytes: &[u8]| usize::from(u16::from_be_bytes([bytes[0], bytes[1]]));
+    // The headers of the record and of the message, the version and the random.
+    let mut rest = &datagram[13 + 12 + 2 + 32..];
+    rest = &rest[1 + usize::from(rest[0])..]; // session ID
+    rest = &rest[1 + usize::from(rest[0])..]; // cookie
+    rest = &rest[2 + number(rest)..]; // cipher suites
+    rest = &rest[1 + usize::from(rest[0])..]; // compression
+    assert_eq!(number(rest), rest.len() - 2, "a whole ClientHello");
+    rest = &rest[2..];
+    while !rest.is_empty() {
+        let (data, after) = rest[4..].split_at(number(&rest[2..]));
+        if number(rest) == usize::from(kind) {
+            return Some(data);
+        }
+        rest = after;
+    }
+    None
+}
+
 /// Regression test: advertised signature schemes must all be functional.
 ///
 /// Previously, Ed25519 (0x0807) and RSA_PSS_RSAE_SHA256 (0x0804) were advertised
@@ -1165,38 +1187,14 @@ fn dtls13_only_functional_signature_schemes_advertised() {
     let out = drain_outputs(&mut client);
     assert!(!out.packets.is_empty(), "Client should send ClientHello");
 
-    // The first packet is a plaintext record containing the ClientHello.
-    // DTLSPlaintext header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2) = 13 bytes.
-    // Handshake header: msg_type(1) + length(3) + message_seq(2)
-    //                   + frag_offset(3) + frag_length(3) = 12 bytes.
-    // ClientHello body: version(2) + random(32) + session_id_len(1) + session_id + cookie_len(1) + cookie
-    //                   + cipher_suites_len(2) + cipher_suites + comp_methods_len(1) + comp_methods
-    //                   + extensions_len(2) + extensions...
-    let ch_packet = &out.packets[0];
-
-    // Find signature_algorithms extension (type 0x000D) in the packet.
-    // Scan for the 2-byte extension type.
-    let sig_alg_type: [u8; 2] = [0x00, 0x0D];
-    let pos = ch_packet
-        .windows(2)
-        .position(|w| w == sig_alg_type)
+    let list = extension_of_client_hello(&out.packets[0], 0x000D)
         .expect("signature_algorithms extension should be present in ClientHello");
-
-    // Extension format: type(2) + ext_len(2) + list_len(2) + schemes(2 each)
-    let ext_len_offset = pos + 2;
-    let list_len_offset = ext_len_offset + 2;
-    let list_len =
-        u16::from_be_bytes([ch_packet[list_len_offset], ch_packet[list_len_offset + 1]]) as usize;
-    let schemes_start = list_len_offset + 2;
-
-    // Extract all advertised scheme codes
-    let mut advertised: Vec<u16> = Vec::new();
-    let mut i = schemes_start;
-    while i < schemes_start + list_len {
-        let scheme = u16::from_be_bytes([ch_packet[i], ch_packet[i + 1]]);
-        advertised.push(scheme);
-        i += 2;
-    }
+    let advertised: Vec<u16> = list[2..]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|scheme| u16::from_be_bytes(*scheme))
+        .collect();
 
     // Only ECDSA P-256 (0x0403) and P-384 (0x0503) should be advertised.
     let non_functional: Vec<u16> = advertised
@@ -1418,8 +1416,7 @@ fn dtls13_client_hello_padded_to_mtu() {
     );
 
     // Verify the padding extension (type 0x0015) is present.
-    let padding_type: [u8; 2] = [0x00, 0x15];
-    let has_padding = ch_packet.windows(2).any(|w| w == padding_type);
+    let has_padding = extension_of_client_hello(ch_packet, 0x0015).is_some();
     assert!(
         has_padding,
         "ClientHello should contain a padding extension (type 0x0015)"
