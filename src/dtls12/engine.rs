@@ -454,7 +454,7 @@ impl Engine {
 
     /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
     /// The first error does so, and nothing after it takes its alert away.
-    fn end_session(&mut self, description: u8, error: Error) -> Error {
+    pub fn end_session(&mut self, description: u8, error: Error) -> Error {
         if self.has_ended {
             return error;
         }
