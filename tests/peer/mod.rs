@@ -70,12 +70,22 @@ pub const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 pub const RECORD_HEADER: usize = 13;
 pub const MESSAGE_HEADER: usize = 12;
 
+/// What the application gets of what the peer showed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Shown {
+    Intermediate(Vec<u8>),
+    Certificate(Vec<u8>),
+    RawPublicKey(Vec<u8>),
+}
+
 /// The session of dtls-rs that is tested, and all that came out of it.
 pub struct Subject {
     pub dtls: Dtls,
     now: dtls::Instant,
     pub connected: bool,
     pub data: Vec<Vec<u8>>,
+    /// In the order in which it came.
+    pub shown: Vec<Shown>,
     pub close_notify: bool,
     /// The first one. An application may go on after it, and so does this.
     pub error: Option<Error>,
@@ -92,6 +102,7 @@ impl Subject {
             now: now.into(),
             connected: false,
             data: Vec::new(),
+            shown: Vec::new(),
             close_notify: false,
             error: None,
             packets: Vec::new(),
@@ -148,6 +159,9 @@ impl Subject {
                 Output::Packet(packet) => self.packets.push(packet.to_vec()),
                 Output::Connected => self.connected = true,
                 Output::ApplicationData(data) => self.data.push(data.to_vec()),
+                Output::Intermediate(der) => self.show(Shown::Intermediate(der.to_vec())),
+                Output::PeerCert(der) => self.show(Shown::Certificate(der.to_vec())),
+                Output::PeerRawPublicKey(der) => self.show(Shown::RawPublicKey(der.to_vec())),
                 Output::CloseNotify => self.close_notify = true,
                 Output::BufferTooSmall { needed } => panic!("an output of {needed} bytes"),
                 Output::Timeout(when) => {
@@ -157,6 +171,11 @@ impl Subject {
                 _ => {}
             }
         }
+    }
+
+    fn show(&mut self, shown: Shown) {
+        assert!(!self.connected, "shown after the handshake");
+        self.shown.push(shown);
     }
 
     fn note(&mut self, result: Result<(), Error>) {
@@ -365,6 +384,11 @@ impl Identity {
 
     fn key(&self) -> PKey<Private> {
         PKey::private_key_from_pkcs8(&self.private_key).expect("a private key")
+    }
+
+    /// Its raw public key: a SubjectPublicKeyInfo in DER.
+    pub fn public_key(&self) -> Vec<u8> {
+        self.key().public_key_to_der().expect("DER")
     }
 
     pub fn scheme(&self) -> u16 {

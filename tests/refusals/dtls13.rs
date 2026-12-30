@@ -22,6 +22,7 @@ use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
 mod alerts;
+mod certificate_events;
 
 fn config() -> ConfigBuilder {
     Config::builder()
