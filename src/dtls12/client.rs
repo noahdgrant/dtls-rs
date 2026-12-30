@@ -293,6 +293,7 @@ impl Client {
 
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        self.last_now = now;
         if self.engine.has_ended() {
             return Ok(());
         }
@@ -301,7 +302,6 @@ impl Client {
     }
 
     fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
-        self.last_now = now;
         if self.random.is_none() {
             self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
         }

@@ -117,9 +117,6 @@ pub struct Engine {
     /// Our last flight, to send it again.
     flight: Flight,
 
-    /// The rest of it goes once the queue has room.
-    waits_for_room: bool,
-
     /// When the last flight of a server goes. This wakes nobody.
     last_flight_ends: Timeout,
 
@@ -145,7 +142,7 @@ pub struct Engine {
     /// Whether this is a server that no ClientHello with its cookie has come to yet.
     awaits_cookie: bool,
 
-    /// Whether our ChangeCipherSpec is made.
+    /// Whether a datagram with our ChangeCipherSpec has gone.
     has_changed_cipher_spec: bool,
 
     /// Whether we have sent close_notify.
@@ -180,6 +177,18 @@ fn failure_limit(suite: Dtls12CipherSuite) -> u64 {
         }
         _ => 1 << 36,
     }
+}
+
+/// Whether one of the records in a datagram of ours has this type.
+fn has_record_of(mut datagram: &[u8], kind: ContentType) -> bool {
+    while let Some((header, rest)) = datagram.split_first_chunk::<HEADER_LEN>() {
+        if header[0] == kind.as_u8() {
+            return true;
+        }
+        let len = usize::from(u16::from_be_bytes([header[11], header[12]]));
+        datagram = rest.get(len..).unwrap_or_default();
+    }
+    false
 }
 
 impl Engine {
@@ -220,7 +229,6 @@ impl Engine {
             next_handshake_seq_no: 0,
             transcript: Transcript::new(),
             flight: Flight::default(),
-            waits_for_room: false,
             last_flight_ends: Timeout::Disabled,
             timers,
             flight_dupe_timeout: Timeout::Disabled,
@@ -444,11 +452,12 @@ impl Engine {
         }
         if self.has_closed {
             // The queue can have our close_notify.
-            self.has_ended = true;
+            self.end();
             return error;
         }
         self.abort();
-        // Once our ChangeCipherSpec is made, the peer reads nothing else.
+        // Once our ChangeCipherSpec has gone, the peer reads nothing else (RFC 5246, section 7.1). One that
+        // was still in the queue is lost.
         let epoch = u16::from(self.has_changed_cipher_spec);
         let told = self.create_record(ContentType::Alert, epoch, |body| {
             body.push(2); // fatal
@@ -784,6 +793,7 @@ impl Engine {
             .queue_tx
             .pop_front()
             .expect("queue front checked above");
+        self.has_changed_cipher_spec |= has_record_of(&p, ContentType::ChangeCipherSpec);
         let len = p.len();
         buf[..len].copy_from_slice(&p);
 
@@ -791,8 +801,8 @@ impl Engine {
     }
 
     fn poll_timeout(&self, now: Instant) -> Instant {
-        if self.waits_for_room && self.flight.is_due() {
-            // The queue is empty now.
+        if self.flight.is_due() {
+            // It waits for room, and the queue is empty now.
             return now;
         }
         [self.flight_dupe_timeout, self.decrypt_error_timeout]
@@ -903,16 +913,14 @@ impl Engine {
     /// The states call this once they wait for the peer. It is not left to [`Self::poll_output`], as that
     /// cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
-        let result = self.queue_tx.send(
+        self.queue_tx.send(
             &mut self.flight,
             &mut self.records,
             &self.config,
             &mut self.rng,
             &mut self.buffers_free,
             &mut |_, _| {},
-        );
-        self.waits_for_room = result == Err(Error::TransmitQueueFull);
-        result
+        )
     }
 
     /// Whether the awaited handshake message is whole, whatever its type.
@@ -1027,7 +1035,6 @@ impl Engine {
 
     /// Add our ChangeCipherSpec to the flight.
     pub fn create_change_cipher_spec(&mut self) {
-        self.has_changed_cipher_spec = true;
         self.flight.push_change_cipher_spec();
     }
 
@@ -1144,8 +1151,13 @@ impl Engine {
     /// Abort the connection: flush all queued output, retransmission state, and
     /// disable timers so that no further packets are emitted.
     pub fn abort(&mut self) {
-        self.has_ended = true;
         self.queue_tx.clear();
+        self.end();
+    }
+
+    /// The session is over, and nothing goes any more but what is in the queue.
+    fn end(&mut self) {
+        self.has_ended = true;
         self.end_last_flight();
         self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();

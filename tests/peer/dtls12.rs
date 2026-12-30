@@ -149,6 +149,8 @@ pub struct Session {
     pub seq: [u64; 2],
     /// The records of dtls-rs that were read.
     pub received: Vec<Vec<u8>>,
+    /// The record that was held back.
+    pub held: Vec<u8>,
     /// What protects what we send, and what dtls-rs sends.
     keys: Option<[Protection; 2]>,
 }
@@ -172,6 +174,7 @@ impl Session {
             arrived: Vec::new(),
             seq: [0; 2],
             received: Vec::new(),
+            held: Vec::new(),
             keys: None,
         }
     }
@@ -388,6 +391,10 @@ impl Session {
             }
             let datagram = contents.map(|(kind, content)| self.record(kind, epoch, content));
             self.subject.give(&datagram.concat());
+            return;
+        }
+        if self.peer.held_back == Some(kind) {
+            self.held = self.record(HANDSHAKE, epoch, &message);
             return;
         }
         for part in self.peer.cut(&message) {

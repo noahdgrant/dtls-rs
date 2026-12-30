@@ -4316,18 +4316,6 @@ code = 'HANDSHAKE_FAILURE'
 broken = 'PROTOCOL_VERSION'
 
 [[check]]
-name = "12-alert/no-number"
-what = "An alert goes after the last record number"
-rfc = "RFC 6347, section 4.1"
-tests = ["client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect"]
-
-[[check.places]]
-file = "src/failure.rs"
-after = 'Error::CryptoError(CryptoError::SendSequenceNumberExhausted { .. }) if'
-code = 'is_12'
-broken = 'false'
-
-[[check]]
 name = "12-hello-number"
 what = "A server that awaits a cookie takes one number only"
 rfc = "RFC 6347, section 4.2.1"
@@ -4385,6 +4373,180 @@ tests = ["refusals::dtls12::alerts::nobody_is_told_of_what_is_dropped"]
 file = "src/dtls12/server.rs"
 after = 'Accepted ClientHello cookie'
 code = 'server.engine.stop_awaiting_cookie();'
+broken = '{}'
+
+[[check]]
+name = "12-alert/key-share-psk"
+what = "The same for a client with a pre-shared key"
+rfc = "RFC 8422, section 5.11"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'let public_key_range = keys.ecdh.public_key_range.clone();'
+code = 'server.engine.refuse_key_share(error)'
+broken = 'Error::from(error)'
+
+[[check]]
+name = "12-alert/group"
+what = "A group that was not offered is taken for our own fault"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = '| UnsupportedEcdheNamedGroup(_) =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "12-alert/hash"
+what = "A server that takes none of our signatures is told that it is our fault"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'UnsupportedHashAlgorithm(_) =>'
+code = 'HANDSHAKE_FAILURE'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "12-alert/epoch"
+what = "An alert is protected before our ChangeCipherSpec has gone"
+rfc = "RFC 5246, section 7.1"
+tests = ["refusals::dtls12::alerts::an_alert_is_in_plaintext_until_our_change_cipher_spec_has_gone"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// was still in the queue is lost.'
+code = 'u16::from(self.has_changed_cipher_spec)'
+broken = 'u16::from(self.records.is_reading(1))'
+
+[[check]]
+name = "12-alert/epoch-after"
+what = "An alert is in plaintext after our ChangeCipherSpec"
+rfc = "RFC 5246, section 7.1"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_finished"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// was still in the queue is lost.'
+code = 'u16::from(self.has_changed_cipher_spec)'
+broken = '0'
+
+[[check]]
+name = "12-alert/timers"
+what = "The timers go on after the end of a session"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end(&mut self)'
+code = 'self.timers.stop()'
+broken = '{}'
+
+[[check]]
+name = "12-alert/late"
+what = "The time for the alert for a wrong key goes on after the end of a session"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::an_alert_that_is_still_to_go_does_not_go_after_a_close"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end(&mut self)'
+code = 'self.decrypt_error_timeout = Timeout::Disabled'
+broken = '{}'
+
+[[check]]
+name = "12-alert/end-after-close"
+what = "An error after our close_notify ends nothing"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// The queue can have our close_notify.'
+code = 'self.end();'
+broken = '{}'
+
+[[check]]
+name = "12-alert/timers-after-close"
+what = "A timer goes on after our close_notify and an error"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// The queue can have our close_notify.'
+code = 'self.end();'
+broken = 'self.has_ended = true;'
+
+[[check]]
+name = "12-alert/after-answer"
+what = "An alert follows our answer to a close_notify"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn await_application_data'
+code = 'client.engine.note_closed();'
+broken = '{}'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn await_application_data'
+code = 'server.engine.note_closed();'
+broken = '{}'
+
+[[check]]
+name = "12-hello-number/other-message"
+what = "Another message begins a handshake"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::another_message_changes_nothing_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'is_hello && fragment.is_sound()'
+broken = 'fragment.is_sound()'
+
+[[check]]
+name = "12-hello-number/later-part"
+what = "A later part of a hello begins anew"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answered"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'fragment.offset == 0'
+broken = 'true'
+
+[[check]]
+name = "12-hello-number/unsound"
+what = "What is no hello begins anew"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answered"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'is_hello && fragment.is_sound()'
+broken = 'is_hello'
+
+[[check]]
+name = "12-hello-number/answered"
+what = "The last hello is not another one after one with another number"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_answers_any_hello_before_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'self.answered = None;'
 broken = '{}'
 
 [[check]]
@@ -4502,7 +4664,7 @@ tests = ["client_hello::the_rest_of_a_flight_goes_as_soon_as_there_is_room"]
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = "fn poll_timeout(&self, now: Instant) -> Instant {"
-code = 'self.waits_for_room && self.flight.is_due()'
+code = 'self.flight.is_due()'
 broken = 'false'
 
 [[check]]

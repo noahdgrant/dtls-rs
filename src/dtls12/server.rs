@@ -332,6 +332,7 @@ impl Server {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        self.last_now = now;
         if self.engine.has_ended() {
             return Ok(());
         }
@@ -340,7 +341,6 @@ impl Server {
     }
 
     fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
-        self.last_now = now;
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;
         self.make_progress()

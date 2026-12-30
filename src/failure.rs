@@ -28,10 +28,6 @@ pub fn alert(error: &Error, version: ProtocolVersion) -> Option<u8> {
     let is_12 = version == ProtocolVersion::DTLS1_2;
     let alert = match error {
         Error::UnexpectedMessage(error) => of_message(error),
-        // No number is left for the alert either (RFC 6347, section 4.1).
-        Error::CryptoError(CryptoError::SendSequenceNumberExhausted { .. }) if is_12 => {
-            return None;
-        }
         Error::CryptoError(error) => of_crypto(error),
         Error::CertificateError(error) => of_certificate(error),
         Error::SecurityError(error) => return of_security(error),
@@ -94,7 +90,9 @@ fn of_crypto(error: &CryptoError) -> u8 {
         | UnsupportedSignatureVerification { .. }
         | SignatureAlgorithmNotOfferedByClient
         | SignatureAlgorithmNotRequested
-        | SignatureAlgorithmMismatch { .. } => ILLEGAL_PARAMETER,
+        | SignatureAlgorithmMismatch { .. }
+        // Or a server of DTLS 1.2 took a group that we did not offer.
+        | UnsupportedEcdheNamedGroup(_) => ILLEGAL_PARAMETER,
         // Our own faults
         NoSupportedKeyExchangeGroups
         | NoDtls12KeyExchangeGroupsConfigured
@@ -103,7 +101,6 @@ fn of_crypto(error: &CryptoError) -> u8 {
         | SendKeysNotAvailable { .. }
         | KeyExchangeNotInitialized
         | UnsupportedKeyExchangeGroup(_)
-        | UnsupportedEcdheNamedGroup(_)
         | UnsupportedCipherSuite(_)
         | UnsupportedHash(_)
         | UnsupportedHmacHash(_)
@@ -156,9 +153,10 @@ fn of_certificate(error: &CertificateError) -> u8 {
         UnsupportedEcCurve | NoCommonCertificateType => UNSUPPORTED_CERTIFICATE,
         CertificateTypeNotOffered => ILLEGAL_PARAMETER,
         PeerRejected(rejected) => rejected.alert(),
+        // The server takes no signature that we can make (RFC 5246, section 7.2.2).
+        UnsupportedHashAlgorithm(_) => HANDSHAKE_FAILURE,
         NoClientCertificateForVerification
         | NoServerCertificateForVerification
-        | UnsupportedHashAlgorithm(_)
         | NoCredentials
         | PrivateKeyMismatch => INTERNAL_ERROR,
     }

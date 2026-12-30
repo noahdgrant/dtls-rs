@@ -2,10 +2,12 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use super::*;
 
 const UNEXPECTED_MESSAGE: u8 = 10;
+const BAD_RECORD_MAC: u8 = 20;
 const HANDSHAKE_FAILURE: u8 = 40;
 const BAD_CERTIFICATE: u8 = 42;
 const ILLEGAL_PARAMETER: u8 = 47;
@@ -16,6 +18,9 @@ const UNSUPPORTED_EXTENSION: u8 = 110;
 
 const PLAINTEXT: u16 = 0;
 const PROTECTED: u16 = 1;
+
+/// Longer than any timer of a handshake.
+const LONG: Duration = Duration::from_secs(3600);
 
 type Start = fn(Peer) -> Session;
 
@@ -42,6 +47,7 @@ fn assert_silent(subject: &mut Subject, why: &str) {
     }
     assert!(subject.take().is_empty(), "{why}");
     assert!(subject.dtls.is_closed(), "{why}");
+    assert!(subject.rests_for() > LONG, "{why}");
 }
 
 fn altered(kind: u8, change: fn(&mut Vec<u8>)) -> Peer {
@@ -207,6 +213,26 @@ fn either_side_is_told_what_is_wrong_with_its_key_exchange() {
     }
     let with_psk = honest_psk().alter(Part::Message(SERVER_KEY_EXCHANGE), no_point_of_server);
     assert_told(client(with_psk), PLAINTEXT, ILLEGAL_PARAMETER, "no point");
+    let with_psk = honest_psk().alter(Part::Message(CLIENT_KEY_EXCHANGE), |body| {
+        let at = body.len() - 5;
+        body[at] ^= 1;
+    });
+    assert_told(server(with_psk), PLAINTEXT, ILLEGAL_PARAMETER, "no point");
+
+    // The client has P-256 and nothing else, and its key signs with SHA-256 or SHA-384.
+    let p384: [u8; 2] = [0, 24];
+    let group = altered(SERVER_KEY_EXCHANGE, |body| {
+        body[1..3].copy_from_slice(&[0, 24]);
+    });
+    assert_told(client(group), PLAINTEXT, ILLEGAL_PARAMETER, "a group");
+    let group = honest_psk().alter(Part::Message(SERVER_KEY_EXCHANGE), move |body| {
+        body[3..5].copy_from_slice(&p384);
+    });
+    assert_told(client(group), PLAINTEXT, ILLEGAL_PARAMETER, "a group");
+    let mut asks_for_sha512 = honest();
+    asks_for_sha512.requested = vec![0x0603];
+    let session = client(asks_for_sha512);
+    assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no hash in common");
 }
 
 /// RFC 5246, section 7.4.9. The keys of a client are in use by then, and a server has not sent its
@@ -260,18 +286,68 @@ fn a_fatal_alert_gets_no_answer_and_closes_the_session() {
     }
 }
 
-/// Our close_notify is the last that we send (RFC 5246, section 7.2.1).
+/// Our close_notify is the last that we send (RFC 5246, section 7.2.1), whoever closes first. A Finished
+/// that comes again before that starts a timer in a server, which ends too.
 #[test]
 fn nothing_follows_our_close_notify() {
+    let next = FINISHED_SEQ_OF_CLIENT + 1;
     for start in SIDES {
-        let mut session = start(honest());
-        session.subject.dtls.close().expect("close");
-        let finished = message(FINISHED, 40, &[0; 12]);
-        session.give(HANDSHAKE, PROTECTED, &finished);
-        let hello = message(CLIENT_HELLO, FINISHED_SEQ_OF_CLIENT + 1, &[0; 50]);
-        session.give(HANDSHAKE, PROTECTED, &hello);
-        assert_eq!(session.alerts(), [(PROTECTED, vec![1, 0])]);
+        for peer_is_first in [true, false] {
+            let mut session = start(honest());
+            let repeated = message(FINISHED, FINISHED_SEQ_OF_CLIENT, &[0; 12]);
+            session.give(HANDSHAKE, PROTECTED, &repeated);
+            match peer_is_first {
+                true => session.give(ALERT, PROTECTED, &[1, 0]),
+                false => session.subject.dtls.close().expect("close"),
+            }
+            let wrong = message(CERTIFICATE, next, &[0; 12]);
+            session.give(HANDSHAKE, PROTECTED, &wrong);
+            assert!(session.subject.error.is_some());
+            let packet = session.record(HANDSHAKE, PROTECTED, &message(FINISHED, next + 1, &[]));
+            assert_eq!(session.subject.dtls.handle_packet(&packet), Ok(()));
+            session.subject.wait();
+            assert_eq!(session.alerts(), [(PROTECTED, vec![1, 0])]);
+            assert_silent(&mut session.subject, "after our close_notify");
+        }
     }
+}
+
+/// A peer without our ChangeCipherSpec reads no alert under the keys (RFC 5246, section 7.1).
+#[test]
+fn an_alert_is_in_plaintext_until_our_change_cipher_spec_has_gone() {
+    let holding = |kind| Peer {
+        held_back: Some(kind),
+        ..honest()
+    };
+    // What ends the session comes in the same datagram as what lets it make its last flight.
+    let mut session = server(holding(FINISHED));
+    let wrong = message(CERTIFICATE, FINISHED_SEQ_OF_CLIENT + 1, &[0; 12]);
+    let wrong = session.record(HANDSHAKE, PROTECTED, &wrong);
+    let datagram = [&session.held[..], &wrong].concat();
+    session.subject.give(&datagram);
+    assert_told(session, PLAINTEXT, UNEXPECTED_MESSAGE, "a server");
+
+    let subject = with_certificate(config().authentication_failure_limit(1), true);
+    let mut session = Session::accept(holding(SERVER_HELLO_DONE), subject);
+    let change = record(CHANGE_CIPHER_SPEC, 0, 90, &[1]);
+    let forged = [0, 1, 2].map(|seq| record(HANDSHAKE, 1, seq, &[7; 40]));
+    let datagram = [&session.held[..], &change, &forged.concat()].concat();
+    session.subject.give(&datagram);
+    assert_told(session, PLAINTEXT, BAD_RECORD_MAC, "a client");
+}
+
+/// The alert for a wrong pre-shared key goes some time after the Finished, but not once the application has
+/// closed the session.
+#[test]
+fn an_alert_that_is_still_to_go_does_not_go_after_a_close() {
+    let mut session = server(peer(
+        ECDHE_PSK_CHACHA20_POLY1305_SHA256,
+        Some((IDENTITY, b"another key")),
+    ));
+    assert_eq!(session.alerts(), []);
+    assert!(session.subject.rests_for() <= Duration::from_millis(100));
+    session.subject.dtls.close().expect("close");
+    assert_silent(&mut session.subject, "a close");
 }
 
 /// Who gives up says nothing, as nobody is there (RFC 6347, section 4.2.4).
@@ -370,6 +446,27 @@ fn a_server_answers_any_hello_before_its_cookie() {
         assert_eq!(answered, number.to_be_bytes());
     }
     assert_eq!(server.error, None);
+
+    // The last one again is another hello, once a part of one with another number has come.
+    let mut part = message(CLIENT_HELLO, 40, &[0; 50]);
+    part[1..4].copy_from_slice(&[0, 0, 200]);
+    server.give(&record(HANDSHAKE, 0, 90, &part));
+    for _ in 0..2 {
+        server.give(&hello);
+        assert_eq!(server.take().len(), 1);
+    }
+}
+
+/// Only a ClientHello begins a handshake.
+#[test]
+fn another_message_changes_nothing_before_the_cookie() {
+    let mut server = server_that_asks();
+    let other = message(CERTIFICATE, 300, &[0; 12]);
+    server.give(&record(HANDSHAKE, 0, 90, &other));
+    assert!(server.take().is_empty());
+    server.give(&first_hello());
+    assert_eq!(server.take().len(), 1);
+    assert_eq!(server.error, None);
 }
 
 /// The answer has the same number, and none can follow.
@@ -414,8 +511,15 @@ fn a_hello_whose_first_part_comes_twice_is_answered() {
     server.give(&part(1, 0, a));
     server.give(&part(2, b, body.len()));
     server.give(&part(3, 0, a));
+    // Neither is a later part of one with another number, nor what cannot be read.
+    let mut other = part(4, a, b);
+    other[RECORD_HEADER + 5] = 9;
+    server.give(&other);
+    let mut other = message(CLIENT_HELLO, 9, &[7; 20]);
+    other[1..4].copy_from_slice(&[0, 0, 10]);
+    server.give(&record(HANDSHAKE, 0, 5, &other));
     assert!(server.take().is_empty());
-    server.give(&part(4, a, b));
+    server.give(&part(6, a, b));
     assert_eq!(server.take().len(), 1);
 }
 
