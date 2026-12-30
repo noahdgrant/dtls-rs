@@ -17,6 +17,8 @@
 #define HAVE_SUPPORTED_CURVES
 #define HAVE_EXTENDED_MASTER
 #define HAVE_ENCRYPT_THEN_MAC
+/* Without it, its server does not acknowledge renegotiation_info. */
+#define HAVE_SERVER_RENEGOTIATION_INFO
 
 /* Pre-shared keys in DTLS 1.2, and raw public keys (RFC 7250). */
 #define WOLFSSL_STATIC_PSK

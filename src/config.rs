@@ -109,6 +109,7 @@ pub struct Config {
     intermediates: Vec<Vec<u8>>,
     use_server_cookie: bool,
     ignore_unprotected_alerts: bool,
+    require_renegotiation_info: bool,
     flight_start_rto: Duration,
     flight_retries: usize,
     handshake_timeout: Duration,
@@ -137,6 +138,7 @@ impl Config {
             intermediates: Vec::new(),
             use_server_cookie: true,
             ignore_unprotected_alerts: true,
+            require_renegotiation_info: true,
             flight_start_rto: Duration::from_secs(1),
             flight_retries: 4,
             handshake_timeout: Duration::from_secs(40),
@@ -225,6 +227,15 @@ impl Config {
     #[inline(always)]
     pub fn ignore_unprotected_alerts(&self) -> bool {
         self.ignore_unprotected_alerts
+    }
+
+    /// Whether a client ends the handshake with a DTLS 1.2 server that does not acknowledge
+    /// `renegotiation_info`.
+    ///
+    /// See [`ConfigBuilder::require_renegotiation_info`].
+    #[inline(always)]
+    pub fn require_renegotiation_info(&self) -> bool {
+        self.require_renegotiation_info
     }
 
     /// Time of first retry.
@@ -441,6 +452,7 @@ pub struct ConfigBuilder {
     intermediates: Vec<Vec<u8>>,
     use_server_cookie: bool,
     ignore_unprotected_alerts: bool,
+    require_renegotiation_info: bool,
     flight_start_rto: Duration,
     flight_retries: usize,
     handshake_timeout: Duration,
@@ -609,6 +621,26 @@ impl ConfigBuilder {
     /// that does not tell the version.
     pub fn ignore_unprotected_alerts(mut self, ignore: bool) -> Self {
         self.ignore_unprotected_alerts = ignore;
+        self
+    }
+
+    /// Set whether a client ends the handshake with a DTLS 1.2 server that does not acknowledge
+    /// `renegotiation_info`.
+    ///
+    /// The client always sends that extension. When this is true (the default), a server that leaves it
+    /// out of its ServerHello is refused (RFC 5746, section 3.4, and RFC 9325, section 3.5).
+    ///
+    /// Some servers of embedded devices are built without the extension, and need false here. The client
+    /// then goes on, but it loses this: such a server may allow a renegotiation that is not bound to the
+    /// session before it. Then somebody between the two can begin a session of their own with the server,
+    /// send data in it, and have the whole session of this client follow it as a renegotiation. The
+    /// server takes both for one client, and this client cannot notice (RFC 5746, section 1).
+    ///
+    /// Whatever this is, an acknowledgement that is not empty ends the handshake, and there is never a
+    /// renegotiation: a peer that asks for one is told `no_renegotiation`, and the session goes on. A
+    /// server does not need the extension from its clients. DTLS 1.3 has neither.
+    pub fn require_renegotiation_info(mut self, require: bool) -> Self {
+        self.require_renegotiation_info = require;
         self
     }
 
@@ -1033,6 +1065,7 @@ impl ConfigBuilder {
             intermediates: self.intermediates,
             use_server_cookie: self.use_server_cookie,
             ignore_unprotected_alerts: self.ignore_unprotected_alerts,
+            require_renegotiation_info: self.require_renegotiation_info,
             flight_start_rto: self.flight_start_rto,
             flight_retries: self.flight_retries,
             handshake_timeout: self.handshake_timeout,
@@ -1089,6 +1122,10 @@ impl fmt::Debug for Config {
             )
             .field("use_server_cookie", &self.use_server_cookie)
             .field("ignore_unprotected_alerts", &self.ignore_unprotected_alerts)
+            .field(
+                "require_renegotiation_info",
+                &self.require_renegotiation_info,
+            )
             .field("flight_start_rto", &self.flight_start_rto)
             .field("flight_retries", &self.flight_retries)
             .field("handshake_timeout", &self.handshake_timeout)
@@ -1123,6 +1160,10 @@ impl fmt::Debug for ConfigBuilder {
             )
             .field("use_server_cookie", &self.use_server_cookie)
             .field("ignore_unprotected_alerts", &self.ignore_unprotected_alerts)
+            .field(
+                "require_renegotiation_info",
+                &self.require_renegotiation_info,
+            )
             .field("flight_start_rto", &self.flight_start_rto)
             .field("flight_retries", &self.flight_retries)
             .field("handshake_timeout", &self.handshake_timeout)

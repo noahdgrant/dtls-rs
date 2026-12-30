@@ -30,13 +30,13 @@ use crate::dtls12::auth::{CertificateAuth, proof_alert};
 use crate::dtls12::context::{AuthMode, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
-use crate::dtls12::message::serialize_host_name;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
 use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{HashAlgorithm, SelectedTypes};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
+use crate::dtls12::message::{has_renegotiation_info, serialize_host_name};
 use crate::records::MAX_CONTENT;
 use crate::timer::HandshakeTimers;
 use crate::{
@@ -640,6 +640,12 @@ impl State {
                 crate::SecurityError::ExtendedMasterSecretNotNegotiated,
             )
             .into());
+        }
+
+        let has_info = has_renegotiation_info(extensions, &client.defragment_buffer)?;
+        if !has_info && client.engine.config().require_renegotiation_info() {
+            let error = crate::SecurityError::RenegotiationInfoNotAcknowledged;
+            return Err(Error::SecurityError(error).into());
         }
 
         if let Some(profile) = client.negotiated_srtp_profile {

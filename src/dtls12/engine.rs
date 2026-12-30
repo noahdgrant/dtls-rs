@@ -34,6 +34,7 @@ const DECRYPT_ERROR_STEP: Duration = Duration::from_millis(100);
 
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
+const NO_RENEGOTIATION: u8 = 100;
 
 /// The last flight with a ClientHello.
 const LAST_HELLO_FLIGHT: u8 = 3;
@@ -142,6 +143,9 @@ pub struct Engine {
     /// Whether we have sent close_notify.
     has_closed: bool,
 
+    /// Whether the peer has asked for a renegotiation, and has not been told that there is none.
+    owes_no_renegotiation: bool,
+
     /// Whether the session is over. Nothing is read or sent by itself then.
     has_ended: bool,
 
@@ -232,6 +236,7 @@ impl Engine {
             awaits_cookie: false,
             has_changed_cipher_spec: false,
             has_closed: false,
+            owes_no_renegotiation: false,
             has_ended: false,
             alerts: AlertQueue::default(),
             psk_lookup_began: None,
@@ -604,6 +609,12 @@ impl Engine {
     ) -> Result<(), Error> {
         let epoch = number.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
+        if self.release_app_data && self.asks_to_renegotiate(msg_type, fragment) {
+            // Nothing in plaintext gets here any more. Nothing of this is kept, and what begins it stands
+            // for all of it.
+            self.owes_no_renegotiation |= fragment.offset == 0;
+            return Ok(());
+        }
         if msg_type == MessageType::HelloRequest {
             // It is no part of a handshake, and may be ignored (RFC 5246, section 7.4.1.1).
             return Ok(());
@@ -617,7 +628,7 @@ impl Engine {
         let is_awaited = self.handshakes.awaits(fragment.seq);
         match self.handshakes.insert(epoch, fragment)? {
             Seen::Old if self.asks_for_flight(epoch, fragment) => self.flight_resend_on_dupe(),
-            // There is no renegotiation.
+            // No message begins or belongs to another handshake but those above.
             Seen::Kept if self.release_app_data => Err(Error::RenegotiationAttempt),
             Seen::Kept if msg_type == MessageType::ClientHello && is_awaited => {
                 if !self.is_client {
@@ -628,6 +639,41 @@ impl Engine {
                 Ok(())
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Whether this is of the message with which the peer begins another handshake (RFC 5246, sections
+    /// 7.4.1.1 and 7.4.1.2). A part that cannot be right is not.
+    fn asks_to_renegotiate(&self, msg_type: MessageType, fragment: &Fragment<'_>) -> bool {
+        let first = match self.is_client {
+            true => MessageType::HelloRequest,
+            false => MessageType::ClientHello,
+        };
+        msg_type == first && fragment.is_sound()
+    }
+
+    /// Tell a peer that has asked for a renegotiation that there is none. The session goes on (RFC 5246,
+    /// section 7.2.2, and RFC 7925, section 17).
+    ///
+    /// It only goes when nothing else waits, so however often the peer asks, one is there at most.
+    fn send_no_renegotiation(&mut self) {
+        if !self.owes_no_renegotiation || !self.queue_tx.is_empty() {
+            return;
+        }
+        self.owes_no_renegotiation = false;
+        if self.has_closed || self.has_ended {
+            return;
+        }
+        let told = self.create_record(ContentType::Alert, 1, |body| {
+            body.push(1); // warning
+            body.push(NO_RENEGOTIATION);
+        });
+        if let Err(error) = told {
+            // Like one that is lost.
+            debug!(
+                "The peer is not told that there is no renegotiation: {}",
+                error
+            );
         }
     }
 
@@ -746,6 +792,7 @@ impl Engine {
             PollOutput::None(b) => b,
         };
 
+        self.send_no_renegotiation();
         match self.poll_packet_tx(buf) {
             PollOutput::Data(p) => {
                 if self.is_client {

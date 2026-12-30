@@ -44,7 +44,8 @@ pub enum Error {
     Timeout(TimeoutError),
     /// Configuration error (e.g., invalid crypto provider).
     ConfigError(ConfigError),
-    /// Peer attempted renegotiation (not supported).
+    /// The peer sent a handshake message that has no place after the handshake, as there is no
+    /// renegotiation. One that only asks for another handshake in DTLS 1.2 is no error.
     RenegotiationAttempt,
     /// The connection has been closed (close_notify sent or received).
     ConnectionClosed,
@@ -477,6 +478,12 @@ pub enum SecurityError {
     MalformedServerName,
     /// DTLS 1.2 extended master secret was required but not negotiated.
     ExtendedMasterSecretNotNegotiated,
+    /// A DTLS 1.2 server did not acknowledge `renegotiation_info` (RFC 5746, section 3.4). See
+    /// [`ConfigBuilder::require_renegotiation_info`](crate::ConfigBuilder::require_renegotiation_info).
+    RenegotiationInfoNotAcknowledged,
+    /// The `renegotiation_info` of the peer was not empty in the first handshake (RFC 5746, sections 3.4
+    /// and 3.6).
+    RenegotiationInfoNotEmpty,
     /// No mutually acceptable cipher suite was found.
     NoMutuallyAcceptableCipherSuite,
     /// A DTLS 1.3 ClientHello did not use the required DTLS 1.2 legacy version.
@@ -1203,6 +1210,12 @@ impl fmt::Display for SecurityError {
             Self::MalformedServerName => write!(f, "malformed server name in ClientHello"),
             Self::ExtendedMasterSecretNotNegotiated => {
                 write!(f, "extended master secret not negotiated")
+            }
+            Self::RenegotiationInfoNotAcknowledged => {
+                write!(f, "server did not acknowledge renegotiation_info")
+            }
+            Self::RenegotiationInfoNotEmpty => {
+                write!(f, "renegotiation_info is not empty in a first handshake")
             }
             Self::NoMutuallyAcceptableCipherSuite => {
                 write!(f, "no mutually acceptable cipher suite")

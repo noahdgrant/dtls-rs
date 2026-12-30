@@ -525,7 +525,15 @@ fn public_key() -> Vec<u8> {
 /// The end of a hello: extended master secret, and one that nobody knows.
 fn extensions(known: &[u8], unknown: usize) -> Vec<u8> {
     let unknown = vector(2, &vec![0; unknown]);
-    vector(2, &[known, &[0, 23, 0, 0, 0xff, 0x77], &unknown].concat())
+    vector(
+        2,
+        &[
+            known,
+            &[0, 23, 0, 0, 0xff, 1, 0, 1, 0, 0xff, 0x77],
+            &unknown,
+        ]
+        .concat(),
+    )
 }
 
 fn client_hello(suite: [u8; 2], known: &[u8], unknown: usize) -> Vec<u8> {

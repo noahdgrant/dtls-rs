@@ -30,7 +30,7 @@ pub use certificate_verify::CertificateVerify;
 pub use client_hello::ClientHello;
 pub use client_key_exchange::{ClientEcdhePskKeys, ClientKeyExchange, ClientPskKeys, ExchangeKeys};
 pub use digitally_signed::DigitallySigned;
-pub use extension::{Extension, ExtensionType};
+pub use extension::{Extension, ExtensionType, has_renegotiation_info};
 pub use extensions::ECPointFormatsExtension;
 pub use extensions::SignatureAlgorithmsExtension;
 pub use extensions::SupportedGroupsExtension;

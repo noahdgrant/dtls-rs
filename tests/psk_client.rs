@@ -426,12 +426,13 @@ fn server_hello(version: [u8; 2], suite: u16, compression: u8, ems: bool) -> Vec
     out.push(0);
     out.extend(suite.to_be_bytes());
     out.push(compression);
-    // Extended master secret, or an empty renegotiation info
-    out.extend(if ems {
-        [0, 4, 0, 23, 0, 0]
+    // Extended master secret, and an empty renegotiation_info
+    if ems {
+        out.extend([0, 9, 0, 23, 0, 0]);
     } else {
-        [0, 4, 0xff, 1, 0, 0]
-    });
+        out.extend([0, 5]);
+    }
+    out.extend([0xff, 1, 0, 1, 0]);
     out
 }
 

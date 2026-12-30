@@ -20,6 +20,7 @@ const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
 const ENCRYPT_THEN_MAC: u16 = 22;
 const EXTENDED_MASTER_SECRET: u16 = 23;
+const RENEGOTIATION_INFO: u16 = 0xff01;
 
 pub const HEADER_LEN: usize = 13;
 pub const IV_LEN: usize = 16;
@@ -259,6 +260,7 @@ fn extensions(encrypt_then_mac: Option<&[u8]>) -> Vec<u8> {
         extensions.extend(data);
     };
     extension(EXTENDED_MASTER_SECRET, &[]);
+    extension(RENEGOTIATION_INFO, &[0]);
     if let Some(data) = encrypt_then_mac {
         extension(ENCRYPT_THEN_MAC, data);
     }

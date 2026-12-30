@@ -60,6 +60,7 @@ pub const EXTENDED_MASTER_SECRET: u16 = 23;
 pub const SUPPORTED_VERSIONS: u16 = 43;
 pub const COOKIE: u16 = 44;
 pub const KEY_SHARE: u16 = 51;
+pub const RENEGOTIATION_INFO: u16 = 0xff01;
 
 pub const SECP256R1: u16 = 23;
 pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
@@ -197,7 +198,7 @@ pub struct Peer {
     pub compression: u8,
     pub suite: u16,
     pub random: [u8; 32],
-    /// Extensions of its hello that are left out, and those that are added.
+    /// The usual extensions of its hello that are left out, and those that are added.
     pub without_extensions: Vec<u16>,
     pub more_extensions: Vec<(u16, Vec<u8>)>,
     /// Whether a server of DTLS 1.3 sends a HelloRetryRequest first, with a cookie.
@@ -293,11 +294,11 @@ impl Peer {
 
     fn extensions(&self, extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
         let mut out = Vec::new();
-        for (kind, data) in extensions.iter().chain(&self.more_extensions) {
-            if !self.without_extensions.contains(kind) {
-                out.extend(kind.to_be_bytes());
-                out.extend(with_len::<2>(data));
-            }
+        let is_there = |(kind, _): &&(u16, Vec<u8>)| !self.without_extensions.contains(kind);
+        let usual = extensions.iter().filter(is_there);
+        for (kind, data) in usual.chain(&self.more_extensions) {
+            out.extend(kind.to_be_bytes());
+            out.extend(with_len::<2>(data));
         }
         with_len::<2>(&out)
     }

@@ -271,6 +271,7 @@ impl Session {
         let peer = &self.peer;
         let extensions = peer.extensions(&[
             (EXTENDED_MASTER_SECRET, vec![]),
+            (RENEGOTIATION_INFO, vec![0]),
             (SUPPORTED_GROUPS, with_len::<2>(&SECP256R1.to_be_bytes())),
             (SIGNATURE_ALGORITHMS, list(&peer.listed)),
         ]);
@@ -292,6 +293,7 @@ impl Session {
         let peer = &self.peer;
         let extensions = peer.extensions(&[
             (EXTENDED_MASTER_SECRET, vec![]),
+            (RENEGOTIATION_INFO, vec![0]),
             (EC_POINT_FORMATS, with_len::<1>(&[0])),
         ]);
         let mut body = peer.version.to_be_bytes().to_vec();
@@ -444,6 +446,27 @@ impl Session {
             (_, None) => panic!("an alert under keys that the peer does not have"),
         };
         alerts.map(content).collect()
+    }
+
+    /// The extension of this type in the hello of dtls-rs, which is its last message of this type so far.
+    pub fn extension_of_hello(&self, extension: u16) -> Option<Vec<u8>> {
+        let (kind, is_client) = match self.is_client {
+            true => (SERVER_HELLO, false),
+            false => (CLIENT_HELLO, true),
+        };
+        let mut messages = Messages::default();
+        for record in self
+            .received
+            .iter()
+            .filter(|r| r[0] == HANDSHAKE && r[4] == 0)
+        {
+            messages.add(&record[RECORD_HEADER..]);
+        }
+        let hello = std::iter::from_fn(|| messages.next()).filter(|(other, _)| *other == kind);
+        let (_, hello) = hello.last().expect("a hello of dtls-rs");
+        Hello::parse(&hello, is_client)
+            .extension(extension)
+            .map(<[u8]>::to_vec)
     }
 
     /// The next handshake message of dtls-rs, which then counts, or nothing if it sent no more.

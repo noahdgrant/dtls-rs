@@ -1,4 +1,5 @@
 use crate::buffer::Buf;
+use crate::{Error, SecurityError};
 use arrayvec::ArrayVec;
 use core::{fmt, ops::Range};
 use nom::{IResult, bytes::complete::take, number::complete::be_u16};
@@ -190,6 +191,20 @@ impl fmt::Debug for ExtensionType {
         };
 
         f.write_str(name)
+    }
+}
+
+/// Whether a hello has `renegotiation_info`. `body` is what the hello was read from.
+///
+/// It has to be empty, as there was no handshake before (RFC 5746, sections 3.4 and 3.6): the only byte in
+/// it is the length of what is in it.
+pub fn has_renegotiation_info(extensions: &[Extension], body: &[u8]) -> Result<bool, Error> {
+    let mut extensions = extensions.iter();
+    let info = extensions.find(|ext| ext.extension_type == ExtensionType::RenegotiationInfo);
+    match info.map(|ext| ext.extension_data(body)) {
+        None => Ok(false),
+        Some([0]) => Ok(true),
+        Some(_) => Err(SecurityError::RenegotiationInfoNotEmpty.into()),
     }
 }
 

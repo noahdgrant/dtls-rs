@@ -302,7 +302,7 @@
 //! ### Status
 //! - Session resumption is not implemented.
 //! - Connection ID ([RFC 9146]) is not implemented.
-//! - Renegotiation is not implemented.
+//! - Renegotiation is not implemented. A DTLS 1.2 peer that asks for one is told so, and the session goes on.
 //!
 //! [handle_packet]: Dtls::handle_packet
 //! [handle_timeout]: Dtls::handle_timeout
