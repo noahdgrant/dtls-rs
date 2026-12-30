@@ -856,9 +856,7 @@ impl Engine {
     pub fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
         if !self.flight.is_due() {
-            // A server that has kept nothing cannot put a ClientHello together from more parts.
-            let can_be_smaller = !self.is_client || !self.records.is_sending(0);
-            self.queue_tx.count_resend(&self.config, can_be_smaller);
+            self.queue_tx.count_resend(&self.config, true);
         }
         self.send_what_is_lacking()
     }
@@ -3141,16 +3139,13 @@ mod tests {
         assert!(engine.flight.is_empty());
     }
 
-    /// RFC 9147, section 4.4. A server that keeps nothing before it has checked the cookie cannot put a
-    /// ClientHello together, so that keeps its size.
+    /// RFC 9147, section 4.4.
     #[test]
-    fn a_flight_is_cut_smaller_after_two_resends_but_no_hello() {
+    fn every_flight_is_cut_smaller_after_two_resends() {
         const FLIGHT_OF_FINISHED: u8 = 5;
-        for (is_client, flight_no, epoch, is_smaller) in [
-            (true, 1, 0, false),
-            (true, FLIGHT_OF_FINISHED, 2, true),
-            (false, 4, 0, true),
-        ] {
+        for (is_client, flight_no, epoch) in
+            [(true, 1, 0), (true, FLIGHT_OF_FINISHED, 2), (false, 4, 0)]
+        {
             let mut engine = protected_test_engine();
             engine.set_client(is_client);
             if flight_no == FLIGHT_OF_FINISHED {
@@ -3161,8 +3156,7 @@ mod tests {
             engine.send_flight().expect("send it");
             let header = if epoch == 0 { 13 } else { 5 + 1 + 16 };
             let whole = header + 12 + 900;
-            let smaller = if is_smaller { 508 } else { whole };
-            for largest in [whole, whole, whole, smaller, smaller] {
+            for largest in [whole, whole, whole, 508, 508] {
                 let packets = engine_packets(&mut engine, Instant::now());
                 assert_eq!(packets.iter().map(Vec::len).max(), Some(largest));
                 engine.flight_resend("test").expect("send it again");

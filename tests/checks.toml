@@ -5993,14 +5993,14 @@ broken = 'false'
 
 [[check]]
 name = "13-smaller-datagrams"
-what = "A ClientHello is cut smaller too"
+what = "A ClientHello is not cut smaller"
 rfc = "RFC 9147, section 4.4"
-tests = ["lib::dtls13::engine::tests::a_flight_is_cut_smaller_after_two_resends_but_no_hello"]
+tests = ["lib::dtls13::engine::tests::every_flight_is_cut_smaller_after_two_resends"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = '!self.records.is_sending(0)'
-broken = 'true'
+code = 'self.queue_tx.count_resend(&self.config, true)'
+broken = 'self.queue_tx.count_resend(&self.config, !self.is_client || !self.records.is_sending(0))'
 
 [[check]]
 name = "13-smaller-datagrams/filled-up"
@@ -6040,7 +6040,7 @@ broken = '{}'
 name = "13-smaller-datagrams/for-good"
 what = "The next flight goes in smaller datagrams too"
 rfc = "RFC 9147, section 4.4"
-tests = ["lib::dtls13::engine::tests::a_flight_is_cut_smaller_after_two_resends_but_no_hello"]
+tests = ["lib::dtls13::engine::tests::every_flight_is_cut_smaller_after_two_resends"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"

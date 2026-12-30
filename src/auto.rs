@@ -48,7 +48,6 @@ const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
 const EXT_EC_POINT_FORMATS: u16 = 0x000B;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
 const EXT_USE_SRTP: u16 = 0x000E;
-const EXT_PADDING: u16 = 0x0015;
 const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
 const EXT_COOKIE: u16 = 0x002C;
@@ -79,7 +78,6 @@ pub(crate) struct HybridClientHello {
     cookie: Cookie,
     extensions: ArrayVec<Extension, 10>,
     extension_data: Buf,
-    mtu: usize,
 
     /// DTLS handshake fragment: msg_type(1) + length(3) + message_seq(2)
     ///     + fragment_offset(3) + fragment_length(3) + CH body.
@@ -209,7 +207,6 @@ impl HybridClientHello {
                 })
                 .collect(),
             extension_data: ext_buf,
-            mtu: config.mtu(),
             handshake_fragment: Buf::new(),
         };
         let mut ch_body = Buf::new();
@@ -291,9 +288,8 @@ impl HybridClientHello {
         }
     }
 
-    /// Serialize the retained offer, adjusting padding for the current cookie/share.
+    /// Serialize the retained offer.
     pub fn serialize(&self, body: &mut Buf) {
-        let start = body.len();
         body.extend_from_slice(&0xFEFDu16.to_be_bytes());
         self.random.serialize(body);
         body.push(0); // empty session ID
@@ -310,18 +306,9 @@ impl HybridClientHello {
             .iter()
             .map(|ext| 4 + ext.extension_data_range.len())
             .sum();
-        let deficit = self
-            .mtu
-            .saturating_sub(25 + body.len() - start + 2 + extensions_len);
-        let padding = if deficit >= 4 { deficit } else { 0 };
-        body.extend_from_slice(&((extensions_len + padding) as u16).to_be_bytes());
+        body.extend_from_slice(&(extensions_len as u16).to_be_bytes());
         for ext in &self.extensions {
             ext.serialize(&self.extension_data, body);
-        }
-        if padding > 0 {
-            body.extend_from_slice(&EXT_PADDING.to_be_bytes());
-            body.extend_from_slice(&((padding - 4) as u16).to_be_bytes());
-            body.resize(body.len() + padding - 4, 0);
         }
     }
 }

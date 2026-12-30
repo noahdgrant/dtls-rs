@@ -143,7 +143,7 @@ fn check_offer(
         .expect("challenge");
     let mut retry = next_hello(&mut client);
     if !dtls13 {
-        // The next cookie is the only thing that changes, but for the padding.
+        // The next cookie is the only thing that changes.
         let mut other = challenge(dtls13, group);
         *other.last_mut().expect("a cookie") = 7;
         // It answers the second hello (RFC 6347, section 4.2.1).
@@ -184,10 +184,9 @@ fn check_offer(
                 Some(key)
             );
         }
-        // HRR may change cookie, padding, and the requested key share only.
-        let unchanged = |(kind, _): &(u16, Vec<u8>)| {
-            *kind != 44 && *kind != 21 && !(group.is_some() && *kind == 51)
-        };
+        // HRR may change the cookie and the requested key share only.
+        let unchanged =
+            |(kind, _): &(u16, Vec<u8>)| *kind != 44 && !(group.is_some() && *kind == 51);
         first.extensions.retain(unchanged);
         retry.extensions.retain(unchanged);
         assert_eq!(first.extensions, retry.extensions);

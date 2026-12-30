@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls::{Config, Dtls};
+use dtls::{Config, Dtls, NamedGroup};
 
 use crate::common::*;
 
@@ -1121,46 +1121,59 @@ fn dtls13_a_close_notify_makes_no_small_datagram_larger() {
 }
 
 /// RFC 9147, section 4.4: a flight that gets no answer goes in smaller datagrams. Both ends have a chain of
-/// certificates. A ClientHello keeps its size, so this link lets that through.
+/// certificates, and the ClientHello has a large key share or a small one.
 #[test]
 #[cfg(feature = "rcgen")]
 fn dtls13_flights_get_through_a_link_for_small_datagrams() {
     use dtls::certificate::generate_self_signed_certificate;
 
-    const HANDSHAKE_IN_PLAINTEXT: u8 = 22;
-    let mut now = Instant::now();
-    let mut ends = [(); 2].map(|_| {
-        let chain = (0..2).map(|_| vec![1; 900]);
-        let config = Config::builder().intermediates(chain).build();
-        let certificate = generate_self_signed_certificate().expect("certificate");
-        Dtls::new_13(Arc::new(config.expect("build config")), certificate, now)
-    });
-    ends[0].set_active(true);
-    let mut connected = [false; 2];
-    let mut lost = [0; 2];
-    for _ in 0..1000 {
-        for from in [0, 1] {
-            ends[from].handle_timeout(now).expect("it goes on");
-            let sent = drain_outputs(&mut ends[from]);
-            connected[from] |= sent.connected;
-            for packet in sent.packets {
-                let is_hello = from == 0 && packet[0] == HANDSHAKE_IN_PLAINTEXT;
-                if packet.len() > 508 && !is_hello {
-                    lost[from] += 1;
-                } else {
-                    let taken = ends[1 - from].handle_packet(&packet);
-                    taken.expect("accept a datagram");
+    for new_client in [Dtls::new_13, Dtls::new_auto] {
+        for has_large_share in [true, false] {
+            for has_cookie in [true, false] {
+                let case = format!("large share: {has_large_share}, cookie: {has_cookie}");
+                let mut now = Instant::now();
+                let mut ends = [new_client, Dtls::new_13].map(|new| {
+                    let chain = (0..2).map(|_| vec![1; 900]);
+                    let mut config = Config::builder()
+                        .intermediates(chain)
+                        .use_server_cookie(has_cookie);
+                    if !has_large_share {
+                        config = config.kx_groups(&[NamedGroup::Secp256r1]);
+                    }
+                    let certificate = generate_self_signed_certificate().expect("certificate");
+                    new(
+                        Arc::new(config.build().expect("a config")),
+                        certificate,
+                        now,
+                    )
+                });
+                ends[0].set_active(true);
+                let mut connected = [false; 2];
+                let mut lost = [0; 2];
+                for _ in 0..1000 {
+                    for from in [0, 1] {
+                        ends[from].handle_timeout(now).expect(&case);
+                        let sent = drain_outputs(&mut ends[from]);
+                        connected[from] |= sent.connected;
+                        for packet in sent.packets {
+                            if packet.len() > 508 {
+                                lost[from] += 1;
+                            } else {
+                                ends[1 - from].handle_packet(&packet).expect(&case);
+                            }
+                        }
+                    }
+                    now += Duration::from_millis(100);
                 }
+                assert_eq!(connected, [true; 2], "{case}");
+                assert!(lost[0] > 0 && lost[1] > 0, "{case}: {lost:?}");
+                // The size of what comes after the handshake is not changed.
+                let data = ends[0].send_application_data(&[7; 1000]);
+                data.expect("send data");
+                let packets = drain_outputs(&mut ends[0]).packets;
+                assert_eq!(packets.len(), 1);
+                assert!(packets[0].len() > 1000);
             }
         }
-        now += Duration::from_millis(100);
     }
-    assert_eq!(connected, [true; 2]);
-    assert!(lost[0] > 0 && lost[1] > 0, "{lost:?}");
-    // The size of what comes after the handshake is not changed.
-    let data = ends[0].send_application_data(&[7; 1000]);
-    data.expect("send data");
-    let packets = drain_outputs(&mut ends[0]).packets;
-    assert_eq!(packets.len(), 1);
-    assert!(packets[0].len() > 1000);
 }
