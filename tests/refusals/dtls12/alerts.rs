@@ -219,7 +219,7 @@ fn either_side_is_told_what_is_wrong_with_its_key_exchange() {
     });
     assert_told(server(with_psk), PLAINTEXT, ILLEGAL_PARAMETER, "no point");
 
-    // The client has P-256 and nothing else, and its key signs with SHA-256 or SHA-384.
+    // The client has P-256 and nothing else.
     let p384: [u8; 2] = [0, 24];
     let group = altered(SERVER_KEY_EXCHANGE, |body| {
         body[1..3].copy_from_slice(&[0, 24]);
@@ -229,10 +229,6 @@ fn either_side_is_told_what_is_wrong_with_its_key_exchange() {
         body[3..5].copy_from_slice(&p384);
     });
     assert_told(client(group), PLAINTEXT, ILLEGAL_PARAMETER, "a group");
-    let mut asks_for_sha512 = honest();
-    asks_for_sha512.requested = vec![0x0603];
-    let session = client(asks_for_sha512);
-    assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no hash in common");
 }
 
 /// RFC 5246, section 7.4.9. The keys of a client are in use by then, and a server has not sent its

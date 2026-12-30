@@ -153,8 +153,6 @@ fn of_certificate(error: &CertificateError) -> u8 {
         UnsupportedEcCurve | NoCommonCertificateType => UNSUPPORTED_CERTIFICATE,
         CertificateTypeNotOffered => ILLEGAL_PARAMETER,
         PeerRejected(rejected) => rejected.alert(),
-        // The server takes no signature that we can make (RFC 5246, section 7.2.2).
-        UnsupportedHashAlgorithm(_) => HANDSHAKE_FAILURE,
         NoClientCertificateForVerification
         | NoServerCertificateForVerification
         | NoCredentials

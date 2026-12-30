@@ -333,8 +333,11 @@ impl Session {
             let (kind, body) = self.next()?;
             match kind {
                 CERTIFICATE => {
+                    // It is empty if the client has none that fits.
                     let mut list = take_with_len::<3>(&mut &body[..]);
-                    certificate = Some(take_with_len::<3>(&mut list).to_vec());
+                    if !list.is_empty() {
+                        certificate = Some(take_with_len::<3>(&mut list).to_vec());
+                    }
                 }
                 CLIENT_KEY_EXCHANGE => break body,
                 _ => panic!("message {kind} from a client"),
