@@ -182,8 +182,10 @@ impl ClientHello {
         Ok((remaining, extensions))
     }
 
-    pub fn supported_versions(&self) -> Option<&SupportedVersionsClientHello> {
-        self.parsed_extensions.supported_versions.as_ref()
+    /// Whether the client takes DTLS 1.3. `legacy_version` does not count (RFC 8446, section 4.2.1).
+    pub fn offers_dtls13(&self) -> bool {
+        let listed = self.parsed_extensions.supported_versions.as_ref();
+        listed.is_some_and(|listed| listed.versions.contains(&ProtocolVersion::DTLS1_3))
     }
 
     pub fn key_share(&self) -> Option<&KeyShareClientHello> {

@@ -154,6 +154,9 @@ pub struct Engine {
     /// Whether this is a server that no ClientHello with its cookie has come to yet.
     awaits_cookie: bool,
 
+    /// Whether this is a server that takes a ClientHello of DTLS 1.2 too, until it has the cookie.
+    takes_dtls12: bool,
+
     /// The record number of the last fragment of the ClientHello that is awaited, or was.
     hello_number: u64,
 
@@ -289,6 +292,7 @@ impl Engine {
             peer_encryption_enabled: false,
             has_acknowledged: false,
             awaits_cookie: false,
+            takes_dtls12: false,
             hello_number: 0,
             has_sent_rest: false,
             signing_key,
@@ -325,6 +329,10 @@ impl Engine {
     pub fn set_client(&mut self, is_client: bool) {
         self.is_client = is_client;
         self.awaits_cookie = !is_client && self.config.use_server_cookie();
+    }
+
+    pub fn set_takes_dtls12(&mut self, takes_dtls12: bool) {
+        self.takes_dtls12 = takes_dtls12;
     }
 
     /// Inject a pre-built hybrid ClientHello into this engine.
@@ -747,9 +755,13 @@ impl Engine {
 
     /// Whether a fragment can be of a first ClientHello or of the one with the cookie, whose numbers are 0
     /// and 1. As nothing is kept of a hello that was answered, either can come at any time.
+    ///
+    /// One of DTLS 1.2 has the number of the last HelloVerifyRequest plus one (RFC 6347, section 4.2.2). So it
+    /// can have any but the last, whose answer nothing could follow.
     fn begin_with_hello(&mut self, fragment: &Fragment<'_>) -> bool {
         let is_hello = fragment.kind == MessageType::ClientHello.as_u8();
-        if !is_hello || fragment.seq > 1 || !fragment.is_sound() {
+        let last = if self.takes_dtls12 { u16::MAX - 1 } else { 1 };
+        if !is_hello || fragment.seq > last || !fragment.is_sound() {
             return false;
         }
         if !self.handshakes.awaits(fragment.seq) {
@@ -1122,6 +1134,18 @@ impl Engine {
             })?;
         }
         Ok(())
+    }
+
+    /// Answer a ClientHello of DTLS 1.2 with this HelloVerifyRequest, and forget both. The record has the number
+    /// of the one that the hello came in (RFC 6347, section 4.2.1), and our own go on as they were.
+    pub fn send_verify_request(&mut self, request: &[u8]) -> Result<(), Error> {
+        let next = self.records.next_plain().sequence_number;
+        self.records.answer_as(self.hello_number);
+        let sent = self.send_and_forget(ContentType::Handshake, |record| {
+            record.extend_from_slice(request);
+        });
+        self.records.answer_as(next);
+        sent
     }
 
     /// Tell a client that its cookie is wrong. That is no end, as there is no handshake yet.

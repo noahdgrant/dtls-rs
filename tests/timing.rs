@@ -1146,6 +1146,7 @@ fn server_fragments_duplicates_and_auto_fallback_preserve_first_reception() {
             .kx_groups(&[NamedGroup::X25519])
             .dangerously_set_rng_seed(42)
             .mtu(64)
+            .max_queue_tx(100)
             .handshake_timeout(BUDGET)
             .flight_start_rto(LONG_RTO)
             .flight_retries(0)
@@ -1206,18 +1207,25 @@ fn server_fragments_duplicates_and_auto_fallback_preserve_first_reception() {
                         assert_eq!(output.1, first_output.1);
                     }
                     assert!(!responses.is_empty());
-                    if matches!(server_version, Version::Auto)
-                        && matches!(client_version, Version::Dtls13)
-                    {
-                        assert_eq!(server.protocol_version(), None);
+                    let expected = if matches!(client_version, Version::Dtls12) {
+                        ProtocolVersion::DTLS1_2
                     } else {
-                        let expected = if matches!(client_version, Version::Dtls12) {
-                            ProtocolVersion::DTLS1_2
-                        } else {
-                            ProtocolVersion::DTLS1_3
-                        };
-                        assert_eq!(server.protocol_version(), Some(expected));
+                        ProtocolVersion::DTLS1_3
+                    };
+                    if matches!(server_version, Version::Auto) {
+                        // The hello with the cookie tells the version.
+                        assert_eq!(server.protocol_version(), None);
+                        for response in &responses {
+                            client.handle_packet(response).expect("cookie");
+                        }
+                        for fragment in &drain(&mut client).0 {
+                            server
+                                .handle_packet(fragment)
+                                .expect("ClientHello with the cookie");
+                            assert_eq!(drain(&mut server).1, first_output.1);
+                        }
                     }
+                    assert_eq!(server.protocol_version(), Some(expected));
                 }
                 assert_eq!(
                     server.handle_timeout(first_output.1),

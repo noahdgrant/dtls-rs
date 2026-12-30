@@ -255,7 +255,9 @@ fn refuse(version: ProtocolVersion, sequence: Sequence, alert: u8) -> Vec<u8> {
     record(ContentType::Alert, version, sequence, &[FATAL, alert])
 }
 
-fn request_cookie(sequence: Sequence, message_seq: u16, cookie: Cookie) -> Vec<u8> {
+/// The HelloVerifyRequest for the ClientHello with this number. It has the same one (RFC 6347, section
+/// 4.2.2).
+pub fn verify_request(message_seq: u16, cookie: Cookie) -> Buf {
     let mut body = Buf::new();
     // The version is DTLS 1.0 whatever we support (RFC 6347, section 4.2.1).
     HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie).serialize(&mut body);
@@ -272,12 +274,16 @@ fn request_cookie(sequence: Sequence, message_seq: u16, cookie: Cookie) -> Vec<u
     };
     let mut fragment = Buf::new();
     handshake.serialize(&body, &mut fragment);
+    fragment
+}
+
+fn request_cookie(sequence: Sequence, message_seq: u16, cookie: Cookie) -> Vec<u8> {
     // The record has the number of the one that it answers (the same section).
     record(
         ContentType::Handshake,
         ProtocolVersion::DTLS1_2,
         sequence,
-        &fragment,
+        &verify_request(message_seq, cookie),
     )
 }
 
