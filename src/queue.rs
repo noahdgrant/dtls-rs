@@ -1,0 +1,165 @@
+//! The datagrams that wait to be sent, and how our flight goes into them.
+
+use alloc::collections::VecDeque;
+use core::fmt;
+use core::ops::{Deref, DerefMut};
+
+use crate::buffer::{Buf, BufferPool};
+use crate::flight::{Flight, Piece};
+use crate::records::Records;
+use crate::rng::SeededRng;
+use crate::types::Sequence;
+use crate::{Config, Error};
+
+/// How often a flight goes again in datagrams of the MTU, before it goes in smaller ones (RFC 6347,
+/// section 4.1.1.1, and RFC 9147, section 4.4).
+const RESENDS_WITH_MTU: u32 = 2;
+
+/// The size of the smaller ones. Every host takes an IPv4 packet of 576 bytes (RFC 791, section 3.1).
+/// Of these, the IP header takes up to 60 and that of UDP takes 8.
+const SMALL_DATAGRAM: usize = 508;
+
+/// `Debug` shows how much there is, and nothing of the content.
+pub struct QueueTx {
+    datagrams: VecDeque<Buf>,
+    /// Whether our flight goes in smaller datagrams.
+    is_small: bool,
+    /// How often our flight went again.
+    resends: u32,
+    begins_datagram: bool,
+}
+
+impl QueueTx {
+    pub fn new() -> Self {
+        QueueTx {
+            datagrams: VecDeque::new(),
+            is_small: false,
+            resends: 0,
+            begins_datagram: false,
+        }
+    }
+
+    /// The next record does not go in a datagram that waits already.
+    pub fn begin_datagram(&mut self) {
+        self.begins_datagram = true;
+    }
+
+    /// The last datagram, if one more record may go in it.
+    pub fn open(&self) -> Option<&Buf> {
+        self.datagrams.back().filter(|_| !self.begins_datagram)
+    }
+
+    /// Add a datagram, which may get more records.
+    pub fn push(&mut self, datagram: Buf) {
+        self.datagrams.push_back(datagram);
+        self.begins_datagram = false;
+    }
+
+    /// The next flight is another one.
+    pub fn begin_flight(&mut self) {
+        self.resends = 0;
+        self.is_small = false;
+    }
+
+    /// All of a flight that the peer lacks has to go again, from the third time on in smaller datagrams.
+    pub fn send_again(&mut self, flight: &mut Flight, config: &Config, can_be_smaller: bool) {
+        if self.resends == RESENDS_WITH_MTU && can_be_smaller {
+            self.is_small = config.mtu() > SMALL_DATAGRAM;
+        }
+        self.resends = self.resends.saturating_add(1);
+        flight.send_again();
+    }
+
+    /// Make the datagrams with what is due of a flight. After an error the rest is still due.
+    pub fn send(
+        &mut self,
+        flight: &mut Flight,
+        records: &mut Records,
+        config: &Config,
+        rng: &mut SeededRng,
+        pool: &mut BufferPool,
+        sent: &mut dyn FnMut(Sequence, Piece),
+    ) -> Result<(), Error> {
+        let (waiting, begins_datagram) = (self.len(), self.begins_datagram);
+        let mut result = self.fill(flight, records, config, rng, pool, sent);
+        if result == Err(Error::TransmitQueueFull) && self.is_small {
+            // It has more of the smaller datagrams than may wait.
+            self.is_small = false;
+            self.truncate(waiting);
+            self.begins_datagram = begins_datagram;
+            flight.send_again();
+            result = self.fill(flight, records, config, rng, pool, sent);
+        }
+        result
+    }
+
+    fn fill(
+        &mut self,
+        flight: &mut Flight,
+        records: &mut Records,
+        config: &Config,
+        rng: &mut SeededRng,
+        pool: &mut BufferPool,
+        sent: &mut dyn FnMut(Sequence, Piece),
+    ) -> Result<(), Error> {
+        let most = match self.is_small {
+            true => SMALL_DATAGRAM,
+            false => config.mtu(),
+        };
+        // The last datagram may have room for more.
+        let mut last = match self.begins_datagram {
+            true => None,
+            false => self.pop_back(),
+        };
+        while flight.is_due() {
+            let mut datagram = match last.take() {
+                Some(last) => last,
+                None if self.len() < config.max_queue_tx() => pool.pop(),
+                None => return Err(self.full(config)),
+            };
+            let filled = flight.fill(records, most, rng, &mut datagram, &mut *sent);
+            if !datagram.is_empty() {
+                self.push(datagram);
+            }
+            filled?;
+        }
+        if let Some(last) = last {
+            self.push(last);
+        }
+        Ok(())
+    }
+
+    /// The error when nothing more may wait.
+    pub fn full(&self, config: &Config) -> Error {
+        warn!(
+            "Transmit queue full (max {}): {:?}",
+            config.max_queue_tx(),
+            self
+        );
+        Error::TransmitQueueFull
+    }
+}
+
+impl Deref for QueueTx {
+    type Target = VecDeque<Buf>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.datagrams
+    }
+}
+
+impl DerefMut for QueueTx {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.datagrams
+    }
+}
+
+impl fmt::Debug for QueueTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total_bytes: usize = self.iter().map(|datagram| datagram.len()).sum();
+        f.debug_struct("QueueTx")
+            .field("datagrams", &self.len())
+            .field("total_bytes", &total_bytes)
+            .finish()
+    }
+}

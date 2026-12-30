@@ -31,7 +31,6 @@ mod client;
 mod context;
 mod engine;
 pub mod message;
-mod queue;
 mod server;
 
 pub use client::Client;

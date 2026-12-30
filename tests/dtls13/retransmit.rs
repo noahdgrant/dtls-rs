@@ -1075,3 +1075,48 @@ fn dtls13_a_flight_can_be_longer_than_the_queue() {
         assert_eq!(most, 8);
     }
 }
+
+/// RFC 9147, section 4.4: a flight that gets no answer goes in smaller datagrams. Both ends have a chain of
+/// certificates. A ClientHello keeps its size, so this link lets that through.
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls13_flights_get_through_a_link_for_small_datagrams() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    const HANDSHAKE_IN_PLAINTEXT: u8 = 22;
+    let mut now = Instant::now();
+    let mut ends = [(); 2].map(|_| {
+        let chain = (0..2).map(|_| vec![1; 900]);
+        let config = Config::builder().intermediates(chain).build();
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        Dtls::new_13(Arc::new(config.expect("build config")), certificate, now)
+    });
+    ends[0].set_active(true);
+    let mut connected = [false; 2];
+    let mut lost = [0; 2];
+    for _ in 0..1000 {
+        for from in [0, 1] {
+            ends[from].handle_timeout(now).expect("it goes on");
+            let sent = drain_outputs(&mut ends[from]);
+            connected[from] |= sent.connected;
+            for packet in sent.packets {
+                let is_hello = from == 0 && packet[0] == HANDSHAKE_IN_PLAINTEXT;
+                if packet.len() > 508 && !is_hello {
+                    lost[from] += 1;
+                } else {
+                    let taken = ends[1 - from].handle_packet(&packet);
+                    taken.expect("accept a datagram");
+                }
+            }
+        }
+        now += Duration::from_millis(100);
+    }
+    assert_eq!(connected, [true; 2]);
+    assert!(lost[0] > 0 && lost[1] > 0, "{lost:?}");
+    // The size of what comes after the handshake is not changed.
+    let data = ends[0].send_application_data(&[7; 1000]);
+    data.expect("send data");
+    let packets = drain_outputs(&mut ends[0]).packets;
+    assert_eq!(packets.len(), 1);
+    assert!(packets[0].len() > 1000);
+}
