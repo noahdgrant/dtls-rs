@@ -3,7 +3,7 @@
 use dtls::CertificateError::ChainTooLong;
 use dtls::SecurityError::{
     MalformedServerName, NoCommonSignatureAlgorithm, RepeatedKeyShare,
-    ServerMustSelectOneSrtpProfile,
+    ServerMustSelectOneSrtpProfile, ServerNameNotPermitted,
 };
 
 use super::*;
@@ -80,22 +80,39 @@ fn names(names: &[(u8, &[u8])]) -> Vec<u8> {
     with_len::<2>(&names.collect::<Vec<_>>())
 }
 
-/// RFC 6066, section 3
+/// RFC 6066, section 3. The alert says whether the name can be read (RFC 8446, section 6).
 #[test]
 fn a_client_that_names_the_server_wrongly_is_refused() {
-    for (data, why) in [
-        (Vec::new(), "no list"),
-        (names(&[]), "no name"),
-        (names(&[(0, b"")]), "an empty name"),
-        (names(&[(0, b"a.example"), (0, b"b.example")]), "two names"),
-        (names(&[(0, b"a.example."), (9, b"x")]), "a dot at the end"),
-        (names(&[(0, "bücher.example".as_bytes())]), "not in ASCII"),
-        ([&names(&[(0, b"a.example")])[..], &[0]].concat(), "more"),
+    let unread = (MalformedServerName, DECODE_ERROR);
+    let not_permitted = (ServerNameNotPermitted, ILLEGAL_PARAMETER);
+    for (data, (error, alert), why) in [
+        (Vec::new(), &unread, "no list"),
+        (names(&[]), &unread, "no name"),
+        (names(&[(0, b"")]), &unread, "an empty name"),
+        (
+            [&names(&[(0, b"a.example")])[..], &[0]].concat(),
+            &unread,
+            "more behind the list",
+        ),
+        (
+            names(&[(0, b"a.example"), (0, b"b.example")]),
+            &not_permitted,
+            "two names",
+        ),
+        (
+            names(&[(0, b"a.example."), (9, b"x")]),
+            &not_permitted,
+            "a dot at the end",
+        ),
+        (
+            names(&[(0, "bücher.example".as_bytes())]),
+            &not_permitted,
+            "not in ASCII",
+        ),
     ] {
         for (start, asks_for_cookie) in SERVERS.iter().zip(ASKS) {
             let session = start(with_extension(SERVER_NAME, data.clone()));
-            let told = (session, asks_for_cookie);
-            assert_hello_is_refused(told, MalformedServerName, DECODE_ERROR, why);
+            assert_hello_is_refused((session, asks_for_cookie), error.clone(), *alert, why);
         }
     }
 }

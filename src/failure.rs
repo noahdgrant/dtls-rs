@@ -207,7 +207,9 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         | SignatureSchemeNotOffered(_)
         | SignatureAlgorithmMismatch { .. }
         | SignatureSchemeCertificateCurveMismatch { .. } => ILLEGAL_PARAMETER,
+        // RFC 8446, section 6: whether it can be read
         MalformedServerName => DECODE_ERROR,
+        ServerNameNotPermitted => ILLEGAL_PARAMETER,
         // RFC 8446, sections 4.4.3 and 4.4.4. None of ours is too large to be right.
         ServerFinishedVerificationFailed | ClientFinishedVerificationFailed | SignatureTooLarge => {
             DECRYPT_ERROR

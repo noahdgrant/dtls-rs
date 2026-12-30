@@ -475,8 +475,10 @@ pub enum SecurityError {
     /// A record of the peer had more than 2^14 bytes in DTLS 1.3, with its padding (RFC 8446, section
     /// 5.4).
     RecordOverflow,
-    /// A client asked for a server name that is malformed (RFC 6066, section 3).
+    /// A client asked for a server name that cannot be read (RFC 6066, section 3).
     MalformedServerName,
+    /// A client asked for a server name that is no DNS name, or for two (RFC 6066, section 3).
+    ServerNameNotPermitted,
     /// DTLS 1.2 extended master secret was required but not negotiated.
     ExtendedMasterSecretNotNegotiated,
     /// A DTLS 1.2 server did not acknowledge `renegotiation_info` (RFC 5746, section 3.4). See
@@ -1234,6 +1236,9 @@ impl fmt::Display for SecurityError {
             Self::EncryptionLimit => write!(f, "too many records protected with one key"),
             Self::RecordOverflow => write!(f, "record of the peer is too large"),
             Self::MalformedServerName => write!(f, "malformed server name in ClientHello"),
+            Self::ServerNameNotPermitted => {
+                write!(f, "server name in ClientHello is not permitted")
+            }
             Self::ExtendedMasterSecretNotNegotiated => {
                 write!(f, "extended master secret not negotiated")
             }

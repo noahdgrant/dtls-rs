@@ -8,11 +8,9 @@ use nom::error::{Error, ErrorKind};
 use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
-const HOST_NAME: u8 = 0;
+use crate::SecurityError::{self, MalformedServerName, ServerNameNotPermitted};
 
-/// Alerts of RFC 5246, section 7.2.
-const ILLEGAL_PARAMETER: u8 = 47;
-const DECODE_ERROR: u8 = 50;
+const HOST_NAME: u8 = 0;
 
 /// Whether this is a name that the extension can have: a DNS name in ASCII, without a dot at its
 /// end, and not an IP address.
@@ -38,48 +36,61 @@ pub fn serialize_host_name(name: &str) -> Vec<u8> {
     out
 }
 
-/// The host name in the extension of a ClientHello, or the alert for one that is malformed.
+/// The host name in the extension of a ClientHello, or what is wrong with it.
 ///
 /// It is `None` if the client named nothing that we know, or an IP address. RFC 6066 does not
 /// permit those, but lets a server go on without a name that it does not know.
-pub fn parse_host_name(input: &[u8]) -> Result<Option<&str>, u8> {
-    let (_, name) = parse_name_list(input).map_err(|_| DECODE_ERROR)?;
-    let Some(name) = name else {
+pub fn parse_host_name(input: &[u8]) -> Result<Option<&str>, SecurityError> {
+    let (_, HostNames { first, has_more }) =
+        parse_name_list(input).map_err(|_| MalformedServerName)?;
+    // One name of a type at most.
+    if has_more {
+        return Err(ServerNameNotPermitted);
+    }
+    let Some(name) = first else {
         return Ok(None);
     };
-    let name = core::str::from_utf8(name).map_err(|_| ILLEGAL_PARAMETER)?;
+    let name = core::str::from_utf8(name).map_err(|_| ServerNameNotPermitted)?;
     if name.parse::<IpAddr>().is_ok() {
         return Ok(None);
     }
     is_host_name(name)
         .then_some(Some(name))
-        .ok_or(ILLEGAL_PARAMETER)
+        .ok_or(ServerNameNotPermitted)
 }
 
-/// The host name in a ServerNameList, whatever its bytes are.
-fn parse_name_list(input: &[u8]) -> IResult<&[u8], Option<&[u8]>> {
+/// The host names in a ServerNameList, whatever their bytes are.
+struct HostNames<'a> {
+    first: Option<&'a [u8]>,
+    has_more: bool,
+}
+
+fn parse_name_list(input: &[u8]) -> IResult<&[u8], HostNames<'_>> {
     let malformed = |at| Err(Err::Failure(Error::new(at, ErrorKind::LengthValue)));
     let (input, length) = be_u16(input)?;
     let (rest, mut names) = take(length)(input)?;
     if names.is_empty() || !rest.is_empty() {
         return malformed(rest);
     }
-    let mut host_name = None;
+    let mut host_names = HostNames {
+        first: None,
+        has_more: false,
+    };
     while !names.is_empty() {
         // Names of all types have a length of 16 bits first.
         let (after, name_type) = be_u8(names)?;
         let (after, length) = be_u16(after)?;
         let (after, name) = take(length)(after)?;
         if name_type == HOST_NAME {
-            // One name of a type at most, and not an empty one.
-            if name.is_empty() || host_name.is_some() {
+            // It has at least one byte.
+            if name.is_empty() {
                 return malformed(names);
             }
-            host_name = Some(name);
+            host_names.has_more = host_names.first.replace(name).is_some();
         }
         names = after;
     }
-    Ok((rest, host_name))
+    Ok((rest, host_names))
 }
 
 #[cfg(test)]
@@ -121,7 +132,7 @@ mod tests {
                 // Clients do send an address, though RFC 6066 does not permit it.
                 let expected = match name.parse::<IpAddr>() {
                     Ok(_) => Ok(None),
-                    Err(_) => Err(ILLEGAL_PARAMETER),
+                    Err(_) => Err(ServerNameNotPermitted),
                 };
                 let data = serialize_host_name(name);
                 assert_eq!(parse_host_name(&data), expected, "{name}");
@@ -145,13 +156,21 @@ mod tests {
             &[0, 4, 0, 0, 2, b'a'],
             &[0, 4, 0, 0, 1, b'a', 0],
             &[0, 5, 0, 0, 1, b'a'],
-            &[0, 8, 0, 0, 1, b'a', 0, 0, 1, b'b'],
+            // The names in front of it do not matter.
+            &[0, 11, 0, 0, 1, b'a', 0, 0, 1, b'b', 0, 0, 0],
         ] {
-            assert_eq!(parse_host_name(data), Err(DECODE_ERROR), "{data:?}");
+            assert_eq!(parse_host_name(data), Err(MalformedServerName), "{data:?}");
         }
-        assert_eq!(
-            parse_host_name(&[0, 4, 0, 0, 1, 0xff]),
-            Err(ILLEGAL_PARAMETER)
-        );
+        for data in [
+            &[0, 4, 0, 0, 1, 0xff][..],
+            &[0, 8, 0, 0, 1, b'a', 0, 0, 1, b'b'],
+            &[0, 12, 0, 0, 1, b'a', 0, 0, 1, b'b', 0, 0, 1, b'c'],
+        ] {
+            assert_eq!(
+                parse_host_name(data),
+                Err(ServerNameNotPermitted),
+                "{data:?}"
+            );
+        }
     }
 }

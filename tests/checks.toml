@@ -3342,6 +3342,18 @@ code = '!ext.extension_data_range.is_empty()'
 broken = 'false'
 
 [[check]]
+name = "13-client-server-name/content-of-12"
+what = "The answer of a server of DTLS 1.2 to a name can have something in it"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls12::unasked::it_depends_on_what_this_client_has_sent"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'it says that the server has used the name, and no more.'
+code = '!ext.extension_data_range.is_empty()'
+broken = 'false'
+
+[[check]]
 name = "13-client-server-name/unsent"
 what = "A client of DTLS 1.3 does not say which server it wants"
 rfc = "RFC 8446, section 9.2"
@@ -3398,7 +3410,37 @@ tests = ["refusals::dtls13::lists::a_client_that_names_the_server_wrongly_is_ref
 [[check.places]]
 file = "src/dtls13/server.rs"
 code = 'parse_host_name(ext.extension_data(&server.defragment_buffer))'
-broken = 'Ok::<_, u8>(parse_host_name(ext.extension_data(&server.defragment_buffer)).unwrap_or(None))'
+broken = 'Ok::<_, SecurityError>(parse_host_name(ext.extension_data(&server.defragment_buffer)).unwrap_or(None))'
+
+[[check]]
+name = "13-server-server-name/alert"
+what = "A name that is not permitted gets the alert for one that cannot be read"
+rfc = "RFC 8446, section 6"
+tests = [
+  "refusals::dtls13::lists::a_client_that_names_the_server_wrongly_is_refused",
+  "dtls12::credentials::a_malformed_server_name_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'ServerNameNotPermitted =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'DECODE_ERROR'
+
+[[check]]
+name = "13-server-server-name/two"
+what = "A client can ask for two names"
+rfc = "RFC 6066, section 3"
+tests = [
+  "refusals::dtls13::lists::a_client_that_names_the_server_wrongly_is_refused",
+  "dtls12::credentials::a_malformed_server_name_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/dtls12/message/extensions/server_name.rs"
+after = '// One name of a type at most.'
+code = 'has_more'
+broken = '(has_more && false)'
 
 [[check]]
 name = "13-server-server-name/unknown"

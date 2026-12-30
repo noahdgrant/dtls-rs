@@ -657,6 +657,14 @@ impl State {
             return Err(Error::SecurityError(error).into());
         }
 
+        // RFC 6066, section 3: it says that the server has used the name, and no more.
+        let mut named = extensions.iter();
+        let named = named.find(|ext| ext.extension_type == ExtensionType::ServerName);
+        if named.is_some_and(|ext| !ext.extension_data_range.is_empty()) {
+            let error = crate::UnexpectedMessageError::MalformedHandshake;
+            return Err(Error::UnexpectedMessage(error).into());
+        }
+
         let has_info = has_renegotiation_info(extensions, &client.defragment_buffer)?;
         if !has_info && client.engine.config().require_renegotiation_info() {
             let error = crate::SecurityError::RenegotiationInfoNotAcknowledged;
