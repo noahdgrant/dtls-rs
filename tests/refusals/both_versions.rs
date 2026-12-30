@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::{Config, ConfigBuilder, Dtls, Error, ProtocolVersion, PskResolver, SecurityError};
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, ConfigBuilder, Dtls, Error, NamedGroup, ProtocolVersion};
+use dtls::{PskResolver, SecurityError, UnexpectedMessageError};
 
 use crate::peer::dtls12::*;
 use crate::peer::*;
@@ -445,9 +447,12 @@ fn a_client_offers_a_version_with_its_cipher_suites() {
     let of_both = hello(config());
     let versions = extension_of(&of_both, SUPPORTED_VERSIONS);
     assert_eq!(versions, Some(vec![4, 0xfe, 0xfc, 0xfe, 0xfd]));
+    // RFC 8422, section 4: these are for the suites of DTLS 1.2, which have a curve.
+    assert_eq!(extension_of(&of_both, EC_POINT_FORMATS), Some(vec![1, 0]));
     let of_13 = hello(config().dtls12_cipher_suites(&[]));
     let versions = extension_of(&of_13, SUPPORTED_VERSIONS);
     assert_eq!(versions, Some(vec![2, 0xfe, 0xfc]));
+    assert_eq!(extension_of(&of_13, EC_POINT_FORMATS), None);
     let of_12 = hello(config().dtls13_cipher_suites(&[]));
     assert_eq!(extension_of(&of_12, SUPPORTED_VERSIONS), None);
     assert_eq!(extension_of(&of_12, KEY_SHARE), None);
@@ -473,6 +478,39 @@ fn both_sides_take_the_version_that_both_have_suites_for() {
             let server = server.use_server_cookie(uses_cookie);
             let client = subject(Dtls::new_auto, client, true);
             assert_connects(client, subject(Dtls::new_auto, server, false), version);
+        }
+    }
+}
+
+/// Without a cipher suite of DTLS 1.2 a client offers only 1.3 (RFC 8446, section 4.2.1), and a message of 1.2
+/// is one that it does not expect (section 4). It can have groups that a client of 1.2 cannot.
+#[test]
+fn a_client_without_dtls_12_is_one_of_13() {
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xff, 1, 7]);
+    let without_12 = || config().dtls12_cipher_suites(&[]);
+    let only_hybrid = || {
+        let config = config().dtls12_cipher_suites(&[]);
+        config.kx_groups(&[NamedGroup::X25519MLKEM768])
+    };
+    let only_psk = || {
+        let suites = [Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256];
+        let config = config().with_psk_client(IDENTITY.to_vec(), Arc::new(Keys));
+        config.dtls12_cipher_suites(&suites)
+    };
+    let configs: [fn() -> ConfigBuilder; 3] = [without_12, only_hybrid, only_psk];
+    for config in configs {
+        for new in [Dtls::new_auto as New, Dtls::new_13] {
+            let mut client = subject(new, config(), true);
+            let version = client.dtls.protocol_version();
+            assert_eq!(version, Some(ProtocolVersion::DTLS1_3));
+            client.give(&record(HANDSHAKE, 0, 0, &request));
+            let error = UnexpectedMessageError::HandshakeOutOfOrder;
+            assert_eq!(client.error, Some(Error::UnexpectedMessage(error)));
+            assert_eq!(client.dtls.protocol_version(), version);
+
+            let client = subject(new, config(), true);
+            let server = subject(Dtls::new_13, self::config(), false);
+            assert_connects(client, server, ProtocolVersion::DTLS1_3);
         }
     }
 }

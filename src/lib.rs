@@ -726,8 +726,7 @@ impl Dtls {
     /// **Client role** ([`set_active(true)`](Self::set_active)): the
     /// instance sends a hybrid ClientHello compatible with both DTLS 1.2
     /// and 1.3 servers and forks into the correct handshake once the
-    /// server responds. The probe requires a classical key exchange group.
-    /// Use [`new_13`](Self::new_13) for a hybrid-only group configuration.
+    /// server responds. Its key share is of a classical group.
     /// If there can be no such ClientHello, the next [`handle_timeout`](Self::handle_timeout) gives the
     /// error, and the session is over.
     /// If the configuration only enables PSK DTLS 1.2
@@ -735,7 +734,10 @@ impl Dtls {
     ///
     /// A version only counts with a cipher suite of it (RFC 8446, section 4.2.1). Without one of DTLS 1.3
     /// ([`ConfigBuilder::dtls13_cipher_suites`]), a client is one of DTLS 1.2, as [`new_12`](Self::new_12)
-    /// makes it, and a server takes 1.2 from a client that offers both.
+    /// makes it, and a server takes 1.2 from a client that offers both. Without one of DTLS 1.2
+    /// ([`ConfigBuilder::dtls12_cipher_suites`]), a client is one of DTLS 1.3, as [`new_13`](Self::new_13)
+    /// makes it. Then its first key share is of the first group, which can be the large X25519MLKEM768. Suites
+    /// with a pre-shared key or CBC do not count for that, as a client that offers both versions has none.
     ///
     /// Two sides that both have DTLS 1.3 do not connect with 1.2. A server that takes 1.2 says in its
     /// random that it has 1.3, and a client then ends the handshake with [`SecurityError::Downgrade`]
@@ -1201,6 +1203,10 @@ impl Inner {
                 if !has_dtls13(&config) {
                     let server = Server12::new(config, certificate, now);
                     return Inner::Client12(server.into_client());
+                }
+                if auto::dtls12_suites(&config).next().is_none() {
+                    let server = Server13::new(config, certificate, now);
+                    return Inner::Client13(server.into_client());
                 }
                 Inner::ClientPending(ClientPending::new(config, certificate, now))
             }

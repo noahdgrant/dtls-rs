@@ -1749,13 +1749,26 @@ broken = 'seq > 1 && client_hello.offers_dtls13()'
 name = "auto-versions/client-12"
 what = "A client without a cipher suite of DTLS 1.2 offers 1.2"
 rfc = "RFC 8446, section 4.2.1"
-tests = ["refusals::both_versions::a_client_offers_a_version_with_its_cipher_suites"]
+tests = [
+  "refusals::both_versions::a_client_offers_a_version_with_its_cipher_suites",
+  "refusals::both_versions::a_client_without_dtls_12_is_one_of_13",
+]
+
+[[check.places]]
+file = "src/lib.rs"
+code = 'auto::dtls12_suites(&config).next().is_none()'
+broken = 'false'
+
+[[check]]
+name = "auto-versions/client-psk"
+what = "A suite with a pre-shared key is one that a client of both versions offers"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::both_versions::a_client_without_dtls_12_is_one_of_13"]
 
 [[check.places]]
 file = "src/auto.rs"
-after = 'let versions: &[u8] ='
-code = 'offers_dtls12'
-broken = 'true'
+code = '!suite.is_psk() && !suite.is_cbc()'
+broken = '!suite.is_cbc()'
 
 [[check]]
 name = "auto-versions/client-13"
@@ -2455,12 +2468,12 @@ broken = 'true'
 name = "12-point-formats/both-versions"
 what = "So does a client of both versions"
 rfc = "RFC 8422, section 4"
-tests = ["lib::auto::tests::point_formats_only_go_with_a_suite_of_dtls12"]
+tests = ["refusals::both_versions::a_client_offers_a_version_with_its_cipher_suites"]
 
 [[check.places]]
 file = "src/auto.rs"
-code = 'suites.len() > first_of_dtls12'
-broken = 'true'
+code = 'ext_entries.push((EXT_EC_POINT_FORMATS, start, ext_buf.len()));'
+broken = '{}'
 
 [[check]]
 name = "12-renegotiation-info"
