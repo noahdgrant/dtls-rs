@@ -713,3 +713,44 @@ fn a_forged_flight_of_large_messages_is_bounded() {
         }
     }
 }
+
+/// RFC 6347, section 4.2.1, and RFC 9147, section 5.1. The application takes nothing of what the server says.
+#[test]
+fn a_server_keeps_nothing_of_the_hellos_that_it_refuses() {
+    // Of DTLS 1.0, with a random, no session ID, no cookie, a suite, no compression, and an extension that
+    // nobody knows
+    let mut hello = [&[0xfe, 0xff][..], &[7; 32], &[0, 0, 0, 2, 0xc0, 0xa8, 1, 0]].concat();
+    hello.extend([4, 4, 0xfa, 0xfa, 4, 0]);
+    hello.extend([0; 1024]);
+    for endpoint in endpoints() {
+        if !matches!(
+            endpoint,
+            Endpoint::PskServer12 | Endpoint::Server13 | Endpoint::AutoServer
+        ) {
+            continue;
+        }
+        // Room for four alerts in a datagram
+        let mut server = waiting(endpoint, Config::builder().mtu(64));
+        let mut give = |seqs: std::ops::Range<u32>| {
+            for seq in seqs {
+                let message = message(CLIENT_HELLO, hello.len() as u32, 0, 0, &hello);
+                let result = server.handle_packet(&record(HANDSHAKE, 0, seq, &message));
+                assert_eq!(result, Ok(()), "{endpoint:?}");
+            }
+            HELD.get()
+        };
+        // By then as many alerts wait as there may be.
+        let before = give(0..50);
+        assert_eq!(give(50..200), before, "{endpoint:?}");
+        let mut refused = 0;
+        let mut buffer = [0; 2048];
+        loop {
+            match server.poll_output(&mut buffer) {
+                Output::HelloRefused(_) => refused += 1,
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+        assert_eq!(refused, 1, "{endpoint:?}");
+    }
+}

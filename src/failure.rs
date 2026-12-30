@@ -159,7 +159,7 @@ fn of_certificate(error: &CertificateError) -> u8 {
     }
 }
 
-fn of_security(error: &SecurityError) -> Option<u8> {
+pub fn of_security(error: &SecurityError) -> Option<u8> {
     use SecurityError::*;
     let alert = match error {
         // RFC 8446, section 6.2: nothing follows the alert of the peer.

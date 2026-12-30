@@ -4,7 +4,7 @@ use alloc::collections::VecDeque;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-use crate::buffer::{Buf, BufferPool};
+use crate::buffer::{Buf, BufferPool, ToBuf};
 use crate::flight::{Flight, Piece};
 use crate::records::Records;
 use crate::rng::SeededRng;
@@ -65,6 +65,17 @@ impl QueueTx {
     pub fn push(&mut self, datagram: Buf) {
         self.datagrams.push_back(datagram);
         self.begins_datagram = false;
+    }
+
+    /// Add a record that no timer sends again. Before there is a handshake nothing but such answers waits, and
+    /// they share a datagram if there is room. Without any room it is like one that is lost.
+    pub fn push_answer(&mut self, answer: &[u8], config: &Config) {
+        let fits = self.room(config).is_some_and(|room| answer.len() <= room);
+        if let Some(last) = self.back_mut().filter(|_| fits) {
+            last.extend_from_slice(answer);
+        } else if self.len() < config.max_queue_tx() {
+            self.push(answer.to_buf());
+        }
     }
 
     /// The next flight is another one.

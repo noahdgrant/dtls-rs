@@ -969,8 +969,7 @@ fn a_server_refuses_what_it_does_not_have() {
 
     let mut compression = honest();
     compression.compression = 1;
-    // It drops this hello, as one that it cannot read.
-    assert!(!server(compression).subject.connected);
+    assert_refused(&server(compression));
 
     let suites = [Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384];
     let config_with_another_suite = config().dtls12_cipher_suites(&suites);

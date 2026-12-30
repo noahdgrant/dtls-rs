@@ -9,13 +9,13 @@ use arrayvec::ArrayVec;
 use zeroize::Zeroizing;
 
 use crate::buffer::Buf;
-use crate::client_hello::HANDSHAKE_FAILURE;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
 use crate::credentials::{PeerRejected, PeerVerifier};
 use crate::crypto::SigningKey;
 use crate::dtls12::client::{CertificateStates, certificate_states};
 use crate::dtls12::message::{Asn1Cert, Certificate, Dtls12CipherSuite, ExtensionType};
 use crate::dtls12::message::{OfferedTypes, SelectedTypes, is_host_name, serialize_host_name};
+use crate::failure::HANDSHAKE_FAILURE;
 use crate::sync::Arc;
 use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate, Error};
 

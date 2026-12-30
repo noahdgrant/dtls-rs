@@ -17,7 +17,7 @@ pub mod dtls13;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use dtls::{Dtls, Error, Output};
+use dtls::{Dtls, Error, Output, SecurityError};
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNumContext;
 use openssl::cipher::CipherRef;
@@ -89,6 +89,10 @@ pub struct Subject {
     pub close_notify: bool,
     /// The first one. An application may go on after it, and so does this.
     pub error: Option<Error>,
+    /// How many there were.
+    pub errors: usize,
+    /// Why it refused a ClientHello and waited for another.
+    pub refused: Vec<SecurityError>,
     packets: Vec<Vec<u8>>,
     /// When it wants to be called next.
     timeout: dtls::Instant,
@@ -105,6 +109,8 @@ impl Subject {
             shown: Vec::new(),
             close_notify: false,
             error: None,
+            errors: 0,
+            refused: Vec::new(),
             packets: Vec::new(),
             timeout: now.into(),
         };
@@ -116,6 +122,15 @@ impl Subject {
         let result = self.dtls.handle_packet(datagram);
         self.note(result);
         self.poll();
+    }
+
+    /// It refused one ClientHello for this, and waits for another. That tells nothing of a session.
+    #[track_caller]
+    pub fn assert_waits_after(&self, error: &SecurityError, why: &str) {
+        assert_eq!(self.error, None, "{why}");
+        assert_eq!(self.refused, std::slice::from_ref(error), "{why}");
+        assert!(!self.connected, "{why}");
+        assert!(!self.dtls.is_closed(), "{why}");
     }
 
     /// The datagrams that it sent since this was called last.
@@ -154,15 +169,21 @@ impl Subject {
     /// Take what it has to say, and let it do nothing else.
     pub fn take_output(&mut self) {
         let mut buffer = vec![0; 1 << 16];
+        let refused = self.refused.len();
         loop {
             match self.dtls.poll_output(&mut buffer) {
-                Output::Packet(packet) => self.packets.push(packet.to_vec()),
+                Output::Packet(packet) => {
+                    // The alert comes before the event.
+                    assert_eq!(self.refused.len(), refused);
+                    self.packets.push(packet.to_vec());
+                }
                 Output::Connected => self.connected = true,
                 Output::ApplicationData(data) => self.data.push(data.to_vec()),
                 Output::Intermediate(der) => self.show(Shown::Intermediate(der.to_vec())),
                 Output::PeerCert(der) => self.show(Shown::Certificate(der.to_vec())),
                 Output::PeerRawPublicKey(der) => self.show(Shown::RawPublicKey(der.to_vec())),
                 Output::CloseNotify => self.close_notify = true,
+                Output::HelloRefused(error) => self.refused.push(error),
                 Output::BufferTooSmall { needed } => panic!("an output of {needed} bytes"),
                 Output::Timeout(when) => {
                     self.timeout = when;
@@ -180,6 +201,7 @@ impl Subject {
 
     fn note(&mut self, result: Result<(), Error>) {
         if let Err(error) = result {
+            self.errors += 1;
             self.error.get_or_insert(error);
         }
     }

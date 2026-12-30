@@ -349,16 +349,51 @@ fn a_wrong_hello_of_dtls_12_leaves_room_for_the_one_with_the_cookie() {
         ] {
             let mut server = server_with_cookie();
             assert_eq!(answers(&mut server, 0, first).len(), 1);
-            assert_eq!(answers(&mut server, 1, &of_dtls_10).len(), 0);
+            assert_told_of_version(&mut server, &of_dtls_10);
             assert_connects(subject(client, config(), true), server, version);
         }
     }
-    // As long as nobody has one, the client is told.
+    // The first one of all is told the same.
     let mut server = server_with_cookie();
-    let sent = answers(&mut server, 0, &of_dtls_10);
-    let error = SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
-    assert_eq!(server.error, Some(Error::SecurityError(error)));
+    assert_told_of_version(&mut server, &of_dtls_10);
+    let client = subject(Dtls::new_12, config(), true);
+    assert_connects(client, server, ProtocolVersion::DTLS1_2);
+}
+
+/// Only an answer does.
+#[test]
+fn a_hello_that_cannot_be_read_does_not_start_the_time_again() {
+    let hello = hello_of(Dtls::new_12);
+    // Behind the version, the random, two empty fields, and the suites is a list of one compression method.
+    let suites = MESSAGE_HEADER + 2 + 32 + 2;
+    let methods = suites + 2 + usize::from(hello[suites + 1]);
+    let mut unread = hello.clone();
+    unread.splice(methods..methods + 2, [0]);
+    unread[3] -= 1;
+    unread[11] -= 1;
+    let time = Config::default().handshake_timeout();
+    let part = time / 4;
+
+    let mut server = server_with_cookie();
+    assert_eq!(answers(&mut server, 0, &hello).len(), 1);
+    assert_eq!(server.rests_for(), time);
+    server.pass(part);
+    assert!(answers(&mut server, 1, &unread).is_empty());
+    assert_eq!(server.rests_for(), time - part);
+    assert_eq!(answers(&mut server, 2, &hello).len(), 1);
+    assert_eq!(server.rests_for(), time);
+}
+
+/// RFC 7925, section 18: a client without DTLS 1.2 gets `protocol_version`, whatever came before.
+#[track_caller]
+fn assert_told_of_version(server: &mut Subject, of_dtls_10: &[u8]) {
+    let sent = answers(server, 1, of_dtls_10);
+    assert_eq!(sent.len(), 1);
+    // A record of DTLS 1.0, which is all that the client has
+    assert_eq!(sent[0][..3], [ALERT, 0xfe, 0xff]);
     assert_eq!(sent[0][RECORD_HEADER..], [2, 70], "protocol_version");
+    let error = SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
+    server.assert_waits_after(&error, "DTLS 1.0");
 }
 
 /// The one of DTLS 1.2 is a tag of the hello, and what the one of 1.3 is a tag of can look the same.

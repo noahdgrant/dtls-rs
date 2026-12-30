@@ -22,7 +22,7 @@ use arrayvec::ArrayVec;
 use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::{Buf, ToBuf};
-use crate::client_hello::{HANDSHAKE_FAILURE, VerifiedClientHello, compute_cookie, verify_cookie};
+use crate::client_hello::{VerifiedClientHello, compute_cookie, verify_cookie};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::CertificateAuth;
@@ -41,11 +41,11 @@ use crate::dtls12::message::{HashAlgorithm, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
-use crate::failure::ILLEGAL_PARAMETER;
+use crate::failure::{HANDSHAKE_FAILURE, ILLEGAL_PARAMETER};
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, Credentials, CryptoError, Error, Output, SeededRng};
+use crate::{Config, Credentials, CryptoError, Error, Output, SecurityError, SeededRng};
 
 mod proof;
 
@@ -88,6 +88,9 @@ pub struct Server {
 
     /// Data that is sent before we are connected.
     queued_data: Vec<Buf>,
+
+    /// Why the last ClientHello was refused, until the application knows it.
+    refused: Option<SecurityError>,
 }
 
 /// What the server is at. A step takes its state by value and gives the next one, so a handshake that has
@@ -284,6 +287,7 @@ impl Server {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
+            refused: None,
         }
     }
 
@@ -435,6 +439,10 @@ impl Server {
                 if matches!(self.state, State::Open(_)) && !self.queued_data.is_empty() =>
             {
                 Output::Timeout(self.last_now)
+            }
+            Output::Timeout(when) => {
+                let refused = self.refused.take();
+                refused.map_or(Output::Timeout(when), Output::HelloRefused)
             }
             output => output,
         }
@@ -619,16 +627,24 @@ impl AwaitHello {
 
         server.engine.answer_client_hello();
 
-        if let Some(version) = ch.version_without_dtls12() {
-            server.engine.abort_with_version(version);
-            let error = crate::SecurityError::UnsupportedClientVersion(version);
-            return Err(error.into());
+        // One that was verified before this server was made has its cookie from there.
+        let needs_cookie = server.engine.awaits_cookie();
+        if needs_cookie {
+            server.engine.restart_handshake(server.last_now);
         }
 
-        // Enforce Null compression only (client must offer it)
-        let has_null = ch.compression_methods.contains(&CompressionMethod::Null);
-        if !has_null {
-            return Err(crate::SecurityError::UnsupportedClientCompression.into());
+        if let Some(error) = ch.refusal() {
+            if !needs_cookie {
+                server.engine.abort();
+            }
+            server.engine.refuse_hello(&error);
+            if !needs_cookie {
+                return Err(error.into());
+            }
+            // There is no handshake yet that it could end (RFC 6347, section 4.2.1).
+            debug!("Refused a ClientHello: {}", error);
+            server.refused = Some(error);
+            return Ok(None);
         }
 
         trace!(
@@ -637,8 +653,6 @@ impl AwaitHello {
             ch.cipher_suites.len()
         );
 
-        // One that was verified before this server was made has its cookie from there.
-        let needs_cookie = server.engine.awaits_cookie();
         let client_random = ch.random;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
         let retry_cookie = if needs_cookie {

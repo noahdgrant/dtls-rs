@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
-use dtls::{Config, Dtls, Error, PskResolver, SecurityError};
+use dtls::{Config, Dtls, Error, ProtocolVersion, PskResolver, SecurityError};
 
 use crate::common::{deliver_packets, drain_outputs};
 use crate::ossl_helper::{DtlsEvent, OsslDtlsImpl};
@@ -448,9 +448,17 @@ fn a_client_with_a_higher_version_gets_1_2() {
         let suite = PSK_SUITES[0];
         let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, now);
         let hello = of_version(&drain_outputs(&mut client).packets[0], version);
-        let result = server.handle_packet(&hello);
-        assert_eq!(result.is_ok(), taken, "{result:?}");
+        server.handle_packet(&hello).unwrap();
         if !taken {
+            let output = drain_outputs(&mut server);
+            assert_eq!(output.packets.len(), 1);
+            let alert = &output.packets[0];
+            assert_eq!(alert[..3], [21, 0xfe, 0xff], "of DTLS 1.0");
+            assert_eq!(alert[13..], [2, 70], "protocol_version");
+            let error = SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
+            assert_eq!(output.refused, Some(error));
+            assert!(!output.connected);
+            assert!(!server.is_closed());
             continue;
         }
         deliver_packets(&drain_outputs(&mut server).packets, &mut client);

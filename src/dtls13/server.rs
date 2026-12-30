@@ -106,6 +106,9 @@ pub struct Server {
     /// Data that is sent before we are connected.
     queued_data: Vec<Buf>,
 
+    /// Why the last ClientHello was refused, until the application knows it.
+    refused: Option<SecurityError>,
+
     /// Active key exchange state (ECDHE).
     active_key_exchange: Option<Box<dyn ActiveKeyExchange>>,
 
@@ -129,9 +132,6 @@ pub struct Server {
 
     /// The group that the client was asked for in it.
     asked_group: Option<NamedGroup>,
-
-    /// Whether a HelloRetryRequest or a HelloVerifyRequest with a cookie was sent, to anyone.
-    has_sent_cookie: bool,
 
     /// Cookie secret for HMAC-based DoS protection.
     cookie_secret: Option<[u8; 32]>,
@@ -212,6 +212,7 @@ impl Server {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
+            refused: None,
             active_key_exchange: None,
             shared_secret: None,
             handshake_secret: None,
@@ -220,7 +221,6 @@ impl Server {
             client_auth_requested: false,
             hello_retry: false,
             asked_group: None,
-            has_sent_cookie: false,
             cookie_secret,
             cookie_secret_12: None,
             auto_mode,
@@ -341,6 +341,10 @@ impl Server {
                 if self.state == State::AwaitApplicationData && !self.queued_data.is_empty() =>
             {
                 Output::Timeout(self.last_now)
+            }
+            Output::Timeout(when) => {
+                let refused = self.refused.take();
+                refused.map_or(Output::Timeout(when), Output::HelloRefused)
             }
             output => output,
         }
@@ -499,18 +503,24 @@ impl State {
             // RFC 9147, section 5.2. Only one of DTLS 1.2 can have a higher number.
             return Ok(self);
         }
+        let awaited_cookie = server.engine.awaits_cookie();
         let next = match self.take_client_hello(server, client_hello) {
             Err(InternalError::Fatal(Error::Dtls12Fallback)) => self.take_hello_of_12(server, seq),
             next => next,
         };
-        if !server.engine.awaits_cookie() {
-            return next;
+        // One that ends the session has ended its time too.
+        let goes_on = !server.engine.has_ended();
+        if awaited_cookie && goes_on && !matches!(next, Err(InternalError::Transient(_))) {
+            server.engine.restart_handshake(server.last_now);
         }
-        // Nothing is kept of this hello.
         match next {
-            // Once a client may have its cookie, a first hello that is wrong may be of somebody else.
-            Err(InternalError::Fatal(Error::SecurityError(error))) if server.has_sent_cookie => {
-                debug!("Discarding a ClientHello without the cookie: {}", error);
+            // There is no handshake yet that it could end (RFC 9147, section 5.1), and nothing is kept of it.
+            Err(InternalError::Fatal(Error::SecurityError(error)))
+                if server.engine.awaits_cookie() =>
+            {
+                debug!("Refused a ClientHello: {}", error);
+                server.engine.refuse_hello(&error);
+                server.refused = Some(error);
                 Ok(self)
             }
             next => next,
@@ -524,28 +534,22 @@ impl State {
         let mut verified = None;
         if server.engine.awaits_cookie() {
             let Ok(([], hello)) = ClientHello12::parse(body, 0) else {
-                debug!("Discarding a ClientHello that cannot be read");
-                return Ok(self);
+                return Err(InternalError::parse_incomplete());
             };
-            if hello.version_without_dtls12().is_none() {
-                let secret =
-                    server_cookie_secret(&mut server.cookie_secret_12, &mut server.engine)?;
-                let hmac = server.engine.config().crypto_provider().hmac_provider;
-                // This server has one client, and does not know its address.
-                if !verify_cookie(hmac, &secret, &[], body, &hello.cookie) {
-                    let cookie = compute_cookie(hmac, &secret, &[], body)?;
-                    server
-                        .engine
-                        .send_verify_request(&verify_request(seq, cookie))?;
-                    server.has_sent_cookie = true;
-                    return Ok(self);
-                }
-                verified = Some(seq);
-            } else if server.has_sent_cookie {
-                // As for one of DTLS 1.3
-                debug!("Discarding a ClientHello without DTLS 1.2");
+            if let Some(error) = hello.refusal() {
+                return Err(Error::SecurityError(error).into());
+            }
+            let secret = server_cookie_secret(&mut server.cookie_secret_12, &mut server.engine)?;
+            let hmac = server.engine.config().crypto_provider().hmac_provider;
+            // This server has one client, and does not know its address.
+            if !verify_cookie(hmac, &secret, &[], body, &hello.cookie) {
+                let cookie = compute_cookie(hmac, &secret, &[], body)?;
+                server
+                    .engine
+                    .send_verify_request(&verify_request(seq, cookie))?;
                 return Ok(self);
             }
+            verified = Some(seq);
         }
         server.hello_of_12 = HelloOf12 {
             datagrams: server.engine.hello_for_dtls12(seq, body),
@@ -565,18 +569,12 @@ impl State {
         if let Some(cookie) = cookie {
             let cookie = cookie.extension_data(&server.defragment_buffer);
             let (_, cookie) = parse_cookie_extension(cookie).map_err(InternalError::from)?;
-            if !server.engine.awaits_cookie() {
-                // We never gave one.
-                return Err(Error::SecurityError(SecurityError::InvalidCookieInClientHello).into());
-            }
             let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
             let hmac = server.engine.config().crypto_provider().hmac_provider;
             let begun = Retry::from_cookie(cookie, &client_random, &secret, hmac);
             let Some((retry, first_hello)) = begun.map_err(Error::CryptoError)? else {
-                // RFC 9147, section 5.1. Anyone can send one, so the server waits on.
-                debug!("Refusing a ClientHello with a wrong cookie");
-                server.engine.refuse_cookie()?;
-                return Ok(self);
+                // RFC 9147, section 5.1. A server that gave none gets here too, as nobody knows its secret.
+                return Err(Error::SecurityError(SecurityError::InvalidCookieInClientHello).into());
             };
             debug!("Cookie validated successfully");
             let message = retry.message(Some(cookie));
@@ -1305,9 +1303,10 @@ fn send_retry_with_cookie(
     let cookie = retry
         .cookie(&hello, client_random, &secret, hmac)
         .map_err(Error::CryptoError)?;
-    server.engine.send_retry(&retry.message(Some(&cookie)))?;
-    server.has_sent_cookie = true;
-    Ok(())
+    server
+        .engine
+        .send_retry(&retry.message(Some(&cookie)))
+        .map_err(InternalError::from)
 }
 
 /// Ask for another key share, without a cookie. Then the server has to remember the ClientHello, but no timer

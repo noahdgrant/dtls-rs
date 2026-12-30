@@ -261,10 +261,26 @@ fn auto_server_tells_a_client_with_only_dtls10_so() {
     let mut server = Dtls::new_auto(default_config(), certificate(), now);
     server.handle_timeout(now).unwrap();
     let error = dtls::SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
-    let result = server.handle_packet(&hello);
-    assert_eq!(result, Err(dtls::Error::SecurityError(error)));
-    let alert = [21, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 70];
-    assert_eq!(collect_packets(&mut server), [alert]);
+    assert_eq!(server.handle_packet(&hello), Ok(()));
+    let mut buffer = [0; 2048];
+    match server.poll_output(&mut buffer) {
+        Output::Packet(sent) => {
+            assert_eq!(sent, [21, 0xfe, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 70]);
+        }
+        other => panic!("{other:?} in place of the alert"),
+    }
+    match server.poll_output(&mut buffer) {
+        Output::HelloRefused(refused) => assert_eq!(refused, error),
+        other => panic!("{other:?} in place of the reason"),
+    }
+    assert!(collect_packets(&mut server).is_empty());
+    assert!(!server.is_closed());
+
+    // Another client can still come.
+    let mut client = Dtls::new_12(default_config(), certificate(), Instant::now());
+    client.set_active(true);
+    let (client, server, ..) = run_handshake(&mut client, &mut server);
+    assert!(client && server);
 }
 
 #[test]

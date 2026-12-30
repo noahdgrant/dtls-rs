@@ -595,12 +595,14 @@ impl ConfigBuilder {
     /// 6347, section 4.2.1, and RFC 9147, section 5.1), but for the parts of a
     /// hello that is not yet whole, within
     /// [`max_queue_rx_bytes`](Self::max_queue_rx_bytes). Each whole hello gets an
-    /// answer, and no timer sends that again. Only the time of
-    /// [`handshake_timeout`](Self::handshake_timeout) runs from the first hello
-    /// on, so a session that nobody goes on with ends.
+    /// answer, and no timer sends that again. If the server refuses it, that answer
+    /// is an alert, the application gets
+    /// [`Output::HelloRefused`](crate::Output::HelloRefused), and the server waits
+    /// for another. What is wrong in the hello with its cookie, or after it, ends the
+    /// session. Without the cookie exchange, that is so from the first hello on.
     ///
-    /// A DTLS 1.3 client with a wrong cookie gets the alert `illegal_parameter`,
-    /// and the server waits on.
+    /// The time of [`handshake_timeout`](Self::handshake_timeout) begins again with
+    /// each answer, so a session that nobody goes on with ends.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
         self
@@ -679,13 +681,20 @@ impl ConfigBuilder {
     /// Starts when the client emits its first ClientHello packet through
     /// [`crate::Output::Packet`], or when the server accepts its first
     /// structurally valid ClientHello fragment, even if its body is later rejected.
-    /// A corrected ClientHello shares the same deadline for this peer.
     /// Construction and idle time consume no budget. Uses the logical time
     /// supplied to [`crate::Dtls::handle_timeout`].
     ///
-    /// The absolute deadline survives Auto version selection, cookie exchanges,
-    /// later flights, and retransmissions. It is disabled after completion and
-    /// does not apply to application traffic or DTLS 1.3 KeyUpdate.
+    /// While a server waits for a ClientHello with its cookie
+    /// ([`use_server_cookie`](Self::use_server_cookie)), it starts again with each
+    /// whole ClientHello that the server answers, and a last time with the one that has
+    /// the cookie. So a client has all of the time from then on. A part of a hello does
+    /// not start it again. If no client shows its cookie, the session ends this long after
+    /// the last answer. Whoever goes on to send hellos can keep it, so an application
+    /// with a session for each address should limit how many there are.
+    ///
+    /// Otherwise the absolute deadline survives Auto version selection, cookie
+    /// exchanges, later flights, and retransmissions. It is disabled after completion
+    /// and does not apply to application traffic or DTLS 1.3 KeyUpdate.
     ///
     /// Retry exhaustion may fail earlier; increasing this timeout does not
     /// increase [`Self::flight_retries`]. With the defaults, an unanswered flight
