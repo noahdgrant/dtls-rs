@@ -3827,6 +3827,20 @@ code = '!bool::from(expected.ct_eq(claimed))'
 broken = '{ let _ = expected; false }'
 
 [[check]]
+name = "13-server-cookie/default"
+what = "A server does not ask for a cookie unless it is told to"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::both_versions::a_server_sends_at_most_three_times_what_came_before_the_cookie"]
+
+[[check.places]]
+file = "src/config.rs"
+after = """
+            intermediates: Vec::new(),
+            use_server_cookie: """
+code = 'true'
+broken = 'false'
+
+[[check]]
 name = "13-server-cookie/content"
 what = "What the cookie says can be changed"
 rfc = "RFC 9147, section 5.1"
