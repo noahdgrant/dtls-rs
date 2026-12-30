@@ -615,10 +615,6 @@ impl ConfigBuilder {
     ///
     /// Once there are keys, an alert that is not protected never ends anything,
     /// whatever this is.
-    ///
-    /// It does not hold for a client of [`Dtls::new_auto`](crate::Dtls::new_auto)
-    /// until it knows the version: before that an alert is an error, like all else
-    /// that does not tell the version.
     pub fn ignore_unprotected_alerts(mut self, ignore: bool) -> Self {
         self.ignore_unprotected_alerts = ignore;
         self

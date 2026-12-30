@@ -318,7 +318,12 @@ impl Engine {
     /// and bumps the epoch-0 record sequence so subsequent records don't
     /// collide.  Does **not** enqueue the record for output — the hybrid
     /// CH was already transmitted. Retains its outstanding retry state.
-    pub fn inject_hybrid_client_hello(&mut self, fragment: &[u8], timers: HandshakeTimers) {
+    pub fn inject_hybrid_client_hello(
+        &mut self,
+        fragment: &[u8],
+        timers: HandshakeTimers,
+        next_number: u64,
+    ) {
         self.timers = timers;
         // Without the fields that DTLS adds (RFC 9147, section 5.2).
         self.transcript.add(&fragment[..4]);
@@ -328,8 +333,7 @@ impl Engine {
             .push(0, hello, 0, &fragment[Handshake::HEADER_LEN..]);
         self.flight.mark_sent();
         self.next_handshake_seq_no = 1;
-        // It was record 0.
-        self.records.answer_as(1);
+        self.records.answer_as(next_number);
     }
 
     pub fn config(&self) -> &Config {

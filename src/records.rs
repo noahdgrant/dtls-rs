@@ -572,6 +572,12 @@ pub fn first_plain(datagram: &[u8], version: ProtocolVersion) -> Option<(PlainRe
     (plain.content.len() <= MAX_CONTENT).then_some((plain, head.len))
 }
 
+/// The first record of a datagram that can be of either version, and what is after it.
+pub fn split_first(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
+    let head = Head::read_13(datagram)?;
+    Some(datagram.split_at(head.len))
+}
+
 /// Add a header to `out`, of a record with `len` bytes behind it.
 pub fn push_header(
     kind: ContentType,

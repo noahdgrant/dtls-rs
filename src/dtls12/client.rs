@@ -22,7 +22,7 @@ use subtle::ConstantTimeEq;
 
 use crate::Instant;
 use crate::alert::ReceivedAlert;
-use crate::auto::HybridClientHello;
+use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
@@ -39,10 +39,7 @@ use crate::dtls12::message::{HashAlgorithm, SelectedTypes};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::message::{has_renegotiation_info, serialize_host_name};
 use crate::records::MAX_CONTENT;
-use crate::timer::HandshakeTimers;
-use crate::{
-    Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output, SeededRng,
-};
+use crate::{Arc, Config, Error, InternalError, KeyingMaterial, Output, SeededRng};
 
 /// DTLS client
 pub struct Client {
@@ -165,18 +162,20 @@ impl Client {
     ///
     /// If the server does send HVR, the transcript begins anew with the next ClientHello, so the
     /// injected bytes are harmless.
-    pub(crate) fn new_from_hybrid(
-        hybrid: HybridClientHello,
-        config: Arc<Config>,
-        certificate: DtlsCertificate,
-        now: Instant,
-        timers: HandshakeTimers,
-    ) -> Client {
+    pub(crate) fn new_from_hybrid(begun: Begun) -> Client {
+        let Begun {
+            hybrid,
+            config,
+            certificate,
+            now,
+            timers,
+            next_number,
+        } = begun;
         let auth = CertificateAuth::new(certificate, &config, "Client");
         let auth = AuthMode::Certificate(Box::new(auth));
         let mut engine = Engine::new(config, auth);
         engine.set_client(true);
-        engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers);
+        engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers, next_number);
         let extension_data = engine.pop_buffer();
         let defragment_buffer = Buf::new();
 

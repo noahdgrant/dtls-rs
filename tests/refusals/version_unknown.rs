@@ -1,0 +1,306 @@
+//! A client of DTLS 1.2 and 1.3 until the first message of the server tells it the version.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, ConfigBuilder, Dtls, Error, NamedGroup, ProtocolVersion, SecurityError};
+use dtls::{ReceivedAlert, UnexpectedMessageError};
+
+use crate::peer::*;
+
+/// The peer only has P-256.
+fn config() -> ConfigBuilder {
+    Config::builder().kx_groups(&[NamedGroup::Secp256r1])
+}
+
+fn client(config: ConfigBuilder) -> Subject {
+    let now = Instant::now();
+    let config = Arc::new(config.build().expect("config"));
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    Subject::new(Dtls::new_auto(config, certificate, now), true, now)
+}
+
+fn default_client() -> Subject {
+    client(config())
+}
+
+const VERSIONS: [ProtocolVersion; 2] = [ProtocolVersion::DTLS1_2, ProtocolVersion::DTLS1_3];
+
+/// The handshake with a server of this version, which is honest but for what `change` does.
+fn accept(version: ProtocolVersion, change: fn(&mut Peer), client: Subject) -> Subject {
+    if version == ProtocolVersion::DTLS1_2 {
+        let mut peer = dtls12::peer(dtls12::ECDHE_ECDSA_AES128_GCM_SHA256, None);
+        change(&mut peer);
+        dtls12::Session::accept(peer, client).subject
+    } else {
+        let mut peer = dtls13::peer(dtls13::AES_128_GCM_SHA256);
+        change(&mut peer);
+        dtls13::Session::accept(peer, client).subject
+    }
+}
+
+#[track_caller]
+fn assert_connects(version: ProtocolVersion, change: fn(&mut Peer), client: Subject) {
+    let subject = accept(version, change, client);
+    assert_eq!(subject.error, None, "{version:?}");
+    assert!(subject.connected, "{version:?}");
+    assert_eq!(subject.dtls.protocol_version(), Some(version));
+}
+
+/// The body of a ServerHello up to its extensions.
+fn server_hello(suite: u16) -> Vec<u8> {
+    let mut hello = DTLS_1_2.to_be_bytes().to_vec();
+    hello.extend([7; 32]);
+    hello.push(0); // no session ID
+    hello.extend(suite.to_be_bytes());
+    hello.push(0); // no compression
+    hello
+}
+
+/// RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2
+#[test]
+fn what_cannot_be_read_does_not_tell_the_version() {
+    let handshake = |seq, kind, body: &[u8]| record(HANDSHAKE, 0, seq, &message(kind, 0, body));
+    let hello_12 = server_hello(dtls12::ECDHE_ECDSA_AES128_GCM_SHA256);
+    let hello_13 = server_hello(dtls13::AES_128_GCM_SHA256);
+    let with = |hello: &[u8], extensions: &[u8]| [hello, extensions].concat();
+    let request = handshake(0, HELLO_VERIFY_REQUEST, &[0xfe, 0xfd, 1, 7]);
+    let in_parts = |kind, body: &[u8]| {
+        let (header, middle) = (message(kind, 0, body), body.len() / 2);
+        let part = |from: usize, to: usize| {
+            let place = [0, 0, from as u8, 0, 0, (to - from) as u8];
+            let part = [&header[..6], &place, &body[from..to]].concat();
+            record(HANDSHAKE, 0, from as u64, &part)
+        };
+        [part(0, middle), part(middle, body.len())].concat()
+    };
+    for (datagram, why) in [
+        (vec![], "nothing"),
+        (vec![0xff; 64], "no record"),
+        (
+            request[..request.len() - 1].to_vec(),
+            "a record that is cut",
+        ),
+        (
+            record(HANDSHAKE, 1, 0, &request[RECORD_HEADER..]),
+            "epoch 1",
+        ),
+        (record(HANDSHAKE, 0, 0, &[2, 0, 0]), "a header that is cut"),
+        (record(CHANGE_CIPHER_SPEC, 0, 0, &[1]), "a ChangeCipherSpec"),
+        (record(APPLICATION_DATA, 0, 0, b"data"), "data"),
+        (record(99, 0, 0, b"data"), "an unknown type"),
+        (handshake(0, SERVER_HELLO, b"garbage"), "a short hello"),
+        (handshake(5, SERVER_HELLO, &[0xff; 80]), "garbage"),
+        (
+            handshake(0, SERVER_HELLO, &with(&hello_12, &[0, 9, 0])),
+            "extensions that are cut",
+        ),
+        (
+            handshake(0, SERVER_HELLO, &with(&hello_12, &[0, 4, 0, 14, 0, 0])),
+            "an extension of 1.2 that cannot be read",
+        ),
+        (
+            in_parts(SERVER_HELLO, &with(&hello_12, &[0, 4, 0, 14, 0, 0])),
+            "the same in two parts",
+        ),
+        (
+            // It has the version, but its key share is empty.
+            handshake(
+                0,
+                SERVER_HELLO,
+                &with(&hello_13, &[0, 10, 0, 43, 0, 2, 0xfe, 0xfc, 0, 51, 0, 0]),
+            ),
+            "an extension of 1.3 that cannot be read",
+        ),
+        (
+            handshake(0, HELLO_VERIFY_REQUEST, &[0xfe, 0xfd, 9, 7]),
+            "a cookie that is cut",
+        ),
+        (
+            handshake(0, HELLO_VERIFY_REQUEST, &[0xfe, 0xfd, 1, 7, 7]),
+            "more than a cookie",
+        ),
+        (
+            // RFC 5246, section 7.4.1.1: it is no part of a handshake.
+            handshake(0, 0, &[]),
+            "a HelloRequest",
+        ),
+        (
+            record(HANDSHAKE, 0, 0, &message(CERTIFICATE, 1, &[0; 9])),
+            "a message whose turn is later",
+        ),
+    ] {
+        for version in VERSIONS {
+            let mut client = default_client();
+            for _ in 0..3 {
+                client.give(&datagram);
+                assert_eq!(client.error, None, "{why}");
+                assert_eq!(client.dtls.protocol_version(), None, "{why}");
+            }
+            // It also reads what comes after a record that it drops.
+            assert_connects(version, |_| {}, client);
+        }
+    }
+}
+
+/// RFC 9147, section 5.5, and RFC 6347, section 4.2.3
+#[test]
+fn the_first_message_of_a_server_can_come_in_parts() {
+    for version in VERSIONS {
+        assert_connects(version, |peer| peer.in_parts = true, default_client());
+    }
+    let mut peer = dtls13::peer(dtls13::AES_128_GCM_SHA256);
+    (peer.in_parts, peer.retries) = (true, true);
+    let session = dtls13::Session::accept(peer, default_client());
+    assert_eq!(session.subject.error, None);
+    assert!(session.subject.connected);
+
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 2, 7, 8]);
+    let (header, body) = request.split_at(MESSAGE_HEADER);
+    let mut client = default_client();
+    client.take();
+    for (seq, at) in [3, 1, 4, 0, 2].into_iter().enumerate() {
+        assert_eq!(client.dtls.protocol_version(), None);
+        let part = [&header[..6], &[0, 0, at as u8, 0, 0, 1], &body[at..=at]].concat();
+        client.give(&record(HANDSHAKE, 0, seq as u64, &part));
+    }
+    assert_eq!(client.error, None);
+    let version = client.dtls.protocol_version();
+    assert_eq!(version, Some(ProtocolVersion::DTLS1_2));
+    assert_eq!(client.take().len(), 1, "the ClientHello with the cookie");
+}
+
+/// What is kept until then has a limit, and what is new counts more than what is old.
+#[test]
+fn parts_of_a_message_that_never_ends_do_not_keep_the_server_out() {
+    for version in VERSIONS {
+        let mut client = client(config().max_queue_rx_bytes(4096));
+        for number in 0..2000_u16 {
+            let seq = (number % 10).to_be_bytes();
+            let part = [&[SERVER_HELLO, 0, 1, 0], &seq[..], &[0, 0, 0, 0, 0, 90]].concat();
+            let part = [&part[..], &[number as u8; 90]].concat();
+            client.give(&record(HANDSHAKE, 0, number.into(), &part));
+        }
+        assert_eq!(client.error, None);
+        assert_eq!(client.dtls.protocol_version(), None);
+        assert_connects(version, |peer| peer.in_parts = true, client);
+    }
+}
+
+fn assert_ended(client: &mut Subject, error: Error, alert: &[u8]) {
+    assert_eq!(client.error, Some(error));
+    assert_eq!(client.take(), [record(ALERT, 0, 1, alert)]);
+    assert!(client.dtls.is_closed());
+    // Nothing counts any more, and nothing is sent.
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 1, 7]);
+    client.give(&record(HANDSHAKE, 0, 9, &request));
+    client.wait();
+    assert_eq!(client.dtls.protocol_version(), None);
+    assert!(client.take().is_empty());
+    let sent = client.dtls.send_application_data(b"data");
+    assert_eq!(sent, Err(Error::ConnectionClosed));
+}
+
+/// RFC 8446, section 4
+#[test]
+fn another_message_in_place_of_the_first_ends_the_handshake() {
+    for kind in [
+        CLIENT_HELLO,
+        ENCRYPTED_EXTENSIONS,
+        CERTIFICATE,
+        FINISHED,
+        99,
+    ] {
+        let mut client = default_client();
+        assert_eq!(client.take().len(), 1);
+        client.give(&record(HANDSHAKE, 0, 0, &message(kind, 0, &[0; 40])));
+        let error = Error::UnexpectedMessage(UnexpectedMessageError::HandshakeOutOfOrder);
+        assert_ended(&mut client, error, &[2, 10]);
+    }
+}
+
+/// RFC 8446, section 4.2.1: only a server of DTLS 1.3 sends the version in an extension.
+#[test]
+fn another_version_in_supported_versions_ends_the_handshake() {
+    let mut client = default_client();
+    client.take();
+    let mut hello = server_hello(dtls12::ECDHE_ECDSA_AES128_GCM_SHA256);
+    hello.extend([0, 6, 0, 43, 0, 2, 0xfe, 0xfd]);
+    client.give(&record(HANDSHAKE, 0, 0, &message(SERVER_HELLO, 0, &hello)));
+    let error = SecurityError::ServerDidNotNegotiateDtls13;
+    assert_eq!(client.error, Some(Error::SecurityError(error)));
+    assert_eq!(client.take(), [record(ALERT, 0, 1, &[2, 47])]);
+}
+
+/// RFC 8446, section 4.1.3: its random is that of DTLS 1.3, and it says so in `supported_versions` too.
+#[test]
+fn a_hello_retry_request_is_of_dtls_13() {
+    let mut client = default_client();
+    client.take();
+    let mut retry = server_hello(dtls13::AES_128_GCM_SHA256);
+    retry[2..34].copy_from_slice(&dtls13::RETRY);
+    client.give(&record(HANDSHAKE, 0, 0, &message(SERVER_HELLO, 0, &retry)));
+    let error = SecurityError::HrrDidNotSelectDtls13;
+    assert_eq!(client.error, Some(Error::SecurityError(error)));
+    assert_eq!(client.take(), [record(ALERT, 0, 1, &[2, 70])]);
+}
+
+/// Unless there is an alert, which may be forged, and the application wants it to count.
+#[test]
+fn an_alert_ends_the_handshake_only_if_the_application_wants_it() {
+    let alert = record(ALERT, 0, 0, &[2, 40]);
+    let expected = |alert: Option<ReceivedAlert>| {
+        let alert = alert.expect("an alert");
+        assert_eq!((alert.level(), alert.description()), (2, 40));
+        assert!(!alert.is_protected());
+    };
+    for version in VERSIONS {
+        let mut client = default_client();
+        client.give(&alert);
+        expected(client.dtls.poll_alert());
+        assert_connects(version, |_| {}, client);
+    }
+
+    let mut client = client(config().ignore_unprotected_alerts(false));
+    assert_eq!(client.take().len(), 1);
+    client.give(&alert);
+    let error = SecurityError::FatalAlert { description: 40 };
+    assert_eq!(client.error, Some(Error::SecurityError(error)));
+    // RFC 8446, section 6.2: nothing is sent after it.
+    assert!(client.take().is_empty());
+    assert!(client.dtls.is_closed());
+    expected(client.dtls.poll_alert());
+    client.wait();
+    assert!(client.take().is_empty());
+}
+
+/// RFC 9147, sections 4.2 and 5.2
+#[test]
+fn each_repeat_of_the_client_hello_has_a_number_of_its_own() {
+    for version in VERSIONS {
+        let mut client = default_client();
+        client.wait();
+        client.wait();
+        let hellos = client.take();
+        assert_eq!(hellos.len(), 3);
+        for (number, hello) in hellos.iter().enumerate() {
+            assert_eq!(dtls12::seq(hello), number as u64);
+            assert_eq!(hello[RECORD_HEADER..], hellos[0][RECORD_HEADER..]);
+        }
+        // The client of the version goes on from there.
+        let mut answer = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 1, 7]);
+        if version == ProtocolVersion::DTLS1_3 {
+            let mut retry = DTLS_1_2.to_be_bytes().to_vec();
+            retry.extend(dtls13::RETRY);
+            retry.extend([0, 0x13, 1, 0]);
+            retry.extend([0, 13, 0, 43, 0, 2, 0xfe, 0xfc, 0, 44, 0, 3, 0, 1, 7]);
+            answer = message(SERVER_HELLO, 0, &retry);
+        }
+        client.give(&record(HANDSHAKE, 0, 2, &answer));
+        assert_eq!(client.error, None);
+        assert_eq!(client.dtls.protocol_version(), Some(version));
+        let second = client.take();
+        assert_eq!(dtls12::seq(&second[0]), 3, "{version:?}");
+    }
+}

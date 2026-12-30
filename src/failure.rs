@@ -61,8 +61,7 @@ fn of_message(error: &UnexpectedMessageError) -> u8 {
         // It is our limit, and the message can be right.
         MessageTooLarge => INTERNAL_ERROR,
         // Only of DTLS 1.2
-        UnrecognizedAutoServerResponse
-        | ServerKeyExchangeWithoutSignature
+        ServerKeyExchangeWithoutSignature
         | PskServerKeyExchangeInEcdhePath
         | EcdheServerKeyExchangeInPskPath
         | PskClientKeyExchangeInEcdhePath

@@ -1663,9 +1663,200 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/lib.rs"
-code = '!self.ignores_unprotected_alerts()'
+file = "src/auto.rs"
+code = '!self.config.ignore_unprotected_alerts()'
 broken = 'true'
+
+[[check]]
+name = "auto-plaintext-alert/setting"
+what = "An alert in plaintext does not count, though the application wants it to"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = [
+  "alerts::a_client_without_an_answer_takes_alerts_as_any_other",
+  "refusals::version_unknown::an_alert_ends_the_handshake_only_if_the_application_wants_it",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = '!self.config.ignore_unprotected_alerts()'
+broken = 'false'
+
+[[check]]
+name = "auto-unreadable"
+what = "A HelloVerifyRequest that cannot be read tells the version"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "refusals::version_unknown::what_cannot_be_read_does_not_tell_the_version",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'matches!(request, Ok(([], _)))'
+broken = 'true'
+
+[[check]]
+name = "auto-unreadable/rest"
+what = "A HelloVerifyRequest tells the version, though something follows its cookie"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "refusals::version_unknown::what_cannot_be_read_does_not_tell_the_version",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'matches!(request, Ok(([], _)))'
+broken = 'matches!(request, Ok(_))'
+
+[[check]]
+name = "auto-unreadable/server-hello-12"
+what = "A ServerHello that a client of DTLS 1.2 cannot read tells the version"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "refusals::version_unknown::what_cannot_be_read_does_not_tell_the_version",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'matches!(of_12, Ok(([], _)))'
+broken = 'true'
+
+[[check]]
+name = "auto-unreadable/server-hello-13"
+what = "A ServerHello that a client of DTLS 1.3 cannot read is one of 1.2"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "refusals::version_unknown::what_cannot_be_read_does_not_tell_the_version",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+after = 'let Ok(([], hello)) = ServerHello::parse(body, 0) else {'
+code = 'None'
+broken = 'Some(ProtocolVersion::DTLS1_2)'
+
+[[check]]
+name = "auto-unreadable/hello-request"
+what = "A HelloRequest is the first message of a server"
+rfc = "RFC 5246, section 7.4.1.1"
+tests = [
+  "refusals::version_unknown::what_cannot_be_read_does_not_tell_the_version",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'fragment.kind != HELLO_REQUEST'
+broken = 'true'
+
+[[check]]
+name = "auto-in-parts"
+what = "The client of the version does not get the parts that came before"
+rfc = "RFC 9147, section 5.5, and RFC 6347, section 4.2.3"
+tests = [
+  "refusals::version_unknown::the_first_message_of_a_server_can_come_in_parts",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.keep(record)'
+broken = '{}'
+
+[[check]]
+name = "auto-in-parts/limit"
+what = "What is kept until the version is known has no limit"
+rfc = "RFC 6347, section 4.2.3"
+tests = [
+  "held_memory::forged_messages_that_fit_hold_no_more_than_the_limit",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'used + self.kept.len() > max_bytes'
+broken = 'false'
+
+[[check]]
+name = "auto-other-message"
+what = "Another message in place of the first is dropped"
+rfc = "RFC 8446, section 4"
+tests = [
+  "refusals::version_unknown::another_message_in_place_of_the_first_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = '''Err(Error::UnexpectedMessage(
+            UnexpectedMessageError::HandshakeOutOfOrder,
+        ))'''
+broken = 'Ok(None)'
+
+[[check]]
+name = "auto-other-message/alert"
+what = "The server is not told why the handshake ends"
+rfc = "RFC 8446, section 6.2"
+tests = [
+  "refusals::version_unknown::another_message_in_place_of_the_first_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'failure::alert(&error, ProtocolVersion::DTLS1_3)'
+broken = 'None::<u8>'
+
+[[check]]
+name = "auto-supported-versions"
+what = "A ServerHello with another version in supported_versions is one of DTLS 1.2"
+rfc = "RFC 8446, section 4.2.1"
+tests = [
+  "refusals::version_unknown::another_version_in_supported_versions_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'hello.selected_version().is_some()'
+broken = '(hello.selected_version() == Some(ProtocolVersion::DTLS1_3))'
+
+[[check]]
+name = "auto-supported-versions/retry"
+what = "A HelloRetryRequest is one of DTLS 1.3 only by its extension"
+rfc = "RFC 8446, section 4.1.3"
+tests = [
+  "refusals::version_unknown::a_hello_retry_request_is_of_dtls_13",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'hello.is_hello_retry_request()'
+broken = 'false'
+
+[[check]]
+name = "auto-hello-number"
+what = "Each repeat of the ClientHello has the same number"
+rfc = "RFC 9147, sections 4.2 and 5.2"
+tests = [
+  "refusals::version_unknown::each_repeat_of_the_client_hello_has_a_number_of_its_own",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.next_number += 1'
+broken = 'self.next_number += 0'
+
+[[check]]
+name = "auto-hello-number/version-known"
+what = "The client of the version begins with number 1"
+rfc = "RFC 9147, sections 4.2 and 5.2"
+tests = [
+  "refusals::version_unknown::each_repeat_of_the_client_hello_has_a_number_of_its_own",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.records.answer_as(next_number)'
+broken = 'self.records.answer_as(1)'
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.answer_as(next_number)'
+broken = 'self.records.answer_as(1)'
 
 [[check]]
 name = "12-change-cipher-spec"
@@ -3398,7 +3589,8 @@ tests = ["refusals::dtls13::alerts::a_session_that_gives_up_waiting_is_closed_an
 
 [[check.places]]
 file = "src/auto.rs"
-code = 'self.close()?;'
+after = 'Ok(false) => {}'
+code = 'self.close()'
 broken = '{}'
 
 [[check]]
