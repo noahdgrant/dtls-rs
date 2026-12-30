@@ -1331,20 +1331,6 @@ code = 'plain.next = number;'
 broken = '{ let _ = number; }'
 
 [[check]]
-name = "12-answer-number/timer"
-what = "An answer that the timer repeats has the next number"
-rfc = "RFC 6347, section 4.2.1"
-tests = [
-  "client_hello::an_answer_that_the_timer_repeats_has_the_number_of_the_hello_too",
-  "dtls12::retransmit::dtls12_resends_each_flight_epoch_and_sequence_increase",
-]
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.flight_no == VERIFY_REQUEST_FLIGHT'
-broken = 'self.flight_no == VERIFY_REQUEST_FLIGHT && reason != "flight timeout"'
-
-[[check]]
 name = "12-plaintext-number"
 what = "A number in plaintext keeps no other record out"
 rfc = "RFC 6347, section 4.1.2.6"
@@ -4324,7 +4310,7 @@ tests = ["refusals::dtls12::alerts::a_server_answers_any_hello_before_its_cookie
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'fn begin_with_hello('
-code = '!is_repeated && !self.handshakes.awaits(fragment.seq)'
+code = '!self.handshakes.awaits(fragment.seq)'
 broken = 'false'
 
 [[check]]
@@ -4336,8 +4322,8 @@ tests = ["refusals::dtls12::alerts::half_a_hello_does_not_hold_up_a_server_befor
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'fn begin_with_hello('
-code = '!is_repeated && !self.handshakes.awaits(fragment.seq)'
-broken = '!is_repeated && !self.handshakes.awaits(fragment.seq) && fragment.seq > 0'
+code = '!self.handshakes.awaits(fragment.seq)'
+broken = '!self.handshakes.awaits(fragment.seq) && fragment.seq > 0'
 
 [[check]]
 name = "12-hello-number/last"
@@ -4360,8 +4346,8 @@ tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answ
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'fn begin_with_hello('
-code = '!is_repeated && !self.handshakes.awaits(fragment.seq)'
-broken = '!is_repeated'
+code = '!self.handshakes.awaits(fragment.seq)'
+broken = 'true'
 
 [[check]]
 name = "12-hello-number/after-cookie"
@@ -4372,8 +4358,8 @@ tests = ["refusals::dtls12::alerts::nobody_is_told_of_what_is_dropped"]
 [[check.places]]
 file = "src/dtls12/server.rs"
 after = 'Accepted ClientHello cookie'
-code = 'server.engine.stop_awaiting_cookie();'
-broken = '{}'
+code = 'server.engine.stop_awaiting_cookie(hello_bytes);'
+broken = '{ let _ = hello_bytes; }'
 
 [[check]]
 name = "12-alert/key-share-psk"
@@ -4503,15 +4489,15 @@ broken = '{}'
 
 [[check]]
 name = "12-hello-number/other-message"
-what = "Another message begins a handshake"
+what = "Another message counts before the cookie"
 rfc = "RFC 6347, section 4.2.1"
 tests = ["refusals::dtls12::alerts::another_message_changes_nothing_before_the_cookie"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'fn begin_with_hello('
-code = 'is_hello && fragment.is_sound()'
-broken = 'fragment.is_sound()'
+code = '!is_hello'
+broken = 'false'
 
 [[check]]
 name = "12-hello-number/later-part"
@@ -4534,20 +4520,8 @@ tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answ
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'fn begin_with_hello('
-code = 'is_hello && fragment.is_sound()'
-broken = 'is_hello'
-
-[[check]]
-name = "12-hello-number/answered"
-what = "The last hello is not another one after one with another number"
-rfc = "RFC 6347, section 4.2.1"
-tests = ["refusals::dtls12::alerts::a_server_answers_any_hello_before_its_cookie"]
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-after = 'fn begin_with_hello('
-code = 'self.answered = None;'
-broken = '{}'
+code = 'fragment.is_sound()'
+broken = 'true'
 
 [[check]]
 name = "12-end-in-plaintext"
@@ -4614,7 +4588,7 @@ tests = ["client_hello::a_flight_is_not_repeated_after_the_last_record_number"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = '// Like one that is lost. The next answer'
+after = 'if has_gone =>'
 code = 'self.flight.mark_lost(0);'
 broken = 'return Err(CryptoError::SendSequenceNumberExhausted { epoch: 0 }.into());'
 
@@ -4815,7 +4789,7 @@ tests = ["lib::dtls12::engine::tests::what_waits_for_its_keys_makes_way_for_mess
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = 'self.take_client_fragments(number, content, now)?;'
+after = 'self.take_fragments(number, content, now)?;'
 code = 'self.limit_waiting();'
 broken = '{}'
 
@@ -4896,8 +4870,99 @@ tests = ["client_hello::a_handshake_takes_no_more_bytes_than_it_may_have"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'handshake_bytes > self.config.max_handshake_bytes()'
+after = 'handshake_bytes = packet.len();'
+code = 'handshake_bytes > most'
 broken = 'false'
+
+[[check]]
+name = "12-handshake-bytes/no-hello"
+what = "What is no hello counts for the next hello"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_parts_of_a_hello_have_the_limit_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshakes.memory() == 0 || handshake_bytes > most'
+broken = 'handshake_bytes > most'
+
+[[check]]
+name = "12-handshake-bytes/give-way"
+what = "Parts of a hello take the limit of all that follow"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_parts_of_a_hello_have_the_limit_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshakes.memory() == 0 || handshake_bytes > most'
+broken = 'self.handshakes.memory() == 0'
+
+[[check]]
+name = "12-handshake-bytes/parts"
+what = "The parts of a hello may be more than the limit"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_parts_of_a_hello_have_the_limit_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshakes.forget_parts();'
+broken = '{}'
+
+[[check]]
+name = "12-handshake-bytes/cookie"
+what = "What came before the cookie counts for the handshake"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_handshake_counts_from_the_hello_with_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshake_bytes = hello_bytes;'
+broken = '{ let _ = hello_bytes; }'
+
+[[check]]
+name = "12-before-cookie"
+what = "A record of a later epoch is kept before the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["lib::dtls12::engine::tests::nothing_of_a_handshake_is_kept_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'datagram.take_early().filter(|_| !self.awaits_cookie)'
+broken = 'datagram.take_early()'
+
+[[check]]
+name = "12-before-cookie/change-cipher-spec"
+what = "A ChangeCipherSpec counts before the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["lib::dtls12::engine::tests::nothing_of_a_handshake_is_kept_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'self.has_change_cipher_spec |= content == [1]'
+code = '!self.awaits_cookie'
+broken = 'true'
+
+[[check]]
+name = "12-answer-number/record"
+what = "The answer does not have the number of the record"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_answer_has_the_number_of_the_record_with_the_hello"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.hello_number = number.sequence_number;'
+broken = '{}'
+
+[[check]]
+name = "12-verify-request-room"
+what = "An answer without room ends the session"
+rfc = "RFC 6347, section 3.2.1"
+tests = ["client_hello::hellos_that_nobody_polls_for_are_no_error"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'match sent {'
+code = 'Ok(())'
+broken = 'Err(Error::TransmitQueueFull)'
 
 [[check]]
 name = "12-queue-bytes"

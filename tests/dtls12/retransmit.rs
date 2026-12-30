@@ -238,11 +238,11 @@ fn dtls12_resends_each_flight_epoch_and_sequence_increase() {
     let resend1_pkts = collect_packets(&mut client);
     let resend1_hdrs = collect_headers(&resend1_pkts);
     assert_epochs_and_seq_increased(&init1_hdrs, &resend1_hdrs);
-    for p in resend1_pkts {
-        server.handle_packet(&p).expect("server recv f1");
+    for p in &resend1_pkts {
+        server.handle_packet(p).expect("server recv f1");
     }
 
-    // FLIGHT 2 (HelloVerifyRequest): capture initial from server, block, deliver resend
+    // FLIGHT 2 (HelloVerifyRequest): block the first, and deliver that for the hello that comes again
     server.handle_timeout(now).expect("server arm flight 2");
     let init2_pkts = collect_packets(&mut server);
     assert!(
@@ -250,13 +250,20 @@ fn dtls12_resends_each_flight_epoch_and_sequence_increase() {
         "server should emit flight 2 after CH"
     );
     let init2_hdrs = collect_headers(&init2_pkts);
-    trigger_timeout(&mut server, &mut now);
+    // The timer of the client has doubled.
+    now += Duration::from_secs(1);
+    trigger_timeout(&mut client, &mut now);
+    let hello_again = collect_packets(&mut client);
+    for p in &hello_again {
+        server.handle_packet(p).expect("server recv f1 again");
+    }
     let resend2_pkts = collect_packets(&mut server);
     let resend2_hdrs = collect_headers(&resend2_pkts);
     // Each time it has the number of the ClientHello (RFC 6347, section 4.2.1).
-    for hdrs in [&init2_hdrs, &resend2_hdrs] {
+    let hello_again = collect_headers(&hello_again);
+    for (hdrs, hello) in [(&init2_hdrs, &resend1_hdrs), (&resend2_hdrs, &hello_again)] {
         let numbers = hdrs.iter().map(|hdr| (hdr.epoch, hdr.seq));
-        assert_eq!(Vec::from_iter(numbers), [(0, resend1_hdrs[0].seq)]);
+        assert_eq!(Vec::from_iter(numbers), [(0, hello[0].seq)]);
     }
     for p in resend2_pkts {
         client.handle_packet(&p).expect("client recv f2");
@@ -832,7 +839,9 @@ fn dtls12_handshake_completes_with_early_packet_loss() {
     let mut client_packets_to_drop = 2;
     let mut server_packets_to_drop = 2;
 
-    for i in 0..60 {
+    // Only the client repeats its hello until it has a cookie (RFC 6347, section 3.2.1). The four losses can
+    // take 1, 2, 4 and 8 seconds, each with a quarter more, and the time goes on in steps of 2 seconds.
+    for i in 0..90 {
         client.handle_timeout(now).expect("client timeout");
         server.handle_timeout(now).expect("server timeout");
 

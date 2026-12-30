@@ -520,7 +520,9 @@ impl ConfigBuilder {
     ///
     /// A packet beyond it is dropped, so the handshake then ends by its
     /// [`handshake_timeout`](Self::handshake_timeout). All packets count, also the repeated ones and
-    /// what is dropped, but not the alerts that are not protected, which anyone can forge.
+    /// what is dropped, but not the alerts that are not protected, which anyone can forge. For a server
+    /// with [`use_server_cookie`](Self::use_server_cookie), the count begins with the hello that has the
+    /// cookie. Each hello before that counts alone.
     ///
     /// Defaults to no limit.
     pub fn max_handshake_bytes(mut self, max_handshake_bytes: usize) -> Self {
@@ -573,6 +575,13 @@ impl ConfigBuilder {
     ///
     /// When false, the server skips the cookie exchange. A DTLS 1.3 server
     /// can still send a HelloRetryRequest to request a different key share.
+    ///
+    /// Until a DTLS 1.2 client has shown its cookie, the server keeps nothing of
+    /// it (RFC 6347, section 4.2.1), but for the parts of a hello that is not yet
+    /// whole, within [`max_queue_rx_bytes`](Self::max_queue_rx_bytes). Each whole
+    /// hello gets an answer, and no timer sends that again. Only the time of
+    /// [`handshake_timeout`](Self::handshake_timeout) runs from the first hello
+    /// on, so a session that nobody goes on with ends.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
         self
