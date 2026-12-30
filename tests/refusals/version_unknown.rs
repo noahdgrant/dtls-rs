@@ -171,6 +171,44 @@ fn the_first_message_of_a_server_can_come_in_parts() {
     assert_eq!(client.take().len(), 1, "the ClientHello with the cookie");
 }
 
+/// RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2: the client of the version does not get parts of a
+/// message that could not be read.
+#[test]
+fn no_part_of_a_message_that_cannot_be_read_is_left() {
+    let mut retry = server_hello(dtls13::AES_128_GCM_SHA256);
+    retry[2..34].copy_from_slice(&dtls13::RETRY);
+    retry.extend([0, 13, 0, 43, 0, 2, 0xfe, 0xfc, 0, 44, 0, 3, 0, 1, 7]);
+    let request = vec![0xfe, 0xfd, 2, 7, 8];
+    // Where the length of the cookie or of the session ID is, which is wrong in the first message.
+    for (version, kind, right, length_at) in [
+        (ProtocolVersion::DTLS1_2, HELLO_VERIFY_REQUEST, request, 2),
+        (ProtocolVersion::DTLS1_3, SERVER_HELLO, retry, 34),
+    ] {
+        let mut wrong = right.clone();
+        wrong[length_at] = 99;
+        let (header, middle) = (message(kind, 0, &right), length_at + 1);
+        let mut client = default_client();
+        client.take();
+        let mut give = |body: &[u8], from: usize, to: usize| {
+            let place = [0, 0, from as u8, 0, 0, (to - from) as u8];
+            let part = [&header[..6], &place, &body[from..to]].concat();
+            client.give(&record(HANDSHAKE, 0, 0, &part));
+            client.dtls.protocol_version()
+        };
+        let end = right.len();
+        assert_eq!(give(&wrong, 0, middle), None);
+        assert_eq!(give(&wrong, middle, end), None);
+        assert_eq!(give(&right, middle, end), None);
+        assert_eq!(give(&right, 0, middle), Some(version));
+        assert_eq!(client.error, None);
+        assert_eq!(
+            client.take().len(),
+            1,
+            "{version:?}: the second ClientHello"
+        );
+    }
+}
+
 /// What is kept until then has a limit, and what is new counts more than what is old.
 #[test]
 fn parts_of_a_message_that_never_ends_do_not_keep_the_server_out() {

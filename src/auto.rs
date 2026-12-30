@@ -479,7 +479,9 @@ impl ClientPending {
         let version = version_of(message)?;
         if version.is_none() {
             debug!("Discarding the first message of the server: it cannot be read");
-            self.handshakes.discard();
+            // As if it never came, and so are the records with its parts. Any others in there come again.
+            self.handshakes.forget_parts();
+            self.kept.clear();
         }
         Ok(version)
     }

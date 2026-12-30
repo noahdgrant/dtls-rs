@@ -1748,6 +1748,19 @@ code = 'fragment.kind != HELLO_REQUEST'
 broken = 'true'
 
 [[check]]
+name = "auto-unreadable/parts"
+what = "The client of the version gets the parts of a message that could not be read"
+rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
+tests = [
+  "refusals::version_unknown::no_part_of_a_message_that_cannot_be_read_is_left",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.kept.clear();'
+broken = '{}'
+
+[[check]]
 name = "auto-in-parts"
 what = "The client of the version does not get the parts that came before"
 rfc = "RFC 9147, section 5.5, and RFC 6347, section 4.2.3"
