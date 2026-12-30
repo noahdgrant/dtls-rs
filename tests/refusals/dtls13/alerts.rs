@@ -285,7 +285,38 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
         body[RANDOM_END + 1] = 1;
         body.insert(RANDOM_END + 2, 7);
     };
+    // The first is right, and the second is of a group that is not listed.
+    let second_share = |body: &mut Vec<u8>| {
+        let share = [
+            NamedGroup::Secp384r1.as_u16().to_be_bytes().to_vec(),
+            with_len::<2>(&[4; 97]),
+        ];
+        let share = share.concat();
+        let start = [KEY_SHARE.to_be_bytes(), [0, 71], [0, 69]].concat();
+        let mut places = body.windows(start.len());
+        let at = places.position(|bytes| bytes == start).expect("share");
+        for len_at in [COMPRESSION + 2, at + 2, at + 4] {
+            let len = u16::from_be_bytes([body[len_at], body[len_at + 1]]) + share.len() as u16;
+            body[len_at..len_at + 2].copy_from_slice(&len.to_be_bytes());
+        }
+        body.splice(at + 6 + 69..at + 6 + 69, share);
+    };
+    // As a client of DTLS 1.2 may offer it.
+    let deflate_of_12 = move |body: &mut Vec<u8>| {
+        with_suite([0xc0, 0x2b])(body);
+        body.splice(COMPRESSION..COMPRESSION + 2, [2, 1, 0]);
+    };
     for (peer, alert, why) in [
+        (
+            without(&[SUPPORTED_VERSIONS]).alter(hello, deflate_of_12),
+            PROTOCOL_VERSION,
+            "a hello of DTLS 1.2 with compression",
+        ),
+        (
+            honest().alter(hello, second_share),
+            ILLEGAL_PARAMETER,
+            "a second key share of a group that is not listed",
+        ),
         (
             without(&[SUPPORTED_VERSIONS]).alter(hello, with_suite([0xc0, 0x2b])),
             PROTOCOL_VERSION,
@@ -368,6 +399,29 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
     let groups = config().kx_groups(&[NamedGroup::Secp384r1]);
     let session = server_with(groups, honest());
     assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no group in common");
+    // The rules are the same for the ClientHello after a retry.
+    let second = |change: fn(&mut Vec<u8>)| {
+        let mut has_first = false;
+        honest().alter(hello, move |body: &mut Vec<u8>| {
+            if std::mem::replace(&mut has_first, true) {
+                change(body);
+            }
+        })
+    };
+    for (change, alert, why) in [
+        (
+            (|body| body[COMPRESSION + 1] = 1) as fn(&mut Vec<u8>),
+            ILLEGAL_PARAMETER,
+            "compression after a retry",
+        ),
+        (
+            |body| hide_extension(body, SIGNATURE_ALGORITHMS),
+            MISSING_EXTENSION,
+            "no signature algorithms after a retry",
+        ),
+    ] {
+        assert_told(server_with_cookie(second(change)), PLAINTEXT, alert, why);
+    }
     let session = server_with_cookie(honest().alter(Part::Cookie, damage));
     assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "a wrong cookie");
 }

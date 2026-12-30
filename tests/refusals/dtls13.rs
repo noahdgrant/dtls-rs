@@ -614,7 +614,6 @@ fn the_messages_are_hashed_until_the_handshake_is_complete() {
     }
 }
 
-/// It asks for a key share, and the client leaves it out again.
 /// The hello of a server, and of a client, up to its session ID, which is empty in both.
 const RANDOM_END: usize = 34;
 
@@ -638,6 +637,17 @@ fn key_share_of_no_known_group(body: &mut Vec<u8>) {
     body[len..len + 2].copy_from_slice(&extensions.to_be_bytes());
 }
 
+/// Give the extension of this type one that nobody knows, so that the ClientHello has none of it.
+fn hide_extension(body: &mut [u8], kind: u16) {
+    // Behind the random are two empty fields, one suite, one compression method, and the length.
+    let mut at = RANDOM_END + 10;
+    while body[at..at + 2] != kind.to_be_bytes() {
+        at += 4 + usize::from(u16::from_be_bytes([body[at + 2], body[at + 3]]));
+    }
+    body[at..at + 2].copy_from_slice(&[0xfa, 0xfa]);
+}
+
+/// It asks for a key share of its group, and the client sends the one of a group that nobody knows again.
 #[test]
 fn a_server_asks_for_another_hello_only_once() {
     let hello = Part::Message(CLIENT_HELLO);
@@ -680,15 +690,36 @@ fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
     let kept = server_with_cookie(honest().alter(Part::Message(CLIENT_HELLO), keep));
     assert!(kept.subject.connected);
 
-    // Without the cookie it does not matter which cipher suite it has.
-    for suite in [AES_128_GCM_SHA256, AES_256_GCM_SHA384] {
-        let mut hello = hello.borrow().clone();
+    // Without the cookie it does not matter what else it has.
+    type Change = fn(&mut Vec<u8>);
+    let changes: [(Change, &str); 9] = [
+        (|_| {}, "nothing"),
         // Behind the version, the random, two empty fields and the length
-        hello[38..40].copy_from_slice(&suite.to_be_bytes());
+        (
+            |hello| hello[38..40].copy_from_slice(&AES_256_GCM_SHA384.to_be_bytes()),
+            "another suite",
+        ),
+        (|hello| hello[39] = 0xee, "an unknown suite"),
+        (|hello| hello[41] = 1, "compression"),
+        (
+            |hello| hello.splice(35..36, [1, 7]).for_each(drop),
+            "a cookie of DTLS 1.2",
+        ),
+        (|hello| hide_extension(hello, SUPPORTED_VERSIONS), "version"),
+        (
+            |hello| hide_extension(hello, SIGNATURE_ALGORITHMS),
+            "schemes",
+        ),
+        (|hello| hide_extension(hello, SUPPORTED_GROUPS), "groups"),
+        (|hello| hide_extension(hello, KEY_SHARE), "key share"),
+    ];
+    for (change, why) in changes {
+        let mut hello = hello.borrow().clone();
+        change(&mut hello);
         let mut peer = honest();
         let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello));
         peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
-        assert!(server_with_cookie(peer).subject.connected);
+        assert!(server_with_cookie(peer).subject.connected, "{why}");
     }
 }
 

@@ -1,8 +1,9 @@
 // DTLS 1.3 Server Handshake Flow (RFC 9147):
 //
 // 1. Client sends ClientHello (plaintext, epoch 0)
-//    - Server validates: legacy_version==DTLS1.2, null compression offered
-//    - Server checks supported_versions for DTLS1.3
+//    - After a retry with a cookie: drop a hello without the cookie
+//    - Server checks supported_versions for DTLS1.3 (legacy_version is ignored)
+//    - Server validates: null compression and no other, the extensions that must be there
 //    - Server selects cipher suite, key exchange group, SRTP profile
 //    - If no cookie: send HelloRetryRequest with HMAC-based cookie
 //    - If cookie present: validate HMAC, proceed
@@ -500,6 +501,16 @@ impl State {
             unreachable!()
         };
 
+        // After a retry with a cookie nothing counts without the cookie (RFC 9147, section 5.1). It may be the
+        // first hello, late. The flight timer sends the retry again.
+        let mut extensions = client_hello.extensions.iter();
+        let has_cookie = extensions.any(|ext| ext.extension_type == ExtensionType::Cookie);
+        if server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie {
+            debug!("Discarding a ClientHello without the cookie");
+            server.engine.await_again(&handshake);
+            return Ok(Self::AwaitClientHello);
+        }
+
         // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` does
         // not count (section 4.2.1).
         let supported_versions_ok = client_hello
@@ -592,12 +603,6 @@ impl State {
         let offered_cookie = client_cookie_data.as_deref();
         let retry_cookie = validate_or_request_cookie(server, &client_random, offered_cookie)?;
 
-        if retry_cookie.is_some() && server.hello_retry {
-            // Discard a stale pre-HRR ClientHello and let the flight timer retransmit the HRR.
-            debug!("Discarding stale ClientHello retransmission after HRR");
-            server.engine.await_again(&handshake);
-            return Ok(Self::AwaitClientHello);
-        }
         // RFC 8446, section 4.1.4
         if server.hello_retry && server.engine.cipher_suite() != Some(selected_cipher_suite) {
             return Err(

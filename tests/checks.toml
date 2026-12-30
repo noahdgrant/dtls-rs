@@ -3129,6 +3129,17 @@ code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]
 broken = '!client_hello.legacy_compression_methods.contains(&CompressionMethod::Null)'
 
 [[check]]
+name = "13-server-other-compression/after-retry"
+what = "The server takes compression in a second ClientHello"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
+broken = '!server.hello_retry && client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
+
+[[check]]
 name = "13-server-missing-extension"
 what = "The server takes a ClientHello without signature algorithms"
 rfc = "RFC 8446, section 9.2"
@@ -3138,6 +3149,17 @@ tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hell
 file = "src/dtls13/server.rs"
 code = '!listed.any(|ext| ext.extension_type == kind)'
 broken = 'kind != ExtensionType::SignatureAlgorithms && !listed.any(|ext| ext.extension_type == kind)'
+
+[[check]]
+name = "13-server-missing-extension/after-retry"
+what = "It takes a second ClientHello without them"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!listed.any(|ext| ext.extension_type == kind)'
+broken = '!server.hello_retry && !listed.any(|ext| ext.extension_type == kind)'
 
 [[check]]
 name = "13-server-missing-extension/groups"
@@ -3173,6 +3195,17 @@ code = '!client_groups.contains(group)'
 broken = '{ let _ = group; false }'
 
 [[check]]
+name = "13-server-unlisted-group/second"
+what = "Only the first key share is looked at"
+rfc = "RFC 8446, section 4.2.8"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!client_groups.contains(group)'
+broken = '!client_groups.contains(group) && key_shares.first().is_some_and(|first| first.group == *group)'
+
+[[check]]
 name = "13-server-version"
 what = "The server refuses a client without DTLS 1.3"
 rfc = "RFC 8446, section 4.2.1"
@@ -3204,6 +3237,17 @@ tests = ["refusals::dtls13::neither_side_takes_an_extension_twice"]
 file = "src/dtls13/message/client_hello.rs"
 code = 'existing.extension_type == extension.extension_type'
 broken = 'false'
+
+[[check]]
+name = "13-server-version/after-compression"
+what = "Compression comes before the version"
+rfc = "RFC 8446, appendix D.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!supported_versions_ok'
+broken = '!supported_versions_ok && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
 
 [[check]]
 name = "13-server-legacy-cookie"
@@ -3246,8 +3290,41 @@ tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_w
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'retry_cookie.is_some() && server.hello_retry'
-broken = 'retry_cookie.is_some() && server.hello_retry && server.engine.cipher_suite() == Some(selected_cipher_suite)'
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.cipher_suites.iter().any(|suite| server.engine.cipher_suite() == Some(*suite))'
+
+[[check]]
+name = "13-server-late-hello/version"
+what = "It counts if it has no version"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.supported_versions().is_some()'
+
+[[check]]
+name = "13-server-late-hello/compression"
+what = "It counts if it has compression"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
+
+[[check]]
+name = "13-server-late-hello/not-asked"
+what = "It does not count if no cookie was asked for"
+rfc = "RFC 9147, section 5.1"
+tests = ["auto::handshake::auto_client_to_dtls13_server_no_cookie"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && !has_cookie'
 
 [[check]]
 name = "13-server-cookie/last-byte"
