@@ -676,6 +676,40 @@ fn a_flight_that_does_not_fit_in_the_queue_goes_on_when_there_is_room() {
     }
 }
 
+/// RFC 9147, section 5.8.1: a server that has taken the Finished of the client is connected, also if its ACK
+/// finds no room.
+#[test]
+fn a_server_with_a_full_queue_is_connected_by_the_last_flight() {
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let now = Instant::now();
+    let server = |mtu| {
+        let config = config().mtu(mtu).max_queue_tx(1).build().expect("config");
+        let server = Dtls::new_13(Arc::new(config), certificate.clone(), now);
+        Subject::new(server, false, now)
+    };
+    let answer = |server: &mut Subject| {
+        let mut client = subject(config(), true);
+        client.take().iter().for_each(|hello| server.give(hello));
+        let flight = server.take();
+        assert_eq!(flight.len(), 1);
+        client.give(&flight[0]);
+        (flight[0].len(), client.take())
+    };
+    let (len, _) = answer(&mut server(2000));
+    // A signature can have some bytes more, and an ACK needs more than these.
+    let mut server = server(len + 10);
+    let (_, last_flight) = answer(&mut server);
+
+    // The flight goes again, and nobody has taken it yet.
+    let later = now + Duration::from_secs(10);
+    server.dtls.handle_timeout(later).expect("the flight again");
+    for datagram in last_flight {
+        assert_eq!(server.dtls.handle_packet(&datagram), Ok(()));
+    }
+    server.pass(Duration::from_secs(10));
+    assert!(server.connected);
+}
+
 /// RFC 8446, section 6.2: a client that has a part of the flight has keys, so it is told nothing in
 /// plaintext.
 #[test]

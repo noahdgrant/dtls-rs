@@ -3063,7 +3063,10 @@ broken = 'false'
 name = "13-alert/queue-full-ack"
 what = "An ACK that finds no room holds up the end of the handshake"
 rfc = "RFC 9147, section 7.1"
-tests = ["lib::dtls13::engine::tests::an_ack_that_finds_no_room_goes_with_the_next_resend"]
+tests = [
+  "lib::dtls13::engine::tests::an_ack_that_finds_no_room_goes_with_the_next_resend",
+  "refusals::dtls13::alerts::a_server_with_a_full_queue_is_connected_by_the_last_flight",
+]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
