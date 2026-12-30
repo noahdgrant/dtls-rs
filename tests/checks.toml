@@ -5077,7 +5077,7 @@ broken = '!self.is_client && !self.release_app_data'
 name = "13-flight-rest"
 what = "A resend begins anew before all of the flight has gone"
 rfc = "RFC 9147, section 5.8.1"
-tests = ["dtls13::rcgen::retransmit::dtls13_a_flight_can_be_longer_than_the_queue"]
+tests = ["lib::dtls13::engine::tests::a_resend_begins_with_what_had_no_room"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"

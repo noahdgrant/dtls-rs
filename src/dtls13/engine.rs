@@ -2843,6 +2843,26 @@ mod tests {
         assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 2);
     }
 
+    /// RFC 9147, section 5.8.1: a timer that runs out before all of a flight has gone sends the rest first.
+    #[test]
+    fn a_resend_begins_with_what_had_no_room() {
+        let now = Instant::now();
+        let mut engine = test_engine();
+        let config = Config::builder().mtu(200).max_queue_tx(1);
+        engine.config = Arc::new(config.build().expect("a config"));
+        engine.flight_begin(1);
+        let kind = MessageType::ClientHello.as_u8();
+        engine.flight.push(0, kind, 0, &[7; 400]);
+        assert_eq!(engine.send_flight(), Err(Error::TransmitQueueFull));
+        let first = engine_packets(&mut engine, now).remove(0);
+        let full = engine.flight_resend("a timeout");
+        assert_eq!(full, Err(Error::TransmitQueueFull));
+        let second = engine_packets(&mut engine, now).remove(0);
+        // Behind the header of the record, a fragment has its offset at 6 and its length at 9.
+        assert_eq!(first[13 + 6..][..3], [0; 3]);
+        assert_eq!(second[13 + 6..][..3], first[13 + 9..][..3]);
+    }
+
     /// RFC 9147, section 7.1: the client repeats its flight until it has the ACK.
     #[test]
     fn an_ack_that_finds_no_room_goes_with_the_next_resend() {
