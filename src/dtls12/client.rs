@@ -272,7 +272,15 @@ impl Client {
                 }
             }
         }
-        self.engine.poll_output(buf, self.last_now)
+        match self.engine.poll_output(buf, self.last_now) {
+            // There is room now for what is left.
+            Output::Timeout(_)
+                if self.state == State::AwaitApplicationData && !self.queued_data.is_empty() =>
+            {
+                Output::Timeout(self.last_now)
+            }
+            output => output,
+        }
     }
 
     /// Explicitly start the handshake process by sending a ClientHello
@@ -306,14 +314,8 @@ impl Client {
             return Ok(());
         }
 
-        // Use the engine's create_record to send application data
-        // The encryption is now handled in the engine
-        self.engine
-            .create_record(ContentType::ApplicationData, 1, |body| {
-                body.extend_from_slice(data);
-            })?;
-
-        Ok(())
+        self.engine.send_queued_data(&mut self.queued_data)?;
+        self.engine.send_data(data)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -326,6 +328,7 @@ impl Client {
             self.state = State::Closed;
             return Ok(());
         }
+        self.engine.send_queued_data(&mut self.queued_data)?;
         self.engine.create_record(ContentType::Alert, 1, |body| {
             body.push(1); // level: warning
             body.push(0); // description: close_notify
@@ -1386,21 +1389,11 @@ impl State {
             return Ok(State::Closed);
         }
 
-        if !client.queued_data.is_empty() {
-            debug!(
-                "Sending queued application data: {}",
-                client.queued_data.len()
-            );
-            for data in client.queued_data.drain(..) {
-                client
-                    .engine
-                    .create_record(ContentType::ApplicationData, 1, |body| {
-                        body.extend_from_slice(&data);
-                    })?;
-            }
+        match client.engine.send_queued_data(&mut client.queued_data) {
+            // The rest goes once there is room.
+            Ok(()) | Err(Error::TransmitQueueFull) => Ok(self),
+            Err(error) => Err(error.into()),
         }
-
-        Ok(self)
     }
 }
 

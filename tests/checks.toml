@@ -4407,6 +4407,72 @@ code = 'server.engine.send_flight()?;'
 broken = '{}'
 
 [[check]]
+name = "12-early-data"
+what = "What the application sends before the end of the handshake is lost without room"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::data::dtls12_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'result = self.send_data(data);'
+code = 'break;'
+broken = '{}'
+
+[[check]]
+name = "12-early-data/order"
+what = "New data goes before what still waits"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::data::dtls12_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'self.queued_data.push(data.to_buf());'
+code = 'self.engine.send_queued_data(&mut self.queued_data)?;'
+broken = ''
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'self.queued_data.push(data.to_buf());'
+code = 'self.engine.send_queued_data(&mut self.queued_data)?;'
+broken = ''
+
+[[check]]
+name = "12-early-data/close"
+what = "The end goes before what still waits"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::data::dtls12_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'pub fn close(&mut self)'
+code = 'self.engine.send_queued_data(&mut self.queued_data)?;'
+broken = ''
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'pub fn close(&mut self)'
+code = 'self.engine.send_queued_data(&mut self.queued_data)?;'
+broken = ''
+
+[[check]]
+name = "12-early-data/timer"
+what = "Nobody is called for what still waits"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["dtls12::data::dtls12_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = '// There is room now for what is left.'
+code = '!self.queued_data.is_empty()'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = '// There is room now for what is left.'
+code = '!self.queued_data.is_empty()'
+broken = 'false'
+
+[[check]]
 name = "12-flight-size"
 what = "A datagram of a flight has at most the bytes that it may have"
 rfc = "RFC 6347, section 4.1.1"

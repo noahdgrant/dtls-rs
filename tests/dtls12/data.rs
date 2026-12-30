@@ -451,3 +451,74 @@ fn data_that_waited_goes_after_our_finished() {
     }
     assert_eq!(protected, [(22, 0), (23, 1)]);
 }
+
+/// What an application sends before the end of the handshake goes in its order, also if the queue has no
+/// room for all of it at once. So does what it sends after that, and the end.
+#[test]
+fn dtls12_data_from_before_the_handshake_waits_for_room() {
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::{Config, Error, NamedGroup};
+
+    const EARLY: u8 = 7;
+    // It may go on at once, or once the other end has all of the data from before, or only close.
+    for (sender, waits, all) in [0, 1]
+        .into_iter()
+        .flat_map(|end| [(end, false, 10), (end, true, 10), (end, false, EARLY)])
+    {
+        let mut now = Instant::now();
+        let mut ends = [(); 2].map(|_| {
+            let config = Config::builder()
+                .max_queue_tx(2)
+                .kx_groups(&[NamedGroup::X25519])
+                .build();
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            Dtls::new_12(Arc::new(config.expect("build config")), certificate, now)
+        });
+        ends[0].set_active(true);
+        let data = |number| vec![number; 1000];
+        let mut next = 0;
+        while next < EARLY {
+            let taken = ends[sender].send_application_data(&data(next));
+            taken.expect("data to keep");
+            next += 1;
+        }
+
+        let mut is_connected = false;
+        let mut has_closed = false;
+        let mut came = Vec::new();
+        let mut close_came = false;
+        for step in 0..400 {
+            let from = step % 2;
+            let sent = drain_outputs(&mut ends[from]);
+            is_connected |= from == sender && sent.connected;
+            if from != sender {
+                came.extend(sent.app_data);
+                close_came |= sent.close_notify;
+            }
+            for packet in sent.packets {
+                let taken = ends[1 - from].handle_packet(&packet);
+                taken.expect("no error");
+            }
+            let goes_on = is_connected && (!waits || came.len() >= usize::from(EARLY));
+            if from == sender && goes_on && !has_closed {
+                // It has more to send, and then no more.
+                let result = if next < all {
+                    let result = ends[from].send_application_data(&data(next));
+                    next += u8::from(result.is_ok());
+                    result.map(drop)
+                } else {
+                    let result = ends[from].close();
+                    has_closed = result.is_ok();
+                    result
+                };
+                assert!(matches!(result, Ok(()) | Err(Error::TransmitQueueFull)));
+            }
+            if sent.timeout.is_some_and(|when| when <= now) {
+                ends[from].handle_timeout(now).expect("no error");
+            }
+            now += Duration::from_millis(1);
+        }
+        assert_eq!(came, (0..all).map(data).collect::<Vec<_>>());
+        assert!(close_came);
+    }
+}
