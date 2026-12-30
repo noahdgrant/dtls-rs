@@ -1022,14 +1022,6 @@ impl AwaitCertificate {
         // CertificateVerify then has to prove that it has the private key.
         let client = Accepted::verify(self.requested, server)?;
 
-        // Without a verifier, the application gets the certificate at once.
-        let auth = server.engine.crypto_context().certificate_auth();
-        if !auth.is_some_and(|auth| auth.has_verifier()) {
-            let count = server.client_certificates.len();
-            let events = LocalEvent::of_peer(count, false);
-            server.local_events.extend(events);
-        }
-
         Ok(Step::Ready(State::AwaitKeyExchange(AwaitKeyExchange {
             hs: self.hs,
             exchange: Exchange::Ecdhe(Some(client)),
@@ -1144,14 +1136,11 @@ impl AwaitCertificateVerify {
         debug!("Client CertificateVerify verified successfully");
         server.engine.keep_transcript(None);
 
-        let crypto = server.engine.crypto_context();
-        let auth = crypto.certificate_auth();
-        if auth.is_some_and(|auth| auth.has_verifier()) {
-            let is_raw = crypto.peer_has_raw_public_key();
-            let count = server.client_certificates.len();
-            let events = LocalEvent::of_peer(count, is_raw);
-            server.local_events.extend(events);
-        }
+        // Only now has the client proven that the certificate is its own.
+        let is_raw = server.engine.crypto_context().peer_has_raw_public_key();
+        let count = server.client_certificates.len();
+        let events = LocalEvent::of_peer(count, is_raw);
+        server.local_events.extend(events);
 
         let claim = Claim::Certificate(self.client.trust(has_key));
         let state = AwaitFinished::new(self.hs, self.master, claim);

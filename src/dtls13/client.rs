@@ -883,12 +883,6 @@ impl State {
             client.server_certificates.push(buf);
         }
 
-        client.local_events.extend(
-            (0..client.server_certificates.len())
-                .rev()
-                .map(LocalEvent::PeerCert),
-        );
-
         Ok(Self::AwaitCertificateVerify)
     }
 
@@ -968,6 +962,13 @@ impl State {
         )?;
 
         trace!("Server CertificateVerify verified: {:?}", scheme);
+
+        // Only now has the peer proven that the certificate is its own.
+        client.local_events.extend(
+            (0..client.server_certificates.len())
+                .rev()
+                .map(LocalEvent::PeerCert),
+        );
 
         Ok(Self::AwaitFinished)
     }

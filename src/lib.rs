@@ -75,7 +75,9 @@
 //! The peer receives one `Output::Intermediate` per intermediate in reverse wire
 //! order, followed by
 //! [`Output::PeerCert`] with the peer's leaf
-//! certificate (DER). The crate uses that certificate to verify DTLS
+//! certificate (DER). They come once the peer has proven that it has the private key of
+//! that certificate, and before `Output::Connected`: none come if its signature is wrong, or
+//! if the session ends before. The crate uses that certificate to verify DTLS
 //! handshake messages, but it does not perform any PKI validation. Your
 //! application is responsible for validating the peer certificate according to
 //! your policy (fingerprint, chain building, name/EKU checks, pinning, etc.).
@@ -623,8 +625,9 @@ impl Dtls {
     /// time tracking for timeouts and retransmissions.
     ///
     /// During the handshake, the peer's leaf certificate is surfaced via
-    /// [`Output::PeerCert`]. It is up to the application to validate that
-    /// certificate according to its security policy.
+    /// [`Output::PeerCert`], once the peer has proven that it has the private key.
+    /// It is up to the application to validate that certificate according to its
+    /// security policy.
     ///
     /// Only for an application that has DTLS 1.2 and nothing else. One that takes both versions at
     /// one address uses [`new_auto`](Self::new_auto): only then does each side notice if both have
@@ -692,8 +695,9 @@ impl Dtls {
     /// before the handshake begins.
     ///
     /// During the handshake, the peer's leaf certificate is surfaced via
-    /// [`Output::PeerCert`]. It is up to the application to validate that
-    /// certificate according to its security policy.
+    /// [`Output::PeerCert`], once the peer has proven that it has the private key.
+    /// It is up to the application to validate that certificate according to its
+    /// security policy.
     pub fn new_13(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -1236,10 +1240,13 @@ pub enum Output<'a> {
     /// An intermediate certificate sent by the peer, in DER encoding.
     ///
     /// These events arrive in reverse wire order, ending with the issuer
-    /// of the leaf, followed by [`Output::PeerCert`]. The application must
+    /// of the leaf, followed by [`Output::PeerCert`], and when that does. The application must
     /// validate the chain against its own trust anchors.
     Intermediate(&'a [u8]),
     /// The peer's leaf certificate in DER encoding.
+    ///
+    /// It comes once the peer has proven, with a signature, that it has the private key
+    /// (RFC 5246, sections 7.4.3 and 7.4.8; RFC 8446, section 4.4.3).
     ///
     /// Applications must validate this certificate independently (chain,
     /// name/EKU checks, pinning, etc.).

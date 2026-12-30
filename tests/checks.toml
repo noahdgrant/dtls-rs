@@ -1034,6 +1034,51 @@ code = '''cipher
                     .map_err(|_| CryptoError::OperationFailed(CryptoOperation::Decrypt))?;'''
 broken = '{ let _ = cipher.decrypt_in_place(&aes_nonce, &aad, ciphertext); }'
 
+[[check]]
+name = "12-client-shows-after-proof"
+what = "The application of the client gets the certificates once the server has proven its key"
+rfc = "RFC 5246, section 7.4.3"
+tests = ["refusals::dtls12::certificate_events::a_client_shows_what_it_got_once_the_server_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn await_certificate(self'
+code = 'Ok(Self::AwaitServerKeyExchange)'
+broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); Ok(Self::AwaitServerKeyExchange) }'
+
+[[check]]
+name = "12-client-shows-after-proof/wrong-signature"
+what = "It gets them before the signature is checked"
+rfc = "RFC 5246, section 7.4.3"
+tests = ["refusals::dtls12::certificate_events::a_client_shows_what_it_got_once_the_server_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'provider.digest(signature_algorithm.hash, &signed_data)'
+broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); provider.digest(signature_algorithm.hash, &signed_data) }'
+
+[[check]]
+name = "12-server-shows-after-proof"
+what = "The application of the server gets the certificates once the client has proven its key"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::certificate_events::a_server_shows_what_it_got_once_the_client_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'Exchange::Ecdhe(Some(client))'
+broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); Exchange::Ecdhe(Some(client)) }'
+
+[[check]]
+name = "12-server-shows-after-proof/wrong-signature"
+what = "It gets them before the signature is checked"
+rfc = "RFC 5246, section 7.4.8"
+tests = ["refusals::dtls12::certificate_events::a_server_shows_what_it_got_once_the_client_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'self.client.check(server)'
+broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); self.client.check(server) }'
+
 # DTLS 1.2: pre-shared keys
 
 [[check]]
@@ -4002,6 +4047,50 @@ file = "src/dtls13/server.rs"
 after = 'fn send_finished('
 code = 'server.client_auth_requested'
 broken = 'false'
+
+[[check]]
+name = "13-client-shows-after-proof"
+what = "The application of the client gets the certificates once the server has proven its key"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::certificate_events::a_client_shows_what_it_got_once_the_server_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'Ok(Self::AwaitCertificateVerify)'
+broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); Ok(Self::AwaitCertificateVerify) }'
+
+[[check]]
+name = "13-client-shows-after-proof/wrong-signature"
+what = "It gets them before the signature is checked"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::certificate_events::a_client_shows_what_it_got_once_the_server_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'signature_scheme_to_components(scheme)'
+broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); signature_scheme_to_components(scheme) }'
+
+[[check]]
+name = "13-server-shows-after-proof"
+what = "The application of the server gets the certificates once the client has proven its key"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::certificate_events::a_server_shows_what_it_got_once_the_client_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'Ok(Self::AwaitCertificateVerify)'
+broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); Ok(Self::AwaitCertificateVerify) }'
+
+[[check]]
+name = "13-server-shows-after-proof/wrong-signature"
+what = "It gets them before the signature is checked"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::certificate_events::a_server_shows_what_it_got_once_the_client_has_proven_its_key"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'signature_scheme_to_components(scheme)'
+broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); signature_scheme_to_components(scheme) }'
 
 # DTLS 1.3: records
 
