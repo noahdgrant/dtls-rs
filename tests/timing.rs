@@ -72,12 +72,6 @@ fn config() -> Arc<Config> {
     )
 }
 
-/// Whether a server sends its answer to a hello without a cookie again by itself. A HelloVerifyRequest goes
-/// only once for each hello (RFC 6347, section 3.2.1).
-fn has_timer_for_cookie(version: Version) -> bool {
-    version != Version::Dtls12
-}
-
 fn drain(endpoint: &mut Dtls) -> (Vec<Vec<u8>>, Instant) {
     let mut packets = Vec::new();
     let mut buffer = vec![0; 65536];
@@ -550,7 +544,9 @@ fn too_small_retry_output_does_not_start_or_exhaust_flight_timers() {
         let config = Arc::new(
             Config::builder()
                 .dangerously_set_rng_seed(42)
-                .use_server_cookie(has_timer_for_cookie(version))
+                .use_server_cookie(false)
+                // Without a share of its group a server asks for another hello, which no timer repeats.
+                .kx_groups(&[NamedGroup::X25519])
                 .handshake_timeout(Duration::from_secs(10))
                 .flight_start_rto(initial_rto)
                 .flight_retries(1)
@@ -634,7 +630,9 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
                 let config = Arc::new(
                     Config::builder()
                         .dangerously_set_rng_seed(42)
-                        .use_server_cookie(has_timer_for_cookie(version))
+                        .use_server_cookie(false)
+                        // Without a share of its group a server asks for another hello, which no timer repeats.
+                        .kx_groups(&[NamedGroup::X25519])
                         .handshake_timeout(Duration::from_secs(3600))
                         .flight_start_rto(initial_rto)
                         .flight_retries(retries)
@@ -674,10 +672,9 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
                             let output = drain(&mut endpoint);
                             // The datagrams of a flight that nobody answers get smaller (RFC 6347,
                             // section 4.1.1.1), so there can be more of them. A hello is never cut.
-                            let can_be_more = !active && !has_timer_for_cookie(version);
                             let (sent, first) = (output.0.len(), original.len());
                             assert!(
-                                sent == first || can_be_more && sent > first,
+                                sent == first || !active && sent > first,
                                 "{version:?}, active={active}: {sent}, first {first}"
                             );
                             deadline = output.1;
@@ -749,13 +746,17 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                 assert!(!original.is_empty());
                 let suppress_duplicate_bursts =
                     server.protocol_version() == Some(ProtocolVersion::DTLS1_2);
-                if suppress_duplicate_bursts && use_cookie {
+                if use_cookie {
                     // Nothing is kept of a hello without a cookie, so each has an answer (RFC 6347,
-                    // section 4.2.1).
+                    // section 4.2.1, and RFC 9147, section 5.1).
                     for _ in 0..5 {
                         server.handle_packet(&hello[0]).expect("the same hello");
                         let output = drain(&mut server);
-                        assert_eq!(output, (original.clone(), retry_at));
+                        let [answer, first] = [&output.0[..], &original].map(|sent| {
+                            assert_eq!(sent.len(), 1);
+                            &sent[0][RECORD_HEADER_LEN..]
+                        });
+                        assert_eq!((answer, output.1), (first, retry_at));
                     }
                     continue;
                 }
@@ -1295,9 +1296,8 @@ fn server_clock_start_depends_on_fragment_structure_not_body_validity() {
                 .expect("discard or defer unrelated input");
             let output = drain(&mut server);
             // A server that has not accepted a cookie has no state for a client, so it answers a hello with
-            // any number (RFC 6347, section 4.2.1).
-            let is_answered =
-                version == Version::Dtls12 && label == "unexpected handshake sequence";
+            // this number too (RFC 6347, section 4.2.1, and RFC 9147, section 5.1).
+            let is_answered = label == "unexpected handshake sequence";
             assert_eq!(
                 output.0.len(),
                 usize::from(is_answered),
@@ -1345,29 +1345,22 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
         drain(&mut server);
         let (hello, client_retry) = drain(&mut client);
         let mut cookie_packets = Vec::new();
-        let mut server_retry = base;
+        let mut server_deadline = base;
         for packet in hello {
             server.handle_packet(&packet).expect("initial ClientHello");
             let output = drain(&mut server);
             cookie_packets.extend(output.0);
-            server_retry = output.1;
+            server_deadline = output.1;
         }
         assert!(!cookie_packets.is_empty());
         client
             .handle_timeout(client_retry)
             .expect("retry ClientHello");
         assert!(!drain(&mut client).0.is_empty());
-        let goes_again = server.protocol_version() != Some(ProtocolVersion::DTLS1_2);
-        if !goes_again {
-            // A HelloVerifyRequest does not go again by itself (RFC 6347, section 3.2.1).
-            assert_eq!(server_retry, base + BUDGET);
-            server_retry = client_retry;
-        }
-        server
-            .handle_timeout(server_retry)
-            .expect("retry cookie challenge");
-        assert_eq!(!drain(&mut server).0.is_empty(), goes_again);
-        let now = client_retry.max(server_retry) + Duration::from_millis(1);
+        // The answer to a hello does not go again by itself (RFC 6347, section 3.2.1, and RFC 9147, section
+        // 3.1).
+        assert_eq!(server_deadline, base + BUDGET);
+        let now = client_retry + Duration::from_millis(1);
         client
             .handle_timeout(now)
             .expect("client clock before challenge");
@@ -1375,7 +1368,7 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
             .handle_timeout(now)
             .expect("server clock before challenge response");
         drain(&mut client);
-        drain(&mut server);
+        assert!(drain(&mut server).0.is_empty());
 
         let mut cookie_hello = Vec::new();
         let mut next_client = now;

@@ -1,12 +1,11 @@
 // DTLS 1.3 Server Handshake Flow (RFC 9147):
 //
 // 1. Client sends ClientHello (plaintext, epoch 0)
-//    - After a retry with a cookie: drop a hello without the cookie
 //    - Server checks supported_versions for DTLS1.3 (legacy_version is ignored)
 //    - Server validates: null compression and no other, the extensions that must be there
 //    - Server selects cipher suite, key exchange group, SRTP profile
-//    - If no cookie: send HelloRetryRequest with HMAC-based cookie
-//    - If cookie present: validate HMAC, proceed
+//    - If no cookie: send HelloRetryRequest with HMAC-based cookie, and forget the hello
+//    - If cookie present: validate HMAC, take from it what the retry was, proceed
 //    - If no matching key_share but supported_groups match: HRR for key exchange
 // 2. Server sends ServerHello (plaintext, epoch 0)
 //    - Derives handshake secrets, installs handshake keys
@@ -45,15 +44,14 @@ use crate::dtls13::client::handshake_create_certificate_verify;
 use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
+use crate::dtls13::cookie::Retry;
 use crate::dtls13::engine::{Engine, done_if_full};
 use crate::dtls13::message::Body;
+use crate::dtls13::message::ClientHello;
 use crate::dtls13::message::CompressionMethod;
-use crate::dtls13::message::Dtls13CipherSuite;
 use crate::dtls13::message::Extension;
 use crate::dtls13::message::ExtensionType;
-use crate::dtls13::message::HRR_RANDOM;
 use crate::dtls13::message::KeyShareEntry;
-use crate::dtls13::message::KeyShareHelloRetryRequest;
 use crate::dtls13::message::KeyShareServerHello;
 use crate::dtls13::message::KeyUpdateRequest;
 use crate::dtls13::message::MessageType;
@@ -69,9 +67,7 @@ use crate::dtls13::message::parse_cookie_extension;
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, DtlsCertificate, Error, InternalError, Output};
-
-const MAX_RETAINED_CLIENT_HELLO: usize = 64;
+use crate::{Config, DtlsCertificate, Error, InternalError, Output, SecurityError};
 
 /// DTLS 1.3 server
 pub struct Server {
@@ -126,8 +122,14 @@ pub struct Server {
     /// Whether we requested client authentication.
     client_auth_requested: bool,
 
-    /// Whether we sent a HelloRetryRequest.
+    /// Whether the client goes on after a HelloRetryRequest. It has shown its cookie then, if we ask for one.
     hello_retry: bool,
+
+    /// The group that the client was asked for in it.
+    asked_group: Option<NamedGroup>,
+
+    /// Whether a HelloRetryRequest with a cookie was sent, to anyone.
+    has_sent_cookie: bool,
 
     /// Cookie secret for HMAC-based DoS protection.
     cookie_secret: Option<[u8; 32]>,
@@ -137,9 +139,9 @@ pub struct Server {
     /// Used by the auto-sense server path.
     auto_mode: bool,
 
-    /// Raw packets buffered during auto-sense so they can be replayed
-    /// to a DTLS 1.2 server on fallback.
-    retained_hello: VecDeque<Buf>,
+    /// The ClientHello that led to [`Error::Dtls12Fallback`], in datagrams for a server of DTLS 1.2,
+    /// and what came behind it.
+    hello_of_12: Vec<Buf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -178,6 +180,7 @@ impl Server {
     }
 
     pub fn new_with_engine(mut engine: Engine, now: Instant, auto_mode: bool) -> Server {
+        engine.set_client(false);
         // Preserve the seeded sequence while deferring provider draws until needed.
         let cookie_secret = engine.seeded_random_arr();
         let extension_data = engine.pop_buffer();
@@ -202,9 +205,11 @@ impl Server {
             server_hs_traffic_secret: None,
             client_auth_requested: false,
             hello_retry: false,
+            asked_group: None,
+            has_sent_cookie: false,
             cookie_secret,
             auto_mode,
-            retained_hello: VecDeque::with_capacity(10),
+            hello_of_12: Vec::new(),
         }
     }
 
@@ -223,17 +228,9 @@ impl Server {
     ///
     /// 1. Switching a server pending (auto-mode) to dtls12 server
     /// 2. set_active(true), turning a server pending (auto-mode) to a ClientPending
-    pub fn into_parts(
-        self,
-    ) -> (
-        Arc<Config>,
-        DtlsCertificate,
-        Instant,
-        VecDeque<Buf>,
-        Timeout,
-    ) {
+    pub fn into_parts(self) -> (Arc<Config>, DtlsCertificate, Instant, Vec<Buf>, Timeout) {
         let (config, cert, deadline) = self.engine.into_fallback();
-        (config, cert, self.last_now, self.retained_hello, deadline)
+        (config, cert, self.last_now, self.hello_of_12, deadline)
     }
 
     pub(crate) fn state_name(&self) -> &'static str {
@@ -264,12 +261,6 @@ impl Server {
         }
 
         self.ensure_random()?;
-        // In auto-sense mode, buffer raw packets while still waiting for
-        // the ClientHello so they can be replayed to Server12 on fallback.
-        if self.auto_mode && !self.hello_retry && self.state == State::AwaitClientHello {
-            self.retain_hello(packet);
-        }
-
         let mut datagram = self.engine.datagram(packet);
         loop {
             while self.engine.take_record(&mut datagram, self.last_now)? {
@@ -278,6 +269,9 @@ impl Server {
                     .err()
                     .and_then(InternalError::into_public_error)
                 {
+                    if matches!(error, Error::Dtls12Fallback) && !datagram.rest().is_empty() {
+                        self.hello_of_12.push(datagram.rest().to_buf());
+                    }
                     return Err(error);
                 }
             }
@@ -287,36 +281,14 @@ impl Server {
             }
         }
 
-        // Sending a retry also commits the server to DTLS 1.3, even though
-        // the state machine waits for another ClientHello.
+        // Sending a retry without a cookie also commits the server to DTLS 1.3,
+        // even though the state machine waits for another ClientHello.
         let selected_dtls13 = self.hello_retry || self.state != State::AwaitClientHello;
         if self.auto_mode && selected_dtls13 {
-            self.retained_hello.clear();
             self.auto_mode = self.state == State::AwaitClientHello;
         }
 
         Ok(())
-    }
-
-    /// Keep a packet for a fallback to DTLS 1.2, within the limits on them.
-    ///
-    /// Anyone can send these, so the oldest make way: the ClientHello that leads
-    /// to the fallback is among the last ones.
-    fn retain_hello(&mut self, packet: &[u8]) {
-        let max_bytes = self.engine.config().max_queue_rx_bytes();
-        let packet = packet.to_buf();
-        if packet.memory() > max_bytes {
-            debug!("Not keeping a packet of {} bytes", packet.len());
-            return;
-        }
-        self.retained_hello.push_back(packet);
-
-        let retained_bytes = |hello: &VecDeque<Buf>| hello.iter().map(Buf::memory).sum::<usize>();
-        while self.retained_hello.len() > MAX_RETAINED_CLIENT_HELLO
-            || retained_bytes(&self.retained_hello) > max_bytes
-        {
-            self.retained_hello.pop_front();
-        }
     }
 
     /// Nothing counts any more once the engine has ended the session.
@@ -363,6 +335,10 @@ impl Server {
         self.last_now = now;
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;
+        if self.state == State::AwaitClientHello {
+            // A hello is read when it comes, as only then it can go to a server of DTLS 1.2.
+            return self.engine.send_flight();
+        }
         match self.make_progress() {
             Ok(()) => Ok(()),
             Err(e) => e.into_public_error().map_or(Ok(()), Err),
@@ -483,17 +459,11 @@ impl State {
     }
 
     fn await_client_hello(self, server: &mut Server) -> Result<Self, InternalError> {
-        let was_whole = server.engine.has_awaited_handshake();
-
         let maybe = server
             .engine
             .next_hello(MessageType::ClientHello, &mut server.defragment_buffer)?;
 
         let Some(handshake) = maybe else {
-            if was_whole {
-                // It cannot be read, so it is no use for DTLS 1.2 either.
-                server.retained_hello.clear();
-            }
             return Ok(self);
         };
 
@@ -501,14 +471,56 @@ impl State {
             unreachable!()
         };
 
-        // After a retry with a cookie nothing counts without the cookie (RFC 9147, section 5.1). It may be the
-        // first hello, late. The flight timer sends the retry again.
+        let next = self.take_client_hello(server, client_hello);
+        if let Err(InternalError::Fatal(Error::Dtls12Fallback)) = next {
+            let seq = handshake.header.message_seq;
+            let body = &server.defragment_buffer;
+            server.hello_of_12 = server.engine.hello_for_dtls12(seq, body);
+        }
+        if !server.engine.awaits_cookie() {
+            return next;
+        }
+        // Nothing is kept of this hello.
+        match next {
+            // Once a client may have its cookie, a first hello that is wrong may be of somebody else.
+            Err(InternalError::Fatal(Error::SecurityError(error))) if server.has_sent_cookie => {
+                debug!("Discarding a ClientHello without the cookie: {}", error);
+                Ok(self)
+            }
+            next => next,
+        }
+    }
+
+    fn take_client_hello(
+        self,
+        server: &mut Server,
+        client_hello: &ClientHello,
+    ) -> Result<Self, InternalError> {
+        let client_random = client_hello.random;
         let mut extensions = client_hello.extensions.iter();
-        let has_cookie = extensions.any(|ext| ext.extension_type == ExtensionType::Cookie);
-        if server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie {
-            debug!("Discarding a ClientHello without the cookie");
-            server.engine.await_again(&handshake);
-            return Ok(Self::AwaitClientHello);
+        let cookie = extensions.find(|ext| ext.extension_type == ExtensionType::Cookie);
+        if let Some(cookie) = cookie {
+            let cookie = cookie.extension_data(&server.defragment_buffer);
+            let (_, cookie) = parse_cookie_extension(cookie).map_err(InternalError::from)?;
+            if !server.engine.awaits_cookie() {
+                // We never gave one.
+                return Err(Error::SecurityError(SecurityError::InvalidCookieInClientHello).into());
+            }
+            let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
+            let hmac = server.engine.config().crypto_provider().hmac_provider;
+            let begun = Retry::from_cookie(cookie, &client_random, &secret, hmac);
+            let Some((retry, first_hello)) = begun.map_err(Error::CryptoError)? else {
+                // RFC 9147, section 5.1. Anyone can send one, so the server waits on.
+                debug!("Refusing a ClientHello with a wrong cookie");
+                server.engine.refuse_cookie()?;
+                return Ok(self);
+            };
+            debug!("Cookie validated successfully");
+            let message = retry.message(Some(cookie));
+            server.engine.continue_after_retry(&first_hello, &message);
+            server.engine.set_cipher_suite(retry.suite);
+            server.hello_retry = true;
+            server.asked_group = retry.group;
         }
 
         // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` does
@@ -569,18 +581,6 @@ impl State {
             return Err(Error::SecurityError(error).into());
         }
         let client_srtp_profiles = client_hello.srtp_profiles();
-        let mut client_cookie_data: Option<ArrayVec<u8, 32>> = None;
-        for ext in &client_hello.extensions {
-            if ext.extension_type == ExtensionType::Cookie {
-                // This parser only checks a u16 length and returns a borrowed slice.
-                let (_, cookie) =
-                    parse_cookie_extension(ext.extension_data(&server.defragment_buffer))
-                        .map_err(InternalError::from)?;
-                client_cookie_data = Some(ArrayVec::try_from(cookie).map_err(|_| {
-                    Error::SecurityError(crate::SecurityError::InvalidCookieInClientHello)
-                })?);
-            }
-        }
 
         // Select cipher suite: first from client's list that is in our provider
         let selected_cipher_suite = client_hello
@@ -592,16 +592,19 @@ impl State {
                 crate::SecurityError::NoCommonCipherSuite,
             ))?;
 
-        // Save the client random and session_id early so HRR can use them
-        let client_random = client_hello.random;
-        server.client_session_id = Some(client_hello.legacy_session_id);
-
-        let group = select_key_exchange_group(server.engine.config(), client_groups, key_shares);
+        // After a retry it is the group that was asked for (RFC 8446, section 4.1.4).
+        let group = server.asked_group.or_else(|| {
+            select_key_exchange_group(server.engine.config(), client_groups, key_shares)
+        });
         let matching_entry = group.and_then(|g| key_shares.iter().find(|entry| entry.group == g));
         let retry_group = group.filter(|_| matching_entry.is_none());
-
-        let offered_cookie = client_cookie_data.as_deref();
-        let retry_cookie = validate_or_request_cookie(server, &client_random, offered_cookie)?;
+        let retry = Retry {
+            suite: selected_cipher_suite,
+            group: retry_group,
+        };
+        if server.engine.awaits_cookie() {
+            return send_retry_with_cookie(server, &retry, &client_random).map(|()| self);
+        }
 
         // RFC 8446, section 4.1.4
         if server.hello_retry && server.engine.cipher_suite() != Some(selected_cipher_suite) {
@@ -615,19 +618,14 @@ impl State {
         server
             .engine
             .add_to_transcript(MessageType::ClientHello, &server.defragment_buffer);
-        if retry_cookie.is_some() || retry_group.is_some() {
+        if retry_group.is_some() {
             if server.hello_retry {
                 return Err(Error::SecurityError(
                     crate::SecurityError::CannotSendSecondHelloRetryRequest,
                 )
                 .into());
             }
-            send_hello_retry_request(
-                server,
-                selected_cipher_suite,
-                retry_cookie.as_ref(),
-                retry_group,
-            )?;
+            send_retry(server, &retry)?;
             return Ok(Self::AwaitClientHello);
         }
 
@@ -700,7 +698,8 @@ impl State {
         // already completed
         server.active_key_exchange = None;
 
-        // Save selected cipher suite and key data for SendServerHello
+        // Save the session ID, the selected cipher suite and key data for SendServerHello
+        server.client_session_id = Some(client_hello.legacy_session_id);
         server.engine.set_cipher_suite(selected_cipher_suite);
         server.engine.run_transcript();
 
@@ -719,8 +718,6 @@ impl State {
         server
             .extension_data
             .extend_from_slice(&(pub_key_end as u32).to_be_bytes());
-
-        drop(handshake);
 
         debug!(
             "ClientHello processed: cipher_suite={:?}, group={:?}",
@@ -1214,30 +1211,6 @@ fn select_key_exchange_group(
     groups().find(|group| group.is_supported() && client_groups.contains(group))
 }
 
-/// Validate any supplied cookie, or return the cookie to send in a required retry.
-fn validate_or_request_cookie(
-    server: &mut Server,
-    random: &Random,
-    offered: Option<&[u8]>,
-) -> Result<Option<[u8; 32]>, Error> {
-    if offered.is_none() && !server.engine.config().use_server_cookie() {
-        return Ok(None);
-    }
-    let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
-    let hmac = server.engine.config().crypto_provider().hmac_provider;
-    let expected = compute_cookie(&secret, random, hmac);
-    let Some(cookie) = offered else {
-        return Ok(Some(expected));
-    };
-    if !bool::from(cookie.ct_eq(&expected)) {
-        return Err(Error::SecurityError(
-            crate::SecurityError::InvalidCookieInClientHello,
-        ));
-    }
-    debug!("Cookie validated successfully");
-    Ok(None)
-}
-
 /// The server's cookie secret: drawn from the engine's random source the first time, then kept.
 fn server_cookie_secret(
     slot: &mut Option<[u8; 32]>,
@@ -1251,95 +1224,43 @@ fn server_cookie_secret(
     Ok(secret)
 }
 
-/// Compute a cookie for DoS protection using HMAC-SHA256.
-///
-/// The cookie is HMAC-SHA256(cookie_secret, client_random.bytes), truncated to 32 bytes.
-fn compute_cookie(
-    cookie_secret: &[u8; 32],
+/// Answer a first ClientHello with a HelloRetryRequest whose cookie has all that there is to know about it
+/// (RFC 9147, section 5.1).
+fn send_retry_with_cookie(
+    server: &mut Server,
+    retry: &Retry,
     client_random: &Random,
-    hmac_provider: &'static dyn crate::crypto::HmacProvider,
-) -> [u8; 32] {
-    // unwrap: HMAC-SHA256 should not fail with valid key/data
-    hmac_provider
-        .hmac_sha256(cookie_secret, &client_random.bytes)
-        .unwrap()
+) -> Result<(), InternalError> {
+    let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine)?;
+    let hello = server
+        .engine
+        .hash_of_hello(&server.defragment_buffer, retry.suite)
+        .map_err(Error::CryptoError)?;
+    let hmac = server.engine.config().crypto_provider().hmac_provider;
+    let cookie = retry
+        .cookie(&hello, client_random, &secret, hmac)
+        .map_err(Error::CryptoError)?;
+    server.engine.send_retry(&retry.message(Some(&cookie)))?;
+    server.has_sent_cookie = true;
+    Ok(())
 }
 
-/// Send a HelloRetryRequest (encoded as a ServerHello with magic random).
-fn send_hello_retry_request(
-    server: &mut Server,
-    cipher_suite: Dtls13CipherSuite,
-    cookie: Option<&[u8; 32]>,
-    selected_group: Option<NamedGroup>,
-) -> Result<(), Error> {
-    server.engine.set_cipher_suite(cipher_suite);
+/// Ask for another key share, without a cookie. Then the server has to remember the ClientHello, but no timer
+/// sends this again (RFC 9147, section 3.1): it is the answer to a hello that comes again.
+fn send_retry(server: &mut Server, retry: &Retry) -> Result<(), Error> {
+    server.engine.set_cipher_suite(retry.suite);
     server.engine.replace_first_hello()?;
-
-    let hrr_random = Random { bytes: HRR_RANDOM };
-    let client_session_id = SessionId::empty();
-
     server.engine.flight_begin(2);
-
-    // Build extension data into a local buffer
-    let mut ext_buf = Buf::new();
-    let mut extensions: ArrayVec<Extension, 5> = ArrayVec::new();
-
-    // 1. supported_versions extension (DTLS 1.3)
-    let sv_start = ext_buf.len();
-    let sv = SupportedVersionsServerHello {
-        selected_version: ProtocolVersion::DTLS1_3,
-    };
-    sv.serialize(&mut ext_buf);
-    let sv_end = ext_buf.len();
-    extensions.push(Extension {
-        extension_type: ExtensionType::SupportedVersions,
-        extension_data_range: sv_start..sv_end,
-    });
-
-    // 2. key_share extension (selected group for retry) if needed
-    if let Some(group) = selected_group {
-        let ks_start = ext_buf.len();
-        let hrr_ks = KeyShareHelloRetryRequest {
-            selected_group: group,
-        };
-        hrr_ks.serialize(&mut ext_buf);
-        let ks_end = ext_buf.len();
-        extensions.push(Extension {
-            extension_type: ExtensionType::KeyShare,
-            extension_data_range: ks_start..ks_end,
-        });
-    }
-
-    // 3. cookie extension
-    if let Some(cookie) = cookie {
-        let cookie_start = ext_buf.len();
-        // Cookie extension format: cookie<1..2^16-1> (u16-length-prefixed)
-        ext_buf.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
-        ext_buf.extend_from_slice(cookie);
-        let cookie_end = ext_buf.len();
-        extensions.push(Extension {
-            extension_type: ExtensionType::Cookie,
-            extension_data_range: cookie_start..cookie_end,
-        });
-    }
-
-    let server_hello = ServerHello::new(
-        ProtocolVersion::DTLS1_2,
-        hrr_random,
-        client_session_id,
-        cipher_suite,
-        CompressionMethod::Null,
-        Some(extensions),
-    );
-
+    let message = retry.message(None);
     server
         .engine
         .create_handshake(MessageType::ServerHello, |body, _engine| {
-            server_hello.serialize(&ext_buf, body);
+            body.extend_from_slice(&message);
             Ok(())
         })?;
-
+    server.engine.flight_stop_resend_timers();
     server.hello_retry = true;
+    server.asked_group = retry.group;
     Ok(())
 }
 
@@ -1476,33 +1397,6 @@ fn handshake_create_certificate_request(
 mod tests {
     use super::*;
 
-    /// The packets of a hello are kept until it is known which version it is for. One that nobody can
-    /// read is for none.
-    #[test]
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn auto_retains_a_hello_until_it_is_read() {
-        use crate::certificate::generate_self_signed_certificate;
-
-        let now = Instant::now();
-        let certificate = generate_self_signed_certificate().expect("certificate");
-        let mut server = Server::new_auto(Arc::new(Config::default()), certificate, now);
-        server.handle_timeout(now).expect("server clock");
-        // A body of zeros is no hello. It comes in parts of one byte.
-        let parts: Vec<_> = (0..60).map(|at| client_hello_part(60, at)).collect();
-        let (last, first) = parts.split_last().expect("parts");
-        for (count, part) in first.iter().enumerate() {
-            server.handle_packet(part).expect("keep a part");
-            assert_eq!(server.retained_hello.len(), count + 1);
-            assert_eq!(&server.retained_hello[count][..], part.as_slice());
-        }
-        server.handle_packet(last).expect("drop what is no hello");
-        assert!(server.retained_hello.is_empty());
-        assert!(server.is_auto_mode());
-
-        server.handle_packet(&parts[0]).expect("keep a part");
-        assert_eq!(server.retained_hello.len(), 1);
-    }
-
     /// RFC 8446, section 6.2: at the limit of its keys the server tells the peer that the session is over,
     /// also if the peer asks for new keys just then.
     #[test]
@@ -1554,19 +1448,6 @@ mod tests {
             };
             assert!(timeout > now + core::time::Duration::from_secs(60));
         }
-    }
-
-    /// One byte of a ClientHello of this length.
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn client_hello_part(length: u8, at: u8) -> Vec<u8> {
-        use crate::dtls13::message::ContentType;
-
-        let mut packet = vec![ContentType::Handshake.as_u8(), 0xfe, 0xfd, 0, 0];
-        packet.extend_from_slice(&[0, 0, 0, 0, 0, at]);
-        packet.extend_from_slice(&[0, 13]);
-        packet.extend_from_slice(&[MessageType::ClientHello.as_u8(), 0, 0, length, 0, 0]);
-        packet.extend_from_slice(&[0, 0, at, 0, 0, 1, 0]);
-        packet
     }
 
     #[test]

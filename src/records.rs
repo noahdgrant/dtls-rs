@@ -469,7 +469,7 @@ impl Datagram {
     }
 
     /// The records that were not read.
-    fn rest(&self) -> &[u8] {
+    pub fn rest(&self) -> &[u8] {
         &self.bytes[self.at..]
     }
 

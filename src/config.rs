@@ -504,13 +504,12 @@ impl ConfigBuilder {
     /// The newest packet with records that came before their keys waits for them, if
     /// what waits has room for it within this limit.
     ///
-    /// The buffers that wait to be reused have the same limit, and so have the
-    /// packets that [`crate::Dtls::new_auto`] keeps for a fallback to DTLS 1.2.
-    /// Whole messages of the peer are also put together, and kept for the hash
-    /// of the handshake. So all that an endpoint holds can be more than this:
+    /// The buffers that wait to be reused have the same limit. Whole messages of
+    /// the peer are also put together, and kept for the hash of the handshake. So
+    /// all that an endpoint holds can be more than this:
     ///
-    /// * Packets that lead to nothing make it keep up to 2 times the limit, and
-    ///   3 times with `new_auto`. The peak is 3 and 4 times the limit.
+    /// * Packets that lead to nothing make it keep up to 2 times the limit. The
+    ///   peak is 3 times the limit.
     /// * A forged flight of DTLS 1.2, with messages that each fill the limit,
     ///   makes it keep up to 4 times the limit with pre-shared keys. The peak is
     ///   5 times the limit. With certificates or raw public keys it keeps up to 6
@@ -589,12 +588,16 @@ impl ConfigBuilder {
     /// When false, the server skips the cookie exchange. A DTLS 1.3 server
     /// can still send a HelloRetryRequest to request a different key share.
     ///
-    /// Until a DTLS 1.2 client has shown its cookie, the server keeps nothing of
-    /// it (RFC 6347, section 4.2.1), but for the parts of a hello that is not yet
-    /// whole, within [`max_queue_rx_bytes`](Self::max_queue_rx_bytes). Each whole
-    /// hello gets an answer, and no timer sends that again. Only the time of
+    /// Until a client has shown its cookie, the server keeps nothing of it (RFC
+    /// 6347, section 4.2.1, and RFC 9147, section 5.1), but for the parts of a
+    /// hello that is not yet whole, within
+    /// [`max_queue_rx_bytes`](Self::max_queue_rx_bytes). Each whole hello gets an
+    /// answer, and no timer sends that again. Only the time of
     /// [`handshake_timeout`](Self::handshake_timeout) runs from the first hello
     /// on, so a session that nobody goes on with ends.
+    ///
+    /// A DTLS 1.3 client with a wrong cookie gets the alert `illegal_parameter`,
+    /// and the server waits on.
     pub fn use_server_cookie(mut self, use_cookie: bool) -> Self {
         self.use_server_cookie = use_cookie;
         self

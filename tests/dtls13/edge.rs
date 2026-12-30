@@ -909,8 +909,10 @@ fn dtls13_post_encryption_plaintext_ack_does_not_stop_retransmit() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
+    // Without a cookie the first flight of the server is the one with its keys.
     let config = Arc::new(
         Config::builder()
+            .use_server_cookie(false)
             .flight_start_rto(Duration::from_millis(100))
             .build()
             .expect("build config"),

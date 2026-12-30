@@ -109,7 +109,8 @@ type Filter = Box<dyn FnMut(Vec<Vec<u8>>) -> Vec<Vec<u8>>>;
 
 /// dtls-rs and a peer connected by an in-memory link.
 ///
-/// Time only advances for dtls-rs, so it drives all retransmissions.
+/// Time only advances for dtls-rs, so it drives the retransmissions. The link repeats the ClientHello of a
+/// peer, as nothing else does when its answer is lost (RFC 9147, section 3.1).
 pub struct Link<P> {
     dtls_rs: Dtls,
     peer: P,
@@ -123,6 +124,8 @@ pub struct Link<P> {
     max_dtls_rs_packet: usize,
     /// Every datagram delivered to dtls-rs.
     dtls_rs_datagrams: Vec<Vec<u8>>,
+    /// The last flight of the peer, if it is a ClientHello.
+    client_hello: Vec<Vec<u8>>,
 }
 
 impl<P: Peer> Link<P> {
@@ -159,6 +162,7 @@ impl<P: Peer> Link<P> {
             peer_received: Vec::new(),
             max_dtls_rs_packet: 0,
             dtls_rs_datagrams: Vec::new(),
+            client_hello: Vec::new(),
         }
     }
 
@@ -174,17 +178,21 @@ impl<P: Peer> Link<P> {
         self.assert_connected();
     }
 
-    /// Handshake with regular jumps in time that make dtls-rs retransmit.
+    /// Handshake with regular jumps in time that make dtls-rs retransmit, and a client.
     pub fn connect_with_retransmits(&mut self) {
         for i in 0..60 {
             self.tick();
             if self.is_connected() {
                 break;
             }
-            self.now += match i % 5 {
-                4 => Duration::from_secs(2),
-                _ => Duration::from_millis(10),
-            };
+            if i % 5 == 4 {
+                self.now += Duration::from_secs(2);
+                for packet in &self.client_hello {
+                    self.dtls_rs.handle_packet(packet).expect("a ClientHello");
+                }
+            } else {
+                self.now += Duration::from_millis(10);
+            }
         }
         self.assert_connected();
     }
@@ -208,7 +216,13 @@ impl<P: Peer> Link<P> {
 
         let mut responses = self.drain_dtls_rs();
 
-        let packets = std::iter::from_fn(|| self.peer.poll_datagram()).collect();
+        let packets: Vec<_> = std::iter::from_fn(|| self.peer.poll_datagram()).collect();
+        if let Some(first) = packets.first() {
+            // A handshake record in epoch 0, with a ClientHello
+            let is_hello = first[0] == 22 && first[3..5] == [0, 0] && first[13] == 1;
+            self.client_hello = packets.clone();
+            self.client_hello.retain(|_| is_hello);
+        }
         for packet in (self.to_dtls_rs)(packets) {
             self.dtls_rs
                 .handle_packet(&packet)
