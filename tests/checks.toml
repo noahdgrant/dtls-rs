@@ -3007,6 +3007,17 @@ code = '!server_hello.legacy_session_id.is_empty()'
 broken = '!is_retry && !server_hello.legacy_session_id.is_empty()'
 
 [[check]]
+name = "13-client-hello-length"
+what = "A ClientHello can be longer than its length says"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::version_unknown::a_client_hello_is_as_long_as_its_length_can_say"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'extensions_len > usize::from(u16::MAX)'
+broken = 'false'
+
+[[check]]
 name = "13-client-retry-same-group"
 what = "The client refuses a HelloRetryRequest for a key share that it has sent"
 rfc = "RFC 8446, section 4.2.8"
@@ -3118,6 +3129,17 @@ code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]
 broken = '!client_hello.legacy_compression_methods.contains(&CompressionMethod::Null)'
 
 [[check]]
+name = "13-server-other-compression/after-retry"
+what = "The server takes compression in a second ClientHello"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
+broken = '!server.hello_retry && client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
+
+[[check]]
 name = "13-server-missing-extension"
 what = "The server takes a ClientHello without signature algorithms"
 rfc = "RFC 8446, section 9.2"
@@ -3127,6 +3149,17 @@ tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hell
 file = "src/dtls13/server.rs"
 code = '!listed.any(|ext| ext.extension_type == kind)'
 broken = 'kind != ExtensionType::SignatureAlgorithms && !listed.any(|ext| ext.extension_type == kind)'
+
+[[check]]
+name = "13-server-missing-extension/after-retry"
+what = "It takes a second ClientHello without them"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!listed.any(|ext| ext.extension_type == kind)'
+broken = '!server.hello_retry && !listed.any(|ext| ext.extension_type == kind)'
 
 [[check]]
 name = "13-server-missing-extension/groups"
@@ -3162,6 +3195,17 @@ code = '!client_groups.contains(group)'
 broken = '{ let _ = group; false }'
 
 [[check]]
+name = "13-server-unlisted-group/second"
+what = "Only the first key share is looked at"
+rfc = "RFC 8446, section 4.2.8"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!client_groups.contains(group)'
+broken = '!client_groups.contains(group) && key_shares.first().is_some_and(|first| first.group == *group)'
+
+[[check]]
 name = "13-server-version"
 what = "The server refuses a client without DTLS 1.3"
 rfc = "RFC 8446, section 4.2.1"
@@ -3193,6 +3237,17 @@ tests = ["refusals::dtls13::neither_side_takes_an_extension_twice"]
 file = "src/dtls13/message/client_hello.rs"
 code = 'existing.extension_type == extension.extension_type'
 broken = 'false'
+
+[[check]]
+name = "13-server-version/after-compression"
+what = "Compression comes before the version"
+rfc = "RFC 8446, appendix D.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!supported_versions_ok'
+broken = '!supported_versions_ok && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
 
 [[check]]
 name = "13-server-legacy-cookie"
@@ -3235,8 +3290,41 @@ tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_w
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'retry_cookie.is_some() && server.hello_retry'
-broken = 'retry_cookie.is_some() && server.hello_retry && server.engine.cipher_suite() == Some(selected_cipher_suite)'
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.cipher_suites.iter().any(|suite| server.engine.cipher_suite() == Some(*suite))'
+
+[[check]]
+name = "13-server-late-hello/version"
+what = "It counts if it has no version"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.supported_versions().is_some()'
+
+[[check]]
+name = "13-server-late-hello/compression"
+what = "It counts if it has compression"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
+
+[[check]]
+name = "13-server-late-hello/not-asked"
+what = "It does not count if no cookie was asked for"
+rfc = "RFC 9147, section 5.1"
+tests = ["auto::handshake::auto_client_to_dtls13_server_no_cookie"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.hello_retry && server.engine.config().use_server_cookie() && !has_cookie'
+broken = 'server.hello_retry && !has_cookie'
 
 [[check]]
 name = "13-server-cookie/last-byte"
@@ -3420,6 +3508,61 @@ tests = ["refusals::dtls13::a_client_refuses_a_certificate_with_a_context"]
 file = "src/dtls13/client.rs"
 code = '!certificate.context_range.is_empty()'
 broken = 'false'
+
+[[check]]
+name = "13-certificate-request"
+what = "A client takes a CertificateRequest with an extension of another message"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_certificate_request"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'request.misplaced()'
+broken = 'None::<ExtensionType>'
+
+[[check]]
+name = "13-client-empty-certificate"
+what = "A client signs with an algorithm that the server does not take"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::a_client_without_a_suitable_certificate_sends_an_empty_list"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'schemes.contains(&ours.as_u16().to_be_bytes())'
+broken = '{ let _ = ours; true }'
+
+[[check]]
+name = "13-client-certificate-extension"
+what = "A client takes an extension at a certificate that it did not ask for"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'certificate.check_extensions(&client.defragment_buffer)?;'
+broken = '{}'
+
+[[check]]
+name = "13-server-certificate-context"
+what = "A server takes a certificate with the context of another request"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!certificate.context_range.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-server-certificate-extension"
+what = "A server takes an extension at a certificate that it did not ask for"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'certificate.check_extensions(&server.defragment_buffer)?;'
+broken = '{}'
 
 [[check]]
 name = "13-client-no-certificate"
@@ -4200,6 +4343,17 @@ code = 'self.end_session(ILLEGAL_PARAMETER, error.into())'
 broken = 'error.into()'
 
 [[check]]
+name = "13-alert/no-signature-algorithms"
+what = "A CertificateRequest without signature_algorithms gets another alert"
+rfc = "RFC 8446, section 4.3.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_certificate_request"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'SecurityError::CertificateRequestMissingSignatureAlgorithms'
+broken = 'SecurityError::HrrChangesNothing'
+
+[[check]]
 name = "13-alert/no-key-share"
 what = "A ServerHello without a key share gets another alert"
 rfc = "RFC 8446, section 9.2"
@@ -4207,7 +4361,7 @@ tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hell
 
 [[check.places]]
 file = "src/failure.rs"
-after = 'ServerMissingKeyShare | ClientHelloMissingExtension(_) =>'
+after = '| CertificateRequestMissingSignatureAlgorithms =>'
 code = 'MISSING_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
 

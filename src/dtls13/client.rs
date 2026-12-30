@@ -91,6 +91,9 @@ pub struct Client {
     /// Whether the server requested client authentication
     client_auth_requested: bool,
 
+    /// Whether we can sign as the server wants it
+    can_sign: bool,
+
     /// Saved certificate_request_context from server's CertificateRequest
     cert_request_context: Option<Buf>,
 
@@ -148,6 +151,7 @@ impl Client {
             server_certificates: Vec::with_capacity(3),
             defragment_buffer,
             client_auth_requested: false,
+            can_sign: false,
             cert_request_context: None,
             saved_cookie: None,
             last_now: now,
@@ -199,6 +203,7 @@ impl Client {
             server_certificates: Vec::with_capacity(3),
             defragment_buffer,
             client_auth_requested: false,
+            can_sign: false,
             cert_request_context: None,
             saved_cookie: None,
             last_now: now,
@@ -539,6 +544,7 @@ impl State {
                             &client.extension_data[pub_key_start..pub_key_end],
                         );
                     }
+                    check_length(hybrid.extensions_len())?;
                     hybrid.serialize(body);
                     return Ok(());
                 }
@@ -802,6 +808,17 @@ impl State {
         let Body::CertificateRequest(ref request) = handshake.body else {
             unreachable!()
         };
+        if let Some(kind) = request.misplaced() {
+            return Err(Error::SecurityError(kind.refuse()).into());
+        }
+        // RFC 8446, sections 4.3.2 and 4.4.3
+        let Some(schemes) = request.schemes(&client.defragment_buffer) else {
+            let error = SecurityError::CertificateRequestMissingSignatureAlgorithms;
+            return Err(Error::SecurityError(error).into());
+        };
+        let ours = client.engine.signing_scheme();
+        client.can_sign = ours.is_some_and(|ours| schemes.contains(&ours.as_u16().to_be_bytes()));
+
         let context = request.context(&client.defragment_buffer);
         if !context.is_empty() {
             let mut ctx = client.engine.pop_buffer();
@@ -835,6 +852,8 @@ impl State {
             )
             .into());
         }
+
+        certificate.check_extensions(&client.defragment_buffer)?;
 
         if certificate.certificate_list.is_empty() {
             return Err((Error::CertificateError(
@@ -1033,40 +1052,27 @@ impl State {
         // This clears the old ClientHello flight.
         client.engine.flight_begin(5);
 
-        let has_cert = !client.engine.certificate_der().is_empty();
+        // With nothing that fits, the list is empty, and the server decides what that means (RFC 8446, section
+        // 4.4.2).
+        let has_cert = client.can_sign && !client.engine.certificate_der().is_empty();
+        let context = client.cert_request_context.take().unwrap_or_default();
 
-        if has_cert {
-            let context = client.cert_request_context.as_deref().unwrap_or(&[]);
-            let mut context_copy = ArrayVec::<u8, 255>::new();
-            // unwrap: cert_request_context is u8-length-prefixed, max 255 bytes
-            context_copy.try_extend_from_slice(context).unwrap();
+        client
+            .engine
+            .create_handshake(MessageType::Certificate, |body, engine| {
+                if has_cert {
+                    return handshake_create_certificate(body, engine, &context);
+                }
+                // It came with a length of one byte.
+                body.push(context.len() as u8);
+                body.extend_from_slice(&context);
+                body.extend_from_slice(&[0; 3]);
+                Ok(())
+            })?;
 
-            client
-                .engine
-                .create_handshake(MessageType::Certificate, |body, engine| {
-                    handshake_create_certificate(body, engine, &context_copy)
-                })?;
-
-            Ok(Self::SendCertificateVerify)
-        } else {
-            // No client certificate: send empty Certificate and skip CertificateVerify
-            let context = client.cert_request_context.as_deref().unwrap_or(&[]);
-            let mut context_copy = ArrayVec::<u8, 255>::new();
-            // unwrap: cert_request_context is u8-length-prefixed, max 255 bytes
-            context_copy.try_extend_from_slice(context).unwrap();
-
-            client
-                .engine
-                .create_handshake(MessageType::Certificate, |body, _engine| {
-                    // certificate_request_context
-                    body.push(context_copy.len() as u8);
-                    body.extend_from_slice(&context_copy);
-                    // empty certificate_list (3-byte zero length)
-                    body.extend_from_slice(&[0, 0, 0]);
-                    Ok(())
-                })?;
-
-            Ok(Self::SendFinished)
+        match has_cert {
+            true => Ok(Self::SendCertificateVerify),
+            false => Ok(Self::SendFinished),
         }
     }
 
@@ -1326,6 +1332,7 @@ fn handshake_create_client_hello(
     );
     client_hello.extensions = extensions;
 
+    check_length(client_hello.extensions_len())?;
     client_hello.serialize(&ext_buf, body);
     Ok(())
 }
@@ -1363,6 +1370,15 @@ pub(crate) fn handshake_create_certificate(
     Ok(())
 }
 
+/// The extensions of a ClientHello have a length of two bytes, and the cookie of the server is one of them
+/// (RFC 8446, sections 4.1.2 and 4.2.2).
+fn check_length(extensions_len: usize) -> Result<(), Error> {
+    if extensions_len > usize::from(u16::MAX) {
+        return Err(SecurityError::ClientHelloTooLong.into());
+    }
+    Ok(())
+}
+
 /// Give the error unless a server has selected DTLS 1.3. Another version in `supported_versions` is an
 /// illegal parameter (RFC 8446, section 4.2.1), and without the extension it has an older one.
 fn check_version(
@@ -1382,6 +1398,15 @@ pub(crate) fn handshake_create_certificate_verify(
     engine: &mut Engine,
     context_string: &[u8],
 ) -> Result<(), Error> {
+    let Some(scheme) = engine.signing_scheme() else {
+        let key = engine.signing_key();
+        return Err(Error::CryptoError(
+            crate::CryptoError::UnsupportedSignaturePair {
+                signature: key.algorithm(),
+                hash: key.hash_algorithm(),
+            },
+        ));
+    };
     // Build signed content: 0x20*64 || context_string || transcript_hash
     let mut signed_content = Buf::new();
     signed_content.extend_from_slice(&[0x20u8; 64]);
@@ -1392,7 +1417,6 @@ pub(crate) fn handshake_create_certificate_verify(
 
     // Sign with our private key
     let hash_alg = engine.signing_key().hash_algorithm();
-    let sig_alg = engine.signing_key().algorithm();
 
     let provider = engine.config().crypto_provider();
     let digest = provider.digest(hash_alg, &signed_content)?;
@@ -1401,27 +1425,6 @@ pub(crate) fn handshake_create_certificate_verify(
         .signing_key()
         .sign_digest(&digest, &mut signature)
         .map_err(Error::CryptoError)?;
-
-    // Determine the SignatureScheme from hash_alg + sig_alg
-    let scheme = match (sig_alg, hash_alg) {
-        (crate::types::SignatureAlgorithm::ECDSA, crate::types::HashAlgorithm::SHA256) => {
-            SignatureScheme::ECDSA_SECP256R1_SHA256
-        }
-        (crate::types::SignatureAlgorithm::ECDSA, crate::types::HashAlgorithm::SHA384) => {
-            SignatureScheme::ECDSA_SECP384R1_SHA384
-        }
-        (crate::types::SignatureAlgorithm::RSA, crate::types::HashAlgorithm::SHA256) => {
-            SignatureScheme::RSA_PSS_RSAE_SHA256
-        }
-        _ => {
-            return Err(Error::CryptoError(
-                crate::CryptoError::UnsupportedSignaturePair {
-                    signature: sig_alg,
-                    hash: hash_alg,
-                },
-            ));
-        }
-    };
 
     // Write CertificateVerify: scheme(2) + signature_len(2) + signature
     body.extend_from_slice(&scheme.as_u16().to_be_bytes());

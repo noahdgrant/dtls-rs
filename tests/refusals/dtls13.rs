@@ -283,6 +283,37 @@ fn neither_side_goes_on_without_a_certificate() {
     }
 }
 
+/// RFC 8446, sections 4.3.2, 4.4.2 and 4.4.3: if the server does not take the signature of our key, the client
+/// sends a Certificate message without a certificate, and no CertificateVerify. Then the server decides.
+#[test]
+fn a_client_without_a_suitable_certificate_sends_an_empty_list() {
+    const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+    // The key of our client is for P-256.
+    let (ours, other) = (ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384);
+    for (requested, is_suitable) in [
+        (&[ours][..], true),
+        (&[RSA_PSS_RSAE_SHA256, other, ours], true),
+        (&[other], false),
+        (&[RSA_PSS_RSAE_SHA256], false),
+    ] {
+        for context in [&[][..], &[7, 8]] {
+            let with_context = |body: &mut Vec<u8>| {
+                body.splice(..1, with_len::<1>(context));
+            };
+            let request = Part::Message(CERTIFICATE_REQUEST);
+            let mut peer = honest().alter(request, with_context);
+            peer.requested = requested.to_vec();
+            let session = client(peer);
+            let why = format!("{requested:04x?}: {:?}", session.subject.error);
+            assert!(session.subject.connected, "{why}");
+            let body = [&with_len::<1>(context)[..], &[0, 0, 0]].concat();
+            let empty = [&[CERTIFICATE], &with_len::<3>(&body)[..], &[FINISHED, 0, 0]].concat();
+            let mut sent = session.transcript.windows(empty.len());
+            assert_eq!(sent.any(|bytes| bytes == empty), !is_suitable, "{why}");
+        }
+    }
+}
+
 #[test]
 fn a_client_refuses_a_certificate_with_a_context() {
     let with_context = |body: &mut Vec<u8>| {
@@ -583,7 +614,6 @@ fn the_messages_are_hashed_until_the_handshake_is_complete() {
     }
 }
 
-/// It asks for a key share, and the client leaves it out again.
 /// The hello of a server, and of a client, up to its session ID, which is empty in both.
 const RANDOM_END: usize = 34;
 
@@ -607,6 +637,17 @@ fn key_share_of_no_known_group(body: &mut Vec<u8>) {
     body[len..len + 2].copy_from_slice(&extensions.to_be_bytes());
 }
 
+/// Give the extension of this type one that nobody knows, so that the ClientHello has none of it.
+fn hide_extension(body: &mut [u8], kind: u16) {
+    // Behind the random are two empty fields, one suite, one compression method, and the length.
+    let mut at = RANDOM_END + 10;
+    while body[at..at + 2] != kind.to_be_bytes() {
+        at += 4 + usize::from(u16::from_be_bytes([body[at + 2], body[at + 3]]));
+    }
+    body[at..at + 2].copy_from_slice(&[0xfa, 0xfa]);
+}
+
+/// It asks for a key share of its group, and the client sends the one of a group that nobody knows again.
 #[test]
 fn a_server_asks_for_another_hello_only_once() {
     let hello = Part::Message(CLIENT_HELLO);
@@ -649,15 +690,36 @@ fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
     let kept = server_with_cookie(honest().alter(Part::Message(CLIENT_HELLO), keep));
     assert!(kept.subject.connected);
 
-    // Without the cookie it does not matter which cipher suite it has.
-    for suite in [AES_128_GCM_SHA256, AES_256_GCM_SHA384] {
-        let mut hello = hello.borrow().clone();
+    // Without the cookie it does not matter what else it has.
+    type Change = fn(&mut Vec<u8>);
+    let changes: [(Change, &str); 9] = [
+        (|_| {}, "nothing"),
         // Behind the version, the random, two empty fields and the length
-        hello[38..40].copy_from_slice(&suite.to_be_bytes());
+        (
+            |hello| hello[38..40].copy_from_slice(&AES_256_GCM_SHA384.to_be_bytes()),
+            "another suite",
+        ),
+        (|hello| hello[39] = 0xee, "an unknown suite"),
+        (|hello| hello[41] = 1, "compression"),
+        (
+            |hello| hello.splice(35..36, [1, 7]).for_each(drop),
+            "a cookie of DTLS 1.2",
+        ),
+        (|hello| hide_extension(hello, SUPPORTED_VERSIONS), "version"),
+        (
+            |hello| hide_extension(hello, SIGNATURE_ALGORITHMS),
+            "schemes",
+        ),
+        (|hello| hide_extension(hello, SUPPORTED_GROUPS), "groups"),
+        (|hello| hide_extension(hello, KEY_SHARE), "key share"),
+    ];
+    for (change, why) in changes {
+        let mut hello = hello.borrow().clone();
+        change(&mut hello);
         let mut peer = honest();
         let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello));
         peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
-        assert!(server_with_cookie(peer).subject.connected);
+        assert!(server_with_cookie(peer).subject.connected, "{why}");
     }
 }
 

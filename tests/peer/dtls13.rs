@@ -203,7 +203,7 @@ pub struct Session {
     pub subject: Subject,
     is_client: bool,
     /// What it signs, and Finished, go by the hash of this.
-    transcript: Vec<u8>,
+    pub transcript: Vec<u8>,
     /// The number of our next message.
     pub message_seq: u16,
     messages: Messages,
@@ -300,8 +300,11 @@ impl Session {
             match kind {
                 CERTIFICATE_REQUEST => is_asked = true,
                 CERTIFICATE => {
-                    let mut list = take_with_len::<3>(&mut &body[1..]);
-                    certificate = take_with_len::<3>(&mut list).to_vec();
+                    // Behind the context
+                    let mut list = take_with_len::<3>(&mut &body[1 + usize::from(body[0])..]);
+                    if !list.is_empty() {
+                        certificate = take_with_len::<3>(&mut list).to_vec();
+                    }
                 }
                 CERTIFICATE_VERIFY => {
                     assert!(is_signed(&certificate, &self.signed(context), &body));

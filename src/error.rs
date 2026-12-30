@@ -514,6 +514,8 @@ pub enum SecurityError {
     CipherSuiteChangedAfterRetry(Dtls13CipherSuite),
     /// A HelloRetryRequest asks for nothing that would change the ClientHello.
     HrrChangesNothing,
+    /// The extensions of a ClientHello would be longer than its length field can say.
+    ClientHelloTooLong,
     /// A HelloRetryRequest asks for a key share of a group that the client did not offer, or that it sent a
     /// key share of.
     HrrSelectedWrongGroup(NamedGroup),
@@ -529,6 +531,8 @@ pub enum SecurityError {
     ServerDidNotNegotiateDtls13,
     /// A DTLS 1.3 server did not send a key share.
     ServerMissingKeyShare,
+    /// A DTLS 1.3 CertificateRequest does not say which signatures the server takes.
+    CertificateRequestMissingSignatureAlgorithms,
     /// The server key share group did not match the expected group.
     ServerKeyShareGroupMismatch {
         /// The expected key exchange group.
@@ -1269,6 +1273,7 @@ impl fmt::Display for SecurityError {
             Self::CipherSuiteChangedAfterRetry(suite) => {
                 write!(f, "cipher suite changed after HelloRetryRequest: {suite:?}")
             }
+            Self::ClientHelloTooLong => write!(f, "ClientHello is too long"),
             Self::HrrChangesNothing => write!(f, "HRR changes nothing in the ClientHello"),
             Self::HrrSelectedWrongGroup(group) => {
                 write!(f, "HRR selected a group that it may not: {group:?}")
@@ -1288,6 +1293,9 @@ impl fmt::Display for SecurityError {
             }
             Self::ServerDidNotNegotiateDtls13 => {
                 write!(f, "server did not negotiate DTLS 1.3")
+            }
+            Self::CertificateRequestMissingSignatureAlgorithms => {
+                write!(f, "CertificateRequest lacks signature_algorithms")
             }
             Self::ServerMissingKeyShare => write!(f, "server missing key_share"),
             Self::ServerKeyShareGroupMismatch { expected, actual } => {

@@ -294,6 +294,14 @@ impl HybridClientHello {
         extensions.map(|ext| ext.extension_type.as_u16())
     }
 
+    /// The length of all extensions. [`Self::serialize`] needs one that fits in 16 bits.
+    pub fn extensions_len(&self) -> usize {
+        let extensions = self.extensions.iter();
+        extensions
+            .map(|ext| 4 + ext.extension_data_range.len())
+            .sum()
+    }
+
     /// Serialize the retained offer.
     pub fn serialize(&self, body: &mut Buf) {
         body.extend_from_slice(&0xFEFDu16.to_be_bytes());
@@ -307,12 +315,7 @@ impl HybridClientHello {
         }
         body.extend_from_slice(&[1, 0]); // null compression
 
-        let extensions_len: usize = self
-            .extensions
-            .iter()
-            .map(|ext| 4 + ext.extension_data_range.len())
-            .sum();
-        body.extend_from_slice(&(extensions_len as u16).to_be_bytes());
+        body.extend_from_slice(&(self.extensions_len() as u16).to_be_bytes());
         for ext in &self.extensions {
             ext.serialize(&self.extension_data, body);
         }

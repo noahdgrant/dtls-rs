@@ -112,7 +112,6 @@ impl Handshake {
     /// All that can be wrong with the form of a message shows here, also in its extensions. So one that
     /// this refuses can be dropped as if it never came: no state and no transcript knows of it. What a
     /// message says is for the states.
-    ///
     #[allow(private_interfaces)]
     pub fn from_body(
         msg_type: MessageType,

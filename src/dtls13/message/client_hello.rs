@@ -198,6 +198,14 @@ impl ClientHello {
         self.parsed_extensions.srtp_profiles.as_ref()
     }
 
+    /// The length of all extensions. [`Self::serialize`] needs one that fits in 16 bits.
+    pub fn extensions_len(&self) -> usize {
+        let extensions = self.extensions.iter();
+        extensions
+            .map(|ext| 4 + ext.extension_data_range.len())
+            .sum()
+    }
+
     pub fn serialize(&self, source_buf: &[u8], output: &mut Buf) {
         output.extend_from_slice(&self.legacy_version.as_u16().to_be_bytes());
         self.random.serialize(output);
@@ -215,13 +223,7 @@ impl ClientHello {
         }
 
         if !self.extensions.is_empty() {
-            let mut extensions_len = 0;
-            for ext in &self.extensions {
-                let ext_data = ext.extension_data(source_buf);
-                extensions_len += 4 + ext_data.len();
-            }
-
-            output.extend_from_slice(&(extensions_len as u16).to_be_bytes());
+            output.extend_from_slice(&(self.extensions_len() as u16).to_be_bytes());
 
             for ext in &self.extensions {
                 ext.serialize(source_buf, output);
