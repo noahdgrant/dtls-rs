@@ -89,6 +89,8 @@ pub struct Subject {
     pub close_notify: bool,
     /// The first one. An application may go on after it, and so does this.
     pub error: Option<Error>,
+    /// How many there were.
+    pub errors: usize,
     /// Why it refused a ClientHello and waited for another.
     pub refused: Vec<SecurityError>,
     packets: Vec<Vec<u8>>,
@@ -107,6 +109,7 @@ impl Subject {
             shown: Vec::new(),
             close_notify: false,
             error: None,
+            errors: 0,
             refused: Vec::new(),
             packets: Vec::new(),
             timeout: now.into(),
@@ -166,9 +169,14 @@ impl Subject {
     /// Take what it has to say, and let it do nothing else.
     pub fn take_output(&mut self) {
         let mut buffer = vec![0; 1 << 16];
+        let refused = self.refused.len();
         loop {
             match self.dtls.poll_output(&mut buffer) {
-                Output::Packet(packet) => self.packets.push(packet.to_vec()),
+                Output::Packet(packet) => {
+                    // The alert comes before the event.
+                    assert_eq!(self.refused.len(), refused);
+                    self.packets.push(packet.to_vec());
+                }
                 Output::Connected => self.connected = true,
                 Output::ApplicationData(data) => self.data.push(data.to_vec()),
                 Output::Intermediate(der) => self.show(Shown::Intermediate(der.to_vec())),
@@ -193,6 +201,7 @@ impl Subject {
 
     fn note(&mut self, result: Result<(), Error>) {
         if let Err(error) = result {
+            self.errors += 1;
             self.error.get_or_insert(error);
         }
     }

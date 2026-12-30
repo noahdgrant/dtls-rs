@@ -674,9 +674,13 @@ fn a_server_asks_for_another_hello_only_once() {
 }
 
 /// A server of this version, or of both, that asks for a cookie.
-fn asks_for_cookie(new: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls) -> Subject {
+fn asks_for_cookie(new: New) -> Subject {
+    asks_for_cookie_with(config(), new)
+}
+
+fn asks_for_cookie_with(config: ConfigBuilder, new: New) -> Subject {
     let now = Instant::now();
-    let config = config().use_server_cookie(true).build().expect("config");
+    let config = config.use_server_cookie(true).build().expect("config");
     let certificate = generate_self_signed_certificate().expect("certificate");
     Subject::new(new(Arc::new(config), certificate, now), false, now)
 }
@@ -1163,22 +1167,48 @@ fn a_server_waits_on_after_a_first_hello_that_it_refuses() {
     }
 }
 
+/// Answers share a datagram if there is room.
+#[test]
+fn a_datagram_with_many_wrong_hellos_has_one_datagram_as_its_answer() {
+    let mut hello = first_hello();
+    (wrong_changes()[0].0)(&mut hello);
+    let hellos = (0..10).map(|seq| record(HANDSHAKE, 0, seq, &message(CLIENT_HELLO, 0, &hello)));
+    let datagram = hellos.collect::<Vec<_>>().concat();
+    for new in [Dtls::new_13 as New, Dtls::new_auto] {
+        let mut server = asks_for_cookie(new);
+        server.give(&datagram);
+        let sent = server.take();
+        assert_eq!(sent.len(), 1);
+        let alerts = records(&sent);
+        assert_eq!(alerts.len(), 10);
+        for alert in alerts {
+            assert_eq!((alert[0], &alert[RECORD_HEADER..]), (ALERT, &[2, 40][..]));
+        }
+        let session = Session::connect(honest(), server);
+        assert!(session.subject.connected);
+    }
+}
+
 /// Of many that the application did not ask for, it gets the last, and as many alerts as may wait.
 #[test]
 fn a_server_keeps_only_the_last_reason_why_it_refused_a_hello() {
     let first = first_hello();
     for new in [Dtls::new_13 as New, Dtls::new_auto] {
-        let mut server = asks_for_cookie(new);
+        // Room for 13 alerts in a datagram
+        let mut server = asks_for_cookie_with(config().mtu(200), new);
         let changes = wrong_changes();
-        for seq in 0..30 {
+        for seq in 0..150 {
             let mut hello = first.clone();
-            (changes[if seq < 29 { 0 } else { 1 }].0)(&mut hello);
+            (changes[if seq < 149 { 0 } else { 1 }].0)(&mut hello);
             let hello = record(HANDSHAKE, 0, seq, &message(CLIENT_HELLO, 0, &hello));
             assert_eq!(server.dtls.handle_packet(&hello), Ok(()));
         }
         server.take_output();
         let sent = server.take();
         assert_eq!(sent.len(), 10, "max_queue_tx");
+        assert!(sent.iter().all(|sent| sent.len() <= 200), "mtu");
+        let sent = records(&sent);
+        assert_eq!(sent.len(), 130);
         for (number, sent) in sent.iter().enumerate() {
             assert_eq!(sent[5..11], (number as u64).to_be_bytes()[2..]);
         }

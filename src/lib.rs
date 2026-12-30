@@ -128,6 +128,7 @@
 //! - `KeyingMaterial(KeyingMaterial, SrtpProfile)`: DTLS‑SRTP export
 //! - `ApplicationData(&[u8])`: plaintext received from peer
 //! - `CloseNotify`: peer sent a `close_notify` alert (graceful shutdown)
+//! - `HelloRefused(SecurityError)`: a ClientHello was refused, and the server waits for another
 //!
 //! `Dtls::poll_alert` gives the alerts of the peer, also those that end nothing. Those that anyone can
 //! forge end no handshake, unless `ConfigBuilder::ignore_unprotected_alerts` is false.
@@ -943,8 +944,10 @@ impl Dtls {
     /// Refresh the logical clock with [`Self::handle_timeout`] before receiving
     /// packets at a new instant, even if no advertised timer is due. A server's
     /// overall handshake deadline starts at that time when the first structurally
-    /// valid ClientHello fragment is accepted. Later body validation failures do
-    /// not reset this peer's deadline. Unrelated input does not start the deadline.
+    /// valid ClientHello fragment is accepted. For a server that asks for cookies it
+    /// starts again until a client has shown its cookie, see
+    /// [`ConfigBuilder::handshake_timeout`]. After that, or without cookies, nothing
+    /// resets it. Unrelated input does not start the deadline.
     ///
     /// A client of one version drops everything that comes before its first [`Self::handle_timeout`], as
     /// that is what starts the handshake. One of [`Self::new_auto`] that offers both versions has its
@@ -1306,7 +1309,8 @@ pub enum Output<'a> {
     /// yet, so this says nothing about whoever has that. An application that logs these should limit
     /// how often.
     ///
-    /// Only the last one is kept until it is polled.
+    /// Only the last one is kept until it is polled. A server of both versions that goes on with DTLS 1.2
+    /// drops it, with the alerts that wait. So poll until [`Output::Timeout`] after each datagram.
     HelloRefused(SecurityError),
 }
 

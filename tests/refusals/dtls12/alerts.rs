@@ -571,6 +571,36 @@ fn an_alert_before_the_cookie_is_smaller_than_the_hello() {
     }
 }
 
+/// Answers share a datagram if there is room.
+#[test]
+fn a_datagram_with_many_wrong_hellos_has_one_datagram_as_its_answer() {
+    let mut hello = first_hello();
+    hello[RECORD_HEADER + MESSAGE_HEADER + 1] = 0xff;
+    let mut server = server_that_asks();
+    server.give(&hello.repeat(10));
+    let sent = server.take();
+    assert_eq!(sent.len(), 1);
+    let alert = &sent[0][..RECORD_HEADER + 2];
+    assert_eq!(alert[RECORD_HEADER..], [2, PROTOCOL_VERSION]);
+    assert_eq!(sent[0], alert.repeat(10));
+    assert_connected(&mut Session::connect(honest(), server));
+}
+
+/// RFC 5246, appendix E.1: the client has no later version, and may drop a record of one.
+#[test]
+fn a_client_of_dtls_10_gets_its_alert_in_a_record_of_that() {
+    let mut hello = first_hello();
+    hello[RECORD_HEADER + MESSAGE_HEADER + 1] = 0xff;
+    for asks in [false, true] {
+        let mut server = with_certificate(config().use_server_cookie(asks), false);
+        server.give(&hello);
+        let sent = server.take();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][..3], [ALERT, 0xfe, 0xff]);
+        assert_eq!(sent[0][RECORD_HEADER..], [2, PROTOCOL_VERSION]);
+    }
+}
+
 /// RFC 6347, section 4.2.1: there is no state for a client without its cookie, so there is no handshake that
 /// its hello could end.
 #[test]
@@ -609,15 +639,21 @@ fn a_server_waits_on_after_a_first_hello_that_it_refuses() {
         }
     }
     // Of many that the application did not ask for, it gets the last, and as many alerts as may wait.
-    let mut server = server_that_asks();
-    for at in 0..30 {
-        let (at, value, ..) = refused[if at < 29 { 0 } else { 1 }];
+    // There is room for 13 in a datagram.
+    let small = config().use_server_cookie(true).mtu(200);
+    let mut server = with_certificate(small, false);
+    for at in 0..150 {
+        let (at, value, ..) = refused[if at < 149 { 0 } else { 1 }];
         let mut wrong = hello.clone();
         wrong[at] = value;
         assert_eq!(server.dtls.handle_packet(&wrong), Ok(()));
     }
     server.take_output();
-    assert_eq!(server.take().len(), 10, "max_queue_tx");
+    let sent = server.take();
+    assert_eq!(sent.len(), 10, "max_queue_tx");
+    for sent in sent {
+        assert_eq!(sent.len(), 13 * (RECORD_HEADER + 2));
+    }
     server.assert_waits_after(&refused[1].2, "the last");
     assert_connected(&mut Session::connect(honest(), server));
 }

@@ -352,6 +352,59 @@ code = 'self.len() < config.max_queue_tx()'
 broken = 'true'
 
 [[check]]
+name = "12-server-refused-hello/shared"
+what = "Each alert for a wrong hello has a datagram of its own"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "refusals::dtls12::alerts::a_datagram_with_many_wrong_hellos_has_one_datagram_as_its_answer",
+  "refusals::dtls13::a_datagram_with_many_wrong_hellos_has_one_datagram_as_its_answer",
+]
+
+[[check.places]]
+file = "src/queue.rs"
+after = 'pub fn push_answer'
+code = 'answer.len() <= room'
+broken = 'answer.len() <= room && false'
+
+[[check]]
+name = "12-server-refused-hello/mtu"
+what = "The alerts for wrong hellos make a datagram that is too large"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "refusals::dtls12::alerts::a_server_waits_on_after_a_first_hello_that_it_refuses",
+  "refusals::dtls13::a_server_keeps_only_the_last_reason_why_it_refused_a_hello",
+]
+
+[[check.places]]
+file = "src/queue.rs"
+after = 'pub fn push_answer'
+code = 'answer.len() <= room'
+broken = 'answer.len() <= room || true'
+
+[[check]]
+name = "12-server-refused-hello/order"
+what = "The application knows that a hello was refused before the alert goes"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_waits_on_after_a_first_hello_that_it_refuses"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'self.engine.poll_output(buf, self.last_now)'
+broken = 'match self.refused.take() { Some(error) => Output::HelloRefused(error), None => self.engine.poll_output(buf, self.last_now) }'
+
+[[check]]
+name = "12-server-refused-hello/version"
+what = "A client of DTLS 1.0 gets its alert in a record of DTLS 1.2"
+rfc = "RFC 5246, appendix E.1"
+tests = ["refusals::dtls12::alerts::a_client_of_dtls_10_gets_its_alert_in_a_record_of_that"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'let Some(error) = ch.refusal()'
+code = 'server.engine.abort();'
+broken = ''
+
+[[check]]
 name = "12-server-refused-hello/kept"
 what = "A hello that was refused stays in the transcript"
 rfc = "RFC 6347, section 4.2.1"
@@ -3878,6 +3931,29 @@ file = "src/dtls13/server.rs"
 after = 'let awaited_cookie'
 code = 'server.engine.restart_handshake(server.last_now);'
 broken = ''
+
+[[check]]
+name = "13-server-late-hello/order"
+what = "The application knows that a hello was refused before the alert goes"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_waits_on_after_a_first_hello_that_it_refuses"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'self.engine.poll_output(buf, self.last_now)'
+broken = 'match self.refused.take() { Some(error) => Output::HelloRefused(error), None => self.engine.poll_output(buf, self.last_now) }'
+
+[[check]]
+name = "13-server-late-hello/time-of-ended"
+what = "A session that has ended runs out of time"
+rfc = "RFC 8446, section 6"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'let awaited_cookie'
+code = '!server.engine.has_ended()'
+broken = 'true'
 
 [[check]]
 name = "13-server-late-hello/time-of-unread"

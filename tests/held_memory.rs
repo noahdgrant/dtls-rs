@@ -729,7 +729,8 @@ fn a_server_keeps_nothing_of_the_hellos_that_it_refuses() {
         ) {
             continue;
         }
-        let mut server = waiting(endpoint, Config::builder());
+        // Room for four alerts in a datagram
+        let mut server = waiting(endpoint, Config::builder().mtu(64));
         let mut give = |seqs: std::ops::Range<u32>| {
             for seq in seqs {
                 let message = message(CLIENT_HELLO, hello.len() as u32, 0, 0, &hello);
@@ -739,8 +740,8 @@ fn a_server_keeps_nothing_of_the_hellos_that_it_refuses() {
             HELD.get()
         };
         // By then as many alerts wait as there may be.
-        let before = give(0..20);
-        assert_eq!(give(20..200), before, "{endpoint:?}");
+        let before = give(0..50);
+        assert_eq!(give(50..200), before, "{endpoint:?}");
         let mut refused = 0;
         let mut buffer = [0; 2048];
         loop {

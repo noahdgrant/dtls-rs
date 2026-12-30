@@ -50,6 +50,7 @@ fn assert_told(mut session: Session, epoch: u16, description: u8, why: &str) {
     }
     assert!(session.subject.take().is_empty(), "{why}");
     assert!(session.subject.dtls.is_closed(), "{why}");
+    assert_eq!(session.subject.errors, 1, "{why}");
 }
 
 fn client_with(config: ConfigBuilder, peer: Peer) -> Session {
@@ -426,6 +427,11 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
             |body| hide_extension(body, SIGNATURE_ALGORITHMS),
             MISSING_EXTENSION,
             "no signature algorithms after a retry",
+        ),
+        (
+            damage_share,
+            ILLEGAL_PARAMETER,
+            "a key share that is no key after a retry",
         ),
     ] {
         assert_told(server_with_cookie(second(change)), PLAINTEXT, alert, why);

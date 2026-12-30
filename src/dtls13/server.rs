@@ -508,7 +508,9 @@ impl State {
             Err(InternalError::Fatal(Error::Dtls12Fallback)) => self.take_hello_of_12(server, seq),
             next => next,
         };
-        if awaited_cookie && !matches!(next, Err(InternalError::Transient(_))) {
+        // One that ends the session has ended its time too.
+        let goes_on = !server.engine.has_ended();
+        if awaited_cookie && goes_on && !matches!(next, Err(InternalError::Transient(_))) {
             server.engine.restart_handshake(server.last_now);
         }
         match next {

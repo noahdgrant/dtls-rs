@@ -67,9 +67,13 @@ impl QueueTx {
         self.begins_datagram = false;
     }
 
-    /// Add a datagram that no timer sends again. Without room it is like one that is lost.
+    /// Add a record that no timer sends again. Before there is a handshake nothing but such answers waits, and
+    /// they share a datagram if there is room. Without any room it is like one that is lost.
     pub fn push_answer(&mut self, answer: &[u8], config: &Config) {
-        if self.len() < config.max_queue_tx() {
+        let fits = self.room(config).is_some_and(|room| answer.len() <= room);
+        if let Some(last) = self.back_mut().filter(|_| fits) {
+            last.extend_from_slice(answer);
+        } else if self.len() < config.max_queue_tx() {
             self.push(answer.to_buf());
         }
     }
