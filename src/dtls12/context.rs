@@ -355,11 +355,6 @@ impl CryptoContext {
         self.encrypt_then_mac = encrypt_then_mac;
     }
 
-    #[cfg(feature = "cbc")]
-    pub fn encrypt_then_mac(&self) -> bool {
-        self.encrypt_then_mac
-    }
-
     /// Our certificates and raw public keys. `None` in PSK-only mode.
     pub fn certificate_auth(&self) -> Option<&CertificateAuth> {
         match &self.auth {

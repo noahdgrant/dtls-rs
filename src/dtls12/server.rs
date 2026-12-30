@@ -16,6 +16,7 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::mem;
 use core::ops::Range;
 
 use arrayvec::ArrayVec;
@@ -40,10 +41,11 @@ use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgor
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
+use crate::failure::ILLEGAL_PARAMETER;
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, Credentials, Error, InternalError, Output, SeededRng};
+use crate::{Config, Credentials, CryptoError, Error, Output, SeededRng};
 
 /// Length of the random dummy PSK used when identity resolution fails.
 /// Fixed so handshake timing does not leak the failure, and long enough
@@ -59,20 +61,8 @@ pub struct Server {
     /// Engine in common between server and client.
     engine: Engine,
 
-    /// Random unique data (with gmt timestamp). Used for signature checks.
-    random: Option<Random>,
-
-    /// SessionId we provide to the client (unused/resumption not implemented).
-    session_id: Option<SessionId>,
-
-    /// Cookie secret for HMAC, drawn per-server instance
-    cookie_secret: Option<[u8; 32]>,
-
     /// Storage for extension data
     extension_data: Buf,
-
-    /// The negotiated SRTP profile (if any)
-    negotiated_srtp_profile: Option<SrtpProfile>,
 
     /// Client's offered supported_groups (if any)
     client_supported_groups: Option<NamedGroupVec>,
@@ -83,41 +73,17 @@ pub struct Server {
     /// The name of the server that the client wants, if it said so
     server_name: Option<String>,
 
-    /// Whether this server has DTLS 1.3 too, which its random then says
-    has_dtls13: bool,
-
     /// Client random. Set by ClientHello.
     client_random: Option<Random>,
-
-    /// The types of certificate or key to tell the client in our ServerHello
-    certificate_types: SelectedTypes,
-
-    /// Whether our ServerHello has `renegotiation_info`
-    renegotiation_info: bool,
-
-    /// Whether our ServerHello has `ec_point_formats`
-    point_formats: bool,
 
     /// Client certificates, or its raw public key
     client_certificates: Vec<Buf>,
 
-    /// What the verifier calls the client
+    /// What the verifier calls the client, until it has shown its private key
     peer_name: Option<String>,
-
-    /// The identity of the client's pre-shared key, if there is a key for it
-    psk_identity: Option<Vec<u8>>,
 
     /// Buffer for defragmenting handshakes
     defragment_buffer: Buf,
-
-    /// Whether the PSK identity resolved to a real key.
-    ///
-    /// `None` until the PSK ClientKeyExchange is processed. Non-PSK handshakes
-    /// leave this `None` and the Finished check skips the PSK branch entirely.
-    /// Defaulting to `None` (rather than `true`) means a future refactor that
-    /// forgets to set it in the PSK path fails closed instead of silently
-    /// bypassing identity validation.
-    psk_valid: Option<bool>,
 
     /// The last now we seen
     last_now: Instant,
@@ -129,25 +95,168 @@ pub struct Server {
     queued_data: Vec<Buf>,
 }
 
-/// Current state of the server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the server is at. A step takes its state by value and gives the next one, so a handshake that has
+/// failed has no state to go on with.
 enum State {
-    AwaitClientHello,
-    SendServerHello,
+    AwaitHello(AwaitHello),
+    AwaitKeyExchange(AwaitKeyExchange),
+    /// With a cipher suite that has a certificate or a raw public key
+    WithCertificate(Hs, CertificateStep),
+    AwaitCertificateVerify(AwaitCertificateVerify),
+    AwaitFinished(AwaitFinished),
+    Finishing(Finishing),
+    Open(Authenticated),
+    /// With what is known of the client, if the handshake was complete
+    Closed(Option<Authenticated>),
+}
+
+/// What comes of a step.
+enum Step {
+    /// The next state may have something to do at once.
+    Ready(State),
+    /// Nothing more happens before something else has come.
+    Waiting(State),
+}
+
+/// Why the handshake ends.
+struct Failure {
+    error: Error,
+    /// The alert for the client, where the place that fails knows it better than the table of errors
+    alert: Option<u8>,
+}
+
+/// Nothing of a client has been taken yet.
+struct AwaitHello {
+    /// Ours. Drawn when it is needed first
+    random: Option<Random>,
+    /// Cookie secret for HMAC, drawn per-server instance
+    cookie_secret: Option<[u8; 32]>,
+    /// Whether this server has DTLS 1.3 too, which its random then says
+    has_dtls13: bool,
+}
+
+/// What the hellos have settled.
+struct Hs {
+    suite: Dtls12CipherSuite,
+    client_random: Random,
+    server_random: Random,
+    srtp_profile: Option<SrtpProfile>,
+}
+
+/// What only our ServerHello says.
+struct Answer {
+    certificate_types: SelectedTypes,
+    encrypt_then_mac: bool,
+    renegotiation_info: bool,
+    point_formats: bool,
+}
+
+/// How a pre-shared key makes the secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exchange {
+    Psk,
+    EcdhePsk,
+}
+
+/// Our flight with a pre-shared key has gone.
+struct AwaitKeyExchange {
+    hs: Hs,
+    exchange: Exchange,
+}
+
+/// The client has named its key, and nobody has looked for it yet.
+struct NeedsPsk {
+    hs: Hs,
+    identity: Range<usize>,
+    /// The share of the client, with ECDHE
+    public_key: Option<Range<usize>>,
+}
+
+/// The master secret is there, and the keys are made of it. The secret itself is with the cryptography that
+/// a client has too.
+struct Master(());
+
+/// The client has shown a certificate or a raw public key that was accepted, and not yet that it has the
+/// private key.
+struct AwaitCertificateVerify {
+    hs: Hs,
+    master: Master,
+}
+
+/// Who the client says it is. It counts for nothing without [`RightFinished`].
+enum Claim {
+    /// It has named a key that we know.
+    Psk(Vec<u8>),
+    /// It has named one that we do not know.
+    UnknownPsk,
+    /// It has the private key of a certificate or a raw public key that was accepted. With what the
+    /// verifier calls it.
+    Certificate(Option<String>),
+    /// We have not asked.
+    NotAsked,
+}
+
+/// The Finished of the client is over the same handshake and by the same master secret as ours. Only
+/// [`check_finished`] makes one.
+struct RightFinished(());
+
+/// There are keys, and all that is left to come is ChangeCipherSpec and Finished.
+struct AwaitFinished {
+    hs: Hs,
+    master: Master,
+    claim: Claim,
+    /// Whether ChangeCipherSpec has come, so that only what is protected is read
+    reads_protected: bool,
+}
+
+/// All of the client is right. The handshake is over once our last flight is made.
+struct Finishing {
+    hs: Hs,
+    client: Authenticated,
+}
+
+/// Who the client is. Only [`Claim::settle`] makes one.
+struct Authenticated {
+    psk_identity: Option<Vec<u8>>,
+    name: Option<String>,
+}
+
+/// Where a handshake with a certificate is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CertificateStep {
     SendCertificate,
     SendServerKeyExchange,
     SendCertificateRequest,
     SendServerHelloDone,
     AwaitCertificate,
     AwaitClientKeyExchange,
-    AwaitCertificateVerify,
-    AwaitChangeCipherSpec,
-    AwaitFinished,
-    SendChangeCipherSpec,
-    SendFinished,
-    CompleteHandshake,
-    AwaitApplicationData,
-    Closed,
+}
+
+impl<E: Into<Error>> From<E> for Failure {
+    fn from(error: E) -> Self {
+        Failure {
+            error: error.into(),
+            alert: None,
+        }
+    }
+}
+
+impl Failure {
+    fn with_alert(alert: u8, error: impl Into<Error>) -> Self {
+        Failure {
+            error: error.into(),
+            alert: Some(alert),
+        }
+    }
+
+    /// The key exchange cannot go on. A share that is no key is the fault of the peer (RFC 8422, section
+    /// 5.11), and the same error is of its certificate elsewhere.
+    fn of_key_share(error: CryptoError) -> Self {
+        match error {
+            CryptoError::InvalidPublicKey(_) => Self::with_alert(ILLEGAL_PARAMETER, error),
+            _ => error.into(),
+        }
+    }
 }
 
 impl Server {
@@ -185,26 +294,20 @@ impl Server {
         let defragment_buffer = Buf::new();
 
         Server {
-            state: State::AwaitClientHello,
+            state: State::AwaitHello(AwaitHello {
+                random: None,
+                cookie_secret,
+                has_dtls13: false,
+            }),
             engine,
-            random: None,
-            session_id: None,
-            cookie_secret,
             extension_data,
-            negotiated_srtp_profile: None,
             client_supported_groups: None,
             client_signature_algorithms: None,
-            has_dtls13: false,
             client_random: None,
             server_name: None,
-            certificate_types: SelectedTypes::default(),
-            renegotiation_info: false,
-            point_formats: false,
             client_certificates: Vec::with_capacity(3),
             peer_name: None,
-            psk_identity: None,
             defragment_buffer,
-            psk_valid: None,
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
@@ -226,7 +329,9 @@ impl Server {
 
     /// Whether this server, which takes DTLS 1.2, has 1.3 too. To be said before anything else happens.
     pub fn set_has_dtls13(&mut self, has_dtls13: bool) {
-        self.has_dtls13 = has_dtls13;
+        if let State::AwaitHello(state) = &mut self.state {
+            state.has_dtls13 = has_dtls13;
+        }
     }
 
     pub fn set_handshake_deadline(&mut self, deadline: Timeout) {
@@ -243,25 +348,31 @@ impl Server {
     }
 
     pub fn is_closing(&self) -> bool {
-        self.state == State::Closed && !self.is_closed()
+        matches!(self.state, State::Closed(_)) && !self.is_closed()
     }
 
     pub fn is_closed(&self) -> bool {
-        self.state == State::Closed
+        matches!(self.state, State::Closed(_))
             && self.local_events.is_empty()
             && !self.engine.has_pending_close_output()
     }
 
+    /// The client, once it has proved who it is. It stays known after the session.
+    fn authenticated(&self) -> Option<&Authenticated> {
+        match &self.state {
+            State::Open(client) | State::Closed(Some(client)) => Some(client),
+            _ => None,
+        }
+    }
+
     /// What the verifier calls the peer, once the peer has proved who it is.
     pub fn peer_name(&self) -> Option<&str> {
-        let name = self.peer_name.as_deref();
-        name.filter(|_| self.engine.is_established())
+        self.authenticated()?.name.as_deref()
     }
 
     /// The identity of the client's pre-shared key, once the client has proved that it has the key.
     pub fn peer_psk_identity(&self) -> Option<&[u8]> {
-        let identity = self.psk_identity.as_deref();
-        identity.filter(|_| self.engine.is_established())
+        self.authenticated()?.psk_identity.as_deref()
     }
 
     /// The random of the client, once its hello was taken.
@@ -276,7 +387,7 @@ impl Server {
         now: Instant,
     ) -> Result<(), Error> {
         let not_taken = Error::InvalidState(crate::InvalidStateError::ClientHelloNotTaken);
-        if self.state != State::AwaitClientHello || self.engine.has_input() {
+        if !matches!(self.state, State::AwaitHello(_)) || self.engine.has_input() {
             return Err(not_taken);
         }
         self.handle_timeout(now)?;
@@ -284,7 +395,7 @@ impl Server {
         self.engine
             .continue_after_verify_requests(hello.message_seq());
         self.handle_packet(hello.record())?;
-        if self.state == State::AwaitClientHello {
+        if matches!(self.state, State::AwaitHello(_)) {
             return Err(not_taken);
         }
         Ok(())
@@ -302,9 +413,22 @@ impl Server {
     fn end_if_failed(&mut self, result: Result<(), Error>) -> Result<(), Error> {
         let result = result.map_err(|error| self.engine.fail(error));
         if self.engine.has_ended() {
-            self.state = State::Closed;
+            self.end();
         }
         result
+    }
+
+    fn end(&mut self) {
+        self.state = match self.take_state() {
+            State::Open(client) => State::Closed(Some(client)),
+            State::Closed(client) => State::Closed(client),
+            _ => State::Closed(None),
+        };
+    }
+
+    /// Without its state, the session is closed until it gets the next one.
+    fn take_state(&mut self) -> State {
+        mem::replace(&mut self.state, State::Closed(None))
     }
 
     fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
@@ -340,7 +464,7 @@ impl Server {
         match self.engine.poll_output(buf, self.last_now) {
             // There is room now for what is left.
             Output::Timeout(_)
-                if self.state == State::AwaitApplicationData && !self.queued_data.is_empty() =>
+                if matches!(self.state, State::Open(_)) && !self.queued_data.is_empty() =>
             {
                 Output::Timeout(self.last_now)
             }
@@ -364,9 +488,12 @@ impl Server {
     }
 
     fn ensure_random(&mut self) -> Result<(), Error> {
-        if self.random.is_none() {
+        let State::AwaitHello(state) = &mut self.state else {
+            return Ok(());
+        };
+        if state.random.is_none() {
             let rng = &mut self.engine.rng;
-            self.random = Some(match self.has_dtls13 {
+            state.random = Some(match state.has_dtls13 {
                 true => Random::with_downgrade(rng)?,
                 false => Random::new_with_time(self.last_now, rng)?,
             });
@@ -376,7 +503,7 @@ impl Server {
 
     /// Send application data when the server is in the Running state
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed(_)) {
             return Err(Error::ConnectionClosed);
         }
 
@@ -384,7 +511,7 @@ impl Server {
             return Err(Error::RecordTooLarge);
         }
 
-        if self.state != State::AwaitApplicationData {
+        if !matches!(self.state, State::Open(_)) {
             self.queued_data.push(data.to_buf());
             return Ok(());
         }
@@ -395,12 +522,12 @@ impl Server {
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     pub fn close(&mut self) -> Result<(), Error> {
-        if self.state == State::Closed {
+        if matches!(self.state, State::Closed(_)) {
             return Ok(());
         }
-        if self.state != State::AwaitApplicationData {
+        if !matches!(self.state, State::Open(_)) {
             self.engine.abort();
-            self.state = State::Closed;
+            self.end();
             return Ok(());
         }
         self.engine.send_queued_data(&mut self.queued_data)?;
@@ -409,7 +536,7 @@ impl Server {
             body.push(0); // description: close_notify
         })?;
         self.engine.note_closed();
-        self.state = State::Closed;
+        self.end();
         Ok(())
     }
 
@@ -421,74 +548,108 @@ impl Server {
 
     fn run_states(&mut self) -> Result<(), Error> {
         loop {
-            let prev_state = self.state;
-
-            let new_state = match prev_state.make_progress(self) {
-                Ok(state) => state,
-                Err(e) => return e.into_public_error().map_or(Ok(()), Err),
+            let before = self.state.name();
+            let is_ready = match self.take_state() {
+                // These two stay as they are if there is no room to send.
+                State::Finishing(state) => {
+                    if let Err(error) = self.engine.send_flight() {
+                        self.state = State::Finishing(state);
+                        return Err(error);
+                    }
+                    self.state = State::Open(state.complete(self));
+                    true
+                }
+                State::Open(client) => {
+                    self.state = State::Open(client);
+                    return self.serve_application();
+                }
+                State::Closed(client) => {
+                    self.state = State::Closed(client);
+                    return Ok(());
+                }
+                state => match state.next(self) {
+                    Ok(Step::Ready(state)) => {
+                        self.state = state;
+                        true
+                    }
+                    Ok(Step::Waiting(state)) => {
+                        self.state = state;
+                        false
+                    }
+                    Err(Failure { error, alert: None }) => return Err(error),
+                    Err(Failure {
+                        error,
+                        alert: Some(alert),
+                    }) => return Err(self.engine.end_session(alert, error)),
+                },
             };
-            if prev_state != new_state {
-                self.state = new_state;
-                trace!("{:?} -> {:?}", prev_state, new_state);
-            } else {
-                break;
+            if !is_ready {
+                return Ok(());
             }
+            trace!("{} -> {}", before, self.state.name());
         }
-        Ok(())
+    }
+
+    /// The handshake is over.
+    fn serve_application(&mut self) -> Result<(), Error> {
+        if self.engine.close_notify_received() {
+            // RFC 5246 §7.2.1: respond with a reciprocal close_notify and
+            // close down immediately, discarding any pending writes.
+            self.engine.discard_pending_writes()?;
+            self.engine.create_record(ContentType::Alert, 1, |body| {
+                body.push(1); // level: warning
+                body.push(0); // description: close_notify
+            })?;
+            self.engine.note_closed();
+            self.end();
+            return Ok(());
+        }
+
+        // Now send any application data that was queued before we were connected.
+        match self.engine.send_queued_data(&mut self.queued_data) {
+            // The rest goes once there is room.
+            Ok(()) | Err(Error::TransmitQueueFull) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
 impl State {
     fn name(&self) -> &'static str {
         match self {
-            State::AwaitClientHello => "AwaitClientHello",
-            State::SendServerHello => "SendServerHello",
-            State::SendCertificate => "SendCertificate",
-            State::SendServerKeyExchange => "SendServerKeyExchange",
-            State::SendCertificateRequest => "SendCertificateRequest",
-            State::SendServerHelloDone => "SendServerHelloDone",
-            State::AwaitCertificate => "AwaitCertificate",
-            State::AwaitClientKeyExchange => "AwaitClientKeyExchange",
-            State::AwaitCertificateVerify => "AwaitCertificateVerify",
-            State::AwaitChangeCipherSpec => "AwaitChangeCipherSpec",
-            State::AwaitFinished => "AwaitFinished",
-            State::SendChangeCipherSpec => "SendChangeCipherSpec",
-            State::SendFinished => "SendFinished",
-            State::CompleteHandshake => "CompleteHandshake",
-            State::AwaitApplicationData => "AwaitApplicationData",
-            State::Closed => "Closed",
+            State::AwaitHello(_) => "AwaitClientHello",
+            State::AwaitKeyExchange(_) => "AwaitClientKeyExchange",
+            State::WithCertificate(_, step) => step.name(),
+            State::AwaitCertificateVerify(_) => "AwaitCertificateVerify",
+            State::AwaitFinished(state) if !state.reads_protected => "AwaitChangeCipherSpec",
+            State::AwaitFinished(_) => "AwaitFinished",
+            State::Finishing(_) => "CompleteHandshake",
+            State::Open(_) => "AwaitApplicationData",
+            State::Closed(_) => "Closed",
         }
     }
 
-    fn make_progress(self, server: &mut Server) -> Result<Self, InternalError> {
+    fn next(self, server: &mut Server) -> Result<Step, Failure> {
         match self {
-            State::AwaitClientHello => self.await_client_hello(server),
-            State::SendServerHello => self.send_server_hello(server),
-            State::SendCertificate => self.send_certificate(server),
-            State::SendServerKeyExchange => self.send_server_key_exchange(server),
-            State::SendCertificateRequest => self.send_certificate_request(server),
-            State::SendServerHelloDone => self.send_server_hello_done(server),
-            State::AwaitCertificate => self.await_certificate(server),
-            State::AwaitClientKeyExchange => self.await_client_key_exchange(server),
-            State::AwaitCertificateVerify => self.await_certificate_verify(server),
-            State::AwaitChangeCipherSpec => self.await_change_cipher_spec(server),
-            State::AwaitFinished => self.await_finished(server),
-            State::SendChangeCipherSpec => self.send_change_cipher_spec(server),
-            State::SendFinished => self.send_finished(server),
-            State::CompleteHandshake => self.complete_handshake(server),
-            State::AwaitApplicationData => self.await_application_data(server),
-            State::Closed => Ok(self),
+            State::AwaitHello(state) => state.next(server),
+            State::AwaitKeyExchange(state) => state.next(server),
+            State::WithCertificate(hs, step) => step.next(hs, server),
+            State::AwaitCertificateVerify(state) => state.next(server),
+            State::AwaitFinished(state) => state.next(server),
+            State::Finishing(_) | State::Open(_) | State::Closed(_) => Ok(Step::Waiting(self)),
         }
     }
+}
 
-    fn await_client_hello(self, server: &mut Server) -> Result<Self, InternalError> {
+impl AwaitHello {
+    #[inline(never)]
+    fn next(mut self, server: &mut Server) -> Result<Step, Failure> {
         let maybe = server
             .engine
             .next_handshake(MessageType::ClientHello, &mut server.defragment_buffer)?;
 
         let Some(handshake) = maybe else {
-            // Stay in same state
-            return Ok(self);
+            return Ok(Step::Waiting(State::AwaitHello(self)));
         };
 
         let Body::ClientHello(ch) = handshake.body else {
@@ -500,15 +661,13 @@ impl State {
         if let Some(version) = ch.version_without_dtls12() {
             server.engine.abort_with_version(version);
             let error = crate::SecurityError::UnsupportedClientVersion(version);
-            return Err(Error::SecurityError(error).into());
+            return Err(error.into());
         }
 
         // Enforce Null compression only (client must offer it)
         let has_null = ch.compression_methods.contains(&CompressionMethod::Null);
         if !has_null {
-            return Err(
-                Error::SecurityError(crate::SecurityError::UnsupportedClientCompression).into(),
-            );
+            return Err(crate::SecurityError::UnsupportedClientCompression.into());
         }
 
         trace!(
@@ -523,7 +682,7 @@ impl State {
         let message_seq = handshake.header.message_seq;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
         let retry_cookie = if needs_cookie {
-            let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine.rng)?;
+            let secret = server_cookie_secret(&mut self.cookie_secret, &mut server.engine.rng)?;
             let body = &server.defragment_buffer;
             // This server has one client, and does not know its address.
             if verify_cookie(hmac_provider, &secret, &[], body, &ch.cookie) {
@@ -542,7 +701,7 @@ impl State {
             // message MUST be set to DTLS 1.0
             let request = HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie);
             server.engine.send_verify_request(message_seq, &request)?;
-            return Ok(self);
+            return Ok(Step::Waiting(State::AwaitHello(self)));
         }
 
         trace!("Accepted ClientHello cookie; proceeding with handshake");
@@ -551,7 +710,7 @@ impl State {
 
         if ch.lacks_uncompressed_points() {
             let error = crate::SecurityError::UncompressedPointFormatMissing;
-            return Err(Error::SecurityError(error).into());
+            return Err(error.into());
         }
 
         // Suites that do an ECDHE exchange are only usable with a group in common
@@ -593,35 +752,36 @@ impl State {
 
         let Some(cs) = selected else {
             if let Some(Err(refusal)) = certificate_types {
-                return server.engine.refuse(refusal.alert, refusal.error);
+                return Err(Failure::with_alert(refusal.alert, refusal.error));
             }
             // RFC 5246, section 7.4.1.3.
             let error = crate::SecurityError::NoMutuallyAcceptableCipherSuite;
-            return server.engine.refuse(HANDSHAKE_FAILURE, error);
+            return Err(Failure::with_alert(HANDSHAKE_FAILURE, error));
         };
 
         // The answers of RFC 7250 only belong in a hello that comes before a certificate or key.
-        if !cs.is_psk()
-            && let Some(Ok(types)) = certificate_types
-        {
-            server.certificate_types = types;
-        }
+        let certificate_types = match certificate_types {
+            Some(Ok(types)) if !cs.is_psk() => types,
+            _ => SelectedTypes::default(),
+        };
 
         server.engine.set_cipher_suite(cs);
-        server.point_formats = cs.has_ecc() && ch.has_point_formats();
+        let point_formats = cs.has_ecc() && ch.has_point_formats();
         server.client_random = Some(client_random);
 
+        // RFC 7366, section 3: only a suite with CBC has it.
         #[cfg(feature = "cbc")]
-        {
-            // RFC 7366, section 3: only a suite with CBC has it.
-            let encrypt_then_mac = cs.is_cbc()
-                && ch
-                    .extensions
-                    .iter()
-                    .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac);
-            let crypto_context = server.engine.crypto_context_mut();
-            crypto_context.set_encrypt_then_mac(encrypt_then_mac);
-        }
+        let encrypt_then_mac = cs.is_cbc()
+            && ch
+                .extensions
+                .iter()
+                .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac);
+        #[cfg(not(feature = "cbc"))]
+        let encrypt_then_mac = false;
+        #[cfg(feature = "cbc")]
+        let crypto_context = server.engine.crypto_context_mut();
+        #[cfg(feature = "cbc")]
+        crypto_context.set_encrypt_then_mac(encrypt_then_mac);
 
         debug!("Selected cipher suite: {:?}", cs);
 
@@ -635,25 +795,21 @@ impl State {
 
         // EMS is mandatory
         if !client_offers_ems {
-            return Err(Error::SecurityError(
-                crate::SecurityError::ExtendedMasterSecretNotNegotiated,
-            )
-            .into());
+            return Err(crate::SecurityError::ExtendedMasterSecretNotNegotiated.into());
         }
 
-        server.renegotiation_info = ch.asks_for_renegotiation_info(&server.defragment_buffer)?;
+        let renegotiation_info = ch.asks_for_renegotiation_info(&server.defragment_buffer)?;
 
         // Select a shared SRTP profile in the server's configured or default order.
+        let mut srtp_profile: Option<SrtpProfile> = None;
         if let Some(profiles) = client_srtp_profiles {
-            let mut selected_profile: Option<SrtpProfile> = None;
             for &preferred in server.engine.config().effective_srtp_profiles() {
                 if profiles.iter().any(|pid| preferred == (*pid).into()) {
-                    selected_profile = Some(preferred);
+                    srtp_profile = Some(preferred);
                     break;
                 }
             }
-            server.negotiated_srtp_profile = selected_profile;
-            if let Some(profile) = server.negotiated_srtp_profile {
+            if let Some(profile) = srtp_profile {
                 debug!("Negotiated SRTP profile: {:?}", profile);
             }
         }
@@ -668,9 +824,8 @@ impl State {
         server.server_name = match server_name {
             Some(Ok(name)) => name.map(String::from),
             Some(Err(alert)) => {
-                return server
-                    .engine
-                    .refuse(alert, crate::SecurityError::MalformedServerName);
+                let error = crate::SecurityError::MalformedServerName;
+                return Err(Failure::with_alert(alert, error));
             }
             None => None,
         };
@@ -688,54 +843,413 @@ impl State {
 
         // Proceed to send the server flight
         trace!("Extended Master Secret enabled");
-        Ok(Self::SendServerHello)
+        let hs = Hs {
+            suite: cs,
+            client_random,
+            // unwrap: both packet and timeout handling initialize the random before advancing
+            server_random: self.random.unwrap(),
+            srtp_profile,
+        };
+        let answer = Answer {
+            certificate_types,
+            encrypt_then_mac,
+            renegotiation_info,
+            point_formats,
+        };
+        hs.send_server_hello(&answer, server)?;
+        let exchange = match cs.as_key_exchange_algorithm() {
+            KeyExchangeAlgorithm::PSK => Exchange::Psk,
+            KeyExchangeAlgorithm::ECDHE_PSK => Exchange::EcdhePsk,
+            _ => {
+                let state = State::WithCertificate(hs, CertificateStep::SendCertificate);
+                return Ok(Step::Ready(state));
+            }
+        };
+        send_psk_flight(exchange, server)?;
+        let state = AwaitKeyExchange { hs, exchange };
+        Ok(Step::Ready(State::AwaitKeyExchange(state)))
     }
+}
 
-    fn send_server_hello(self, server: &mut Server) -> Result<Self, InternalError> {
+impl Hs {
+    fn send_server_hello(&self, answer: &Answer, server: &mut Server) -> Result<(), Error> {
         trace!("Sending ServerHello");
 
         // Start/restart flight timer for server Flight 4
         server.engine.flight_begin(4);
 
-        let session_id = server.session_id.unwrap_or_else(SessionId::empty);
-        // unwrap: both packet and timeout handling initialize the random before advancing
-        let random = server.random.unwrap();
-        let negotiated_srtp_profile = server.negotiated_srtp_profile;
-        let certificate_types = server.certificate_types;
-        let renegotiation_info = server.renegotiation_info;
-        let point_formats = server.point_formats;
         let extension_data = &mut server.extension_data;
-
-        // Send ServerHello
         server
             .engine
-            .create_handshake(MessageType::ServerHello, move |body, engine| {
-                handshake_create_server_hello(
-                    body,
-                    engine,
-                    random,
-                    session_id,
-                    negotiated_srtp_profile,
-                    certificate_types,
-                    renegotiation_info,
-                    point_formats,
-                    extension_data,
-                )
-            })?;
+            .create_handshake(MessageType::ServerHello, |body, _| {
+                handshake_create_server_hello(body, self, answer, extension_data);
+                Ok(())
+            })
+    }
 
-        let cs = server.engine.cipher_suite().ok_or(Error::InvalidState(
-            crate::InvalidStateError::NoCipherSuiteSelected,
-        ))?;
+    /// Make the keys, once the secret of the key exchange is there.
+    fn derive_keys(&self, server: &mut Server) -> Result<Master, Error> {
+        // The session hash is of all messages up to and including ClientKeyExchange (RFC 7627, section 3).
+        let suite_hash = self.suite.hash_algorithm();
+        let session_hash = server.engine.transcript_digest(suite_hash);
+        let session_hash = session_hash.map_err(Error::CryptoError)?;
 
-        // PSK suites skip Certificate
-        if cs.is_psk() {
-            Ok(Self::SendServerKeyExchange)
-        } else {
-            Ok(Self::SendCertificate)
+        // Derive master secret and keys (needed to decrypt client's Finished)
+        let client_random_buf = {
+            let mut b = Buf::new();
+            self.client_random.serialize(&mut b);
+            b
+        };
+        let server_random_buf = {
+            let mut b = Buf::new();
+            self.server_random.serialize(&mut b);
+            b
+        };
+
+        let mut out = server.engine.pop_buffer();
+        let mut scratch = server.engine.pop_buffer();
+        server
+            .engine
+            .crypto_context_mut()
+            .derive_extended_master_secret(
+                session_hash.as_ref(),
+                suite_hash,
+                &mut out,
+                &mut scratch,
+            )
+            .map_err(Error::CryptoError)?;
+
+        let keys = server
+            .engine
+            .crypto_context_mut()
+            .derive_keys(
+                self.suite,
+                &client_random_buf,
+                &server_random_buf,
+                &mut out,
+                &mut scratch,
+            )
+            .map_err(Error::CryptoError)?;
+
+        server.engine.set_keys(keys)?;
+
+        server.engine.push_buffer(out);
+        server.engine.push_buffer(scratch);
+
+        trace!("Derived session keys (EMS) and ready to verify Finished");
+        Ok(Master(()))
+    }
+}
+
+/// What comes after the ServerHello with a pre-shared key. There is no Certificate and no CertificateRequest.
+fn send_psk_flight(exchange: Exchange, server: &mut Server) -> Result<(), Error> {
+    trace!("Sending ServerKeyExchange");
+    let hint = server.engine.config().psk_identity_hint();
+    let hint = hint.map(<[u8]>::to_vec);
+    match (exchange, hint) {
+        // Without a hint this message is left out (RFC 4279, section 2).
+        (Exchange::Psk, None) => {}
+        (Exchange::Psk, Some(hint)) => {
+            server
+                .engine
+                .create_handshake(MessageType::ServerKeyExchange, |body, _| {
+                    PskParams::serialize_from_bytes(&hint, body);
+                    Ok(())
+                })?;
+        }
+        // The hint, which is empty if there is none, and our ECDH parameters. They are unsigned: the PSK is
+        // mixed into the pre-master secret, so a peer without it cannot produce a valid Finished (RFC
+        // 5489).
+        (Exchange::EcdhePsk, hint) => {
+            let named_group = negotiate_named_group(
+                server.engine.config(),
+                server.client_supported_groups.as_ref(),
+            )?;
+            server
+                .engine
+                .create_handshake(MessageType::ServerKeyExchange, |body, engine| {
+                    PskParams::serialize_from_bytes(&hint.unwrap_or_default(), body);
+                    let pubkey = engine
+                        .crypto_context
+                        .init_ecdh_server(named_group, Buf::new(), &mut engine.rng)
+                        .map_err(Error::CryptoError)?;
+                    body.push(CurveType::NamedCurve.as_u8());
+                    body.extend_from_slice(&named_group.as_u16().to_be_bytes());
+                    body.push(pubkey.len() as u8);
+                    body.extend_from_slice(pubkey);
+                    Ok(())
+                })?;
         }
     }
 
-    fn send_certificate(self, server: &mut Server) -> Result<Self, InternalError> {
+    trace!("Sending ServerHelloDone");
+    server
+        .engine
+        .create_handshake(MessageType::ServerHelloDone, |_, _| Ok(()))
+}
+
+impl AwaitKeyExchange {
+    #[inline(never)]
+    fn next(self, server: &mut Server) -> Result<Step, Failure> {
+        let maybe = server.engine.next_handshake(
+            MessageType::ClientKeyExchange,
+            &mut server.defragment_buffer,
+        )?;
+        let Some(handshake) = maybe else {
+            return Ok(Step::Waiting(State::AwaitKeyExchange(self)));
+        };
+        let Body::ClientKeyExchange(ckx) = handshake.body else {
+            unreachable!()
+        };
+
+        let (identity, public_key) = match (self.exchange, ckx.exchange_keys) {
+            (Exchange::Psk, ExchangeKeys::Psk(keys)) => (keys.identity_range, None),
+            (Exchange::EcdhePsk, ExchangeKeys::EcdhePsk(keys)) => (
+                keys.identity.identity_range,
+                Some(keys.ecdh.public_key_range),
+            ),
+            (Exchange::EcdhePsk, _) => {
+                let error = crate::UnexpectedMessageError::ClientKeyExchangeNotEcdhePsk;
+                return Err(Error::UnexpectedMessage(error).into());
+            }
+            (Exchange::Psk, _) => {
+                let error = crate::UnexpectedMessageError::EcdheClientKeyExchangeInPskPath;
+                return Err(Error::UnexpectedMessage(error).into());
+            }
+        };
+        let needs = NeedsPsk {
+            hs: self.hs,
+            identity,
+            public_key,
+        };
+        let key = needs.look_up(server)?;
+        let state = needs.on_key(key, server)?;
+        Ok(Step::Ready(State::AwaitFinished(state)))
+    }
+}
+
+impl NeedsPsk {
+    /// Ask the application for the key.
+    fn look_up(&self, server: &mut Server) -> Result<Option<PreSharedKey>, Error> {
+        server.engine.note_psk_lookup(server.last_now);
+        let identity = &server.defragment_buffer[self.identity.clone()];
+        trace!("PSK identity ({} bytes)", identity.len());
+        let resolver = server.engine.config().psk_resolver();
+        let resolver = resolver.ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?;
+        Ok(resolver.resolve(identity).and_then(PreSharedKey::new))
+    }
+
+    /// Go on with the key, or without one.
+    ///
+    /// Without one a random dummy of fixed length takes its place, so that the handshake proceeds as with a
+    /// known identity (no timing oracle). The Finished of the client is then wrong, and the claim could
+    /// not be settled even if it was right.
+    fn on_key(
+        self,
+        key: Option<PreSharedKey>,
+        server: &mut Server,
+    ) -> Result<AwaitFinished, Failure> {
+        let identity = &server.defragment_buffer[self.identity];
+        let (key, claim) = match key {
+            Some(key) => (key, Claim::Psk(identity.to_vec())),
+            None => {
+                let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;
+                (PreSharedKey::from(dummy), Claim::UnknownPsk)
+            }
+        };
+
+        let crypto = server.engine.crypto_context_mut();
+        match self.public_key {
+            None => {
+                crypto.set_psk(key);
+                crypto.compute_psk_pre_master_secret()?;
+            }
+            Some(public_key) => {
+                let client_pub = &server.defragment_buffer[public_key];
+                let shared = crypto.compute_shared_secret(client_pub, Buf::new());
+                shared.map_err(Failure::of_key_share)?;
+                crypto.set_psk(key);
+                crypto.compute_ecdhe_psk_pre_master_secret()?;
+            }
+        }
+        // The session keeps the identity, and so not also the message that it came in.
+        server.defragment_buffer = Buf::new();
+        let master = self.hs.derive_keys(server)?;
+        Ok(AwaitFinished::new(self.hs, master, claim))
+    }
+}
+
+impl Claim {
+    /// The claim holds once the Finished of the client is right, and only if there is something to it.
+    fn settle(self, _: RightFinished) -> Result<Authenticated, Failure> {
+        let (psk_identity, name) = match self {
+            Claim::Psk(identity) => (Some(identity), None),
+            Claim::Certificate(name) => (None, name),
+            Claim::NotAsked => (None, None),
+            // As if its Finished was wrong, which it is with a random key.
+            Claim::UnknownPsk => {
+                return Err(crate::SecurityError::ClientFinishedVerificationFailed.into());
+            }
+        };
+        Ok(Authenticated { psk_identity, name })
+    }
+}
+
+impl AwaitFinished {
+    fn new(hs: Hs, master: Master, claim: Claim) -> Self {
+        AwaitFinished {
+            hs,
+            master,
+            claim,
+            reads_protected: false,
+        }
+    }
+
+    fn state(hs: Hs, master: Master, claim: Claim) -> State {
+        State::AwaitFinished(Self::new(hs, master, claim))
+    }
+
+    #[inline(never)]
+    fn next(mut self, server: &mut Server) -> Result<Step, Failure> {
+        if !self.reads_protected {
+            if !server.engine.has_change_cipher_spec() {
+                return Ok(Step::Waiting(State::AwaitFinished(self)));
+            }
+            // Expect every record to be decrypted from now on.
+            trace!("Received ChangeCipherSpec; enabling peer encryption");
+            server.engine.enable_peer_encryption()?;
+            self.reads_protected = true;
+        }
+        let Some(right) = check_finished(&self.master, server)? else {
+            return Ok(Step::Waiting(State::AwaitFinished(self)));
+        };
+        let client = self.claim.settle(right)?;
+        send_last_flight(server)?;
+        let state = Finishing {
+            hs: self.hs,
+            client,
+        };
+        Ok(Step::Ready(State::Finishing(state)))
+    }
+}
+
+/// Read the Finished of the client. `None` if it has not come yet.
+fn check_finished(_: &Master, server: &mut Server) -> Result<Option<RightFinished>, Failure> {
+    if !server.engine.has_awaited_handshake() {
+        return Ok(None);
+    }
+
+    // It is over the messages before it, so this comes first (RFC 5246, section 7.4.9).
+    let expected = server.engine.generate_verify_data(true /* client */)?;
+    let maybe = server
+        .engine
+        .next_handshake(MessageType::Finished, &mut server.defragment_buffer)?;
+    let Some(handshake) = maybe else {
+        return Ok(None);
+    };
+    let Body::Finished(finished) = handshake.body else {
+        unreachable!()
+    };
+
+    let verify_data = &server.defragment_buffer[finished.verify_data_range];
+    // Use constant-time comparison to prevent timing attacks
+    let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into();
+    if !is_eq {
+        return Err(crate::SecurityError::ClientFinishedVerificationFailed.into());
+    }
+    trace!("Client Finished verified successfully");
+    Ok(Some(RightFinished(())))
+}
+
+/// Flight 6 is ChangeCipherSpec and Finished.
+fn send_last_flight(server: &mut Server) -> Result<(), Error> {
+    trace!("Sending ChangeCipherSpec and Finished");
+    server.engine.flight_begin(6);
+    server.engine.create_change_cipher_spec();
+    server
+        .engine
+        .create_handshake(MessageType::Finished, |body, engine| {
+            let verify_data = engine.generate_verify_data(false /* server */)?;
+            body.extend_from_slice(&verify_data);
+            Ok(())
+        })
+}
+
+impl Finishing {
+    /// Our last flight is made, so the handshake is over.
+    #[inline(never)]
+    fn complete(self, server: &mut Server) -> Authenticated {
+        // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
+        // If this flight need resending, it relies on the client to resend its last flight.
+        server.engine.flight_stop_resend_timers(server.last_now);
+
+        // Handshake complete
+        debug!("Handshake complete; ready for application data");
+        server.local_events.push_back(LocalEvent::Connected);
+
+        // Emit SRTP keying material if negotiated
+        if let Some(profile) = self.hs.srtp_profile {
+            let suite_hash = self.hs.suite.hash_algorithm();
+            let mut out = server.engine.pop_buffer();
+            let mut scratch = server.engine.pop_buffer();
+            if let Ok(keying_material) = server
+                .engine
+                .crypto_context()
+                .extract_srtp_keying_material(profile, suite_hash, &mut out, &mut scratch)
+            {
+                server.engine.push_buffer(out);
+                server.engine.push_buffer(scratch);
+                debug!(
+                    "SRTP keying material extracted ({} bytes) for profile: {:?}",
+                    keying_material.len(),
+                    profile
+                );
+                server
+                    .local_events
+                    .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
+            } else {
+                server.engine.push_buffer(out);
+                server.engine.push_buffer(scratch);
+            }
+        }
+
+        server.engine.release_application_data();
+        self.client
+    }
+}
+
+impl CertificateStep {
+    fn name(self) -> &'static str {
+        match self {
+            CertificateStep::SendCertificate => "SendCertificate",
+            CertificateStep::SendServerKeyExchange => "SendServerKeyExchange",
+            CertificateStep::SendCertificateRequest => "SendCertificateRequest",
+            CertificateStep::SendServerHelloDone => "SendServerHelloDone",
+            CertificateStep::AwaitCertificate => "AwaitCertificate",
+            CertificateStep::AwaitClientKeyExchange => "AwaitClientKeyExchange",
+        }
+    }
+
+    #[inline(never)]
+    fn next(self, hs: Hs, server: &mut Server) -> Result<Step, Failure> {
+        let next = match self {
+            CertificateStep::SendCertificate => self.send_certificate(server)?,
+            CertificateStep::SendServerKeyExchange => self.send_server_key_exchange(&hs, server)?,
+            CertificateStep::SendCertificateRequest => self.send_certificate_request(server)?,
+            CertificateStep::SendServerHelloDone => self.send_server_hello_done(server)?,
+            CertificateStep::AwaitCertificate => self.await_certificate(server)?,
+            CertificateStep::AwaitClientKeyExchange => {
+                return self.await_client_key_exchange(hs, server);
+            }
+        };
+        let state = State::WithCertificate(hs, next);
+        Ok(match next == self {
+            true => Step::Waiting(state),
+            false => Step::Ready(state),
+        })
+    }
+
+    fn send_certificate(self, server: &mut Server) -> Result<Self, Error> {
         trace!("Sending Certificate");
 
         server
@@ -745,26 +1259,8 @@ impl State {
         Ok(Self::SendServerKeyExchange)
     }
 
-    fn send_server_key_exchange(self, server: &mut Server) -> Result<Self, InternalError> {
+    fn send_server_key_exchange(self, hs: &Hs, server: &mut Server) -> Result<Self, Error> {
         trace!("Sending ServerKeyExchange");
-
-        let cs = server.engine.cipher_suite().ok_or(Error::InvalidState(
-            crate::InvalidStateError::NoCipherSuiteSelected,
-        ))?;
-
-        match cs.as_key_exchange_algorithm() {
-            KeyExchangeAlgorithm::PSK => return self.send_server_key_exchange_psk(server),
-            KeyExchangeAlgorithm::ECDHE_PSK => {
-                return self.send_server_key_exchange_ecdhe_psk(server);
-            }
-            _ => {}
-        }
-
-        let client_random = server.client_random.ok_or(Error::InvalidState(
-            crate::InvalidStateError::NoClientRandom,
-        ))?;
-        // unwrap: both packet and timeout handling initialize the random before advancing
-        let server_random = server.random.unwrap();
 
         // Select ECDHE group from the intersection of:
         // - client offers, and
@@ -808,8 +1304,8 @@ impl State {
                 handshake_create_server_key_exchange(
                     body,
                     engine,
-                    client_random,
-                    server_random,
+                    hs.client_random,
+                    hs.server_random,
                     selected_named_group,
                     selected_signature,
                 )
@@ -822,68 +1318,7 @@ impl State {
         }
     }
 
-    /// PSK ServerKeyExchange: send identity hint only (no ECDHE, no signature).
-    /// Per RFC 4279 §2, the message is omitted entirely when no hint is configured.
-    fn send_server_key_exchange_psk(self, server: &mut Server) -> Result<Self, InternalError> {
-        let Some(hint) = server
-            .engine
-            .config()
-            .psk_identity_hint()
-            .map(<[u8]>::to_vec)
-        else {
-            return Ok(Self::SendServerHelloDone);
-        };
-
-        server
-            .engine
-            .create_handshake(MessageType::ServerKeyExchange, move |body, _engine| {
-                PskParams::serialize_from_bytes(&hint, body);
-                Ok(())
-            })?;
-
-        // PSK never sends CertificateRequest
-        Ok(Self::SendServerHelloDone)
-    }
-
-    /// ECDHE_PSK ServerKeyExchange: the identity hint (empty if none is configured) and our
-    /// ECDH parameters. They are unsigned: the PSK is mixed into the pre-master secret, so a
-    /// peer without it cannot produce a valid Finished (RFC 5489).
-    fn send_server_key_exchange_ecdhe_psk(
-        self,
-        server: &mut Server,
-    ) -> Result<Self, InternalError> {
-        let named_group = negotiate_named_group(
-            server.engine.config(),
-            server.client_supported_groups.as_ref(),
-        )?;
-        let hint = server
-            .engine
-            .config()
-            .psk_identity_hint()
-            .map(<[u8]>::to_vec)
-            .unwrap_or_default();
-
-        server
-            .engine
-            .create_handshake(MessageType::ServerKeyExchange, move |body, engine| {
-                PskParams::serialize_from_bytes(&hint, body);
-                let kx_buf = Buf::new();
-                let pubkey = engine
-                    .crypto_context
-                    .init_ecdh_server(named_group, kx_buf, &mut engine.rng)
-                    .map_err(Error::CryptoError)?;
-                body.push(CurveType::NamedCurve.as_u8());
-                body.extend_from_slice(&named_group.as_u16().to_be_bytes());
-                body.push(pubkey.len() as u8);
-                body.extend_from_slice(pubkey);
-                Ok(())
-            })?;
-
-        // PSK never sends CertificateRequest
-        Ok(Self::SendServerHelloDone)
-    }
-
-    fn send_certificate_request(self, server: &mut Server) -> Result<Self, InternalError> {
+    fn send_certificate_request(self, server: &mut Server) -> Result<Self, Error> {
         debug!("Sending CertificateRequest");
         let sig_algs = server.requested_signature_algorithms();
         debug!(
@@ -900,21 +1335,12 @@ impl State {
         Ok(Self::SendServerHelloDone)
     }
 
-    fn send_server_hello_done(self, server: &mut Server) -> Result<Self, InternalError> {
+    fn send_server_hello_done(self, server: &mut Server) -> Result<Self, Error> {
         trace!("Sending ServerHelloDone");
 
         server
             .engine
             .create_handshake(MessageType::ServerHelloDone, |_, _| Ok(()))?;
-
-        let cs = server.engine.cipher_suite().ok_or(Error::InvalidState(
-            crate::InvalidStateError::NoCipherSuiteSelected,
-        ))?;
-
-        // PSK: no client certificates
-        if cs.is_psk() {
-            return Ok(Self::AwaitClientKeyExchange);
-        }
 
         if server.engine.config().require_client_certificate() {
             Ok(Self::AwaitCertificate)
@@ -923,7 +1349,7 @@ impl State {
         }
     }
 
-    fn await_certificate(self, server: &mut Server) -> Result<Self, InternalError> {
+    fn await_certificate(self, server: &mut Server) -> Result<Self, Failure> {
         let maybe = server
             .engine
             .next_handshake(MessageType::Certificate, &mut server.defragment_buffer)?;
@@ -951,7 +1377,7 @@ impl State {
                 alert: 40, // handshake_failure
                 error: crate::CertificateError::NoClientCertificateReceived,
             };
-            return server.engine.refuse(refusal.alert, refusal.error);
+            return Err(Failure::with_alert(refusal.alert, refusal.error));
         } else {
             // Store and verify via callback
             debug!(
@@ -978,7 +1404,7 @@ impl State {
             match auth.verify_peer(&server.client_certificates) {
                 Ok(name) => server.peer_name = name,
                 Err(refusal) => {
-                    return server.engine.refuse(refusal.alert, refusal.error);
+                    return Err(Failure::with_alert(refusal.alert, refusal.error));
                 }
             }
 
@@ -994,159 +1420,48 @@ impl State {
         Ok(Self::AwaitClientKeyExchange)
     }
 
-    fn await_client_key_exchange(self, server: &mut Server) -> Result<Self, InternalError> {
+    fn await_client_key_exchange(self, hs: Hs, server: &mut Server) -> Result<Step, Failure> {
         let maybe = server.engine.next_handshake(
             MessageType::ClientKeyExchange,
             &mut server.defragment_buffer,
         )?;
 
-        let Some(ref handshake) = maybe else {
-            // Stay in same state
-            return Ok(self);
+        let Some(handshake) = maybe else {
+            return Ok(Step::Waiting(State::WithCertificate(hs, self)));
         };
 
-        let Body::ClientKeyExchange(ckx) = &handshake.body else {
+        let Body::ClientKeyExchange(ckx) = handshake.body else {
             unreachable!()
         };
 
-        let suite = server.engine.cipher_suite().ok_or(Error::InvalidState(
-            crate::InvalidStateError::NoCipherSuiteSelected,
-        ))?;
-
-        if suite.is_psk() {
-            match (suite.as_key_exchange_algorithm(), &ckx.exchange_keys) {
-                (KeyExchangeAlgorithm::PSK, ExchangeKeys::Psk(keys)) => {
-                    // Extract the PSK identity range before dropping handshake
-                    let identity_range = keys.identity_range.clone();
-                    drop(maybe);
-
-                    let psk = resolve_psk(server, identity_range)?;
-                    let crypto = server.engine.crypto_context_mut();
-                    crypto.set_psk(psk);
-                    crypto
-                        .compute_psk_pre_master_secret()
-                        .map_err(Error::CryptoError)?;
-                }
-                (KeyExchangeAlgorithm::ECDHE_PSK, ExchangeKeys::EcdhePsk(keys)) => {
-                    // Extract the PSK identity and public key ranges before dropping handshake
-                    let identity_range = keys.identity.identity_range.clone();
-                    let public_key_range = keys.ecdh.public_key_range.clone();
-                    drop(maybe);
-
-                    let psk = resolve_psk(server, identity_range)?;
-                    let buf = Buf::new();
-                    let client_pub = &server.defragment_buffer[public_key_range];
-                    let crypto = server.engine.crypto_context_mut();
-                    if let Err(error) = crypto.compute_shared_secret(client_pub, buf) {
-                        return Err(server.engine.refuse_key_share(error).into());
-                    }
-                    let crypto = server.engine.crypto_context_mut();
-                    crypto.set_psk(psk);
-                    crypto
-                        .compute_ecdhe_psk_pre_master_secret()
-                        .map_err(Error::CryptoError)?;
-                }
-                (KeyExchangeAlgorithm::ECDHE_PSK, _) => {
-                    return Err(Error::UnexpectedMessage(
-                        crate::UnexpectedMessageError::ClientKeyExchangeNotEcdhePsk,
-                    )
-                    .into());
-                }
-                _ => {
-                    return Err(Error::UnexpectedMessage(
-                        crate::UnexpectedMessageError::EcdheClientKeyExchangeInPskPath,
-                    )
-                    .into());
-                }
+        let public_key_range = match ckx.exchange_keys {
+            ExchangeKeys::Ecdh(keys) => keys.public_key_range,
+            ExchangeKeys::Psk(_) | ExchangeKeys::EcdhePsk(_) => {
+                return Err(Error::UnexpectedMessage(
+                    crate::UnexpectedMessageError::PskClientKeyExchangeInEcdhePath,
+                )
+                .into());
             }
-            // The session keeps the identity, and so not also the message that it came in.
-            server.defragment_buffer = Buf::new();
-        } else {
-            // Extract client's public key range before dropping handshake
-            let public_key_range = match &ckx.exchange_keys {
-                ExchangeKeys::Ecdh(keys) => keys.public_key_range.clone(),
-                ExchangeKeys::Psk(_) | ExchangeKeys::EcdhePsk(_) => {
-                    return Err(Error::UnexpectedMessage(
-                        crate::UnexpectedMessageError::PskClientKeyExchangeInEcdhePath,
-                    )
-                    .into());
-                }
-            };
-
-            drop(maybe);
-
-            // Get the actual public key data from defragment_buffer
-            let client_pub = &server.defragment_buffer[public_key_range];
-
-            // Compute shared secret
-            let buf = Buf::new();
-            let crypto = server.engine.crypto_context_mut();
-            if let Err(error) = crypto.compute_shared_secret(client_pub, buf) {
-                return Err(server.engine.refuse_key_share(error).into());
-            }
-        }
-
-        // The session hash is of all messages up to and including ClientKeyExchange (RFC 7627, section 3).
-        let suite_hash = suite.hash_algorithm();
-        let session_hash = server.engine.transcript_digest(suite_hash);
-        let session_hash = session_hash.map_err(Error::CryptoError)?;
-
-        // Derive master secret and keys (needed to decrypt client's Finished)
-        let client_random_buf = {
-            let mut b = Buf::new();
-            server.client_random.unwrap().serialize(&mut b);
-            b
         };
-        let server_random_buf = {
-            let mut b = Buf::new();
-            // unwrap: both packet and timeout handling initialize the random before advancing
-            server.random.unwrap().serialize(&mut b);
-            b
-        };
+        let client_pub = &server.defragment_buffer[public_key_range];
+        let crypto = server.engine.crypto_context_mut();
+        let shared = crypto.compute_shared_secret(client_pub, Buf::new());
+        shared.map_err(Failure::of_key_share)?;
 
-        let mut out = server.engine.pop_buffer();
-        let mut scratch = server.engine.pop_buffer();
-        server
-            .engine
-            .crypto_context_mut()
-            .derive_extended_master_secret(
-                session_hash.as_ref(),
-                suite_hash,
-                &mut out,
-                &mut scratch,
-            )
-            .map_err(Error::CryptoError)?;
-
-        let keys = server
-            .engine
-            .crypto_context_mut()
-            .derive_keys(
-                suite,
-                &client_random_buf,
-                &server_random_buf,
-                &mut out,
-                &mut scratch,
-            )
-            .map_err(Error::CryptoError)?;
-
-        server.engine.set_keys(keys)?;
-
-        server.engine.push_buffer(out);
-        server.engine.push_buffer(scratch);
-
-        trace!("Derived session keys (EMS) and ready to verify Finished");
-
-        if !server.client_certificates.is_empty() {
-            Ok(Self::AwaitCertificateVerify)
+        let master = hs.derive_keys(server)?;
+        Ok(Step::Ready(if !server.client_certificates.is_empty() {
+            State::AwaitCertificateVerify(AwaitCertificateVerify { hs, master })
         } else {
-            Ok(Self::AwaitChangeCipherSpec)
-        }
+            AwaitFinished::state(hs, master, Claim::NotAsked)
+        }))
     }
+}
 
-    fn await_certificate_verify(self, server: &mut Server) -> Result<Self, InternalError> {
+impl AwaitCertificateVerify {
+    #[inline(never)]
+    fn next(self, server: &mut Server) -> Result<Step, Failure> {
         if !server.engine.has_awaited_handshake() {
-            // Stay in same state
-            return Ok(self);
+            return Ok(Step::Waiting(State::AwaitCertificateVerify(self)));
         }
 
         // The signature is over all handshake messages before this one (RFC 5246, section 7.4.8). Only
@@ -1159,8 +1474,7 @@ impl State {
         )?;
 
         if maybe.is_none() {
-            // Stay in same state
-            return Ok(self);
+            return Ok(Step::Waiting(State::AwaitCertificateVerify(self)));
         };
 
         // Extract signature data before accessing buffer
@@ -1202,7 +1516,7 @@ impl State {
         };
         if let Err(error) = verified {
             let is_raw = server.engine.crypto_context().peer_has_raw_public_key();
-            return server.engine.refuse(proof_alert(&error, is_raw), error);
+            return Err(Failure::with_alert(proof_alert(&error, is_raw), error));
         }
 
         debug!("Client CertificateVerify verified successfully");
@@ -1219,195 +1533,9 @@ impl State {
             ));
         }
 
-        Ok(Self::AwaitChangeCipherSpec)
-    }
-
-    fn await_change_cipher_spec(self, server: &mut Server) -> Result<Self, InternalError> {
-        if !server.engine.has_change_cipher_spec() {
-            // Stay in same state
-            return Ok(self);
-        }
-
-        // Expect every record to be decrypted from now on.
-        trace!("Received ChangeCipherSpec; enabling peer encryption");
-        server.engine.enable_peer_encryption()?;
-
-        Ok(Self::AwaitFinished)
-    }
-
-    fn await_finished(self, server: &mut Server) -> Result<Self, InternalError> {
-        if !server.engine.has_awaited_handshake() {
-            // stay in same state
-            return Ok(self);
-        }
-
-        // Generate expected verify data based on current transcript.
-        // This must be done before next_handshake() below since
-        // it should not include Finished itself.
-        let expected = server.engine.generate_verify_data(true /* client */)?;
-
-        let maybe = server
-            .engine
-            .next_handshake(MessageType::Finished, &mut server.defragment_buffer)?;
-
-        if maybe.is_none() {
-            // stay in same state
-            return Ok(self);
-        }
-
-        // Extract the range from the handshake
-        let verify_data_range = if let Some(ref handshake) = maybe {
-            if let Body::Finished(finished) = &handshake.body {
-                finished.verify_data_range.clone()
-            } else {
-                panic!("Finished message should have been parsed");
-            }
-        } else {
-            unreachable!()
-        };
-
-        // Drop maybe to release the buffer borrow
-        drop(maybe);
-
-        // Now we can access the buffer
-        let verify_data = &server.defragment_buffer[verify_data_range];
-        // Use constant-time comparison to prevent timing attacks
-        let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into();
-        if !is_eq {
-            return Err((Error::SecurityError(
-                crate::SecurityError::ClientFinishedVerificationFailed,
-            ))
-            .into());
-        }
-
-        // Invariant: full PSK handshakes always set psk_valid in
-        // await_client_key_exchange before reaching Finished. A violation is a
-        // state-machine bug, not network input — `assert!` (not debug_assert!)
-        // because a silent bypass could let a forged-PSK Finished through.
-        // Loosen when dtls-conn-id lands and abbreviated handshakes legitimately
-        // skip ClientKeyExchange (reusing a cached master secret).
-        if server.engine.cipher_suite().is_some_and(|cs| cs.is_psk()) {
-            assert!(
-                server.psk_valid.is_some(),
-                "PSK handshake reached Finished without processing ClientKeyExchange"
-            );
-        }
-
-        // Defense-in-depth for PSK: the random dummy key should already make
-        // the MAC above fail when the identity was unknown. We additionally
-        // reject `Some(false)` explicitly so a future refactor that lets the
-        // dummy path survive the MAC check still fails closed here.
-        //
-        // `None` is legitimate for abbreviated (resumption) handshakes, which
-        // skip ClientKeyExchange and therefore never set psk_valid — those
-        // paths reuse a cached master_secret and don't consult the resolver.
-        if server.psk_valid == Some(false) {
-            return Err((Error::SecurityError(
-                crate::SecurityError::ClientFinishedVerificationFailed,
-            ))
-            .into());
-        }
-
-        trace!("Client Finished verified successfully");
-
-        Ok(Self::SendChangeCipherSpec)
-    }
-
-    fn send_change_cipher_spec(self, server: &mut Server) -> Result<Self, InternalError> {
-        trace!("Sending ChangeCipherSpec");
-
-        // Start/restart flight timer for server Flight 6 (CCS+Finished)
-        server.engine.flight_begin(6);
-
-        // Send ChangeCipherSpec
-        server.engine.create_change_cipher_spec();
-
-        Ok(Self::SendFinished)
-    }
-
-    fn send_finished(self, server: &mut Server) -> Result<Self, InternalError> {
-        trace!("Sending Finished message to complete handshake");
-
-        server
-            .engine
-            .create_handshake(MessageType::Finished, |body, engine| {
-                let verify_data = engine.generate_verify_data(false /* server */)?;
-                trace!("Finished.verify_data length: {}", verify_data.len());
-                // Directly write the verify data without creating Finished struct
-                body.extend_from_slice(&verify_data);
-                Ok(())
-            })?;
-
-        Ok(Self::CompleteHandshake)
-    }
-
-    /// The handshake is over once the last flight is made. Until then an error of it comes back with each
-    /// call, and the time for the handshake runs on.
-    fn complete_handshake(self, server: &mut Server) -> Result<Self, InternalError> {
-        server.engine.send_flight()?;
-
-        // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
-        // If this flight need resending, it relies on the client to resend its last flight.
-        server.engine.flight_stop_resend_timers(server.last_now);
-
-        // Handshake complete
-        debug!("Handshake complete; ready for application data");
-        server.local_events.push_back(LocalEvent::Connected);
-
-        // Emit SRTP keying material if negotiated
-        if let Some(profile) = server.negotiated_srtp_profile {
-            let suite_hash = server.engine.cipher_suite().unwrap().hash_algorithm();
-            let mut out = server.engine.pop_buffer();
-            let mut scratch = server.engine.pop_buffer();
-            if let Ok(keying_material) = server
-                .engine
-                .crypto_context()
-                .extract_srtp_keying_material(profile, suite_hash, &mut out, &mut scratch)
-            {
-                server.engine.push_buffer(out);
-                server.engine.push_buffer(scratch);
-                debug!(
-                    "SRTP keying material extracted ({} bytes) for profile: {:?}",
-                    keying_material.len(),
-                    profile
-                );
-                // expect should be correct here since we negotiated the profile
-                let profile = server
-                    .negotiated_srtp_profile
-                    .expect("SRTP profile should be negotiated");
-                server
-                    .local_events
-                    .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
-            } else {
-                server.engine.push_buffer(out);
-                server.engine.push_buffer(scratch);
-            }
-        }
-
-        server.engine.release_application_data();
-
-        Ok(Self::AwaitApplicationData)
-    }
-
-    fn await_application_data(self, server: &mut Server) -> Result<Self, InternalError> {
-        if server.engine.close_notify_received() {
-            // RFC 5246 §7.2.1: respond with a reciprocal close_notify and
-            // close down immediately, discarding any pending writes.
-            server.engine.discard_pending_writes()?;
-            server.engine.create_record(ContentType::Alert, 1, |body| {
-                body.push(1); // level: warning
-                body.push(0); // description: close_notify
-            })?;
-            server.engine.note_closed();
-            return Ok(State::Closed);
-        }
-
-        // Now send any application data that was queued before we were connected.
-        match server.engine.send_queued_data(&mut server.queued_data) {
-            // The rest goes once there is room.
-            Ok(()) | Err(Error::TransmitQueueFull) => Ok(self),
-            Err(error) => Err(error.into()),
-        }
+        let claim = Claim::Certificate(server.peer_name.take());
+        let state = AwaitFinished::state(self.hs, self.master, claim);
+        Ok(Step::Ready(state))
     }
 }
 
@@ -1464,54 +1592,36 @@ fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(
         .map_err(Error::CryptoError)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handshake_create_server_hello(
     body: &mut Buf,
-    engine: &mut Engine,
-    random: Random,
-    session_id: SessionId,
-    negotiated_srtp_profile: Option<SrtpProfile>,
-    certificate_types: SelectedTypes,
-    renegotiation_info: bool,
-    point_formats: bool,
+    hs: &Hs,
+    answer: &Answer,
     extension_data: &mut Buf,
-) -> Result<(), Error> {
-    let server_version = ProtocolVersion::DTLS1_2;
-
-    let cs = engine
-        .cipher_suite()
-        .ok_or(Error::InvalidState(crate::InvalidStateError::NoCipherSuite))?;
-
-    let srtp_pid = negotiated_srtp_profile.map(|p| match p {
+) {
+    let srtp_pid = hs.srtp_profile.map(|p| match p {
         SrtpProfile::AEAD_AES_256_GCM => SrtpProfileId::SRTP_AEAD_AES_256_GCM,
         SrtpProfile::AEAD_AES_128_GCM => SrtpProfileId::SRTP_AEAD_AES_128_GCM,
         SrtpProfile::AES128_CM_SHA1_80 => SrtpProfileId::SRTP_AES128_CM_SHA1_80,
     });
 
-    #[cfg(feature = "cbc")]
-    let encrypt_then_mac = engine.crypto_context().encrypt_then_mac();
-    #[cfg(not(feature = "cbc"))]
-    let encrypt_then_mac = false;
-
     let sh = ServerHello::new(
-        server_version,
-        random,
-        session_id,
-        cs,
+        ProtocolVersion::DTLS1_2,
+        hs.server_random,
+        SessionId::empty(),
+        hs.suite,
         CompressionMethod::Null,
         None,
     )
     .with_extensions(
         extension_data,
         srtp_pid,
-        certificate_types,
-        encrypt_then_mac,
-        renegotiation_info,
-        point_formats,
+        answer.certificate_types,
+        answer.encrypt_then_mac,
+        answer.renegotiation_info,
+        answer.point_formats,
     );
 
     sh.serialize(extension_data, body);
-    Ok(())
 }
 
 fn handshake_create_server_key_exchange(
@@ -1661,34 +1771,6 @@ fn select_certificate_request_sig_algs(
         }
     }
     out
-}
-
-/// Resolve the PSK for the identity the client sent, recording whether it was known.
-///
-/// On failure we derive a random dummy of fixed length so the handshake proceeds
-/// identically to a valid-identity flow (no timing oracle) and the Finished MAC
-/// is guaranteed to mismatch — not merely likely to.
-fn resolve_psk(server: &mut Server, identity_range: Range<usize>) -> Result<PreSharedKey, Error> {
-    server.engine.note_psk_lookup(server.last_now);
-    let identity = &server.defragment_buffer[identity_range];
-    trace!("PSK identity ({} bytes)", identity.len());
-
-    let resolved = server
-        .engine
-        .config()
-        .psk_resolver()
-        .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
-        .resolve(identity)
-        .and_then(PreSharedKey::new);
-
-    server.psk_valid = Some(resolved.is_some());
-
-    if let Some(psk) = resolved {
-        server.psk_identity = Some(identity.to_vec());
-        return Ok(psk);
-    }
-    let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;
-    Ok(PreSharedKey::from(dummy))
 }
 
 #[cfg(test)]

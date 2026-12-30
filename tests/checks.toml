@@ -574,7 +574,7 @@ tests = ["refusals::dtls12::the_hash_of_what_a_client_signs_is_computed_once"]
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = 'fn await_certificate_verify'
+after = 'impl AwaitCertificateVerify {'
 code = '!server.engine.has_awaited_handshake()'
 broken = 'false'
 
@@ -1042,8 +1042,9 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.psk_valid == Some(false)'
-broken = 'false'
+after = 'Claim::UnknownPsk => {'
+code = 'return Err(crate::SecurityError::ClientFinishedVerificationFailed.into());'
+broken = '(None, None)'
 
 [[check]]
 name = "12-psk-unknown-identity/without-ecdhe"
@@ -1053,8 +1054,8 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.psk_valid == Some(false)'
-broken = 'server.psk_valid == Some(false) && server.engine.cipher_suite() != Some(crate::dtls12::message::Dtls12CipherSuite::PSK_AES128_CCM_8)'
+code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
+broken = '(PreSharedKey::from(dummy), if self.public_key.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
 
 [[check]]
 name = "12-psk-random-stand-in"
@@ -1065,7 +1066,12 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_with_a_key_of_z
 [[check.places]]
 file = "src/dtls12/server.rs"
 code = 'server.engine.rng.random()?'
-broken = '{ server.psk_valid = Some(true); [0; DUMMY_PSK_LEN] }'
+broken = '[0; DUMMY_PSK_LEN]'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
+broken = '(PreSharedKey::from(dummy), Claim::NotAsked)'
 
 [[check]]
 name = "12-psk-random-stand-in/without-ecdhe"
@@ -1076,7 +1082,12 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_with_a_key_of_z
 [[check.places]]
 file = "src/dtls12/server.rs"
 code = 'server.engine.rng.random()?'
-broken = 'if server.engine.cipher_suite() == Some(crate::dtls12::message::Dtls12CipherSuite::PSK_AES128_CCM_8) { server.psk_valid = Some(true); [0; DUMMY_PSK_LEN] } else { server.engine.rng.random()? }'
+broken = 'if self.public_key.is_none() { [0; DUMMY_PSK_LEN] } else { server.engine.rng.random()? }'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
+broken = '(PreSharedKey::from(dummy), if self.public_key.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
 
 [[check]]
 name = "12-psk-in-secret"
@@ -1123,8 +1134,8 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'Some(resolved.is_some())'
-broken = 'Some(resolved.is_some() || server.engine.config().psk_resolver().is_some_and(|keys| keys.resolve(identity).is_some()))'
+code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
+broken = '{ let is_known = server.engine.config().psk_resolver().is_some_and(|keys| keys.resolve(identity).is_some()); (PreSharedKey::from(dummy), if is_known { Claim::Psk(identity.to_vec()) } else { Claim::UnknownPsk }) }'
 
 # DTLS 1.2: cookies
 
@@ -2609,10 +2620,10 @@ tests = ["cbc::an_alert_of_the_peer_closes_the_session"]
 [[check.places]]
 file = "src/dtls12/server.rs"
 code = '''cs.is_cbc()
-                && ch
-                    .extensions
-                    .iter()
-                    .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac)'''
+            && ch
+                .extensions
+                .iter()
+                .any(|ext| ext.extension_type == ExtensionType::EncryptThenMac)'''
 broken = 'false'
 
 # DTLS 1.3: Finished and the transcript
@@ -5509,9 +5520,9 @@ tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = 'let public_key_range = keys.ecdh.public_key_range.clone();'
-code = 'server.engine.refuse_key_share(error)'
-broken = 'Error::from(error)'
+after = 'Some(public_key) => {'
+code = 'shared.map_err(Failure::of_key_share)?;'
+broken = 'shared?;'
 
 [[check]]
 name = "12-alert/group"
@@ -5611,8 +5622,8 @@ broken = '{}'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = 'fn await_application_data'
-code = 'server.engine.note_closed();'
+after = 'fn serve_application'
+code = 'self.engine.note_closed();'
 broken = '{}'
 
 [[check]]
@@ -5731,8 +5742,9 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.send_flight()?;'
-broken = '{}'
+after = '// These two stay as they are if there is no room to send.'
+code = 'self.engine.send_flight()'
+broken = 'Ok::<(), Error>(())'
 
 [[check]]
 name = "12-connected-after-flight/lost"
@@ -5807,8 +5819,9 @@ broken = '{}'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.send_flight()?;'
-broken = '{}'
+after = '// These two stay as they are if there is no room to send.'
+code = 'self.engine.send_flight()'
+broken = 'Ok::<(), Error>(())'
 
 [[check]]
 name = "12-early-data"
@@ -6493,7 +6506,7 @@ tests = ["refusals::dtls12::the_finished_to_expect_is_computed_once_when_finishe
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = 'fn await_finished'
+after = 'fn check_finished'
 code = '!server.engine.has_awaited_handshake()'
 broken = 'false'
 
