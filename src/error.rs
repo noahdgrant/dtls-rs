@@ -69,8 +69,6 @@ pub enum Error {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UnexpectedMessageError {
-    /// Auto-detection received a server response that was neither DTLS 1.2 nor DTLS 1.3.
-    UnrecognizedAutoServerResponse,
     /// A handshake message came where another one belongs.
     HandshakeOutOfOrder,
     /// A protected handshake message could not be read.
@@ -846,7 +844,6 @@ impl fmt::Display for Error {
 impl fmt::Display for UnexpectedMessageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::UnrecognizedAutoServerResponse => write!(f, "unrecognized response from server"),
             Self::HandshakeOutOfOrder => {
                 write!(f, "a handshake message came where another one belongs")
             }

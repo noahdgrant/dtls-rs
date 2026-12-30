@@ -6,7 +6,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls::{Config, Dtls, Error, Output, SrtpProfile};
+use dtls::{Config, Dtls, Output, SrtpProfile};
 
 use crate::common::*;
 use crate::shared::{Constructor, SRTP_PROFILE_CASES, handshake_with_srtp};
@@ -700,10 +700,9 @@ fn auto_client_poll_output_undersized_buffer() {
     );
 }
 
-/// Auto-sense client returns an error when the server response cannot be
-/// identified as any known DTLS version.
+/// What cannot be read as an answer of either version is dropped (RFC 6347, section 4.1.2.7).
 #[test]
-fn auto_client_rejects_unknown_version_response() {
+fn auto_client_drops_unknown_version_response() {
     use dtls::certificate::generate_self_signed_certificate;
 
     let _ = env_logger::try_init();
@@ -719,19 +718,11 @@ fn auto_client_rejects_unknown_version_response() {
     client.handle_timeout(now).expect("handle_timeout");
     drain_outputs(&mut client);
 
-    // Feed a garbage "server response" that won't parse as any known version.
-    // server_hello_version returns Unknown for non-handshake content types.
-    let garbage = vec![0xFF, 0x00, 0x01, 0x02];
-    let result = client.handle_packet(&garbage);
-
-    assert!(
-        result.is_err(),
-        "Unknown version response should be an error"
-    );
-    match result.unwrap_err() {
-        Error::UnexpectedMessage(dtls::UnexpectedMessageError::UnrecognizedAutoServerResponse) => {}
-        other => panic!("expected UnexpectedMessage, got: {other:?}"),
-    }
+    client
+        .handle_packet(&[0xFF, 0x00, 0x01, 0x02])
+        .expect("drop it");
+    assert_eq!(client.protocol_version(), None);
+    assert!(!client.is_closed());
 }
 
 #[test]

@@ -255,7 +255,12 @@ impl Engine {
     }
 
     /// Restore an already emitted hybrid ClientHello and its outstanding timers.
-    pub fn inject_hybrid_client_hello(&mut self, message: &[u8], timers: HandshakeTimers) {
+    pub fn inject_hybrid_client_hello(
+        &mut self,
+        message: &[u8],
+        timers: HandshakeTimers,
+        next_number: u64,
+    ) {
         self.timers = timers;
         self.transcript.add(message);
         let hello = MessageType::ClientHello.as_u8();
@@ -263,8 +268,7 @@ impl Engine {
             .push(0, hello, 0, &message[Handshake::HEADER_LEN..]);
         self.flight.mark_sent();
         self.next_handshake_seq_no = 1;
-        // It was record 0.
-        self.records.answer_as(1);
+        self.records.answer_as(next_number);
     }
 
     /// Whether a handshake message of the peer was taken, or a part of one.

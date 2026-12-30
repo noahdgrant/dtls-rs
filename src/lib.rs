@@ -836,7 +836,7 @@ impl Dtls {
                     server.is_closing()
                 }
             }
-            Inner::ClientPending(_) => false,
+            Inner::ClientPending(client) => client.has_ended() && !client.is_closed(),
         }
     }
 
@@ -880,44 +880,18 @@ impl Dtls {
     /// and 1.3. The version is determined from the server's first
     /// response.
     pub fn set_active(&mut self, active: bool) {
-        match (self.is_active(), active) {
-            (true, false) => {
-                let inner = self.inner.take().unwrap();
-                match inner {
-                    Inner::Client12(c) => {
-                        self.inner = Some(Inner::Server12(c.into_server()));
-                    }
-                    Inner::Client13(c) => {
-                        self.inner = Some(Inner::Server13(c.into_server()));
-                    }
-                    Inner::ClientPending(_) => {
-                        panic!("cannot switch auto-sense client back to server: version unknown");
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            (false, true) => {
-                let inner = self.inner.take().unwrap();
-                match inner {
-                    Inner::Server12(s) => {
-                        self.inner = Some(Inner::Client12(s.into_client()));
-                    }
-                    Inner::Server13(s) => {
-                        if s.is_auto_mode() {
-                            let (config, certificate, now, _, _) = s.into_parts();
-                            let cp = ClientPending::new(config, certificate, now)
-                                .expect("failed to build hybrid ClientHello");
-                            self.inner = Some(Inner::ClientPending(cp));
-                        } else {
-                            // Not auto mode, or already consumed — just convert
-                            self.inner = Some(Inner::Client13(s.into_client()));
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            _ => {}
+        if active != self.is_active() {
+            self.turn(|inner| inner.into_other_role());
         }
+    }
+
+    /// Turn the session into another one. `turn` always gives one back, whatever it finds out, so there is
+    /// one again when this returns.
+    fn turn(&mut self, turn: impl FnOnce(Inner) -> Inner) {
+        // unwrap: nothing else takes it.
+        let inner = turn(self.inner.take().unwrap());
+        // It replaces `None`. The compiler does not see that, and would add the code to drop a session.
+        core::mem::forget(self.inner.replace(inner));
     }
 
     /// Start the handshake of a new DTLS 1.2 server with a hello that [`verify_client_hello`] has
@@ -971,7 +945,20 @@ impl Dtls {
 
     fn handle_pending_auto(&mut self, packet: &[u8]) -> Result<(), Error> {
         match self.inner.as_mut().unwrap() {
-            Inner::ClientPending(_) => self.handle_pending_auto_client(packet),
+            Inner::ClientPending(client) => {
+                let told = client.handle_packet(packet, &mut self.early_alerts)?;
+                let Some(auto::Told {
+                    version,
+                    kept,
+                    rest,
+                }) = told
+                else {
+                    return Ok(());
+                };
+                self.become_client(version);
+                self.handle_packet(&kept)?;
+                self.handle_packet(rest)
+            }
             Inner::Server13(server) if server.is_auto_mode() => {
                 match server.handle_packet(packet) {
                     Ok(()) => Ok(()),
@@ -990,77 +977,20 @@ impl Dtls {
         }
     }
 
-    /// Of a client that does not know the version yet.
-    fn ignores_unprotected_alerts(&self) -> bool {
-        let Some(Inner::ClientPending(client)) = &self.inner else {
-            return true;
-        };
-        client.config().ignore_unprotected_alerts()
-    }
-
-    fn handle_pending_auto_client(&mut self, mut packet: &[u8]) -> Result<(), Error> {
-        // Before there is an answer, an alert ends something only if the application wants it so.
-        while let Some((alert, rest)) = auto::split_alert(packet) {
-            if let [level, description, ..] = *alert {
-                self.early_alerts
-                    .push(ReceivedAlert::new(level, description, false));
-                if level == 2 && !self.ignores_unprotected_alerts() {
-                    return Err(SecurityError::FatalAlert { description }.into());
-                }
+    /// Not inlined, for the same reason as [`Self::become_server_12`].
+    #[inline(never)]
+    fn become_client(&mut self, version: ProtocolVersion) {
+        self.turn(|inner| match inner {
+            Inner::ClientPending(client) if version == ProtocolVersion::DTLS1_3 => {
+                let client = Client13::new_from_hybrid(client.into_begun());
+                Inner::Client13(client)
             }
-            if rest.is_empty() {
-                return Ok(());
+            Inner::ClientPending(client) => {
+                let client = Client12::new_from_hybrid(client.into_begun());
+                Inner::Client12(client)
             }
-            packet = rest;
-        }
-
-        // Auto-sense client: resolve version on first server response
-        let version = auto::server_hello_version(packet);
-
-        // The first fragment identifies the version. An earlier continuation
-        // can be recovered by the versioned engine on flight retransmission.
-        if matches!(version, auto::DetectedVersion::Continuation) {
-            return Ok(());
-        }
-
-        // Check version before taking inner — returning an error
-        // while inner is None would leave us unable to poll/timeout.
-        if matches!(version, auto::DetectedVersion::Unknown) {
-            return Err(Error::UnexpectedMessage(
-                crate::UnexpectedMessageError::UnrecognizedAutoServerResponse,
-            ));
-        }
-
-        // unwrap: guarded by the matches! check above
-        let inner = self.inner.take().unwrap();
-        let Inner::ClientPending(cp) = inner else {
-            unreachable!()
-        };
-        let (hybrid, config, certificate, now, timers) = cp.into_parts();
-        match version {
-            auto::DetectedVersion::Dtls12 => {
-                let mut client12 =
-                    Client12::new_from_hybrid(hybrid, config, certificate, now, timers);
-                // Feed the HVR to Client12, which awaits it or a ServerHello.
-                if let Err(e) = client12.handle_packet(packet) {
-                    self.inner = Some(Inner::Client12(client12));
-                    return Err(e);
-                }
-                self.inner = Some(Inner::Client12(client12));
-                Ok(())
-            }
-            auto::DetectedVersion::Dtls13 => {
-                let mut client13 =
-                    Client13::new_from_hybrid(hybrid, config, certificate, now, timers);
-                if let Err(e) = client13.handle_packet(packet) {
-                    self.inner = Some(Inner::Client13(client13));
-                    return Err(e);
-                }
-                self.inner = Some(Inner::Client13(client13));
-                Ok(())
-            }
-            auto::DetectedVersion::Unknown | auto::DetectedVersion::Continuation => unreachable!(),
-        }
+            other => other,
+        });
     }
 
     /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, which
@@ -1070,35 +1000,32 @@ impl Dtls {
     /// [`Self::handle_packet`] would need them for every datagram.
     #[inline(never)]
     fn become_server_12(&mut self) -> Result<VecDeque<Buf>, Error> {
-        // Take buffered packets and last_now from the Server13 before replacing it.
+        let mut result = Ok(VecDeque::new());
+        self.turn(|inner| {
+            let Inner::Server13(server) = inner else {
+                return inner;
+            };
+            let (config, cert, now, buffered, deadline) = server.into_parts();
 
-        // unwrap: is ok, because we can only be here if the inner is a Server13.
-        let server = match self.inner.take().unwrap() {
-            Inner::Server13(server) => server,
-            _ => unreachable!(),
-        };
+            // A Server12 instance is either cert-auth or PSK-auth — the auth
+            // mode must be chosen before construction. Peek at the buffered
+            // ClientHello to see which cipher suite the server would pick,
+            // so PSK clients survive the fallback.
+            let use_psk = config.psk().is_some()
+                && buffered.iter().any(|p| client_hello_wants_psk(p, &config));
 
-        let (config, cert, now, buffered, deadline) = server.into_parts();
-
-        // A Server12 instance is either cert-auth or PSK-auth — the auth
-        // mode must be chosen before construction. Peek at the buffered
-        // ClientHello to see which cipher suite the server would pick,
-        // so PSK clients survive the fallback.
-        let use_psk =
-            config.psk().is_some() && buffered.iter().any(|p| client_hello_wants_psk(p, &config));
-
-        let has_dtls13 = config.dtls13_cipher_suites().next().is_some();
-        let mut server12 = if use_psk {
-            Server12::new_psk(config, now)
-        } else {
-            Server12::new(config, cert, now)
-        };
-        server12.set_handshake_deadline(deadline);
-        server12.set_has_dtls13(has_dtls13);
-        server12.handle_timeout(now)?;
-
-        self.inner = Some(Inner::Server12(server12));
-        Ok(buffered)
+            let has_dtls13 = config.dtls13_cipher_suites().next().is_some();
+            let mut server12 = if use_psk {
+                Server12::new_psk(config, now)
+            } else {
+                Server12::new(config, cert, now)
+            };
+            server12.set_handshake_deadline(deadline);
+            server12.set_has_dtls13(has_dtls13);
+            result = server12.handle_timeout(now).map(|()| buffered);
+            Inner::Server12(server12)
+        });
+        result
     }
 
     /// Poll for pending output from the DTLS engine.
@@ -1221,16 +1148,38 @@ impl Dtls {
             Inner::Server12(server) => server.close(),
             Inner::Client13(client) => client.close(),
             Inner::Server13(server) => server.close(),
-            Inner::ClientPending(client) => client.close(),
+            Inner::ClientPending(client) => {
+                client.close();
+                Ok(())
+            }
         }
     }
 }
 
 impl Inner {
+    fn into_other_role(self) -> Self {
+        match self {
+            Inner::Client12(client) => Inner::Server12(client.into_server()),
+            Inner::Client13(client) => Inner::Server13(client.into_server()),
+            Inner::ClientPending(_) => {
+                panic!("cannot switch auto-sense client back to server: version unknown");
+            }
+            Inner::Server12(server) => Inner::Client12(server.into_client()),
+            Inner::Server13(server) if server.is_auto_mode() => {
+                let (config, certificate, now, _, _) = server.into_parts();
+                let client = ClientPending::new(config, certificate, now)
+                    .expect("failed to build hybrid ClientHello");
+                Inner::ClientPending(client)
+            }
+            // Not auto mode, or already consumed — just convert
+            Inner::Server13(server) => Inner::Client13(server.into_client()),
+        }
+    }
+
     fn is_pending(&self) -> bool {
         match self {
             Inner::Server13(v) => v.is_auto_mode() && !v.is_closed(),
-            Inner::ClientPending(client) => !client.is_closed(),
+            Inner::ClientPending(client) => !client.has_ended(),
             _ => false,
         }
     }
@@ -1477,9 +1426,6 @@ mod test {
 
     #[test]
     fn test_auto_client_unknown_version_no_panic() {
-        // Regression: handle_packet returning UnexpectedMessage for an
-        // unrecognized server response must not leave inner as None,
-        // which would panic on the next poll_output/handle_timeout.
         let mut dtls = new_instance_auto();
         dtls.set_active(true);
         let now = Instant::now();
@@ -1493,12 +1439,10 @@ mod test {
             }
         }
 
-        // Feed a garbage packet that won't be recognized as DTLS 1.2 or 1.3
+        // Garbage is dropped (RFC 6347, section 4.1.2.7).
         let garbage = [0xFF; 64];
-        let err = dtls.handle_packet(&garbage).unwrap_err();
-        assert!(matches!(err, Error::UnexpectedMessage(_)));
+        dtls.handle_packet(&garbage).unwrap();
 
-        // These must NOT panic — inner should still be intact
         dtls.handle_timeout(now).unwrap();
         let _ = dtls.poll_output(&mut buf);
     }

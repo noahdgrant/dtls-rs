@@ -28,7 +28,7 @@ use subtle::ConstantTimeEq;
 
 use crate::Instant;
 use crate::alert::ReceivedAlert;
-use crate::auto::HybridClientHello;
+use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
@@ -60,7 +60,6 @@ use crate::dtls13::message::SupportedVersionsClientHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::failure::ILLEGAL_PARAMETER;
 use crate::records::MAX_CONTENT;
-use crate::timer::HandshakeTimers;
 use crate::{Error, InternalError, KeyingMaterial, Output, SecurityError};
 
 /// DTLS 1.3 client
@@ -174,19 +173,21 @@ impl Client {
     /// number is advanced to 1 (one CH has been sent). The hybrid CH was
     /// already sent on the wire by `ClientPending`, so no record is
     /// enqueued for output.
-    pub(crate) fn new_from_hybrid(
-        mut hybrid: HybridClientHello,
-        config: crate::sync::Arc<crate::Config>,
-        certificate: crate::DtlsCertificate,
-        now: Instant,
-        timers: HandshakeTimers,
-    ) -> Client {
+    pub(crate) fn new_from_hybrid(begun: Begun) -> Client {
+        let Begun {
+            mut hybrid,
+            config,
+            certificate,
+            now,
+            timers,
+            next_number,
+        } = begun;
         let mut engine = Engine::new(config, certificate);
         engine.set_client(true);
 
         // Inject the message and the sequence state from the hybrid CH that was
         // already sent on the wire by ClientPending.
-        engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers);
+        engine.inject_hybrid_client_hello(&hybrid.handshake_fragment, timers, next_number);
         let extension_data = engine.pop_buffer();
         let defragment_buffer = engine.pop_buffer();
 

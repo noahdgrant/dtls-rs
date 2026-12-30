@@ -91,6 +91,41 @@ fn a_client_refuses_a_server_that_does_not_acknowledge() {
     assert_connected(&mut session);
 }
 
+/// RFC 5746, section 3.4: also of a client of both versions whose server sent a HelloVerifyRequest first.
+#[test]
+fn a_client_of_both_versions_wants_it_after_a_verify_request_too() {
+    let info = [&RENEGOTIATION_INFO.to_be_bytes()[..], &[0, 1, 0]].concat();
+    let not_acknowledged = SecurityError::RenegotiationInfoNotAcknowledged;
+    for (require, info, error) in [
+        (true, &info[..], None),
+        (false, &[], None),
+        (true, &[], Some(not_acknowledged)),
+    ] {
+        let now = Instant::now();
+        let config = config().require_renegotiation_info(require).build();
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let dtls = Dtls::new_auto(Arc::new(config.expect("config")), certificate, now);
+        let mut client = Subject::new(dtls, true, now);
+        client.take();
+        let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 1, 7]);
+        client.give(&record(HANDSHAKE, 0, 0, &request));
+        assert_eq!(client.take().len(), 1, "the ClientHello with the cookie");
+
+        let mut hello = DTLS_1_2.to_be_bytes().to_vec();
+        hello.extend([7; 32]);
+        hello.push(0); // no session ID
+        hello.extend(ECDHE_ECDSA_AES128_GCM_SHA256.to_be_bytes());
+        hello.push(0); // no compression
+        hello.extend(with_len::<2>(&[&[0, 23, 0, 0], info].concat()));
+        client.give(&record(HANDSHAKE, 0, 1, &message(SERVER_HELLO, 1, &hello)));
+        let refusal = error.is_some().then(|| [2, HANDSHAKE_FAILURE].to_vec());
+        assert_eq!(client.error, error.map(Error::SecurityError));
+        let sent = client.take();
+        let sent = sent.first().map(|alert| alert[RECORD_HEADER..].to_vec());
+        assert_eq!(sent, refusal);
+    }
+}
+
 /// RFC 5746, section 3.4. Whatever the configuration says.
 #[test]
 fn a_client_refuses_an_acknowledgement_that_is_not_empty() {

@@ -1,51 +1,48 @@
-/// Version detection and hybrid ClientHello for auto-sensing DTLS endpoints.
-///
-/// `server_hello_version` does lightweight parsing of the first record in a
-/// datagram. It looks for a `HelloVerifyRequest` or a `ServerHello` with the
-/// `supported_versions` extension to decide between DTLS 1.2 and 1.3 for the
-/// client auto-sense path.
-///
-/// [`HybridClientHello`] constructs a ClientHello compatible with both
-/// DTLS 1.2 and 1.3 servers: it offers both versions cipher suites and
-/// includes `supported_versions` with both versions. Once the server
-/// responds, the caller inspects the reply with `server_hello_version`
-/// and forks into the appropriate handshake path.
-///
-/// The initial ClientHello carries a classical share. When the configured
-/// groups include X25519MLKEM768, the client advertises it in `supported_groups`
-/// so the server can request it in a HelloRetryRequest. The retry identifies
-/// DTLS 1.3 before the larger key shares are exchanged, so the versioned engine handles their
-/// fragmentation and auto-sense only handles a single-record probe. Some
-/// embedded peers reject fragmented initial ClientHellos by default. See
-/// [Pion's interoperability notes](https://joturk.net/posts/dtls#why-tls-falls-apart-on-postcards).
-///
-/// Server-side auto-sense does not use lightweight detection. Instead,
-/// it starts a DTLS 1.3 server which handles fragment reassembly natively
-/// and falls back to DTLS 1.2 via [`Error::Dtls12Fallback`] if the
-/// reassembled ClientHello does not offer DTLS 1.3.
+//! A client that does not know yet whether the server takes DTLS 1.2 or 1.3.
+//!
+//! [`HybridClientHello`] offers both. [`ClientPending`] sends it, and waits for the first message of the
+//! server. A HelloVerifyRequest is of DTLS 1.2, and a ServerHello says itself which version it is. Then a
+//! client of that version goes on.
+//!
+//! The first ClientHello has a classical share. With X25519MLKEM768 in the configuration it is in
+//! `supported_groups`, so a server can ask for it in a HelloRetryRequest. That says that the version is
+//! 1.3, so only a client of 1.3 has to send the larger share. Some embedded peers do not take a first
+//! ClientHello in fragments. See
+//! [Pion's interoperability notes](https://joturk.net/posts/dtls#why-tls-falls-apart-on-postcards).
+//!
+//! A server needs nothing of this: it is one of DTLS 1.3, and gives [`Error::Dtls12Fallback`] if a
+//! ClientHello does not offer that.
+
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::mem;
 
 use arrayvec::ArrayVec;
 
 use crate::Instant;
+use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::Buf;
 use crate::crypto::ActiveKeyExchange;
-use crate::dtls12::message::Cookie;
+use crate::dtls12::message::ServerHello as Dtls12ServerHello;
 use crate::dtls12::message::SupportedGroupsExtension as Dtls12SupportedGroups;
 use crate::dtls12::message::UNCOMPRESSED_ONLY;
+use crate::dtls12::message::{Cookie, HelloVerifyRequest, MessageType};
 use crate::dtls13::message::KeyShareClientHello;
 use crate::dtls13::message::KeyShareEntry;
 use crate::dtls13::message::Random;
 use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::UseSrtpExtension;
-use crate::dtls13::message::{Extension, ExtensionType};
-use crate::records::first_plain;
+use crate::dtls13::message::{Extension, ExtensionType, ServerHello};
+use crate::failure;
+use crate::reassembly::{Fragment, Message, Reassembly, Seen};
+use crate::records::{HEADER_LEN, first_plain, push_header, split_first};
 use crate::sync::Arc;
 use crate::timer::HandshakeTimers;
-use crate::types::{ContentType, NamedGroup, ProtocolVersion};
+use crate::types::{ContentType, NamedGroup, ProtocolVersion, Sequence};
 use crate::{Config, CryptoError, DtlsCertificate, Error, Output, SeededRng, TimeoutError};
+use crate::{SecurityError, UnexpectedMessageError};
+
 // Extension type constants
 const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
 const EXT_EC_POINT_FORMATS: u16 = 0x000B;
@@ -86,8 +83,7 @@ pub(crate) struct HybridClientHello {
 
     /// DTLS handshake fragment: msg_type(1) + length(3) + message_seq(2)
     ///     + fragment_offset(3) + fragment_length(3) + CH body.
-    ///     Used by [`wire_packet`](Self::wire_packet) to build the on-wire record
-    ///     and by both clients for their transcripts.
+    ///     Goes in a record as it is, and both clients have it in their transcripts.
     pub handshake_fragment: Buf,
 }
 
@@ -328,36 +324,51 @@ impl HybridClientHello {
             body.resize(body.len() + padding - 4, 0);
         }
     }
-
-    /// Build the full wire-format DTLSPlaintext record for the hybrid CH.
-    pub fn wire_packet(&self) -> Buf {
-        let mut pkt = Buf::new();
-        // DTLSPlaintext header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2)
-        pkt.push(0x16); // Handshake
-        pkt.extend_from_slice(&0xFEFDu16.to_be_bytes()); // DTLS 1.2
-        pkt.extend_from_slice(&0u16.to_be_bytes()); // epoch 0
-        pkt.extend_from_slice(&[0u8; 6]); // sequence 0
-        pkt.extend_from_slice(&(self.handshake_fragment.len() as u16).to_be_bytes());
-        pkt.extend_from_slice(&self.handshake_fragment);
-        pkt
-    }
 }
 
-/// Auto-sense client that sends a hybrid ClientHello and waits for the server's response
-/// to determine the DTLS version.
+/// Sends a ClientHello for both versions, and waits for the first message of the server, which tells the
+/// version.
+///
+/// Anyone can send what comes here, so all that cannot be read is as if it never came (RFC 6347, section
+/// 4.1.2.7, and RFC 9147, section 4.5.2).
 pub(crate) struct ClientPending {
     hybrid: HybridClientHello,
     config: Arc<Config>,
     certificate: DtlsCertificate,
-    /// Pre-built wire packet (record header + handshake fragment).
-    wire_packet: Buf,
-    /// Whether the wire_packet hasn't been polled yet.
-    needs_send: bool,
+    /// What is to be sent.
+    packet: Option<Buf>,
+    /// The number of the next record. Each repeat of the ClientHello has one of its own (RFC 9147, section
+    /// 4.2).
+    next_number: u64,
+    /// What has come of the first message of the server, and of those after it.
+    handshakes: Reassembly,
+    /// The records with that, for the client that goes on.
+    kept: Vec<u8>,
     /// Last time handle_timeout was called.
     last_now: Instant,
     timers: HandshakeTimers,
     rng: SeededRng,
-    closed: bool,
+    has_ended: bool,
+}
+
+/// The server has told its version.
+pub(crate) struct Told<'a> {
+    pub version: ProtocolVersion,
+    /// The records that the client of that version has to read first.
+    pub kept: Vec<u8>,
+    /// What it has to read then, of the datagram that told the version.
+    pub rest: &'a [u8],
+}
+
+/// What a client of one version goes on with, once the server has told the version.
+pub(crate) struct Begun {
+    pub hybrid: HybridClientHello,
+    pub config: Arc<Config>,
+    pub certificate: DtlsCertificate,
+    pub now: Instant,
+    pub timers: HandshakeTimers,
+    /// The number of the next record.
+    pub next_number: u64,
 }
 
 impl ClientPending {
@@ -367,85 +378,224 @@ impl ClientPending {
         now: Instant,
     ) -> Result<Self, Error> {
         let hybrid = HybridClientHello::new(&config)?;
-        let wire_packet = hybrid.wire_packet();
         let mut rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
         let mut timers = HandshakeTimers::new(&config, &mut rng);
         timers.begin_flight(&mut rng);
-        Ok(ClientPending {
+        let handshakes = Reassembly::new(config.max_queue_rx_bytes());
+        let mut client = ClientPending {
             hybrid,
             config,
             certificate,
-            wire_packet,
-            needs_send: true,
+            packet: None,
+            next_number: 0,
+            handshakes,
+            kept: Vec::new(),
             last_now: now,
             timers,
             rng,
-            closed: false,
-        })
+            has_ended: false,
+        };
+        client.send_hello();
+        Ok(client)
+    }
+
+    /// The timer of the last one only runs once that has gone, so this does not replace it.
+    fn send_hello(&mut self) {
+        let number = self.take_number();
+        let hello = &self.hybrid.handshake_fragment;
+        self.packet = Some(plain_record(ContentType::Handshake, number, hello));
+    }
+
+    fn take_number(&mut self) -> Sequence {
+        let sequence_number = self.next_number;
+        self.next_number += 1;
+        Sequence {
+            epoch: 0,
+            sequence_number,
+        }
+    }
+
+    /// Take a datagram, until the server has told its version. Alerts go to `alerts`, but not those in what
+    /// is left then.
+    ///
+    /// Not inlined, as [`Dtls::handle_packet`](crate::Dtls::handle_packet) would need the stack of this for
+    /// every datagram.
+    #[inline(never)]
+    pub fn handle_packet<'a>(
+        &mut self,
+        packet: &'a [u8],
+        alerts: &mut AlertQueue,
+    ) -> Result<Option<Told<'a>>, Error> {
+        let result = self.take_packet(packet, alerts);
+        result.map_err(|error| self.fail(error))
+    }
+
+    fn take_packet<'a>(
+        &mut self,
+        packet: &'a [u8],
+        alerts: &mut AlertQueue,
+    ) -> Result<Option<Told<'a>>, Error> {
+        let mut rest = packet;
+        while let Some((record, after)) = split_first(rest) {
+            // The version of the record does not count yet, and only plaintext can come before a ServerHello.
+            let plain = first_plain(record, ProtocolVersion::DTLS1_3);
+            let told = match plain.map(|(plain, _)| (plain.kind, plain.content)) {
+                Some((ContentType::Alert, content)) => {
+                    self.take_alert(content, alerts)?;
+                    None
+                }
+                Some((_, content)) => self.take_handshake(record, content)?,
+                None => None,
+            };
+            if let Some(version) = told {
+                let kept = mem::take(&mut self.kept);
+                return Ok(Some(Told {
+                    version,
+                    kept,
+                    rest,
+                }));
+            }
+            rest = after;
+        }
+        Ok(None)
+    }
+
+    /// Take a record with this content, and say which version it tells. Then the record is not among those
+    /// that are kept.
+    fn take_handshake(
+        &mut self,
+        record: &[u8],
+        content: &[u8],
+    ) -> Result<Option<ProtocolVersion>, Error> {
+        let is_kept = self.take_fragments(content)?;
+        let Some(message) = self.handshakes.peek() else {
+            if is_kept {
+                self.keep(record);
+            }
+            return Ok(None);
+        };
+        let version = version_of(message)?;
+        if version.is_none() {
+            debug!("Discarding the first message of the server: it cannot be read");
+            // As if it never came, and so are the records with its parts. Any others in there come again.
+            self.handshakes.forget_parts();
+            self.kept.clear();
+        }
+        Ok(version)
+    }
+
+    fn take_alert(&mut self, content: &[u8], alerts: &mut AlertQueue) -> Result<(), Error> {
+        let [level, description, ..] = *content else {
+            return Ok(());
+        };
+        alerts.push(ReceivedAlert::new(level, description, false));
+        // The application decides whether one that anyone can forge counts.
+        if level == 2 && !self.config.ignore_unprotected_alerts() {
+            return Err(SecurityError::FatalAlert { description }.into());
+        }
+        Ok(())
+    }
+
+    /// Whether something in it was kept.
+    fn take_fragments(&mut self, mut content: &[u8]) -> Result<bool, Error> {
+        let mut is_kept = false;
+        while let Some((fragment, after)) = Fragment::split(content) {
+            content = after;
+            // It is no part of a handshake, and may be ignored (RFC 5246, section 7.4.1.1).
+            if fragment.kind != HELLO_REQUEST {
+                is_kept |= self.handshakes.insert(0, &fragment)? == Seen::Kept;
+            }
+        }
+        Ok(is_kept)
+    }
+
+    /// Keep a record until the version is known. The oldest make way, as the server sends its own again.
+    fn keep(&mut self, record: &[u8]) {
+        let max_bytes = self.config.max_queue_rx_bytes();
+        let room = max_bytes.saturating_sub(self.handshakes.memory());
+        let mut gone = 0;
+        while self.kept.len() - gone + record.len() > room {
+            let Some((oldest, _)) = split_first(&self.kept[gone..]) else {
+                break;
+            };
+            gone += oldest.len();
+        }
+        self.kept.drain(..gone);
+        let len = self.kept.len() + record.len();
+        self.kept.shrink_to(len);
+        if len <= room {
+            self.kept.reserve_exact(record.len());
+            self.kept.extend_from_slice(record);
+        }
+    }
+
+    /// End the session for this error, and tell the server.
+    fn fail(&mut self, error: Error) -> Error {
+        self.close();
+        if let Some(description) = failure::alert(&error, ProtocolVersion::DTLS1_3) {
+            let number = self.take_number();
+            let fatal = [2, description];
+            self.packet = Some(plain_record(ContentType::Alert, number, &fatal));
+        }
+        error
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
-        if self.closed {
+        if self.has_ended {
             return Ok(());
         }
         match self.timers.handle_timeout(now, &mut self.rng) {
-            Ok(resend) => {
-                self.needs_send |= resend;
-                Ok(())
-            }
+            Ok(true) => self.send_hello(),
+            Ok(false) => {}
             Err(error) => {
-                self.close()?;
-                Err(Error::Timeout(match error {
+                self.close();
+                return Err(Error::Timeout(match error {
                     TimeoutError::Handshake => TimeoutError::HybridClientHello,
                     other => other,
-                }))
+                }));
             }
         }
-    }
-
-    pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
-        if self.needs_send {
-            let len = self.wire_packet.len();
-            if buf.len() < len {
-                // Keep needs_send armed so the packet is emitted on retry.
-                return Output::BufferTooSmall { needed: len };
-            }
-            self.needs_send = false;
-            buf[..len].copy_from_slice(&self.wire_packet);
-            self.timers.start_handshake(self.last_now);
-            self.timers.flight_sent(self.last_now);
-            return Output::Packet(&buf[..len]);
-        }
-        let next = self.timers.poll_timeout(self.last_now);
-        Output::Timeout(next)
-    }
-
-    pub fn is_closed(&self) -> bool {
-        self.closed
-    }
-
-    pub fn config(&self) -> &Config {
-        &self.config
-    }
-
-    pub fn close(&mut self) -> Result<(), Error> {
-        self.closed = true;
-        self.needs_send = false;
-        self.timers.stop();
         Ok(())
     }
 
-    pub fn into_parts(
-        self,
-    ) -> (
-        HybridClientHello,
-        Arc<Config>,
-        DtlsCertificate,
-        Instant,
-        HandshakeTimers,
-    ) {
-        // Bind the fields first: CodeQL treats a tuple holding `self.certificate`
+    pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
+        let Some(packet) = &self.packet else {
+            return Output::Timeout(self.timers.poll_timeout(self.last_now));
+        };
+        let len = packet.len();
+        if buf.len() < len {
+            return Output::BufferTooSmall { needed: len };
+        }
+        buf[..len].copy_from_slice(packet);
+        self.packet = None;
+        if !self.has_ended {
+            self.timers.start_handshake(self.last_now);
+            self.timers.flight_sent(self.last_now);
+        }
+        Output::Packet(&buf[..len])
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.has_ended
+    }
+
+    /// Whether it has ended, and nothing is left to be sent.
+    pub fn is_closed(&self) -> bool {
+        self.has_ended && self.packet.is_none()
+    }
+
+    /// End without an alert. One that is still to be sent goes.
+    pub fn close(&mut self) {
+        if !self.has_ended {
+            self.has_ended = true;
+            self.packet = None;
+            self.timers.stop();
+        }
+    }
+
+    pub fn into_begun(self) -> Begun {
+        // Bind the fields first: CodeQL treats a value holding `self.certificate`
         // directly as sensitive data and taints every element, including `config`.
         let Self {
             hybrid,
@@ -453,150 +603,67 @@ impl ClientPending {
             certificate,
             last_now,
             timers,
+            next_number,
             ..
         } = self;
-        (hybrid, config, certificate, last_now, timers)
-    }
-}
-
-// =========================================================================
-// Version detection helpers
-// =========================================================================
-
-/// Detected DTLS version from packet inspection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DetectedVersion {
-    Dtls12,
-    Dtls13,
-    Continuation,
-    Unknown,
-}
-
-/// The alert in plaintext that a datagram begins with, and what is after it.
-pub(crate) fn split_alert(packet: &[u8]) -> Option<(&[u8], &[u8])> {
-    // An alert of DTLS 1.2 is one of 1.3 too, which ignores the version.
-    let (record, len) = first_plain(packet, ProtocolVersion::DTLS1_3)?;
-    (record.kind == ContentType::Alert).then_some((record.content, &packet[len..]))
-}
-
-/// Detect DTLS version from a server response (ServerHello or HelloVerifyRequest).
-///
-/// - HelloVerifyRequest (msg_type 3) → `Dtls12`
-/// - ServerHello with `supported_versions` containing DTLS 1.3 → `Dtls13`
-/// - ServerHello without `supported_versions` → `Dtls12`
-/// - Anything else → `Unknown`
-pub(crate) fn server_hello_version(packet: &[u8]) -> DetectedVersion {
-    server_hello_version_inner(packet).unwrap_or(DetectedVersion::Unknown)
-}
-
-fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
-    // Record header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2) = 13
-    if packet.len() < 13 {
-        return None;
-    }
-
-    // content_type must be 0x16 (Handshake)
-    if packet[0] != 0x16 {
-        return None;
-    }
-
-    let record_len = u16::from_be_bytes([packet[11], packet[12]]) as usize;
-    let record_body = packet.get(13..13 + record_len)?;
-
-    // Handshake header: msg_type(1) + length(3) + message_seq(2) +
-    //   fragment_offset(3) + fragment_length(3) = 12
-    if record_body.len() < 12 {
-        return None;
-    }
-
-    let msg_type = record_body[0];
-
-    // HelloVerifyRequest → DTLS 1.2
-    if msg_type == 3 {
-        return Some(DetectedVersion::Dtls12);
-    }
-
-    // ServerHello → inspect supported_versions
-    if msg_type != 2 {
-        return None;
-    }
-
-    let fragment_len = ((record_body[9] as usize) << 16)
-        | ((record_body[10] as usize) << 8)
-        | (record_body[11] as usize);
-    let body = record_body.get(12..12 + fragment_len)?;
-
-    // A fragmented HelloRetryRequest can split its extensions across datagrams.
-    // Its reserved random identifies DTLS 1.3 in the initial fragment.
-    if record_body[6..9] != [0, 0, 0] {
-        return Some(DetectedVersion::Continuation);
-    }
-    if body.get(2..34) == Some(&crate::dtls13::message::HRR_RANDOM) {
-        return Some(DetectedVersion::Dtls13);
-    }
-
-    // ServerHello body:
-    //   server_version(2) + random(32) + session_id_len(1) + session_id + ...
-    if body.len() < 35 {
-        return Some(DetectedVersion::Dtls12);
-    }
-    let mut pos = 34; // past version(2) + random(32)
-
-    // session_id: 1-byte length + data
-    let sid_len = *body.get(pos)? as usize;
-    pos += 1 + sid_len;
-
-    // cipher_suite: 2 bytes
-    pos += 2;
-
-    // compression_method: 1 byte
-    pos += 1;
-
-    // extensions: 2-byte total length (optional)
-    if pos + 2 > body.len() {
-        // No extensions → DTLS 1.2
-        return Some(DetectedVersion::Dtls12);
-    }
-    let ext_total_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-    pos += 2;
-    let ext_end = pos + ext_total_len;
-    if ext_end > body.len() {
-        return Some(DetectedVersion::Dtls12);
-    }
-
-    // Walk extensions looking for supported_versions (0x002B)
-    while pos + 4 <= ext_end {
-        let ext_type = u16::from_be_bytes([body[pos], body[pos + 1]]);
-        let ext_len = u16::from_be_bytes([body[pos + 2], body[pos + 3]]) as usize;
-        pos += 4;
-
-        if ext_type == 0x002B {
-            // ServerHello supported_versions: just 2 bytes (selected_version)
-            if ext_len >= 2 {
-                let version = u16::from_be_bytes([body[pos], body[pos + 1]]);
-                if version == 0xFEFC {
-                    return Some(DetectedVersion::Dtls13);
-                }
-            }
-            return Some(DetectedVersion::Dtls12);
+        Begun {
+            hybrid,
+            config,
+            certificate,
+            now: last_now,
+            timers,
+            next_number,
         }
-
-        pos += ext_len;
     }
-
-    // No supported_versions → DTLS 1.2
-    Some(DetectedVersion::Dtls12)
 }
 
-#[cfg(test)]
+const HELLO_REQUEST: u8 = 0;
+
+fn plain_record(kind: ContentType, number: Sequence, content: &[u8]) -> Buf {
+    let mut record = Buf::new();
+    record.reserve_exact(HEADER_LEN + content.len());
+    let version = ProtocolVersion::DTLS1_2;
+    push_header(kind, version, number, content.len(), &mut record);
+    record.extend_from_slice(content);
+    record
+}
+
+/// The version that the first message of a server tells. `None` if it cannot be read.
+fn version_of(message: &Message) -> Result<Option<ProtocolVersion>, Error> {
+    match MessageType::from_u8(message.kind) {
+        MessageType::HelloVerifyRequest => {
+            let request = HelloVerifyRequest::parse(&message.body);
+            Ok(matches!(request, Ok(([], _))).then_some(ProtocolVersion::DTLS1_2))
+        }
+        MessageType::ServerHello => Ok(version_of_server_hello(&message.body)),
+        // RFC 8446, section 4
+        _ => Err(Error::UnexpectedMessage(
+            UnexpectedMessageError::HandshakeOutOfOrder,
+        )),
+    }
+}
+
+/// `None` if it can be read in neither version.
+///
+/// Only a server of DTLS 1.3 has `supported_versions` in it (RFC 8446, section 4.2.1), so the client of 1.3
+/// refuses another version there. The random of a HelloRetryRequest is of 1.3 too (section 4.1.3).
+fn version_of_server_hello(body: &[u8]) -> Option<ProtocolVersion> {
+    let Ok(([], hello)) = ServerHello::parse(body, 0) else {
+        return None;
+    };
+    if hello.selected_version().is_some() || hello.is_hello_retry_request() {
+        return Some(ProtocolVersion::DTLS1_3);
+    }
+    let of_12 = Dtls12ServerHello::parse(body, 0);
+    matches!(of_12, Ok(([], _))).then_some(ProtocolVersion::DTLS1_2)
+}
+
+#[cfg(all(test, any(feature = "aws-lc-rs", feature = "rust-crypto")))]
 mod tests {
     use super::*;
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     use crate::PskResolver;
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     use crate::dtls12::message::Dtls12CipherSuite;
 
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     fn offered_cipher_suites(hybrid: &HybridClientHello) -> Vec<u16> {
         let body = &hybrid.handshake_fragment[12..];
         let mut offset = 2 + 32; // legacy_version + random
@@ -618,173 +685,14 @@ mod tests {
             .collect()
     }
 
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     struct DummyResolver;
 
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     impl PskResolver for DummyResolver {
         fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
             Some(b"0123456789abcdef".to_vec())
         }
     }
 
-    #[test]
-    fn hello_verify_request_is_dtls12() {
-        // Minimal HelloVerifyRequest packet
-        let mut pkt = Vec::new();
-        // Record header: content_type=22, version=DTLS1.2, epoch=0, seq=0, length=TBD
-        pkt.push(0x16); // handshake
-        pkt.extend_from_slice(&[0xFE, 0xFD]); // DTLS 1.2
-        pkt.extend_from_slice(&[0x00, 0x00]); // epoch 0
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // seq 0
-        // length placeholder (will fill)
-        let len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00]);
-
-        // Handshake header: msg_type=3 (HVR), length=5, msg_seq=0, frag_off=0, frag_len=5
-        pkt.push(3); // HelloVerifyRequest
-        pkt.extend_from_slice(&[0x00, 0x00, 0x05]); // length
-        pkt.extend_from_slice(&[0x00, 0x00]); // message_seq
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // fragment_offset
-        pkt.extend_from_slice(&[0x00, 0x00, 0x05]); // fragment_length
-
-        // HVR body: server_version(2) + cookie_len(1) + cookie(2)
-        pkt.extend_from_slice(&[0xFE, 0xFD]); // server_version
-        pkt.push(0x02); // cookie length
-        pkt.extend_from_slice(&[0xAA, 0xBB]); // cookie
-
-        // Fill record length
-        let record_len = (pkt.len() - 13) as u16;
-        pkt[len_pos] = (record_len >> 8) as u8;
-        pkt[len_pos + 1] = record_len as u8;
-
-        assert_eq!(server_hello_version(&pkt), DetectedVersion::Dtls12);
-    }
-
-    #[test]
-    fn server_hello_with_supported_versions_is_dtls13() {
-        let mut pkt = Vec::new();
-        // Record header
-        pkt.push(0x16);
-        pkt.extend_from_slice(&[0xFE, 0xFD]);
-        pkt.extend_from_slice(&[0x00, 0x00]);
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        let len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00]);
-
-        // Handshake header: msg_type=2 (ServerHello)
-        pkt.push(2);
-        let hs_len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // length placeholder
-        pkt.extend_from_slice(&[0x00, 0x00]); // message_seq
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // fragment_offset
-        let frag_len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // fragment_length placeholder
-
-        let body_start = pkt.len();
-
-        // ServerHello body: version(2) + random(32) + session_id
-        pkt.extend_from_slice(&[0xFE, 0xFD]); // legacy version DTLS 1.2
-        pkt.extend_from_slice(&[0u8; 32]); // random
-        pkt.push(0x00); // session_id length = 0
-        pkt.extend_from_slice(&[0x13, 0x01]); // cipher_suite AES_128_GCM_SHA256
-        pkt.push(0x00); // compression_method = null
-
-        // Extensions
-        let ext_len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00]); // extensions length placeholder
-
-        let ext_start = pkt.len();
-
-        // supported_versions extension: type=0x002B, data=0xFEFC (DTLS 1.3)
-        pkt.extend_from_slice(&[0x00, 0x2B]); // type
-        pkt.extend_from_slice(&[0x00, 0x02]); // length
-        pkt.extend_from_slice(&[0xFE, 0xFC]); // DTLS 1.3
-
-        let ext_total = pkt.len() - ext_start;
-        pkt[ext_len_pos] = (ext_total >> 8) as u8;
-        pkt[ext_len_pos + 1] = ext_total as u8;
-
-        let body_len = pkt.len() - body_start;
-        // Fill handshake length and fragment length
-        pkt[hs_len_pos] = 0;
-        pkt[hs_len_pos + 1] = (body_len >> 8) as u8;
-        pkt[hs_len_pos + 2] = body_len as u8;
-        pkt[frag_len_pos] = 0;
-        pkt[frag_len_pos + 1] = (body_len >> 8) as u8;
-        pkt[frag_len_pos + 2] = body_len as u8;
-
-        // Fill record length
-        let record_len = (pkt.len() - 13) as u16;
-        pkt[len_pos] = (record_len >> 8) as u8;
-        pkt[len_pos + 1] = record_len as u8;
-
-        assert_eq!(server_hello_version(&pkt), DetectedVersion::Dtls13);
-    }
-
-    #[test]
-    fn server_hello_without_supported_versions_is_dtls12() {
-        let mut pkt = Vec::new();
-        // Record header
-        pkt.push(0x16);
-        pkt.extend_from_slice(&[0xFE, 0xFD]);
-        pkt.extend_from_slice(&[0x00, 0x00]);
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-        let len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00]);
-
-        // Handshake header: msg_type=2 (ServerHello)
-        pkt.push(2);
-        let hs_len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
-        pkt.extend_from_slice(&[0x00, 0x00]);
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
-        let frag_len_pos = pkt.len();
-        pkt.extend_from_slice(&[0x00, 0x00, 0x00]);
-
-        let body_start = pkt.len();
-
-        // ServerHello body without extensions
-        pkt.extend_from_slice(&[0xFE, 0xFD]); // version
-        pkt.extend_from_slice(&[0u8; 32]); // random
-        pkt.push(0x00); // session_id length
-        pkt.extend_from_slice(&[0xC0, 0x2B]); // cipher_suite (1.2 ECDHE)
-        pkt.push(0x00); // compression
-
-        let body_len = pkt.len() - body_start;
-        pkt[hs_len_pos] = 0;
-        pkt[hs_len_pos + 1] = (body_len >> 8) as u8;
-        pkt[hs_len_pos + 2] = body_len as u8;
-        pkt[frag_len_pos] = 0;
-        pkt[frag_len_pos + 1] = (body_len >> 8) as u8;
-        pkt[frag_len_pos + 2] = body_len as u8;
-
-        let record_len = (pkt.len() - 13) as u16;
-        pkt[len_pos] = (record_len >> 8) as u8;
-        pkt[len_pos + 1] = record_len as u8;
-
-        assert_eq!(server_hello_version(&pkt), DetectedVersion::Dtls12);
-    }
-
-    #[test]
-    fn garbage_packet_is_unknown() {
-        assert_eq!(
-            server_hello_version(&[0xFF, 0x00]),
-            DetectedVersion::Unknown
-        );
-        assert_eq!(server_hello_version(&[]), DetectedVersion::Unknown);
-    }
-
-    #[test]
-    fn too_short_is_unknown() {
-        // Non-handshake content type
-        let pkt = [
-            0x17, 0xFE, 0xFD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0xFF,
-        ];
-        assert_eq!(server_hello_version(&pkt), DetectedVersion::Unknown);
-    }
-
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
     #[test]
     fn hybrid_client_hello_excludes_psk_dtls12_suites() {
         let config = Arc::new(

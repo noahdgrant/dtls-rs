@@ -7,7 +7,7 @@ use std::time::Instant;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::aws_lc_rs::default_provider;
 use dtls::crypto::{CryptoProvider, SecureRandom};
-use dtls::{Config, CryptoError, CryptoOperation, Dtls};
+use dtls::{Config, CryptoError, CryptoOperation, Dtls, Output};
 
 /// Counts the bytes drawn from it, filling them from the aws-lc-rs source.
 #[derive(Debug)]
@@ -140,4 +140,41 @@ fn idle_server_does_not_require_cookie_randomness() {
             .handle_timeout(Instant::now())
             .expect("an idle server has no ClientHello to authenticate");
     }
+}
+
+/// The server of DTLS 1.2 that takes over needs a random of its own.
+#[test]
+fn a_failure_when_the_version_is_found_out_is_an_error_and_no_panic() {
+    /// Has bytes for the server of DTLS 1.3 and nothing after it.
+    #[derive(Debug)]
+    struct One(AtomicUsize);
+
+    impl SecureRandom for One {
+        fn fill(&self, buf: &mut [u8]) -> Result<(), CryptoError> {
+            if buf.len() == 32 && self.0.fetch_add(1, Ordering::Relaxed) > 0 {
+                return Err(CryptoError::OperationFailed(CryptoOperation::FillRandom));
+            }
+            default_provider().secure_random.fill(buf)
+        }
+    }
+
+    static ONE: One = One(AtomicUsize::new(0));
+    let mut buffer = [0; 2048];
+    let now = Instant::now();
+    let mut client = endpoint(Version::Dtls12, default_provider().secure_random, true);
+    client.handle_timeout(now).expect("a ClientHello");
+    let Output::Packet(hello) = client.poll_output(&mut buffer) else {
+        panic!("no ClientHello");
+    };
+
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let mut server = Dtls::new_auto(config(&ONE), certificate, now);
+    server.handle_timeout(now).expect("a first random");
+    let failure = CryptoError::OperationFailed(CryptoOperation::FillRandom);
+    assert_eq!(server.handle_packet(hello), Err(failure.into()));
+
+    let mut buffer = [0; 2048];
+    while !matches!(server.poll_output(&mut buffer), Output::Timeout(_)) {}
+    assert_eq!(server.handle_timeout(now), Ok(()));
+    assert!(server.is_closed());
 }

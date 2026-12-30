@@ -36,9 +36,10 @@ enum Endpoint {
     Client13,
     Server13,
     AutoServer,
+    AutoClient,
 }
 
-const ENDPOINTS: [Endpoint; 9] = [
+const ENDPOINTS: [Endpoint; 10] = [
     Endpoint::PskClient12,
     Endpoint::PskServer12,
     Endpoint::PskServer12WithoutCookie,
@@ -48,6 +49,7 @@ const ENDPOINTS: [Endpoint; 9] = [
     Endpoint::Client13,
     Endpoint::Server13,
     Endpoint::AutoServer,
+    Endpoint::AutoClient,
 ];
 
 impl Endpoint {
@@ -72,7 +74,10 @@ impl Endpoint {
     /// A record that comes before its keys.
     fn early_record(self, seq: u32, ciphertext: &[u8]) -> Vec<u8> {
         match self {
-            Endpoint::Client13 | Endpoint::Server13 | Endpoint::AutoServer => {
+            Endpoint::Client13
+            | Endpoint::Server13
+            | Endpoint::AutoServer
+            | Endpoint::AutoClient => {
                 let number = (seq as u16).to_be_bytes();
                 let len = (ciphertext.len() as u16).to_be_bytes();
                 [&[0x2e][..], &number, &len, ciphertext].concat()
@@ -152,7 +157,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
             Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
         }
         Endpoint::Client13 | Endpoint::Server13 => Dtls::new_13(config, certificate, now),
-        Endpoint::AutoServer => Dtls::new_auto(config, certificate, now),
+        Endpoint::AutoServer | Endpoint::AutoClient => Dtls::new_auto(config, certificate, now),
     };
     dtls.set_active(matches!(
         endpoint,
@@ -160,6 +165,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
             | Endpoint::CertificateClient12
             | Endpoint::CredentialsClient12
             | Endpoint::Client13
+            | Endpoint::AutoClient
     ));
     dtls.handle_timeout(now).expect("start");
     drain(&mut dtls);
@@ -360,10 +366,12 @@ fn most_held_and_error(
 }
 
 /// The queue has the limit, and so have the buffers that wait to be used
-/// again. The auto server also keeps the datagrams for a DTLS 1.2 server.
+/// again. The auto server also keeps the datagrams for a DTLS 1.2 server. All that the auto client keeps has
+/// one limit.
 fn quarters(endpoint: Endpoint) -> (usize, usize) {
     match endpoint {
         Endpoint::AutoServer => (12, 16),
+        Endpoint::AutoClient => (4, 8),
         _ => (8, 12),
     }
 }
@@ -432,7 +440,8 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
             let mut dtls = waiting(endpoint, Config::builder());
             let datagram = pieces(0, records, messages, body);
             let copies = match endpoint {
-                Endpoint::AutoServer => 2,
+                // The records too, for the version that is found out.
+                Endpoint::AutoServer | Endpoint::AutoClient => 2,
                 _ => 1,
             };
             let records = records as usize;
