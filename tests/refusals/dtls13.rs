@@ -1227,6 +1227,51 @@ fn nobody_waits_for_an_ack_of_a_peer_that_has_closed() {
     }
 }
 
+/// RFC 9147, section 5.8.1: a server that has closed after its own Finished may lack the one of the client,
+/// without which it reads no data. So that goes again until the ACK comes that the server sent before it
+/// closed, or the retries are used up. That is no error: the server may have it, and send no ACK any more. A
+/// KeyUpdate beside it goes once.
+#[test]
+fn the_last_flight_goes_again_to_a_server_that_has_closed() {
+    const LAST_FLIGHT: (u16, u8, u8) = (HANDSHAKE_EPOCH, HANDSHAKE, FINISHED);
+    // What the server sends in its last records, and what it has asked for.
+    let request = |session: &Session| message(KEY_UPDATE, session.message_seq, &[1]);
+    for (is_asked, asks_late) in [(false, false), (true, false), (false, true)] {
+        for has_ack in [false, true] {
+            let config = config().flight_retries(3);
+            let mut session = Session::accept(honest_without_ack(), subject(config, true));
+            if is_asked {
+                session.give(HANDSHAKE, DATA_EPOCH, &request(&session));
+            }
+            let late_request = request(&session);
+            let late_request = session.record(HANDSHAKE, DATA_EPOCH, &late_request);
+            let records = session.opened().iter();
+            let finished = records.filter(|one| one.0 == HANDSHAKE_EPOCH && one.2 == HANDSHAKE);
+            let finished: Vec<_> = finished.map(|one| (u64::from(one.0), one.1)).collect();
+            let late_ack = session.record(ACK, DATA_EPOCH, &ack(&finished));
+            session.give(ALERT, DATA_EPOCH, &[1, 0]);
+            if asks_late {
+                session.subject.give(&late_request);
+            }
+            let updates = key_updates(&mut session).len();
+            assert_eq!(updates, usize::from(is_asked || asks_late));
+
+            let count = session.opened().len();
+            session.subject.wait();
+            assert_eq!(since(&mut session, count), [LAST_FLIGHT]);
+            if has_ack {
+                session.subject.give(&late_ack);
+            }
+            for _ in 0..10 {
+                session.subject.pass(Duration::from_secs(60));
+            }
+            let times = if has_ack { 1 } else { 3 };
+            assert_eq!(since(&mut session, count), vec![LAST_FLIGHT; times]);
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
 /// RFC 9147, section 5.10: what has a lower number than a close_notify counts, also if it comes after it.
 #[test]
 fn what_a_peer_sent_before_it_closed_counts() {

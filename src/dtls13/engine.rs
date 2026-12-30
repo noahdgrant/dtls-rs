@@ -31,7 +31,7 @@ use crate::transcript::Transcript;
 use crate::types::{HashAlgorithm, Random, SignatureScheme};
 use crate::{
     Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SecurityError,
-    SeededRng, UnexpectedMessageError,
+    SeededRng, TimeoutError, UnexpectedMessageError,
 };
 
 /// The epoch of the keys that protect the handshake.
@@ -556,10 +556,7 @@ impl Engine {
             _ if !counts => Ok(()),
             CLOSE_NOTIFY => {
                 self.close_notify_sequence.get_or_insert(sequence);
-                if self.release_app_data {
-                    // No ACK comes for what we send from now on. One from before can still arrive.
-                    self.timers.stop_flight();
-                }
+                self.stop_timer_after_close();
                 Ok(())
             }
             USER_CANCELED => Ok(()),
@@ -671,12 +668,12 @@ impl Engine {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
-        if self
-            .timers
-            .handle_timeout(now, &mut self.rng)
-            .map_err(Error::Timeout)?
-        {
-            self.flight_resend("flight timeout")?;
+        match self.timers.handle_timeout(now, &mut self.rng) {
+            Ok(true) => self.flight_resend("flight timeout")?,
+            Ok(false) => {}
+            // It may have our last flight, and only send no ACK any more.
+            Err(TimeoutError::Handshake) if self.is_closed_by_peer() => self.timers.stop_flight(),
+            Err(error) => return Err(Error::Timeout(error)),
         }
         if let Timeout::Armed(end) = self.handshake_epoch_ends
             && now >= end
@@ -810,8 +807,26 @@ impl Engine {
         // What had no room goes first. If it did not, a short queue would only ever have the same beginning.
         if !self.flight.is_due() {
             self.flight.send_again();
+            if self.is_closed_by_peer() {
+                self.flight.mark_lost(self.app_send_epoch);
+            }
         }
         self.send_flight()
+    }
+
+    /// Whether the peer has sent close_notify after the handshake. It sends no ACK for what comes to it from
+    /// now on (RFC 8446, section 6.1). One from before can still arrive.
+    fn is_closed_by_peer(&self) -> bool {
+        self.release_app_data && self.close_notify_received()
+    }
+
+    /// A KeyUpdate goes only once to a peer that has closed. What it lacks of the handshake goes again as
+    /// before: without that it cannot read our data (RFC 9147, section 5.8.1).
+    fn stop_timer_after_close(&mut self) {
+        let has_more = self.flight.is_due() || self.flight.lacks(HANDSHAKE_EPOCH);
+        if self.is_closed_by_peer() && !has_more {
+            self.timers.stop_flight();
+        }
     }
 
     /// Make the datagrams with what is due of our flight. After an error the rest is still due.
@@ -855,6 +870,7 @@ impl Engine {
                 filled => filled?,
             }
         }
+        self.stop_timer_after_close();
         Ok(())
     }
 
@@ -1204,6 +1220,7 @@ impl Engine {
         }
 
         if self.flight.is_empty() || !self.flight.is_acknowledged() {
+            self.stop_timer_after_close();
             return Ok(());
         }
         debug!("The peer has our flight");
@@ -1617,10 +1634,6 @@ impl Engine {
         // Our last flight of the handshake may still be on its way. Then this one joins it, and both go again
         // until they are acknowledged. The retries begin anew, once for a session.
         self.timers.begin_flight(&mut self.rng);
-        if self.close_notify_received() {
-            // It goes once, as nothing answers it.
-            self.timers.stop_flight();
-        }
 
         let msg_seq = self.take_message_number()?;
 

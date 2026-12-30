@@ -5007,8 +5007,8 @@ tests = ["refusals::dtls13::nobody_waits_for_an_ack_of_a_peer_that_has_closed"]
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'self.close_notify_sequence.get_or_insert(sequence);'
-code = 'self.release_app_data'
-broken = 'false'
+code = 'self.stop_timer_after_close();'
+broken = '{}'
 
 [[check]]
 name = "13-key-update-closed/answer"
@@ -5018,8 +5018,54 @@ tests = ["refusals::dtls13::what_a_peer_sent_before_it_closed_counts"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'pub fn create_key_update('
-code = 'self.close_notify_received()'
+after = 'filled => filled?,'
+code = 'self.stop_timer_after_close();'
+broken = '{}'
+
+[[check]]
+name = "13-key-update-closed/flight-acknowledged"
+what = "A KeyUpdate goes again once a peer that has closed has our last flight"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_closed"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '!self.flight.is_acknowledged()'
+code = 'self.stop_timer_after_close();'
+broken = '{}'
+
+[[check]]
+name = "13-key-update-closed/beside-flight"
+what = "A KeyUpdate goes again with the last flight to a peer that has closed"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_closed"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.flight.mark_lost(self.app_send_epoch);'
+broken = '{}'
+
+[[check]]
+name = "13-last-flight-closed"
+what = "The last flight does not go again to a server that has closed"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_closed"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.flight.lacks(HANDSHAKE_EPOCH)'
+broken = 'false'
+
+[[check]]
+name = "13-last-flight-closed/retries"
+what = "A server that has closed and sends no ACK is an error"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_closed"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'Err(TimeoutError::Handshake)'
+code = 'self.is_closed_by_peer()'
 broken = 'false'
 
 [[check]]
