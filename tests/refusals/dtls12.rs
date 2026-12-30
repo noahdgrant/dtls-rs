@@ -23,6 +23,7 @@ mod point_formats;
 mod renegotiation;
 mod repeated;
 mod signatures;
+mod srtp;
 mod unasked;
 
 const IDENTITY: &[u8] = b"device-01";
@@ -1366,7 +1367,7 @@ fn neither_side_gives_data_to_its_application_before_finished() {
 /// has come. No other record leads to that.
 #[test]
 fn the_finished_to_expect_is_computed_once_when_finished_has_come() {
-    for (is_client, ticket_first) in [(false, false), (true, false), (true, true)] {
+    for is_client in [false, true] {
         let counting = CountingHashes::new();
         let config = config().with_crypto_provider(counting.provider());
         let subject = with_psk(config, is_client);
@@ -1378,12 +1379,7 @@ fn the_finished_to_expect_is_computed_once_when_finished_has_come() {
         };
         // The next number of the peer: after ServerHello, ServerKeyExchange and ServerHelloDone, or after
         // ClientHello and ClientKeyExchange.
-        let mut next = if is_client { 3 } else { 2 };
-        if ticket_first {
-            let ticket = message(NEW_SESSION_TICKET, next, &[0; 6]);
-            session.give(HANDSHAKE, 1, &ticket);
-            next += 1;
-        }
+        let next = if is_client { 3 } else { 2 };
 
         let before = counting.count();
         let others = [

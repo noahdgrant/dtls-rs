@@ -1128,22 +1128,14 @@ impl State {
         // Timers will stop when we receive an ACK from the server confirming it
         // received our epoch-2 flight.
 
-        // Emit Connected event
+        let srtp_keys = match client.negotiated_srtp_profile {
+            Some(profile) => Some(client.engine.extract_srtp_keying_material(profile)?),
+            None => None,
+        };
         client.local_events.push_back(LocalEvent::Connected);
-
-        // Extract and emit SRTP keying material if negotiated
-        if let Some(profile) = client.negotiated_srtp_profile
-            && let Ok((keying_material, profile)) =
-                client.engine.extract_srtp_keying_material(profile)
-        {
-            debug!(
-                "SRTP keying material extracted ({} bytes) for profile: {:?}",
-                keying_material.len(),
-                profile
-            );
-            client
-                .local_events
-                .push_back(LocalEvent::KeyingMaterial(keying_material, profile));
+        if let Some((keys, profile)) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(keys, profile);
+            client.local_events.push_back(event);
         }
 
         client.engine.release_application_data()?;

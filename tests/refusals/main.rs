@@ -10,6 +10,7 @@ mod hashes;
 #[path = "../peer/mod.rs"]
 mod peer;
 mod provider;
+mod srtp;
 mod version_unknown;
 
 /// How a server selects SRTP with AEAD_AES_128_GCM (RFC 5764, section 4.1.1, and RFC 7714).

@@ -6,10 +6,12 @@ use dtls::SecurityError::{
 };
 
 use super::*;
+use crate::srtp::{ERROR, provider_without_srtp_keys};
 
 const BAD_CERTIFICATE: u8 = 42;
 const HANDSHAKE_FAILURE: u8 = 40;
 const ILLEGAL_PARAMETER: u8 = 47;
+const INTERNAL_ERROR: u8 = 80;
 
 /// The number of times that a value is there, up to more than any list of ours has room for.
 const TIMES: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 40];
@@ -99,6 +101,37 @@ fn a_client_takes_exactly_one_srtp_profile() {
         let why = format!("{profiles:x?}");
         let error = ServerMustSelectOneSrtpProfile;
         assert_told(select(profiles), error, ILLEGAL_PARAMETER, &why);
+    }
+}
+
+/// RFC 5764, section 4.2: SRTP has no other keys, so the session is not complete without them.
+#[test]
+fn neither_side_connects_without_the_keys_for_srtp() {
+    let selected = |body: &mut Vec<u8>| {
+        let data = with_len::<2>(&SRTP_WITH_AES_128_GCM);
+        *body = with_len::<2>(&[&USE_SRTP.to_be_bytes()[..], &data].concat());
+    };
+    for has_srtp in [true, false] {
+        let config = || config().with_crypto_provider(provider_without_srtp_keys());
+        let peers = match has_srtp {
+            true => [
+                honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), selected),
+                with_extension(USE_SRTP, SRTP_WITH_AES_128_GCM.to_vec()),
+            ],
+            false => [honest(), honest()],
+        };
+        let [server, client] = peers;
+        for session in [
+            Session::accept(server, subject(config(), true)),
+            Session::connect(client, subject(config(), false)),
+        ] {
+            if has_srtp {
+                assert_told(session, ERROR, INTERNAL_ERROR, "no keys");
+            } else {
+                assert_eq!(session.subject.error, None);
+                assert!(session.subject.connected);
+            }
+        }
     }
 }
 

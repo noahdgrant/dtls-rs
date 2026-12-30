@@ -1,9 +1,8 @@
 use core::fmt;
 
 use nom::IResult;
-use nom::bytes::complete::take;
 use nom::error::{Error, ErrorKind};
-use nom::number::complete::{be_u8, be_u16, be_u24, be_u32};
+use nom::number::complete::{be_u8, be_u16, be_u24};
 
 use super::KeyExchangeAlgorithm;
 use super::{Certificate, CertificateRequest, CertificateVerify, ClientHello, ClientKeyExchange};
@@ -250,21 +249,6 @@ impl Message for ClientKeyExchange {
     }
 }
 
-/// We do not use the ticket (RFC 5077, section 3.3).
-#[derive(Debug, PartialEq, Eq)]
-pub struct NewSessionTicket;
-
-impl Message for NewSessionTicket {
-    const TYPE: MessageType = MessageType::NewSessionTicket;
-
-    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
-        let (rest, _lifetime_hint) = be_u32(body)?;
-        let (rest, ticket_len) = be_u16(rest)?;
-        let (rest, _ticket) = take(ticket_len)(rest)?;
-        Ok((rest, NewSessionTicket))
-    }
-}
-
 impl Message for Finished {
     const TYPE: MessageType = MessageType::Finished;
 
@@ -352,7 +336,7 @@ mod tests {
     }
 
     #[test]
-    fn server_hello_and_ticket_are_refused_with_the_body() {
+    fn a_server_hello_is_refused_with_its_extension() {
         let valid_srtp = [0, 2, 0, 1, 0];
         for len in 0..=valid_srtp.len() {
             let mut hello = vec![0xfe, 0xfd];
@@ -362,15 +346,6 @@ mod tests {
             let is_whole = len == valid_srtp.len();
             assert_eq!(is_read::<ServerHello>(&hello), is_whole, "{len} bytes");
         }
-        let ticket = [0, 0, 0, 1, 0, 1, 7];
-        for len in 0..=ticket.len() {
-            let is_whole = len == ticket.len();
-            assert_eq!(is_read::<NewSessionTicket>(&ticket[..len]), is_whole);
-        }
-        let mut trailing = ticket.to_vec();
-        trailing.push(0);
-        assert!(!is_read::<NewSessionTicket>(&trailing));
-        assert!(is_read::<NewSessionTicket>(&[0; 6]));
     }
 
     #[test]

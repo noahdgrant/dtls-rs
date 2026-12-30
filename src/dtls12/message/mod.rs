@@ -39,7 +39,7 @@ pub use extensions::ec_point_formats::UNCOMPRESSED_ONLY;
 pub use extensions::server_name::{is_host_name, parse_host_name, serialize_host_name};
 pub use extensions::use_srtp::{SrtpProfileId, SrtpProfileVec};
 pub use finished::Finished;
-pub use handshake::{Form, Header, Message, MessageType, NewSessionTicket, ServerHelloDone};
+pub use handshake::{Form, Header, Message, MessageType, ServerHelloDone};
 pub use hello_verify::HelloVerifyRequest;
 pub use id::{Cookie, SessionId};
 pub use named_group::CurveType;

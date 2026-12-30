@@ -9,7 +9,7 @@ use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool};
 use crate::client_hello::{refuse_version, verify_request};
-use crate::crypto::Digest;
+use crate::crypto::{Digest, SrtpProfile};
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{ContentType, Cookie, Dtls12CipherSuite, Form};
@@ -1302,6 +1302,32 @@ impl Engine {
         }
         self.handshakes.raise(1);
         Ok(())
+    }
+
+    /// The keys for this SRTP profile, if one was agreed on (RFC 5764, section 4.2).
+    #[inline(never)]
+    pub fn srtp_keying_material(
+        &mut self,
+        profile: Option<SrtpProfile>,
+    ) -> Result<Option<(ArrayVec<u8, 88>, SrtpProfile)>, Error> {
+        let Some(profile) = profile else {
+            return Ok(None);
+        };
+        let suite = self.cipher_suite().ok_or(Error::InvalidState(
+            crate::InvalidStateError::NoCipherSuiteSelected,
+        ))?;
+        let mut out = self.buffers_free.pop();
+        let mut scratch = self.buffers_free.pop();
+        let keys = self.crypto_context().extract_srtp_keying_material(
+            profile,
+            suite.hash_algorithm(),
+            &mut out,
+            &mut scratch,
+        )?;
+        self.buffers_free.push(out);
+        self.buffers_free.push(scratch);
+        debug!("Extracted {} bytes of keys for {profile:?}", keys.len());
+        Ok(Some((keys, profile)))
     }
 
     pub fn generate_verify_data(&mut self, is_client: bool) -> Result<[u8; 12], Error> {
