@@ -1,11 +1,12 @@
-//! Which alert tells the peer why a session ends (RFC 8446, section 6.2).
+//! Which alert tells the peer why a session ends (RFC 8446, section 6.2, and RFC 5246, section 7.2.2).
 
+use crate::ProtocolVersion;
 use crate::{CertificateError, CryptoError, Error, SecurityError, UnexpectedMessageError};
 
 const UNEXPECTED_MESSAGE: u8 = 10;
 const BAD_RECORD_MAC: u8 = 20;
 const RECORD_OVERFLOW: u8 = 22;
-const HANDSHAKE_FAILURE: u8 = 40;
+pub const HANDSHAKE_FAILURE: u8 = 40;
 const BAD_CERTIFICATE: u8 = 42;
 const UNSUPPORTED_CERTIFICATE: u8 = 43;
 pub const ILLEGAL_PARAMETER: u8 = 47;
@@ -17,22 +18,29 @@ pub const MISSING_EXTENSION: u8 = 109;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 const CERTIFICATE_REQUIRED: u8 = 116;
 
-/// The alert for an error. `None` if there is nothing to tell: the peer has ended the session itself, or
-/// is silent.
+/// The alert for an error. `None` if there is nothing to tell, as the peer has ended the session itself or
+/// is silent, or if nothing can go any more.
 ///
 /// It goes by the error alone. Where one stands for two causes, the place that finds it ends the session
 /// itself, with the alert for that cause. No `match` here has a default, so that a new error needs an
 /// alert before it compiles.
-pub fn alert(error: &Error) -> Option<u8> {
+pub fn alert(error: &Error, version: ProtocolVersion) -> Option<u8> {
+    let is_12 = version == ProtocolVersion::DTLS1_2;
     let alert = match error {
         Error::UnexpectedMessage(error) => of_message(error),
+        // No number is left for the alert either (RFC 6347, section 4.1).
+        Error::CryptoError(CryptoError::SendSequenceNumberExhausted { .. }) if is_12 => {
+            return None;
+        }
         Error::CryptoError(error) => of_crypto(error),
         Error::CertificateError(error) => of_certificate(error),
         Error::SecurityError(error) => return of_security(error),
         Error::Timeout(_) => return None,
+        // It has no extended master secret then (RFC 7627, section 5.2).
+        Error::IncompleteServerHello if is_12 => HANDSHAKE_FAILURE,
         // The server is one of DTLS 1.2 (RFC 8446, appendix D.1).
         Error::IncompleteServerHello => PROTOCOL_VERSION,
-        // RFC 8446, section 4.1.2
+        // RFC 8446, section 4.1.2, and RFC 5246, section 7.2.2
         Error::RenegotiationAttempt => UNEXPECTED_MESSAGE,
         Error::InvalidState(_)
         | Error::PskError(_)

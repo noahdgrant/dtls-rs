@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use dtls::crypto::Dtls12CipherSuite;
 use dtls::{Config, ConfigBuilder, CryptoError, Dtls, Error, HelloVerdict, InvalidStateError};
-use dtls::{Output, ProtocolVersion, PskResolver, SecurityError, TimeoutError};
+use dtls::{Output, ProtocolVersion, PskResolver, SecurityError};
 use dtls::{UnexpectedMessageError, VerifiedClientHello, verify_client_hello};
 
 const ADDRESS: &[u8] = b"192.0.2.1:7";
@@ -244,9 +244,9 @@ fn nothing_follows_the_last_record_number() {
         server.handle_client_hello(&hello, now),
         Err(exhausted.into())
     );
-    let packets = drain(&mut server).0;
-    let numbers: Vec<_> = packets.iter().map(|packet| &packet[5..11]).collect();
-    assert_eq!(numbers, [[0xff; 6]]);
+    // There is none for an alert either.
+    assert!(drain(&mut server).0.is_empty());
+    assert!(server.is_closed());
 }
 
 /// The number of each record in these datagrams.
@@ -303,7 +303,8 @@ fn halfway(number: u64, now: Instant) -> (Dtls, Dtls, u64) {
 }
 
 /// A server is only connected once its last flight has gone, and has no more time for that than for the
-/// rest of the handshake. ChangeCipherSpec needs a record number (RFC 6347, section 4.1).
+/// rest of the handshake. ChangeCipherSpec needs a record number, and so does an alert (RFC 6347, section
+/// 4.1).
 #[test]
 fn a_server_without_a_number_for_its_last_flight_does_not_connect() {
     const LAST: u64 = (1 << 48) - 1;
@@ -320,31 +321,18 @@ fn a_server_without_a_number_for_its_last_flight_does_not_connect() {
             };
             server.handle_timeout(when).expect("the flight again");
         }
-        let mut answers = drain(&mut client).0;
-        for _ in 0..2 {
-            let results = answers.iter().map(|packet| server.handle_packet(packet));
-            let results: Vec<_> = results.collect();
-            assert_eq!(results.last(), Some(&Err(exhausted.clone())));
-            assert!(!drain(&mut server).1, "connected");
-            answers = after_timeout(&mut client).0;
+        let answers = drain(&mut client).0;
+        let results = answers.iter().map(|packet| server.handle_packet(packet));
+        let results: Vec<_> = results.collect();
+        assert_eq!(results.last(), Some(&Err(exhausted.clone())));
+        for packet in after_timeout(&mut client).0 {
+            assert_eq!(server.handle_packet(&packet), Ok(()));
         }
-        // Also when the timer asks for the flight, and each time later.
-        let mut last = now.into();
-        for _ in 0..8 {
-            let Output::Timeout(when) = server.poll_output(&mut [0; 2048]) else {
-                panic!("not idle");
-            };
-            assert!(when > last);
-            last = when;
-            let error = server.handle_timeout(when).expect_err("it cannot go on");
-            assert!(!drain(&mut server).1, "connected");
-            if error == Error::Timeout(TimeoutError::Connect) {
-                break;
-            }
-            assert_eq!(error, exhausted);
-        }
-        let end = server.handle_timeout(now + Duration::from_secs(40));
-        assert_eq!(end, Err(Error::Timeout(TimeoutError::Connect)));
+        assert_eq!(server.handle_timeout(now + Duration::from_secs(40)), Ok(()));
+        let (packets, is_connected) = drain(&mut server);
+        assert!(packets.is_empty());
+        assert!(!is_connected);
+        assert!(server.is_closed());
     }
 }
 
@@ -437,9 +425,9 @@ fn within_a_flight(is_client: bool, now: Instant) -> Dtls {
     endpoint
 }
 
-/// RFC 6347, section 4.2.4: the peer cannot answer before it has the whole flight.
+/// RFC 5246, section 7.2.2: only the alert goes then.
 #[test]
-fn a_flight_goes_on_whatever_comes_meanwhile() {
+fn nothing_of_a_flight_goes_after_an_error() {
     let now = Instant::now();
     for is_client in [true, false] {
         let mut endpoint = within_a_flight(is_client, now);
@@ -450,7 +438,14 @@ fn a_flight_goes_on_whatever_comes_meanwhile() {
         let out_of_order = UnexpectedMessageError::HandshakeOutOfOrder;
         let result = endpoint.handle_packet(&done);
         assert_eq!(result, Err(Error::UnexpectedMessage(out_of_order)));
-        assert_eq!(drain(&mut endpoint).0.len(), 1, "client: {is_client}");
+        let packets = drain(&mut endpoint).0;
+        let unexpected_message = [2, 10];
+        assert_eq!(packets.len(), 1, "client: {is_client}");
+        assert_eq!(
+            (packets[0][0], &packets[0][13..]),
+            (21, &unexpected_message[..])
+        );
+        assert!(endpoint.is_closed());
     }
 }
 
@@ -505,6 +500,10 @@ fn nothing_of_a_flight_goes_after_close() {
         endpoint.close().expect("close it");
         endpoint.handle_timeout(now).expect("nothing to do");
         assert!(drain(&mut endpoint).0.is_empty(), "client: {is_client}");
+        let Output::Timeout(at) = endpoint.poll_output(&mut [0; 2048]) else {
+            panic!("not idle");
+        };
+        assert!(at > now.into(), "it asks for another call at once");
     }
 }
 

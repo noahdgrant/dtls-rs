@@ -37,11 +37,10 @@ use crate::dtls12::message::{CompressionMethod, ContentType, Cookie, CurveType};
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{HashAlgorithm, SelectedTypes};
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
-use crate::records::{Datagram, MAX_CONTENT};
+use crate::records::MAX_CONTENT;
 use crate::timer::HandshakeTimers;
 use crate::{
-    Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output, SecurityError,
-    SeededRng,
+    Arc, Config, DtlsCertificate, Error, InternalError, KeyingMaterial, Output, SeededRng,
 };
 
 /// DTLS client
@@ -222,11 +221,28 @@ impl Client {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        if self.engine.has_ended() {
+            return Ok(());
+        }
+        let result = self.take_packet(packet);
+        self.end_if_failed(result)
+    }
+
+    /// An error of the handshake or of the peer ends the session.
+    fn end_if_failed(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        let result = result.map_err(|error| self.engine.fail(error));
+        if self.engine.has_ended() {
+            self.state = State::Closed;
+        }
+        result
+    }
+
+    fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         let Some(mut datagram) = self.engine.begin_datagram(packet) else {
             return Ok(());
         };
         loop {
-            while self.take_record(&mut datagram)? {
+            while self.engine.take_record(&mut datagram, self.last_now)? {
                 self.make_progress()?;
             }
             match self.engine.next_datagram(datagram) {
@@ -234,14 +250,6 @@ impl Client {
                 None => return Ok(()),
             }
         }
-    }
-
-    fn take_record(&mut self, datagram: &mut Datagram) -> Result<bool, Error> {
-        let result = self.engine.take_record(datagram, self.last_now);
-        if let Err(Error::SecurityError(SecurityError::AuthenticationFailureLimit)) = result {
-            self.state = State::Closed;
-        }
-        result
     }
 
     /// What the verifier calls the peer, once the peer has proved who it is.
@@ -285,6 +293,14 @@ impl Client {
 
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
+        if self.engine.has_ended() {
+            return Ok(());
+        }
+        let result = self.take_timeout(now);
+        self.end_if_failed(result)
+    }
+
+    fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
         if self.random.is_none() {
             self.random = Some(Random::new_with_time(now, &mut self.engine.rng)?);
@@ -333,15 +349,15 @@ impl Client {
             body.push(1); // level: warning
             body.push(0); // description: close_notify
         })?;
+        self.engine.note_closed();
         self.state = State::Closed;
         Ok(())
     }
 
     /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), Error> {
-        let result = self.run_states();
-        let sent = self.engine.send_flight();
-        result.and(sent)
+        self.run_states()?;
+        self.engine.send_flight()
     }
 
     fn run_states(&mut self) -> Result<(), Error> {
@@ -644,7 +660,7 @@ impl State {
             && auth.peer_type().is_none()
             && let Err(refusal) = auth.take_server_choice(chosen)
         {
-            return refuse(client, refusal.alert, refusal.error);
+            return client.engine.refuse(refusal.alert, refusal.error);
         }
         // Only now it is known which key signs for us.
         let crypto = client.engine.crypto_context();
@@ -699,7 +715,9 @@ impl State {
         ))?;
         match auth.verify_peer(&client.server_certificates) {
             Ok(name) => client.peer_name = name,
-            Err(refusal) => return refuse(client, refusal.alert, refusal.error),
+            Err(refusal) => {
+                return client.engine.refuse(refusal.alert, refusal.error);
+            }
         }
 
         Ok(Self::AwaitServerKeyExchange)
@@ -812,7 +830,7 @@ impl State {
         let offered = offered.contains(&signature_algorithm);
         if !offered {
             let error = crate::CryptoError::SignatureAlgorithmNotOfferedByClient;
-            return refuse(client, proof_alert(&error, is_raw), error);
+            return client.engine.refuse(proof_alert(&error, is_raw), error);
         }
 
         // Ensure the signature algorithm is compatible with the cipher suite
@@ -823,7 +841,7 @@ impl State {
                 expected: expected_sig,
                 actual: signature_algorithm.signature,
             };
-            return refuse(client, proof_alert(&error, is_raw), error);
+            return client.engine.refuse(proof_alert(&error, is_raw), error);
         }
 
         // unwrap: is ok because we verify the order of the flight
@@ -837,7 +855,7 @@ impl State {
             crypto.verify_signature(&digest, signature_bytes, signature, cert_der)
         });
         if let Err(error) = verified {
-            return refuse(client, proof_alert(&error, is_raw), error);
+            return client.engine.refuse(proof_alert(&error, is_raw), error);
         }
 
         trace!(
@@ -850,16 +868,16 @@ impl State {
         let kx_buf = Buf::new();
         let shared_secret = Buf::new();
         let engine = &mut client.engine;
-        engine
-            .crypto_context
-            .process_ecdh_params(
-                named_group,
-                public_key_vec,
-                kx_buf,
-                shared_secret,
-                &mut engine.rng,
-            )
-            .map_err(Error::CryptoError)?;
+        let taken = engine.crypto_context.process_ecdh_params(
+            named_group,
+            public_key_vec,
+            kx_buf,
+            shared_secret,
+            &mut engine.rng,
+        );
+        if let Err(error) = taken {
+            return Err(engine.refuse_key_share(error).into());
+        }
 
         Ok(Self::AwaitCertificateRequest)
     }
@@ -964,16 +982,16 @@ impl State {
         let kx_buf = Buf::new();
         let shared_secret = Buf::new();
         let engine = &mut client.engine;
-        engine
-            .crypto_context
-            .process_ecdh_params(
-                named_group,
-                public_key,
-                kx_buf,
-                shared_secret,
-                &mut engine.rng,
-            )
-            .map_err(Error::CryptoError)?;
+        let taken = engine.crypto_context.process_ecdh_params(
+            named_group,
+            public_key,
+            kx_buf,
+            shared_secret,
+            &mut engine.rng,
+        );
+        if let Err(error) = taken {
+            return Err(engine.refuse_key_share(error).into());
+        }
 
         // PSK has no CertificateRequest
         Ok(Self::AwaitServerHelloDone)
@@ -1386,6 +1404,7 @@ impl State {
                 body.push(1); // level: warning
                 body.push(0); // description: close_notify
             })?;
+            client.engine.note_closed();
             return Ok(State::Closed);
         }
 
@@ -1395,13 +1414,6 @@ impl State {
             Err(error) => Err(error.into()),
         }
     }
-}
-
-/// End the handshake, and tell the server why.
-fn refuse<T>(client: &mut Client, alert: u8, error: impl Into<Error>) -> Result<T, InternalError> {
-    client.state = State::Closed;
-    client.engine.abort_with_alert(alert)?;
-    Err(error.into().into())
 }
 
 fn handshake_create_client_hello(
@@ -1930,6 +1942,6 @@ mod tests {
 
         let (client, server) = handshake_with_client(no_certificate);
         assert_eq!(client.state_name(), "AwaitChangeCipherSpec");
-        assert_eq!(server.state_name(), "AwaitCertificate");
+        assert_eq!(server.state_name(), "Closed");
     }
 }

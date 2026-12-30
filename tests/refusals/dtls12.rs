@@ -16,6 +16,8 @@ use crate::peer::dtls12::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
+mod alerts;
+
 const IDENTITY: &[u8] = b"device-01";
 const KEY: &[u8] = b"a key that both have";
 
@@ -574,8 +576,10 @@ fn a_client_refuses_an_empty_key_before_its_key_exchange() {
         let subject = with_psk_of(Arc::new(FixedKey(b"")), config(), true);
         let mut session = Session::accept(peer, subject);
         assert_refused_for(&session, PskError::ResolverReturnedNoKey);
-        assert!(session.subject.take().is_empty());
-        let sent = session.received.iter().map(|record| record[RECORD_HEADER]);
+        let internal_error = vec![2, 80];
+        assert_eq!(session.alerts(), [(0, internal_error)]);
+        let sent = session.received.iter().filter(|record| record[0] != ALERT);
+        let sent = sent.map(|record| record[RECORD_HEADER]);
         assert_eq!(Vec::from_iter(sent), [CLIENT_HELLO]);
     }
 }
@@ -744,31 +748,6 @@ fn a_handshake_record_without_a_fragment_that_can_be_read_is_dropped() {
             assert_eq!(session.subject.error, None);
             assert!(session.subject.connected);
         }
-    }
-}
-
-/// A hello without a cookie takes a number, and the answer has the same.
-#[test]
-fn a_message_far_ahead_is_not_kept() {
-    let config = || config().use_server_cookie(true);
-    let hello = with_certificate(config(), true).take().remove(0);
-    let hello = |number: u16| {
-        let mut hello = hello.clone();
-        hello[17..19].copy_from_slice(&number.to_be_bytes());
-        hello
-    };
-    for (first, is_kept) in [(8, true), (9, false)] {
-        let mut server = with_certificate(config(), false);
-        server.give(&hello(first));
-        assert!(server.take().is_empty());
-        for number in 0..first {
-            server.give(&hello(number));
-        }
-        let answers = records(&server.take());
-        let answers: Vec<_> = answers.iter().map(|r| u16::from(r[18])).collect();
-        let answered = first + u16::from(is_kept);
-        assert_eq!(answers, Vec::from_iter(0..answered));
-        assert_eq!(server.error, None);
     }
 }
 

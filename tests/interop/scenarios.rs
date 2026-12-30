@@ -17,7 +17,7 @@ const MTU: u16 = 600;
 const HANGS: [&str; 2] = ["dtls-rs: Timeout(Connect)", "waits: wolfSSL: Error(-1)"];
 
 /// A machine that stalls spoils a run with OpenSSL. This often it is done again.
-const TRIES: usize = 20;
+pub const TRIES: usize = 20;
 
 /// The error of an endpoint that reads the clock of the computer, when that went on too far.
 pub const STALLED: &str = "the machine stalled";
