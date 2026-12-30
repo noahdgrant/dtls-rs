@@ -41,6 +41,8 @@ use crate::dtls12::message::{has_renegotiation_info, serialize_host_name};
 use crate::records::MAX_CONTENT;
 use crate::{Arc, Config, Error, InternalError, KeyingMaterial, Output, SeededRng};
 
+type ExtensionTypes = ArrayVec<ExtensionType, { ExtensionType::supported().len() }>;
+
 /// DTLS client
 pub struct Client {
     /// Current client state.
@@ -67,6 +69,9 @@ pub struct Client {
 
     /// Storage for extension data
     extension_data: Buf,
+
+    /// The types of the extensions in our ClientHello
+    asked_extensions: ExtensionTypes,
 
     /// The negotiated SRTP profile (if any)
     negotiated_srtp_profile: Option<SrtpProfile>,
@@ -139,6 +144,7 @@ impl Client {
             newest_cookie: None,
             hybrid: None,
             extension_data,
+            asked_extensions: ArrayVec::new(),
             negotiated_srtp_profile: None,
             server_random: None,
             certificate_types: SelectedTypes::default(),
@@ -186,6 +192,7 @@ impl Client {
             session_id: None,
             cookie: None,
             newest_cookie: None,
+            asked_extensions: types_of(&hybrid),
             hybrid: Some(Box::new(hybrid)),
             extension_data,
             negotiated_srtp_profile: None,
@@ -490,6 +497,7 @@ impl State {
             if let Some(hybrid) = &mut client.hybrid {
                 hybrid.set_legacy_cookie(cookie, engine.config());
                 hybrid.serialize(body);
+                client.asked_extensions = types_of(hybrid);
                 return Ok(());
             }
             handshake_create_client_hello(
@@ -499,6 +507,7 @@ impl State {
                 random,
                 session_id,
                 &mut client.extension_data,
+                &mut client.asked_extensions,
             )
         })?;
 
@@ -640,6 +649,13 @@ impl State {
                 crate::SecurityError::ExtendedMasterSecretNotNegotiated,
             )
             .into());
+        }
+
+        // RFC 5246, section 7.4.1.4
+        let asked = &client.asked_extensions;
+        if let Some(extension) = server_hello.unasked_extension(&client.defragment_buffer, asked) {
+            let error = crate::SecurityError::UnaskedExtension(extension.as_u16());
+            return Err(Error::SecurityError(error).into());
         }
 
         let has_info = has_renegotiation_info(extensions, &client.defragment_buffer)?;
@@ -1430,6 +1446,7 @@ fn handshake_create_client_hello(
     random: Random,
     session_id: SessionId,
     extension_data: &mut Buf,
+    asked_extensions: &mut ExtensionTypes,
 ) -> Result<(), Error> {
     let client_version = ProtocolVersion::DTLS1_2;
 
@@ -1479,7 +1496,17 @@ fn handshake_create_client_hello(
     .with_extensions(extension_data, engine.config(), extra);
 
     client_hello.serialize(extension_data, body);
+    let extensions = client_hello.extensions.iter();
+    *asked_extensions = extensions.map(|ext| ext.extension_type).collect();
     Ok(())
+}
+
+/// What the hello of a client of both versions asks for.
+fn types_of(hello: &HybridClientHello) -> ExtensionTypes {
+    hello
+        .extension_types()
+        .map(ExtensionType::from_u16)
+        .collect()
 }
 
 /// Check that the server-chosen group is one the client was configured to offer.

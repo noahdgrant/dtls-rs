@@ -687,6 +687,8 @@ fn under_a_changed_hello(mut client: Dtls, mut server: Dtls, change: Change) -> 
 const NO_SUITE: [u8; 2] = [0x0a, 0x0a];
 const ENCRYPT_THEN_MAC: [u8; 4] = [0, 22, 0, 0];
 const NO_EXTENSION: [u8; 4] = [0x0a, 0x0a, 0, 0];
+/// One that the client has in its hello, so it takes one back (RFC 5246, section 7.4.1.4).
+const SIGNATURE_ALGORITHMS: [u8; 4] = [0, 13, 0, 0];
 
 #[test]
 fn nobody_on_the_way_can_bring_a_client_to_cbc() {
@@ -715,7 +717,7 @@ fn nobody_on_the_way_can_bring_a_client_to_cbc() {
                 "no encrypt-then-MAC in the answer",
                 2,
                 &ENCRYPT_THEN_MAC,
-                &NO_EXTENSION,
+                &SIGNATURE_ALGORITHMS,
             ),
             &both[1..],
             PSK_CBC,
