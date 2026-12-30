@@ -788,7 +788,7 @@ impl ConfigBuilder {
     ///   whose hellos were changed fails (RFC 5246, section 7.4.9). So only
     ///   name them for a client that has to reach such a server. Without that
     ///   it refuses a server that chooses one.
-    /// - A client of [`Dtls::new_auto`](crate::Dtls::new_auto) never offers one.
+    /// - A client of [`Dtls::new_auto`](crate::Dtls::new_auto) never offers one together with DTLS 1.3.
     /// - A client that offers them also offers encrypt-then-MAC (RFC 7366), and
     ///   if both sides have it, it is used. Then a forged record is refused
     ///   before anything of it is decrypted.

@@ -4,8 +4,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
+use dtls::crypto::{CryptoProvider, SecureRandom};
 use dtls::{Config, ConfigBuilder, Dtls, Error, NamedGroup, ProtocolVersion, SecurityError};
-use dtls::{CryptoError, Output, ReceivedAlert, TimeoutError, UnexpectedMessageError};
+use dtls::{
+    CryptoError, CryptoOperation, Output, ReceivedAlert, TimeoutError, UnexpectedMessageError,
+};
 
 use crate::peer::*;
 
@@ -364,11 +367,25 @@ fn a_client_hello_is_as_long_as_its_length_can_say() {
     }
 }
 
-/// No group of it can go in a ClientHello for both versions.
+/// Has no random bytes.
+#[derive(Debug)]
+struct NoRandom;
+
+const NO_RANDOM: CryptoError = CryptoError::OperationFailed(CryptoOperation::FillRandom);
+
+impl SecureRandom for NoRandom {
+    fn fill(&self, _: &mut [u8]) -> Result<(), CryptoError> {
+        Err(NO_RANDOM)
+    }
+}
+
+/// It has no random bytes for a ClientHello.
 fn client_without_a_hello(now: Instant) -> Dtls {
-    let config = Config::builder()
-        .dtls12_cipher_suites(&[])
-        .kx_groups(&[NamedGroup::X25519MLKEM768]);
+    let provider = CryptoProvider {
+        secure_random: &NoRandom,
+        ..Config::default().crypto_provider().clone()
+    };
+    let config = Config::builder().with_crypto_provider(provider);
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
     let mut client = Dtls::new_auto(config, certificate, now);
@@ -386,8 +403,7 @@ fn without_a_client_hello_nothing_is_an_answer() {
     let mut buffer = [0; 2048];
     let output = client.poll_output(&mut buffer);
     assert!(matches!(output, Output::Timeout(at) if at == now.into()));
-    let why = CryptoError::NoSupportedKeyExchangeGroups;
-    assert_eq!(client.handle_timeout(now), Err(why.into()));
+    assert_eq!(client.handle_timeout(now), Err(NO_RANDOM.into()));
 }
 
 #[test]

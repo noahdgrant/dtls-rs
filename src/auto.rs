@@ -86,9 +86,19 @@ pub(crate) struct HybridClientHello {
     pub handshake_fragment: Buf,
 }
 
+/// The suites of DTLS 1.2 that a client of both versions offers, none with a pre-shared key or CBC.
+/// The DTLS 1.2 fallback ([`HybridClientHello`]) is certificate-auth only and cannot complete a PSK suite.
+pub(crate) fn dtls12_suites(config: &Config) -> impl Iterator<Item = u16> + '_ {
+    let suites = config.dtls12_cipher_suites().map(|cs| cs.suite());
+    suites
+        .filter(|suite| !suite.is_psk() && !suite.is_cbc())
+        .map(|suite| suite.as_u16())
+}
+
 impl HybridClientHello {
     /// Build a hybrid ClientHello from the given configuration.
     ///
+    /// The configuration has to have a suite of DTLS 1.3, and one of [`dtls12_suites`].
     /// Serializes the ClientHello body with both DTLS 1.2 and 1.3 cipher
     /// suites, `supported_versions` offering both versions, and 1.2-compat
     /// extensions (`ec_point_formats`, `extended_master_secret`,
@@ -97,7 +107,8 @@ impl HybridClientHello {
         let mut rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
         let random = Random::new(&mut rng)?;
 
-        // Start a classical key exchange for the initial probe.
+        // Start a classical key exchange for the initial probe. There is always a group for it: each suite of
+        // `dtls12_suites` needs one, and no `Config` is built without.
         let group = config
             .initial_auto_kx_group()
             .filter(|group| group.name().is_supported())
@@ -109,21 +120,12 @@ impl HybridClientHello {
             .start_exchange_with_rng(kx_buf, &mut |bytes| rng.fill_secret(bytes))
             .map_err(Error::CryptoError)?;
 
-        // cipher_suites: 1.3 suites first, then non-PSK DTLS 1.2 suites, none with CBC.
-        // The DTLS 1.2 fallback (`Client12::new_from_hybrid`) is
-        // certificate-auth only and cannot complete a PSK suite.
+        // cipher_suites: 1.3 suites first
         let mut suites: ArrayVec<u16, 16> = ArrayVec::new();
         for cs in config.dtls13_cipher_suites() {
             suites.push(cs.suite().as_u16());
         }
-        let offers_dtls13 = !suites.is_empty();
-        let first_of_dtls12 = suites.len();
-        for cs in config
-            .dtls12_cipher_suites()
-            .filter(|cs| !cs.suite().is_psk() && !cs.suite().is_cbc())
-        {
-            suites.push(cs.suite().as_u16());
-        }
+        suites.extend(dtls12_suites(config));
         // ---- Extensions ----
         // Build extension data into a separate buffer, then write the
         // extensions_length + extension entries into ch_body.
@@ -139,11 +141,7 @@ impl HybridClientHello {
 
         // 2. supported_groups (filtered by config)
         let start = ext_buf.len();
-        let groups: ArrayVec<NamedGroup, 5> = config
-            .kx_groups()
-            .map(|g| g.name())
-            .filter(|name| offers_dtls13 || name.is_supported())
-            .collect();
+        let groups: ArrayVec<NamedGroup, 5> = config.kx_groups().map(|g| g.name()).collect();
         let sg = SupportedGroupsExtension { groups };
         sg.serialize(&mut ext_buf);
         ext_entries.push((EXT_SUPPORTED_GROUPS, start, ext_buf.len()));
@@ -180,12 +178,10 @@ impl HybridClientHello {
             ext_entries.push((EXT_USE_SRTP, start, ext_buf.len()));
         }
 
-        // 6. ec_point_formats, only with a suite of DTLS 1.2, which all have a curve here (RFC 8422, section 4)
-        if suites.len() > first_of_dtls12 {
-            let start = ext_buf.len();
-            ext_buf.extend_from_slice(&UNCOMPRESSED_ONLY);
-            ext_entries.push((EXT_EC_POINT_FORMATS, start, ext_buf.len()));
-        }
+        // 6. ec_point_formats, as the suites of DTLS 1.2 all have a curve here (RFC 8422, section 4)
+        let start = ext_buf.len();
+        ext_buf.extend_from_slice(&UNCOMPRESSED_ONLY);
+        ext_entries.push((EXT_EC_POINT_FORMATS, start, ext_buf.len()));
 
         // 7. extended_master_secret (empty, DTLS 1.2 compat)
         ext_entries.push((EXT_EXTENDED_MASTER_SECRET, ext_buf.len(), ext_buf.len()));
@@ -736,26 +732,5 @@ mod tests {
                 .any(|&suite| Dtls12CipherSuite::from_u16(suite).is_psk()),
             "auto client must not advertise PSK DTLS 1.2 suites it cannot use after fallback"
         );
-    }
-
-    /// RFC 8422, section 4: the extension only goes with a suite that has a curve, and those of DTLS 1.3
-    /// have none.
-    #[test]
-    #[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
-    fn point_formats_only_go_with_a_suite_of_dtls12() {
-        for has_dtls12 in [true, false] {
-            let mut config = Config::builder();
-            if !has_dtls12 {
-                config = config.dtls12_cipher_suites(&[]);
-            }
-            let config = Arc::new(config.build().expect("a valid config"));
-            let hybrid = HybridClientHello::new(&config).expect("a hello");
-            let mut extensions = hybrid.extensions.iter();
-            let formats =
-                extensions.find(|ext| ext.extension_type == ExtensionType::EcPointFormats);
-            let formats =
-                formats.map(|ext| &hybrid.extension_data[ext.extension_data_range.clone()]);
-            assert_eq!(formats, has_dtls12.then_some(&UNCOMPRESSED_ONLY[..]));
-        }
     }
 }

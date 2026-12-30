@@ -237,6 +237,13 @@ impl Server {
         self.auto_mode
     }
 
+    /// Whether this client can have DTLS 1.3 from us. A server of both versions only has it with a cipher suite of
+    /// it (RFC 8446, section 4.2.1).
+    fn takes_dtls13(&self, hello: &ClientHello) -> bool {
+        let has_dtls13 = !self.auto_mode || crate::has_dtls13(self.engine.config());
+        has_dtls13 && hello.offers_dtls13()
+    }
+
     /// Take all relevant config from this server instance.
     ///
     /// This is used in two cases:
@@ -488,7 +495,7 @@ impl State {
         };
 
         let seq = handshake.header.message_seq;
-        if seq > 1 && client_hello.offers_dtls13() {
+        if seq > 1 && server.takes_dtls13(client_hello) {
             // RFC 9147, section 5.2. Only one of DTLS 1.2 can have a higher number.
             return Ok(self);
         }
@@ -510,7 +517,7 @@ impl State {
         }
     }
 
-    /// Take a ClientHello that does not offer DTLS 1.3. If it still needs its cookie, a HelloVerifyRequest is
+    /// Take a ClientHello that cannot have DTLS 1.3. If it still needs its cookie, a HelloVerifyRequest is
     /// all that comes of it (RFC 6347, section 4.2.1). Otherwise it is for a server of DTLS 1.2.
     fn take_hello_of_12(self, server: &mut Server, seq: u16) -> Result<Self, InternalError> {
         let body = &server.defragment_buffer;
@@ -581,7 +588,7 @@ impl State {
 
         // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` does
         // not count (section 4.2.1).
-        if !client_hello.offers_dtls13() {
+        if !server.takes_dtls13(client_hello) {
             if server.auto_mode && !server.hello_retry {
                 return Err((Error::Dtls12Fallback).into());
             }
