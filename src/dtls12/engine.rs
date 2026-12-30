@@ -788,8 +788,8 @@ impl Engine {
         // so that is never cut smaller. A HelloVerifyRequest is small.
         let can_be_smaller = self.flight_no > LAST_HELLO_FLIGHT;
         let has_gone = !self.flight.is_due();
-        self.queue_tx
-            .send_again(&mut self.flight, &self.config, can_be_smaller);
+        self.queue_tx.count_resend(&self.config, can_be_smaller);
+        self.flight.send_again();
         loop {
             match self.send_flight() {
                 Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 }))

@@ -73,13 +73,12 @@ impl QueueTx {
         self.is_small = false;
     }
 
-    /// All of a flight that the peer lacks has to go again, from the third time on in smaller datagrams.
-    pub fn send_again(&mut self, flight: &mut Flight, config: &Config, can_be_smaller: bool) {
+    /// A flight goes again as it got no answer, from the third time on in smaller datagrams.
+    pub fn count_resend(&mut self, config: &Config, can_be_smaller: bool) {
         if self.resends == RESENDS_WITH_MTU && can_be_smaller {
             self.is_small = config.mtu() > SMALL_DATAGRAM;
         }
         self.resends = self.resends.saturating_add(1);
-        flight.send_again();
     }
 
     /// Make the datagrams with what is due of a flight. After an error the rest is still due.
