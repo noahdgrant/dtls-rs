@@ -44,9 +44,21 @@ impl QueueTx {
         self.begins_datagram = true;
     }
 
-    /// The last datagram, if one more record may go in it.
-    pub fn open(&self) -> Option<&Buf> {
-        self.datagrams.back().filter(|_| !self.begins_datagram)
+    /// How many bytes the last datagram has room for, if one more record may go in it.
+    ///
+    /// It may have a part of our flight. So while that goes in smaller datagrams, nothing else fills one up
+    /// beyond their size.
+    pub fn room(&self, config: &Config) -> Option<usize> {
+        let last = self.back().filter(|_| !self.begins_datagram)?;
+        Some(self.most(config).saturating_sub(last.len()))
+    }
+
+    /// The size up to which records go in one datagram.
+    fn most(&self, config: &Config) -> usize {
+        match self.is_small {
+            true => SMALL_DATAGRAM,
+            false => config.mtu(),
+        }
     }
 
     /// Add a datagram, which may get more records.
@@ -102,10 +114,7 @@ impl QueueTx {
         pool: &mut BufferPool,
         sent: &mut dyn FnMut(Sequence, Piece),
     ) -> Result<(), Error> {
-        let most = match self.is_small {
-            true => SMALL_DATAGRAM,
-            false => config.mtu(),
-        };
+        let most = self.most(config);
         // The last datagram may have room for more.
         let mut last = match self.begins_datagram {
             true => None,

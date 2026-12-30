@@ -822,7 +822,7 @@ impl Engine {
                 self.flight.send_once(self.app_send_epoch);
             }
             // A server that has kept nothing cannot put a ClientHello together from more parts.
-            let can_be_smaller = !self.is_client || self.peer_encryption_enabled;
+            let can_be_smaller = !self.is_client || !self.records.is_sending(0);
             self.queue_tx
                 .send_again(&mut self.flight, &self.config, can_be_smaller);
         }
@@ -1001,8 +1001,7 @@ impl Engine {
         let mut fragment = self.buffers_free.pop();
         f(&mut fragment);
 
-        let can_append = self.queue_tx.open().is_some_and(|datagram| {
-            let room = self.config.mtu().saturating_sub(datagram.len());
+        let can_append = self.queue_tx.room(&self.config).is_some_and(|room| {
             let most = self.records.max_content(epoch, room);
             most.is_some_and(|most| fragment.len() <= most)
         });
@@ -2945,30 +2944,61 @@ mod tests {
     /// ClientHello together, so that keeps its size.
     #[test]
     fn a_flight_is_cut_smaller_after_two_resends_but_no_hello() {
-        const WHOLE: usize = 13 + 12 + 900;
-        for (is_client, has_keys, smaller) in
-            [(true, false, WHOLE), (true, true, 508), (false, false, 508)]
-        {
-            let mut engine = test_engine();
+        // A client that has read the ServerHello has sent no other flight than the ClientHello yet.
+        for (is_client, has_server_hello, flight_no, epoch, is_smaller) in [
+            (true, false, 1, 0, false),
+            (true, true, 1, 0, false),
+            (true, true, 5, 2, true),
+            (false, false, 4, 0, true),
+        ] {
+            let mut engine = protected_test_engine();
             engine.set_client(is_client);
-            if has_keys {
-                engine.enable_peer_encryption();
-            }
-            engine.flight_begin(1);
-            engine.flight.push(0, 1, 0, &[7; 900]);
+            engine.peer_encryption_enabled = has_server_hello;
+            engine.flight_begin(flight_no);
+            engine.flight.push(epoch, 1, 0, &[7; 900]);
             engine.send_flight().expect("send it");
-            for largest in [WHOLE, WHOLE, WHOLE, smaller, smaller] {
+            let header = if epoch == 0 { 13 } else { 5 + 1 + 16 };
+            let whole = header + 12 + 900;
+            let smaller = if is_smaller { 508 } else { whole };
+            for largest in [whole, whole, whole, smaller, smaller] {
                 let packets = engine_packets(&mut engine, Instant::now());
                 assert_eq!(packets.iter().map(Vec::len).max(), Some(largest));
                 engine.flight_resend("test").expect("send it again");
             }
             // The next flight begins with the MTU again.
             engine_packets(&mut engine, Instant::now());
-            engine.flight_begin(1);
-            engine.flight.push(0, 1, 1, &[7; 900]);
+            engine.flight_begin(flight_no);
+            engine.flight.push(epoch, 1, 1, &[7; 900]);
             engine.send_flight().expect("send it");
-            assert_eq!(engine_packets(&mut engine, Instant::now())[0].len(), WHOLE);
+            assert_eq!(engine_packets(&mut engine, Instant::now())[0].len(), whole);
         }
+    }
+
+    /// RFC 9147, section 4.4: as there is no room for more of the smaller datagrams, all of the flight goes in
+    /// larger ones. They are new ones too.
+    #[test]
+    fn a_flight_with_too_many_small_datagrams_goes_whole_in_new_ones() {
+        const LEN: usize = 1800;
+        let now = Instant::now();
+        let mut engine = test_engine();
+        engine.config = Arc::new(Config::builder().max_queue_tx(4).build().expect("a config"));
+        engine.flight_begin(4);
+        engine.flight.push(0, 1, 0, &[7; LEN]);
+        engine.send_flight().expect("send it");
+        for _ in 0..2 {
+            engine_packets(&mut engine, now);
+            engine.flight_resend("a timeout").expect("send it again");
+        }
+        engine_packets(&mut engine, now);
+        let alert = engine.create_record(ContentType::Alert, 0, |body| {
+            body.extend_from_slice(&[1, 0]);
+        });
+        alert.expect("an alert that waits");
+        engine.flight_resend("a timeout").expect("send it again");
+        let packets = engine_packets(&mut engine, now);
+        assert_eq!(packets[0].len(), 13 + 2);
+        let sent = packets[1..].iter().map(|packet| packet.len() - 13 - 12);
+        assert_eq!((packets.len(), sent.sum()), (3, LEN));
     }
 
     /// The datagrams of a flight that goes again are new ones. In one that still waits, the peer would get
