@@ -72,6 +72,21 @@ fn drain(endpoint: &mut Dtls) -> (Vec<Vec<u8>>, bool) {
     }
 }
 
+/// What the server sends, and why it refused a hello.
+fn drain_refusal(server: &mut Dtls) -> (Vec<Vec<u8>>, Option<SecurityError>) {
+    let mut buffer = [0; 2048];
+    let mut packets = Vec::new();
+    let mut refused = None;
+    loop {
+        match server.poll_output(&mut buffer) {
+            Output::Packet(packet) => packets.push(packet.to_vec()),
+            Output::HelloRefused(error) => assert!(refused.replace(error).is_none()),
+            Output::Timeout(_) => return (packets, refused),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 fn verify_with(secrets: &[[u8; 32]], address: &[u8], datagram: &[u8]) -> HelloVerdict {
     // The checks of a provider take their time.
     static CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
@@ -1136,15 +1151,36 @@ fn a_server_tells_a_client_without_dtls_1_2_so() {
     ] {
         let mut server = new(server_config(), now);
         let error = SecurityError::UnsupportedClientVersion(version);
-        let result = server.handle_packet(&hello);
-        assert_eq!(result, Err(Error::SecurityError(error)));
-        let alert = drain(&mut server).0;
+        assert_eq!(server.handle_packet(&hello), Ok(()));
+        let (alert, refused) = drain_refusal(&mut server);
+        assert_eq!(refused, Some(error));
         assert_eq!(alert.len(), 1);
         // It has the number of the server's first record.
         let mut expected = refusal(verify(&hello));
         expected[5..11].fill(0);
         assert_eq!(alert[0], expected);
-        assert!(drain(&mut server).0.is_empty());
+        assert_eq!(drain_refusal(&mut server), (vec![], None));
+        assert!(!server.is_closed());
+    }
+}
+
+/// RFC 5246, section 7.4.1.2. A list that is empty cannot be read.
+#[test]
+fn a_client_that_wants_compression_is_told_so() {
+    for hello in hellos(Instant::now()).1 {
+        for (methods, is_wrong) in [
+            (&[1][..], true),
+            (&[1, 64], true),
+            (&[1, 0], false),
+            (&[], false),
+        ] {
+            let verdict = verify(&with_offer(&hello, &[0xc0a8], methods));
+            assert_eq!(matches!(verdict, HelloVerdict::Refuse(_)), is_wrong);
+            assert_eq!(matches!(verdict, HelloVerdict::Ignore), methods.is_empty());
+            if is_wrong {
+                assert_eq!(refusal(verdict)[11..], [0, 2, 2, 47], "illegal_parameter");
+            }
+        }
     }
 }
 

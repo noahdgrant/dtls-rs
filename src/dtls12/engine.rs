@@ -8,7 +8,7 @@ use arrayvec::ArrayVec;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool};
-use crate::client_hello::{refuse_version, verify_request};
+use crate::client_hello::{refuse_hello, verify_request};
 use crate::crypto::{Digest, SrtpProfile};
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
@@ -248,6 +248,11 @@ impl Engine {
         self.is_client = is_client;
         self.awaits_cookie = !is_client && self.config.use_server_cookie();
         self.verify_requests = is_client.then(|| Reassembly::new(self.config.max_queue_rx_bytes()));
+    }
+
+    /// The time for the handshake begins again.
+    pub fn restart_handshake(&mut self, now: Instant) {
+        self.timers.restart_handshake(now);
     }
 
     pub fn set_handshake_deadline(&mut self, deadline: Timeout) {
@@ -555,15 +560,27 @@ impl Engine {
         let sent = self.create_record(ContentType::Handshake, 0, |record| {
             record.extend_from_slice(&request);
         });
-        // The next hello with the cookie has the next number. Neither this hello nor its answer is in the
-        // transcript (section 4.2.1). None has the last number, see `begin_with_hello`.
-        self.transcript = Transcript::new();
-        self.continue_after_verify_requests(seq.saturating_add(1));
+        self.forget_hello();
         match sent {
             // Like one that is lost.
             Err(Error::TransmitQueueFull) => Ok(()),
             sent => sent,
         }
+    }
+
+    /// Tell the client why the ClientHello that was read last is refused, and forget the hello.
+    pub fn refuse_hello(&mut self, error: &SecurityError) {
+        let alert = refuse_hello(error, self.records.next_plain());
+        self.queue_tx.push_answer(&alert, &self.config);
+        self.forget_hello();
+    }
+
+    fn forget_hello(&mut self) {
+        // The next hello with the cookie has the next number. Neither this hello nor its answer is in the
+        // transcript (RFC 6347, section 4.2.1). None has the last number, see `begin_with_hello`.
+        let seq = self.handshakes.accepted();
+        self.transcript = Transcript::new();
+        self.continue_after_verify_requests(seq.saturating_add(1));
     }
 
     pub fn awaits_cookie(&self) -> bool {
@@ -1221,15 +1238,6 @@ impl Engine {
         self.end_last_flight();
         self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
-    }
-
-    /// End the handshake with a client that does not have DTLS 1.2, but this version.
-    pub fn abort_with_version(&mut self, version: ProtocolVersion) {
-        self.abort();
-        let alert = refuse_version(version, self.records.next_plain());
-        let mut datagram = self.buffers_free.pop();
-        datagram.extend_from_slice(&alert);
-        self.queue_tx.push_back(datagram);
     }
 
     /// Take a buffer that is given back soon with [`Self::push_buffer`].

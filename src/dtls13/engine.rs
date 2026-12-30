@@ -9,6 +9,7 @@ use arrayvec::ArrayVec;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, ToBuf};
+use crate::client_hello::refuse_hello;
 use crate::crypto::Digest;
 use crate::crypto::HmacProvider;
 use crate::crypto::SigningKey;
@@ -1148,12 +1149,17 @@ impl Engine {
         sent
     }
 
-    /// Tell a client that its cookie is wrong. That is no end, as there is no handshake yet.
-    pub fn refuse_cookie(&mut self) -> Result<(), Error> {
-        self.send_and_forget(ContentType::Alert, |record| {
-            record.push(2); // fatal
-            record.push(ILLEGAL_PARAMETER);
-        })
+    /// Tell a client why its ClientHello is refused. That is no end, as there is no handshake yet.
+    pub fn refuse_hello(&mut self, error: &SecurityError) {
+        let number = self.records.next_plain();
+        let alert = refuse_hello(error, number);
+        self.queue_tx.push_answer(&alert, &self.config);
+        self.records.answer_as(number.sequence_number + 1);
+    }
+
+    /// The time for the handshake begins again.
+    pub fn restart_handshake(&mut self, now: Instant) {
+        self.timers.restart_handshake(now);
     }
 
     /// Without room it is like one that is lost.

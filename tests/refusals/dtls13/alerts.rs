@@ -399,8 +399,14 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
     let groups = config().kx_groups(&[NamedGroup::Secp384r1]);
     let session = server_with(groups, honest());
     assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no group in common");
-    let session = server_with_cookie(compressed(&[1]));
-    assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "no use for a cookie");
+    // A server that asks for a cookie says it to the hello without one too, and waits for another.
+    let mut session = server_with_cookie(compressed(&[1]));
+    session.opened();
+    assert_eq!(session.alerts, [(PLAINTEXT, vec![2, ILLEGAL_PARAMETER])]);
+    let error = SecurityError::ClientHelloMustOfferNullCompression;
+    session
+        .subject
+        .assert_waits_after(&error, "no use for a cookie");
     // The rules are the same for the ClientHello after a retry.
     let second = |change: fn(&mut Vec<u8>)| {
         let mut has_first = false;

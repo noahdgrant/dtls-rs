@@ -44,8 +44,12 @@ impl HandshakeTimers {
 
     pub fn start_handshake(&mut self, now: Instant) {
         if self.handshake == Timeout::Unarmed {
-            self.handshake = Timeout::Armed(deadline(now, self.handshake_timeout));
+            self.restart_handshake(now);
         }
+    }
+
+    pub fn restart_handshake(&mut self, now: Instant) {
+        self.handshake = Timeout::Armed(deadline(now, self.handshake_timeout));
     }
 
     pub fn handshake_deadline(&self) -> Timeout {

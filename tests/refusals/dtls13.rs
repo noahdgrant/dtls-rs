@@ -8,18 +8,23 @@ use std::time::{Duration, Instant};
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
     AuthenticationFailureLimit, CannotSendSecondHelloRetryRequest, CipherSuiteChangedAfterRetry,
-    ClientHelloMissingDtls13SupportedVersions, FatalAlert, InvalidCookieInClientHello,
-    RecordOverflow, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
+    ClientHelloMissingDtls13SupportedVersions, ClientHelloMissingExtension,
+    ClientHelloMustOfferNullCompression, FatalAlert, InvalidCookieInClientHello,
+    InvalidLegacyCookieInClientHello, KeyShareOfUnlistedGroup, NoCommonCipherSuite, RecordOverflow,
+    SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
+use dtls::TimeoutError;
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup, SignatureScheme};
-use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, Error, SrtpProfile, TimeoutError};
+use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, Error, SecurityError, SrtpProfile};
 
 use crate::hashes::{CountingHashes, provider_without_sha384};
 use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
+
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
 
 mod alerts;
 mod certificate_events;
@@ -684,7 +689,8 @@ fn assert_cookie_is_refused(peer: Peer, server: Subject) {
     session.opened();
     assert_eq!(session.alerts, [(0, vec![2, 47])]);
     assert!(!session.subject.connected);
-    assert_eq!(session.subject.error, None);
+    let error = InvalidCookieInClientHello;
+    session.subject.assert_waits_after(&error, "a wrong cookie");
     let session = Session::connect(honest(), session.subject);
     assert!(session.subject.connected, "{:?}", session.subject.error);
 }
@@ -799,7 +805,14 @@ fn a_server_that_waits_for_its_cookie_keeps_nothing_of_a_hello() {
         // One that is wrong is of no use to anyone.
         let mut wrong = first.clone();
         wrong[RANDOM_END + 5] = 0xee;
-        assert_eq!(give(30, &wrong), [[0; 0]; 0]);
+        let sent = give(30, &wrong);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            (sent[0][0], &sent[0][RECORD_HEADER..]),
+            (ALERT, &[2, 40][..])
+        );
+        assert!(sent[0].len() < wrong.len());
+        server.assert_waits_after(&NoCommonCipherSuite, "handshake_failure");
         // No client numbers it like this.
         let late = message(CLIENT_HELLO, 2, &first);
         server.give(&record(HANDSHAKE, 0, 31, &late));
@@ -1018,37 +1031,160 @@ fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
     assert!(kept.subject.connected);
 
     // Without the cookie it does not matter what else it has.
-    type Change = fn(&mut Vec<u8>);
-    let changes: [(Change, &str); 9] = [
-        (|_| {}, "nothing"),
+    let another_suite = |hello: &mut Vec<u8>| {
+        hello[38..40].copy_from_slice(&AES_256_GCM_SHA384.to_be_bytes());
+    };
+    let late = |hello: &[u8], number| {
+        let mut peer = honest();
+        let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, number, hello));
+        peer.forged = vec![(Part::Cookie, late)];
+        server_with_cookie(peer).subject
+    };
+    let hello = hello.borrow().clone();
+    let mut another = hello.clone();
+    another_suite(&mut another);
+    for number in [0, 1] {
+        for hello in [&hello, &another] {
+            let subject = late(hello, number);
+            assert!(subject.connected);
+            assert_eq!(subject.refused, []);
+        }
+        for (change, error, _, why) in wrong_changes() {
+            let mut hello = hello.clone();
+            change(&mut hello);
+            let subject = late(&hello, number);
+            assert!(subject.connected, "{why}");
+            assert_eq!(subject.refused, [error], "{why}");
+        }
+    }
+}
+
+type Change = fn(&mut Vec<u8>);
+
+/// What can be wrong in a first ClientHello that can be read, and what the client is told.
+fn wrong_changes() -> Vec<(Change, SecurityError, u8, &'static str)> {
+    const HANDSHAKE_FAILURE: u8 = 40;
+    const ILLEGAL_PARAMETER: u8 = 47;
+    const PROTOCOL_VERSION: u8 = 70;
+    const MISSING_EXTENSION: u8 = 109;
+    vec![
         // Behind the version, the random, two empty fields and the length
         (
-            |hello| hello[38..40].copy_from_slice(&AES_256_GCM_SHA384.to_be_bytes()),
-            "another suite",
+            |hello| hello[39] = 0xee,
+            NoCommonCipherSuite,
+            HANDSHAKE_FAILURE,
+            "an unknown suite",
         ),
-        (|hello| hello[39] = 0xee, "an unknown suite"),
-        (|hello| hello[41] = 1, "compression"),
+        (
+            |hello| hello[41] = 1,
+            ClientHelloMustOfferNullCompression,
+            ILLEGAL_PARAMETER,
+            "compression",
+        ),
         (
             |hello| hello.splice(35..36, [1, 7]).for_each(drop),
+            InvalidLegacyCookieInClientHello,
+            ILLEGAL_PARAMETER,
             "a cookie of DTLS 1.2",
         ),
-        (|hello| hide_extension(hello, SUPPORTED_VERSIONS), "version"),
+        (
+            |hello| hide_extension(hello, SUPPORTED_VERSIONS),
+            ClientHelloMissingDtls13SupportedVersions,
+            PROTOCOL_VERSION,
+            "version",
+        ),
         (
             |hello| hide_extension(hello, SIGNATURE_ALGORITHMS),
+            ClientHelloMissingExtension(SIGNATURE_ALGORITHMS),
+            MISSING_EXTENSION,
             "schemes",
         ),
-        (|hello| hide_extension(hello, SUPPORTED_GROUPS), "groups"),
-        (|hello| hide_extension(hello, KEY_SHARE), "key share"),
-    ];
-    for (change, why) in changes {
-        let mut hello = hello.borrow().clone();
-        change(&mut hello);
-        for number in [0, 1] {
-            let mut peer = honest();
-            let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, number, &hello));
-            peer.forged = vec![(Part::Cookie, late)];
-            assert!(server_with_cookie(peer).subject.connected, "{why}");
+        (
+            |hello| hide_extension(hello, SUPPORTED_GROUPS),
+            ClientHelloMissingExtension(SUPPORTED_GROUPS),
+            MISSING_EXTENSION,
+            "groups",
+        ),
+        (
+            |hello| hide_extension(hello, KEY_SHARE),
+            ClientHelloMissingExtension(KEY_SHARE),
+            MISSING_EXTENSION,
+            "key share",
+        ),
+        (
+            // The only group in the list becomes P-384.
+            |hello| {
+                let at = place_of(hello, SUPPORTED_GROUPS);
+                hello[at + 7] = 24;
+            },
+            KeyShareOfUnlistedGroup(NamedGroup::Secp256r1),
+            ILLEGAL_PARAMETER,
+            "a key share of a group that is not listed",
+        ),
+        (
+            // The cookie is in the place of an extension that is not needed.
+            |hello| {
+                let len = hello.len() - EXTENSIONS + 7;
+                hello[EXTENSIONS - 2..EXTENSIONS].copy_from_slice(&(len as u16).to_be_bytes());
+                hello.extend([0, 44, 0, 3, 0, 1, 7]);
+            },
+            InvalidCookieInClientHello,
+            ILLEGAL_PARAMETER,
+            "a wrong cookie",
+        ),
+    ]
+}
+
+/// RFC 9147, section 5.1: there is no state for a client without its cookie, so there is no handshake that its
+/// hello could end. It is told what is wrong (RFC 8446, sections 4.1.1 and 6.2).
+#[test]
+fn a_server_waits_on_after_a_first_hello_that_it_refuses() {
+    let first = first_hello();
+    for (new, is_auto) in [(Dtls::new_13 as New, false), (Dtls::new_auto, true)] {
+        for (change, error, alert, why) in wrong_changes() {
+            if is_auto && error == ClientHelloMissingDtls13SupportedVersions {
+                // That is one of DTLS 1.2.
+                continue;
+            }
+            let mut hello = first.clone();
+            change(&mut hello);
+            let hello = record(HANDSHAKE, 0, 5, &message(CLIENT_HELLO, 0, &hello));
+            let mut server = asks_for_cookie(new);
+            server.give(&hello);
+            let sent = server.take();
+            assert_eq!(sent.len(), 1, "{why}");
+            assert_eq!(sent[0][0], ALERT, "{why}");
+            assert_eq!(sent[0][RECORD_HEADER..], [2, alert], "{why}");
+            assert!(sent[0].len() < hello.len(), "{why}");
+            server.assert_waits_after(&error, why);
+            let session = Session::connect(honest(), server);
+            assert!(session.subject.connected, "{why}");
         }
+    }
+}
+
+/// Of many that the application did not ask for, it gets the last, and as many alerts as may wait.
+#[test]
+fn a_server_keeps_only_the_last_reason_why_it_refused_a_hello() {
+    let first = first_hello();
+    for new in [Dtls::new_13 as New, Dtls::new_auto] {
+        let mut server = asks_for_cookie(new);
+        let changes = wrong_changes();
+        for seq in 0..30 {
+            let mut hello = first.clone();
+            (changes[if seq < 29 { 0 } else { 1 }].0)(&mut hello);
+            let hello = record(HANDSHAKE, 0, seq, &message(CLIENT_HELLO, 0, &hello));
+            assert_eq!(server.dtls.handle_packet(&hello), Ok(()));
+        }
+        server.take_output();
+        let sent = server.take();
+        assert_eq!(sent.len(), 10, "max_queue_tx");
+        for (number, sent) in sent.iter().enumerate() {
+            assert_eq!(sent[5..11], (number as u64).to_be_bytes()[2..]);
+        }
+        server.assert_waits_after(&changes[1].1, "the last");
+        let session = Session::connect(honest(), server);
+        assert!(session.subject.connected);
     }
 }
 

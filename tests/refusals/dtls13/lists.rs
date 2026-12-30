@@ -16,8 +16,6 @@ const INTERNAL_ERROR: u8 = 80;
 /// The number of times that a value is there, up to more than any list of ours has room for.
 const TIMES: [usize; 8] = [1, 2, 3, 4, 5, 6, 7, 40];
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
-
 fn server_of(new: New, peer: Peer) -> Session {
     let now = Instant::now();
     let config = Arc::new(config().build().expect("config"));
@@ -38,6 +36,30 @@ fn with_extension(kind: u16, data: Vec<u8>) -> Peer {
 
 fn numbers(numbers: &[u16]) -> Vec<u8> {
     numbers.iter().flat_map(|one| one.to_be_bytes()).collect()
+}
+
+/// Which of [`SERVERS`] ask for a cookie.
+const ASKS: [bool; 3] = [false, true, false];
+
+/// A server that asks for a cookie tells the same to the first hello, and waits for another. One that does not
+/// ends the session.
+#[track_caller]
+fn assert_hello_is_refused(
+    (session, asks_for_cookie): (Session, bool),
+    error: SecurityError,
+    alert: u8,
+    why: &str,
+) {
+    if !asks_for_cookie {
+        return assert_told(session, error, alert, why);
+    }
+    let mut session = session;
+    session.opened();
+    let alerts: Vec<_> = session.alerts.iter().map(|(_, alert)| &alert[..]).collect();
+    assert_eq!(alerts, [[2, alert]], "{why}");
+    session.subject.assert_waits_after(&error, why);
+    let session = Session::connect(honest(), session.subject);
+    assert!(session.subject.connected, "{why}");
 }
 
 #[track_caller]
@@ -151,10 +173,11 @@ fn a_server_refuses_two_key_shares_of_one_group() {
             }
             body.splice(at + 6..at + 6, more);
         };
-        for start in SERVERS {
-            let session = start(honest().alter(Part::Message(CLIENT_HELLO), repeat));
+        for (start, asks) in SERVERS.into_iter().zip(ASKS) {
+            let peer = honest().alter(Part::Message(CLIENT_HELLO), repeat);
             let error = RepeatedKeyShare(NamedGroup::Secp256r1);
-            assert_told(session, error, ILLEGAL_PARAMETER, &format!("{more} more"));
+            let why = format!("{more} more");
+            assert_hello_is_refused((start(peer), asks), error, ILLEGAL_PARAMETER, &why);
         }
     }
 }
@@ -188,7 +211,7 @@ fn a_server_signs_only_with_an_algorithm_that_the_client_lists() {
         let data = with_len::<2>(&numbers(schemes));
         with_extension(SIGNATURE_ALGORITHMS, data)
     };
-    for start in SERVERS {
+    for (start, asks) in SERVERS.into_iter().zip(ASKS) {
         for schemes in [
             &[ECDSA_SECP384R1_SHA384][..],
             &[ED25519],
@@ -197,7 +220,7 @@ fn a_server_signs_only_with_an_algorithm_that_the_client_lists() {
         ] {
             let why = format!("{schemes:x?}");
             let error = NoCommonSignatureAlgorithm;
-            assert_told(start(list(schemes)), error, HANDSHAKE_FAILURE, &why);
+            assert_hello_is_refused((start(list(schemes)), asks), error, HANDSHAKE_FAILURE, &why);
         }
         let last = [ED25519, ECDSA_SECP384R1_SHA384, ECDSA_SECP256R1_SHA256];
         let session = start(list(&last));

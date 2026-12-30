@@ -4,6 +4,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use dtls::ProtocolVersion;
+use dtls::SecurityError::{UnsupportedClientCompression, UnsupportedClientVersion};
+
 use super::*;
 
 const UNEXPECTED_MESSAGE: u8 = 10;
@@ -119,12 +122,30 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
 /// hello without one, too.
 #[test]
 fn a_client_is_told_what_is_wrong_with_its_hello() {
-    for start in [server, server_with_cookie] {
+    for (start, asks) in [(server as Start, false), (server_with_cookie, true)] {
         let mut version = honest();
         version.version = 0xfeff; // DTLS 1.0
         let mut session = start(version);
         assert_eq!(session.alerts(), [(PLAINTEXT, vec![2, PROTOCOL_VERSION])]);
-        assert!(session.subject.dtls.is_closed());
+        let error = UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
+        if asks {
+            session.subject.assert_waits_after(&error, "DTLS 1.0");
+        } else {
+            assert_eq!(session.subject.error, Some(Error::SecurityError(error)));
+            assert!(session.subject.dtls.is_closed());
+        }
+
+        let mut compression = honest();
+        compression.compression = 1;
+        let mut session = start(compression);
+        assert_eq!(session.alerts(), [(PLAINTEXT, vec![2, ILLEGAL_PARAMETER])]);
+        let error = UnsupportedClientCompression;
+        if asks {
+            session.subject.assert_waits_after(&error, "compression");
+        } else {
+            assert_eq!(session.subject.error, Some(Error::SecurityError(error)));
+            assert!(session.subject.dtls.is_closed());
+        }
 
         let mut without_ems = honest();
         without_ems.without_extensions = vec![EXTENDED_MASTER_SECRET];
@@ -541,8 +562,62 @@ fn an_alert_before_the_cookie_is_smaller_than_the_hello() {
     for _ in 0..5 {
         server.give(&hello);
     }
+    // Each has its own.
     let sent = server.take();
-    assert_eq!(sent.len(), 1);
-    assert!(sent[0].len() < hello.len());
-    assert_eq!(sent[0][RECORD_HEADER..], [2, PROTOCOL_VERSION]);
+    assert_eq!(sent.len(), 5);
+    for sent in sent {
+        assert!(sent.len() < hello.len());
+        assert_eq!(sent[RECORD_HEADER..], [2, PROTOCOL_VERSION]);
+    }
+}
+
+/// RFC 6347, section 4.2.1: there is no state for a client without its cookie, so there is no handshake that
+/// its hello could end.
+#[test]
+fn a_server_waits_on_after_a_first_hello_that_it_refuses() {
+    let hello = first_hello();
+    // Behind the version, the random, two empty fields, and the suites
+    let suites = RECORD_HEADER + MESSAGE_HEADER + 2 + 32 + 2;
+    let methods = suites + 2 + usize::from(hello[suites + 1]);
+    let refused = [
+        (
+            RECORD_HEADER + MESSAGE_HEADER + 1,
+            0xff,
+            UnsupportedClientVersion(ProtocolVersion::DTLS1_0),
+            PROTOCOL_VERSION,
+        ),
+        (
+            methods + 1,
+            1,
+            UnsupportedClientCompression,
+            ILLEGAL_PARAMETER,
+        ),
+    ];
+    for (at, value, error, alert) in &refused {
+        // It can have any number that has an answer.
+        for number in [0, 1, 7, 65534] {
+            let mut wrong = hello_with(number, &hello);
+            wrong[*at] = *value;
+            let mut server = server_that_asks();
+            server.give(&wrong);
+            let sent = server.take();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0][RECORD_HEADER..], [2, *alert]);
+            assert!(sent[0].len() < wrong.len());
+            server.assert_waits_after(error, "a first hello");
+            assert_connected(&mut Session::connect(honest(), server));
+        }
+    }
+    // Of many that the application did not ask for, it gets the last, and as many alerts as may wait.
+    let mut server = server_that_asks();
+    for at in 0..30 {
+        let (at, value, ..) = refused[if at < 29 { 0 } else { 1 }];
+        let mut wrong = hello.clone();
+        wrong[at] = value;
+        assert_eq!(server.dtls.handle_packet(&wrong), Ok(()));
+    }
+    server.take_output();
+    assert_eq!(server.take().len(), 10, "max_queue_tx");
+    server.assert_waits_after(&refused[1].2, "the last");
+    assert_connected(&mut Session::connect(honest(), server));
 }

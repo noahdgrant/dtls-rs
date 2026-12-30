@@ -1184,6 +1184,7 @@ fn server_fragments_duplicates_and_auto_fallback_preserve_first_reception() {
                 let first_output = drain(&mut server);
                 assert!(first_output.0.is_empty());
                 assert_eq!(first_output.1, reception + BUDGET);
+                let mut expires = first_output.1;
                 server
                     .handle_timeout(reception + Duration::from_millis(20))
                     .expect("incomplete assembly");
@@ -1198,15 +1199,19 @@ fn server_fragments_duplicates_and_auto_fallback_preserve_first_reception() {
                         .expect("remaining assembly budget");
                     drain(&mut server);
                     let mut responses = Vec::new();
-                    for fragment in &fragments[1..] {
+                    // A part does not start the time again, and the answer to the whole hello does.
+                    let answered = reception + Duration::from_millis(70);
+                    for (at, fragment) in fragments.iter().enumerate().skip(1) {
                         server
                             .handle_packet(fragment)
                             .expect("complete ClientHello");
                         let output = drain(&mut server);
                         responses.extend(output.0);
-                        assert_eq!(output.1, first_output.1);
+                        let is_whole = at == fragments.len() - 1;
+                        assert_eq!(!responses.is_empty(), is_whole);
+                        expires = if is_whole { answered + BUDGET } else { expires };
+                        assert_eq!(output.1, expires);
                     }
-                    assert!(!responses.is_empty());
                     let expected = if matches!(client_version, Version::Dtls12) {
                         ProtocolVersion::DTLS1_2
                     } else {
@@ -1222,13 +1227,13 @@ fn server_fragments_duplicates_and_auto_fallback_preserve_first_reception() {
                             server
                                 .handle_packet(fragment)
                                 .expect("ClientHello with the cookie");
-                            assert_eq!(drain(&mut server).1, first_output.1);
+                            assert_eq!(drain(&mut server).1, expires);
                         }
                     }
                     assert_eq!(server.protocol_version(), Some(expected));
                 }
                 assert_eq!(
-                    server.handle_timeout(first_output.1),
+                    server.handle_timeout(expires),
                     Err(Error::Timeout(TimeoutError::Connect))
                 );
             }
@@ -1412,8 +1417,76 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
         assert!(next_server >= now + rto.mul_f64(0.75));
         assert!(next_server <= now + rto.mul_f64(1.25));
         assert_expires_at(&mut client, base + BUDGET);
-        assert_expires_at(&mut server, base + BUDGET);
+        // The client has shown its cookie now, so it has all of the time from here.
+        assert_expires_at(&mut server, now + BUDGET);
     }
+}
+
+/// RFC 6347, section 4.2.1, and RFC 9147, section 5.1: what came before the cookie is no part of the handshake,
+/// so it takes no time from it.
+#[test]
+fn the_time_of_a_handshake_begins_with_the_cookie() {
+    let base = Instant::now();
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let at = |percent: u32| base + BUDGET * percent / 100;
+    for &(client_version, server_version) in PAIRS {
+        for is_refused in [false, true] {
+            let mut server = server_version.endpoint(config(), certificate.clone(), base);
+            let hello_at = |server: &mut Dtls, now: Instant| {
+                let mut client = client_version.endpoint(config(), certificate.clone(), now);
+                client.set_active(true);
+                client.handle_timeout(now).expect("start client");
+                let hello = drain(&mut client).0;
+                assert_eq!(hello.len(), 1);
+                let mut first = hello[0].clone();
+                if is_refused {
+                    corrupt_compression(&mut first);
+                }
+                server.handle_timeout(now).expect("server clock");
+                server.handle_packet(&first).expect("a first hello");
+                let (sent, expires) = drain(server);
+                assert_eq!(sent.len(), 1);
+                assert_eq!(expires, now + BUDGET);
+                (client, hello)
+            };
+            // Each answer starts it again.
+            hello_at(&mut server, base);
+            let (mut client, hello) = hello_at(&mut server, at(90));
+            let now = at(180);
+            server.handle_timeout(now).expect("server clock");
+            client.handle_timeout(now).expect("client clock");
+            server.handle_packet(&hello[0]).expect("the right hello");
+            for packet in drain(&mut server).0 {
+                client.handle_packet(&packet).expect("the cookie");
+            }
+            let now = at(270);
+            server.handle_timeout(now).expect("server clock");
+            for packet in drain(&mut client).0 {
+                server
+                    .handle_packet(&packet)
+                    .expect("the hello with its cookie");
+            }
+            let (flight, expires) = drain(&mut server);
+            assert!(!flight.is_empty());
+            assert_eq!(expires, now + BUDGET);
+
+            // Another hello changes nothing now.
+            let now = at(320);
+            server.handle_timeout(now).expect("server clock");
+            server.handle_packet(&hello[0]).expect("a late hello");
+            assert_expires_at(&mut server, at(370));
+        }
+    }
+}
+
+/// The compression methods of the hello, with one that is not known in place of none.
+fn corrupt_compression(hello: &mut [u8]) {
+    let mut cursor = SESSION_ID_LENGTH;
+    cursor += 1 + hello[cursor] as usize; // session id
+    cursor += 1 + hello[cursor] as usize; // cookie
+    cursor += 2 + u16::from_be_bytes([hello[cursor], hello[cursor + 1]]) as usize; // cipher suites
+    assert_eq!(hello[cursor..cursor + 2], [1, 0]);
+    hello[cursor + 1] = 1;
 }
 
 #[test]

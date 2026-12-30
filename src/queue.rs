@@ -4,7 +4,7 @@ use alloc::collections::VecDeque;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-use crate::buffer::{Buf, BufferPool};
+use crate::buffer::{Buf, BufferPool, ToBuf};
 use crate::flight::{Flight, Piece};
 use crate::records::Records;
 use crate::rng::SeededRng;
@@ -65,6 +65,13 @@ impl QueueTx {
     pub fn push(&mut self, datagram: Buf) {
         self.datagrams.push_back(datagram);
         self.begins_datagram = false;
+    }
+
+    /// Add a datagram that no timer sends again. Without room it is like one that is lost.
+    pub fn push_answer(&mut self, answer: &[u8], config: &Config) {
+        if self.len() < config.max_queue_tx() {
+            self.push(answer.to_buf());
+        }
     }
 
     /// The next flight is another one.

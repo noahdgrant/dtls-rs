@@ -17,9 +17,9 @@ use super::OfferedTypes;
 use super::extension::{ExtensionVec, has_renegotiation_info};
 use super::extensions::certificate_type::parse_offered;
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
-use crate::Config;
 use crate::buffer::Buf;
-use crate::util::{many0, many1};
+use crate::util::many0;
+use crate::{Config, SecurityError};
 
 /// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746, section 3.3).
 const RENEGOTIATION_SCSV: [u8; 2] = [0x00, 0xff];
@@ -189,8 +189,12 @@ impl ClientHello {
         let has_renegotiation_scsv = input_cipher.as_chunks().0.contains(&RENEGOTIATION_SCSV);
         let (input, compression_methods_len) = be_u8(input)?;
         let (input, input_compression) = take(compression_methods_len)(input)?;
+        if input_compression.is_empty() {
+            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
+        }
+        // One without ours is not malformed either.
         let (rest, compression_methods) =
-            many1(CompressionMethod::parse, CompressionMethod::is_supported)(input_compression)?;
+            many0(CompressionMethod::parse, CompressionMethod::is_supported)(input_compression)?;
         if !rest.is_empty() {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
@@ -357,10 +361,21 @@ impl ClientHello {
         &self.parsed_extensions.certificate_types
     }
 
+    /// Why no server of DTLS 1.2 can take this, whatever it is set to.
+    pub fn refusal(&self) -> Option<SecurityError> {
+        if let Some(version) = self.version_without_dtls12() {
+            return Some(SecurityError::UnsupportedClientVersion(version));
+        }
+        // The list must have it (RFC 5246, section 7.4.1.2). That names no alert, so `illegal_parameter` is
+        // our choice.
+        let has_null = self.compression_methods.contains(&CompressionMethod::Null);
+        (!has_null).then_some(SecurityError::UnsupportedClientCompression)
+    }
+
     /// The version that the client offers if it does not have DTLS 1.2. One that offers a higher version
     /// takes 1.2 too (RFC 5246, appendix E.1). One with DTLS 1.3 has its versions in an extension, where
     /// 1.2 may be missing (RFC 9147, section 5.3).
-    pub fn version_without_dtls12(&self) -> Option<ProtocolVersion> {
+    fn version_without_dtls12(&self) -> Option<ProtocolVersion> {
         // The numbers go down.
         if self.client_version.as_u16() > ProtocolVersion::DTLS1_2.as_u16() {
             return Some(self.client_version);

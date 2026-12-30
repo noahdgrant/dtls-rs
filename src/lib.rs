@@ -149,6 +149,10 @@
 //! in use. So whoever can send with the address of the peer can end a handshake
 //! with a message that is wrong. The application then begins a new one.
 //!
+//! A server that asks for cookies ([`ConfigBuilder::use_server_cookie`]) has no handshake until a client
+//! has shown its cookie. So a ClientHello that it refuses before that is no error. The client gets an
+//! alert, the application gets [`Output::HelloRefused`], and the server waits for another.
+//!
 //! The session goes on after these:
 //!
 //! - [`Error::RecordTooLarge`] of `send_application_data`: nothing was sent.
@@ -1295,6 +1299,15 @@ pub enum Output<'a> {
     ApplicationData(&'a [u8]),
     /// The peer sent a `close_notify` alert, indicating graceful connection closure.
     CloseNotify,
+    /// A ClientHello was refused, and the server waits for another. Anyone can send one.
+    ///
+    /// Only a server that asks for cookies ([`ConfigBuilder::use_server_cookie`]) has these, and only
+    /// until a client has shown its cookie. The client gets an alert. Nobody has checked its address
+    /// yet, so this says nothing about whoever has that. An application that logs these should limit
+    /// how often.
+    ///
+    /// Only the last one is kept until it is polled.
+    HelloRefused(SecurityError),
 }
 
 impl fmt::Debug for Output<'_> {
@@ -1310,6 +1323,7 @@ impl fmt::Debug for Output<'_> {
             Self::KeyingMaterial(v, p) => write!(f, "KeyingMaterial({}, {:?})", v.len(), p),
             Self::ApplicationData(v) => write!(f, "ApplicationData({})", v.len()),
             Self::CloseNotify => write!(f, "CloseNotify"),
+            Self::HelloRefused(error) => write!(f, "HelloRefused({error:?})"),
         }
     }
 }

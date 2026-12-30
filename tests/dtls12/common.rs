@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use dtls::{Config, Dtls, Output, SrtpProfile};
+use dtls::{Config, Dtls, Output, SecurityError, SrtpProfile};
 
 /// Parsed DTLS 1.2 record header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +118,8 @@ pub struct DrainedOutputs {
     pub app_data: Vec<Vec<u8>>,
     pub timeout: Option<Instant>,
     pub close_notify: bool,
+    /// Why a server refused a ClientHello and waits for another
+    pub refused: Option<SecurityError>,
 }
 
 /// Poll until `Timeout`, collecting everything.
@@ -136,6 +138,7 @@ pub fn drain_outputs(endpoint: &mut Dtls) -> DrainedOutputs {
             }
             Output::ApplicationData(data) => result.app_data.push(data.to_vec()),
             Output::CloseNotify => result.close_notify = true,
+            Output::HelloRefused(error) => result.refused = Some(error),
             Output::Timeout(t) => {
                 result.timeout = Some(t.into());
                 break;

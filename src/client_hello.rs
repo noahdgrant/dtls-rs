@@ -8,18 +8,15 @@ use crate::buffer::Buf;
 use crate::crypto::{CryptoProvider, HmacProvider};
 use crate::dtls12::message::{ClientHello, Cookie, Dtls12CipherSuite};
 use crate::dtls12::message::{Header, HelloVerifyRequest, MessageType};
+use crate::failure::{self, HANDSHAKE_FAILURE};
 use crate::records::{first_plain, push_header};
 use crate::types::{ContentType, ProtocolVersion, Sequence};
-use crate::{CryptoError, CryptoOperation, Error};
+use crate::{CryptoError, CryptoOperation, Error, SecurityError};
 
 /// How many HelloVerifyRequests a client can have had before a ClientHello that is taken. It gets
 /// another when its cookie is too old, or was lost with a server that restarted, and it can answer one
 /// with each timeout.
 const MAX_VERIFY_REQUESTS: u16 = 16;
-
-/// The alerts of RFC 5246, section 7.2.
-const PROTOCOL_VERSION: u8 = 70;
-pub const HANDSHAKE_FAILURE: u8 = 40;
 
 /// What a DTLS 1.2 server does with a datagram that may begin a handshake: see
 /// [`verify_client_hello`].
@@ -30,8 +27,9 @@ pub enum HelloVerdict {
     /// Send this HelloVerifyRequest to the address. The client repeats its hello with the cookie in it.
     SendCookie(Vec<u8>),
     /// Send this alert to the address, as there can be no handshake with this client. It is
-    /// `protocol_version` for one that does not have DTLS 1.2 (RFC 7925, section 18), and
-    /// `handshake_failure` for one that has none of the cipher suites of the provider and of the `cbc`
+    /// `protocol_version` for one that does not have DTLS 1.2 (RFC 7925, section 18),
+    /// `illegal_parameter` for one that does not offer to go without compression (RFC 5246, section
+    /// 7.4.1.2), and `handshake_failure` for one that has none of the cipher suites of the provider and of the `cbc`
     /// feature (RFC 5246, section 7.4.1.3). The latter is only for a client with a good cookie.
     Refuse(Vec<u8>),
     /// The client is at this address, and [`Dtls::handle_client_hello`](crate::Dtls::handle_client_hello)
@@ -121,8 +119,8 @@ pub fn verify_client_hello(
     else {
         return HelloVerdict::Ignore;
     };
-    if let Some(version) = hello.version_without_dtls12() {
-        return HelloVerdict::Refuse(refuse_version(version, sequence));
+    if let Some(error) = hello.refusal() {
+        return HelloVerdict::Refuse(refuse_hello(&error, sequence));
     }
     let hmac = provider.hmac_provider;
     let is_good = |secret: &[u8; 32]| verify_cookie(hmac, secret, address, body, &hello.cookie);
@@ -240,14 +238,18 @@ fn parse(datagram: &[u8]) -> Option<Parsed<'_>> {
     })
 }
 
-/// The alert for a client that does not have DTLS 1.2, but this version.
-pub fn refuse_version(version: ProtocolVersion, sequence: Sequence) -> Vec<u8> {
+/// The alert for a ClientHello that a server refuses for this.
+pub fn refuse_hello(error: &SecurityError, sequence: Sequence) -> Vec<u8> {
     // A client with nothing later may drop a record of a version that it does not have.
-    let version = match version {
-        ProtocolVersion::DTLS1_0 => ProtocolVersion::DTLS1_0,
+    let version = match error {
+        SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0) => {
+            ProtocolVersion::DTLS1_0
+        }
         _ => ProtocolVersion::DTLS1_2,
     };
-    refuse(version, sequence, PROTOCOL_VERSION)
+    // Only the error for an alert of the peer has none.
+    let alert = failure::of_security(error).unwrap_or(HANDSHAKE_FAILURE);
+    refuse(version, sequence, alert)
 }
 
 fn refuse(version: ProtocolVersion, sequence: Sequence, alert: u8) -> Vec<u8> {

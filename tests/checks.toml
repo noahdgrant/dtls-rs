@@ -256,8 +256,8 @@ rfc = "RFC 5246, appendix E.1"
 tests = ["refusals::dtls12::a_server_refuses_what_it_does_not_have"]
 
 [[check.places]]
-file = "src/dtls12/server.rs"
-code = 'ch.version_without_dtls12()'
+file = "src/dtls12/message/client_hello.rs"
+code = 'self.version_without_dtls12()'
 broken = 'None'
 
 [[check]]
@@ -281,7 +281,7 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/dtls12/server.rs"
+file = "src/dtls12/message/client_hello.rs"
 code = '!has_null'
 broken = 'false'
 
@@ -290,11 +290,100 @@ file = "src/dtls13/server.rs"
 code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
 broken = 'false'
 
+[[check]]
+name = "server-compression/verify"
+what = "A client that wants compression gets a cookie before there is a server"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["client_hello::a_client_that_wants_compression_is_told_so"]
+
 [[check.places]]
-file = "src/types.rs"
-after = '/// Returns true if this compression method is supported by this implementation.'
-code = 'Self::supported().contains(self)'
+file = "src/client_hello.rs"
+code = 'hello.refusal()'
+broken = 'hello.refusal().filter(|error| *error != SecurityError::UnsupportedClientCompression)'
+
+[[check]]
+name = "12-server-refused-hello"
+what = "A first hello that is wrong ends the session"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_waits_on_after_a_first_hello_that_it_refuses"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'server.engine.refuse_hello(&error);'
+code = '!needs_cookie'
 broken = 'true'
+
+[[check]]
+name = "12-server-refused-hello/alert"
+what = "A client is not told why its first hello is refused"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::a_server_waits_on_after_a_first_hello_that_it_refuses"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.refuse_hello(&error);'
+broken = ''
+
+[[check]]
+name = "12-server-refused-hello/event"
+what = "The application does not know that a hello was refused"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_waits_on_after_a_first_hello_that_it_refuses"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'There is no handshake yet that it could end'
+code = 'server.refused = Some(error);'
+broken = ''
+
+[[check]]
+name = "12-server-refused-hello/room"
+what = "As many alerts wait as there were wrong hellos"
+rfc = "RFC 6347, section 4.2.1"
+tests = [
+  "refusals::dtls12::alerts::a_server_waits_on_after_a_first_hello_that_it_refuses",
+  "refusals::dtls13::a_server_keeps_only_the_last_reason_why_it_refused_a_hello",
+]
+
+[[check.places]]
+file = "src/queue.rs"
+after = 'pub fn push_answer'
+code = 'self.len() < config.max_queue_tx()'
+broken = 'true'
+
+[[check]]
+name = "12-server-refused-hello/kept"
+what = "A hello that was refused stays in the transcript"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["held_memory::a_server_keeps_nothing_of_the_hellos_that_it_refuses"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let alert = refuse_hello(error, self.records.next_plain());'
+code = 'self.forget_hello();'
+broken = ''
+
+[[check]]
+name = "12-server-refused-hello/time"
+what = "The hello with the cookie has only the time that is left from others"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["timing::the_time_of_a_handshake_begins_with_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.restart_handshake(server.last_now);'
+broken = ''
+
+[[check]]
+name = "12-server-refused-hello/time-of-part"
+what = "A part of a hello starts the time again"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["timing::server_fragments_duplicates_and_auto_fallback_preserve_first_reception"]
+
+[[check.places]]
+file = "src/timer.rs"
+code = 'self.handshake == Timeout::Unarmed'
+broken = 'self.handshake != Timeout::Disabled'
 
 [[check]]
 name = "12-client-suite"
@@ -3703,7 +3792,7 @@ tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.engine.refuse_cookie()?;'
+code = 'server.engine.refuse_hello(&error);'
 broken = ''
 
 [[check]]
@@ -3714,8 +3803,8 @@ tests = ["refusals::dtls13::a_server_refuses_a_cookie_that_it_did_not_make"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'server.engine.refuse_cookie()?;'
-broken = 'server.engine.refuse_cookie()?; server.engine.abort();'
+code = 'server.engine.refuse_hello(&error);'
+broken = 'server.engine.refuse_hello(&error); server.engine.abort();'
 
 [[check]]
 name = "13-server-cookie/version"
@@ -3730,38 +3819,76 @@ broken = 'server.auto_mode'
 
 [[check]]
 name = "13-server-cookie/none-asked"
-what = "A server without cookies ignores one"
+what = "A server without cookies waits on after one"
 rfc = "RFC 8446, section 4.2.2"
 tests = ["refusals::dtls13::a_server_without_cookies_refuses_any"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-after = 'parse_cookie_extension(cookie)'
-code = '!server.engine.awaits_cookie()'
-broken = 'false'
+after = 'There is no handshake yet that it could end'
+code = 'server.engine.awaits_cookie()'
+broken = 'true'
 
 [[check]]
 name = "13-server-late-hello"
-what = "After a HelloRetryRequest, a wrong hello without the cookie ends the session"
+what = "A first hello that is wrong ends the session"
 rfc = "RFC 9147, section 5.1"
-tests = ["refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it"]
+tests = [
+  "refusals::dtls13::a_hello_without_the_cookie_leaves_room_for_the_one_with_it",
+  "refusals::dtls13::a_server_waits_on_after_a_first_hello_that_it_refuses",
+]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-after = 'a first hello that is wrong may be of somebody else.'
-code = 'server.has_sent_cookie'
+after = 'There is no handshake yet that it could end'
+code = 'server.engine.awaits_cookie()'
 broken = 'false'
 
 [[check]]
-name = "13-server-late-hello/first"
-what = "Before the first one, a wrong hello is dropped without a word"
-rfc = "RFC 8446, section 4.1.1"
-tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+name = "13-server-late-hello/event"
+what = "The application does not know that a hello was refused"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_waits_on_after_a_first_hello_that_it_refuses"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-after = 'a first hello that is wrong may be of somebody else.'
-code = 'server.has_sent_cookie'
+after = 'There is no handshake yet that it could end'
+code = 'server.refused = Some(error);'
+broken = ''
+
+[[check]]
+name = "13-server-late-hello/record-number"
+what = "The alerts for wrong hellos all have one record number"
+rfc = "RFC 9147, section 4.2.1"
+tests = ["refusals::dtls13::a_server_keeps_only_the_last_reason_why_it_refused_a_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.records.answer_as(number.sequence_number + 1);'
+broken = ''
+
+[[check]]
+name = "13-server-late-hello/time"
+what = "The hello with the cookie has only the time that is left from others"
+rfc = "RFC 9147, section 5.1"
+tests = ["timing::the_time_of_a_handshake_begins_with_the_cookie"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'let awaited_cookie'
+code = 'server.engine.restart_handshake(server.last_now);'
+broken = ''
+
+[[check]]
+name = "13-server-late-hello/time-of-unread"
+what = "A hello that has no answer starts the time again"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::both_versions::a_hello_that_cannot_be_read_does_not_start_the_time_again"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'let awaited_cookie'
+code = '!matches!(next, Err(InternalError::Transient(_)))'
 broken = 'true'
 
 [[check]]
@@ -3889,40 +4016,16 @@ code = 'seq > 1 && server.takes_dtls13(client_hello)'
 broken = 'false'
 
 [[check]]
-name = "13-server-takes-12/late"
-what = "After a cookie was sent, a hello of an older version ends the session"
-rfc = "RFC 6347, section 4.2.1"
-tests = ["refusals::both_versions::a_wrong_hello_of_dtls_12_leaves_room_for_the_one_with_the_cookie"]
-
-[[check.places]]
-file = "src/dtls13/server.rs"
-after = 'verified = Some(seq);'
-code = 'server.has_sent_cookie'
-broken = 'false'
-
-[[check]]
-name = "13-server-takes-12/late-after-request"
-what = "A HelloVerifyRequest does not count as a cookie that was sent"
-rfc = "RFC 6347, section 4.2.1"
-tests = ["refusals::both_versions::a_wrong_hello_of_dtls_12_leaves_room_for_the_one_with_the_cookie"]
-
-[[check.places]]
-file = "src/dtls13/server.rs"
-after = 'fn take_hello_of_12'
-code = 'server.has_sent_cookie = true;'
-broken = '{}'
-
-[[check]]
-name = "13-server-takes-12/first"
-what = "Before the first cookie, a hello of an older version is dropped without a word"
+name = "13-server-takes-12/version"
+what = "A client without DTLS 1.2 is not told so"
 rfc = "RFC 7925, section 18"
 tests = ["refusals::both_versions::a_wrong_hello_of_dtls_12_leaves_room_for_the_one_with_the_cookie"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-after = 'verified = Some(seq);'
-code = 'server.has_sent_cookie'
-broken = 'true'
+after = 'fn take_hello_of_12'
+code = 'hello.refusal()'
+broken = 'None::<SecurityError>'
 
 [[check]]
 name = "13-server-late-hello/dtls12-number"
