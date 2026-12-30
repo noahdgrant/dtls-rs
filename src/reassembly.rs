@@ -265,6 +265,11 @@ impl Reassembly {
         true
     }
 
+    /// The number of the message that was accepted last, or 0 if there is none.
+    pub fn accepted(&self) -> u16 {
+        self.awaited.saturating_sub(1) as u16
+    }
+
     /// What has come of the awaited message.
     fn peek_part(&self) -> Option<&Part> {
         let first = self.parts.first()?;

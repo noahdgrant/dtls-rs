@@ -6,7 +6,7 @@ use subtle::ConstantTimeEq;
 
 use crate::buffer::Buf;
 use crate::crypto::{CryptoProvider, HmacProvider};
-use crate::dtls12::message::{Body, ClientHello, Cookie, Dtls12CipherSuite, Handshake};
+use crate::dtls12::message::{ClientHello, Cookie, Dtls12CipherSuite};
 use crate::dtls12::message::{Header, HelloVerifyRequest, MessageType};
 use crate::records::{first_plain, push_header};
 use crate::types::{ContentType, ProtocolVersion, Sequence};
@@ -220,7 +220,7 @@ fn parse(datagram: &[u8]) -> Option<Parsed<'_>> {
     if record.kind != ContentType::Handshake {
         return None;
     }
-    let (body, header) = Handshake::parse_header(record.content).ok()?;
+    let (body, header) = Header::parse(record.content).ok()?;
     let is_whole = header.fragment_offset == 0
         && header.fragment_length == header.length
         && body.len() == header.length as usize;
@@ -257,24 +257,12 @@ fn refuse(version: ProtocolVersion, sequence: Sequence, alert: u8) -> Vec<u8> {
 
 /// The HelloVerifyRequest for the ClientHello with this number. It has the same one (RFC 6347, section
 /// 4.2.2).
-pub fn verify_request(message_seq: u16, cookie: Cookie) -> Buf {
+pub fn verify_request(message_seq: u16, cookie: Cookie) -> Vec<u8> {
     let mut body = Buf::new();
     // The version is DTLS 1.0 whatever we support (RFC 6347, section 4.2.1).
     HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie).serialize(&mut body);
-    let length = body.len() as u32;
-    let handshake = Handshake {
-        header: Header {
-            msg_type: MessageType::HelloVerifyRequest,
-            length,
-            message_seq,
-            fragment_offset: 0,
-            fragment_length: length,
-        },
-        body: Body::Fragment(0..body.len()),
-    };
-    let mut fragment = Buf::new();
-    handshake.serialize(&body, &mut fragment);
-    fragment
+    let header = Header::of_whole(MessageType::HelloVerifyRequest, message_seq, body.len());
+    [&header.to_bytes()[..], &body].concat()
 }
 
 fn request_cookie(sequence: Sequence, message_seq: u16, cookie: Cookie) -> Vec<u8> {

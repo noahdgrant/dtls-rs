@@ -2606,7 +2606,7 @@ tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'msg_type != wanted'
+code = 'message.kind != M::TYPE.as_u8()'
 broken = 'false'
 
 [[check]]
@@ -6803,7 +6803,7 @@ tests = ["refusals::dtls12::a_plaintext_message_that_cannot_be_read_makes_way_fo
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = 'Ok(handshake) => handshake,'
+after = 'fn refuse_form('
 code = 'self.peer_encryption_enabled'
 broken = 'true'
 

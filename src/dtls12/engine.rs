@@ -8,12 +8,12 @@ use arrayvec::ArrayVec;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool};
-use crate::client_hello::refuse_version;
+use crate::client_hello::{refuse_version, verify_request};
 use crate::crypto::Digest;
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
-use crate::dtls12::message::{ContentType, Dtls12CipherSuite, Handshake};
-use crate::dtls12::message::{HashAlgorithm, Header, MessageType, ProtocolVersion};
+use crate::dtls12::message::{ContentType, Cookie, Dtls12CipherSuite, Form};
+use crate::dtls12::message::{HashAlgorithm, Header, Message, MessageType, ProtocolVersion};
 use crate::failure::{self, ILLEGAL_PARAMETER};
 use crate::flight::Flight;
 use crate::queue::QueueTx;
@@ -264,8 +264,7 @@ impl Engine {
         self.timers = timers;
         self.transcript.add(message);
         let hello = MessageType::ClientHello.as_u8();
-        self.flight
-            .push(0, hello, 0, &message[Handshake::HEADER_LEN..]);
+        self.flight.push(0, hello, 0, &message[Header::LEN..]);
         self.flight.mark_sent();
         self.next_handshake_seq_no = 1;
         self.records.answer_as(next_number);
@@ -547,11 +546,14 @@ impl Engine {
         self.handshake_bytes = hello_bytes;
     }
 
-    /// Answer the ClientHello with this number, and forget it. Nothing sends the answer again (RFC 6347,
-    /// section 3.2.1): a client that has lost it sends its hello again, which has an answer of its own.
-    pub fn send_verify_request(&mut self, seq: u16, request: &[u8]) -> Result<(), Error> {
+    /// Answer the ClientHello that was read last with this cookie, and forget the hello. Nothing sends the
+    /// answer again (RFC 6347, section 3.2.1): a client that has lost it sends its hello again, which has an
+    /// answer of its own.
+    pub fn send_verify_request(&mut self, cookie: Cookie) -> Result<(), Error> {
+        let seq = self.handshakes.accepted();
+        let request = verify_request(seq, cookie);
         let sent = self.create_record(ContentType::Handshake, 0, |record| {
-            record.extend_from_slice(request);
+            record.extend_from_slice(&request);
         });
         // The next hello with the cookie has the next number. Neither this hello nor its answer is in the
         // transcript (section 4.2.1). None has the last number, see `begin_with_hello`.
@@ -991,47 +993,61 @@ impl Engine {
     /// It is added to the transcript. One of another type ends the handshake. One that cannot be read ends
     /// it if the peer has protected it. If not, somebody else may have sent it: it is dropped, and the
     /// same number is awaited again.
-    pub fn next_handshake(
-        &mut self,
-        wanted: MessageType,
-        body: &mut Buf,
-    ) -> Result<Option<Handshake>, Error> {
+    pub fn next_handshake<M: Message>(&mut self, body: &mut Buf) -> Result<Option<M>, Error> {
         let Some(message) = self.handshakes.peek() else {
             return Ok(None);
         };
-        let msg_type = MessageType::from_u8(message.kind);
-        if msg_type != wanted {
-            debug!("Expected {wanted:?} and got {msg_type:?}");
-            return Err(Error::UnexpectedMessage(
-                crate::UnexpectedMessageError::HandshakeOutOfOrder,
-            ));
+        if message.kind != M::TYPE.as_u8() {
+            return Err(self.refuse_other_type(M::TYPE));
         }
-        let handshake = Handshake::from_body(
-            msg_type,
-            message.seq,
-            &message.body,
-            self.cipher_suite,
-            self.crypto_context.peer_has_raw_public_key(),
-        );
-        let handshake = match handshake {
-            Ok(handshake) => handshake,
-            Err(_) if self.peer_encryption_enabled => {
-                return Err(Error::UnexpectedMessage(
-                    crate::UnexpectedMessageError::MalformedHandshake,
-                ));
+        let form = Form {
+            cipher_suite: self.cipher_suite,
+            has_raw_public_key: self.crypto_context.peer_has_raw_public_key(),
+        };
+        match M::read_whole(&message.body, form) {
+            Ok(message) => {
+                self.accept_handshake(M::TYPE, body);
+                Ok(Some(message))
             }
             Err(error) => {
-                debug!("Discarding {msg_type:?}: {error}");
-                self.handshakes.discard();
-                return Ok(None);
+                debug!("Discarding {:?}: {error}", M::TYPE);
+                self.refuse_form().map(|()| None)
             }
-        };
+        }
+    }
 
-        *body = self.handshakes.accept().body;
+    // These three are not in `next_handshake`, as there is one of that for each type.
+
+    #[inline(never)]
+    fn refuse_other_type(&self, _wanted: MessageType) -> Error {
+        debug!(
+            "Expected {_wanted:?} and got {:?}",
+            self.handshakes
+                .peek()
+                .map(|message| MessageType::from_u8(message.kind))
+        );
+        Error::UnexpectedMessage(crate::UnexpectedMessageError::HandshakeOutOfOrder)
+    }
+
+    #[inline(never)]
+    fn refuse_form(&mut self) -> Result<(), Error> {
+        if self.peer_encryption_enabled {
+            return Err(Error::UnexpectedMessage(
+                crate::UnexpectedMessageError::MalformedHandshake,
+            ));
+        }
+        self.handshakes.discard();
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn accept_handshake(&mut self, msg_type: MessageType, body: &mut Buf) {
+        let message = self.handshakes.accept();
         // As if it had come in one fragment (RFC 6347, section 4.2.6).
-        self.transcript.add(&handshake.header.to_bytes());
+        let header = Header::of_whole(msg_type, message.seq, message.body.len());
+        *body = message.body;
+        self.transcript.add(&header.to_bytes());
         self.transcript.add(body);
-        Ok(Some(handshake))
     }
 
     /// Whether the peer protects what comes next, if there are keys.
@@ -1115,15 +1131,8 @@ impl Engine {
         self.next_handshake_seq_no = message_seq.checked_add(1).ok_or(Error::InvalidState(
             crate::InvalidStateError::NoHandshakeNumberLeft,
         ))?;
-        let length = body.len() as u32;
         // As if it went in one fragment (RFC 6347, section 4.2.6).
-        let header = Header {
-            msg_type,
-            length,
-            message_seq,
-            fragment_offset: 0,
-            fragment_length: length,
-        };
+        let header = Header::of_whole(msg_type, message_seq, body.len());
         self.transcript.add(&header.to_bytes());
         self.transcript.add(&body);
 
@@ -1337,6 +1346,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::dtls12::message::{Finished, ServerHello, ServerHelloDone};
 
     fn poll_packets(engine: &mut Engine, now: Instant) -> (usize, Instant) {
         let mut packets = 0;
@@ -1420,11 +1430,11 @@ mod tests {
 
         let mut body = Buf::new();
         for seq in 2..=4 {
-            let handshake = engine
-                .next_handshake(MessageType::ServerHelloDone, &mut body)
+            let ServerHelloDone = engine
+                .next_handshake(&mut body)
                 .expect("reassemble in message order")
                 .expect("expected sequence is now available");
-            assert_eq!(handshake.header.message_seq, seq);
+            assert_eq!(engine.handshakes.accepted(), seq);
             assert_eq!(poll_packets(&mut engine, now).0, 0);
         }
     }
@@ -1630,12 +1640,11 @@ mod tests {
         let mut body = Buf::new();
         let wrong = record(ContentType::Handshake, &message(done, 0, &[1, 2]));
         give(&mut engine, &wrong);
-        assert!(engine.next_handshake(done, &mut body) == Ok(None));
+        assert!(engine.next_handshake::<ServerHelloDone>(&mut body) == Ok(None));
         assert!(matches!(&engine.transcript, Transcript::Text(text) if text.is_empty()));
 
         give(&mut engine, &duplicate_handshake(0));
-        let taken = engine.next_handshake(done, &mut body).expect("read it");
-        assert_eq!(taken.expect("the message").header.message_seq, 0);
+        assert!(engine.next_handshake(&mut body) == Ok(Some(ServerHelloDone)));
         let whole = message(done, 0, &[]);
         assert!(matches!(&engine.transcript, Transcript::Text(text) if **text == whole[..]));
     }
@@ -1649,7 +1658,7 @@ mod tests {
             .take_fragments(Sequence::new(1), &message(done, 0, &[1, 2]), Instant::now())
             .expect("it is whole");
         assert!(matches!(
-            engine.next_handshake(done, &mut Buf::new()),
+            engine.next_handshake::<ServerHelloDone>(&mut Buf::new()),
             Err(Error::UnexpectedMessage(
                 crate::UnexpectedMessageError::MalformedHandshake
             ))
@@ -1658,7 +1667,6 @@ mod tests {
 
     #[test]
     fn a_message_of_another_type_is_an_error_and_a_hello_request_is_ignored() {
-        let wanted = MessageType::ServerHello;
         let done = MessageType::ServerHelloDone;
         let verify = MessageType::HelloVerifyRequest;
         for (is_client, seq, other) in [(true, 0, done), (false, 1, verify)] {
@@ -1669,11 +1677,11 @@ mod tests {
             let request = message(MessageType::HelloRequest, seq, &[]);
             give(&mut engine, &record(ContentType::Handshake, &request));
             let mut body = Buf::new();
-            assert!(engine.next_handshake(wanted, &mut body) == Ok(None));
+            assert!(engine.next_handshake::<ServerHello>(&mut body) == Ok(None));
             let other = message(other, seq, &[]);
             give(&mut engine, &record(ContentType::Handshake, &other));
             assert!(matches!(
-                engine.next_handshake(wanted, &mut body),
+                engine.next_handshake::<ServerHello>(&mut body),
                 Err(Error::UnexpectedMessage(
                     crate::UnexpectedMessageError::HandshakeOutOfOrder
                 ))
@@ -1692,7 +1700,7 @@ mod tests {
             .take_fragments(Sequence::new(1), &request, Instant::now())
             .expect("it is whole");
         assert!(matches!(
-            engine.next_handshake(MessageType::Finished, &mut Buf::new()),
+            engine.next_handshake::<Finished>(&mut Buf::new()),
             Err(Error::UnexpectedMessage(
                 crate::UnexpectedMessageError::HandshakeOutOfOrder
             ))
