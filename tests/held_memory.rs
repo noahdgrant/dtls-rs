@@ -378,8 +378,11 @@ fn forged_messages_that_fit_hold_no_more_than_the_limit() {
             let what = format!("{endpoint:?}, {shape}");
             let most = most_held(&mut dtls, (0..300).map(datagram));
             most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
-            // It has kept something.
-            assert!(most.kept > SMALL_LIMIT / 4, "{what}: {most:?}");
+            // It has kept something. A server that waits for a cookie only keeps parts of a hello (RFC
+            // 6347, section 4.2.1).
+            let has_kept = most.kept > SMALL_LIMIT / 4;
+            let waits_for_cookie = matches!(endpoint, Endpoint::PskServer12);
+            assert!(has_kept || waits_for_cookie, "{what}: {most:?}");
             let most = most_held(&mut all, (0..300).map(datagram));
             most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
         }

@@ -35,9 +35,6 @@ const DECRYPT_ERROR_STEP: Duration = Duration::from_millis(100);
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
 
-/// The flight of a server that is only a HelloVerifyRequest.
-const VERIFY_REQUEST_FLIGHT: u8 = 2;
-
 /// The last flight with a ClientHello.
 const LAST_HELLO_FLIGHT: u8 = 3;
 
@@ -136,9 +133,6 @@ pub struct Engine {
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
 
-    /// The number of the last message that a state has taken.
-    answered: Option<u16>,
-
     /// Whether this is a server that no ClientHello with its cookie has come to yet.
     awaits_cookie: bool,
 
@@ -235,7 +229,6 @@ impl Engine {
             release_app_data: false,
             close_notify_received: false,
             close_notify_reported: false,
-            answered: None,
             awaits_cookie: false,
             has_changed_cipher_spec: false,
             has_closed: false,
@@ -530,17 +523,16 @@ impl Engine {
     }
 
     /// A server that has not accepted a cookie keeps no state for a client (RFC 6347, section 4.2.1), so a
-    /// ClientHello that is neither awaited nor the last one again begins anew. False if it is to be dropped.
+    /// ClientHello with a number that is not awaited begins anew, and all else is dropped. False if this is
+    /// to be dropped.
     fn begin_with_hello(&mut self, fragment: &Fragment<'_>) -> bool {
         let is_hello = fragment.kind == MessageType::ClientHello.as_u8();
-        if is_hello && fragment.seq == u16::MAX {
-            // Our answer has the same number, and nothing can follow it.
+        // The answer to the last number has the same one, and nothing can follow it.
+        if !is_hello || fragment.seq == u16::MAX {
             return false;
         }
-        let is_repeated = self.answered == Some(fragment.seq);
-        let is_other = !is_repeated && !self.handshakes.awaits(fragment.seq);
-        if is_hello && fragment.is_sound() && fragment.offset == 0 && is_other {
-            self.answered = None;
+        let is_other = !self.handshakes.awaits(fragment.seq);
+        if fragment.is_sound() && fragment.offset == 0 && is_other {
             self.continue_after_verify_requests(fragment.seq);
         }
         true
@@ -549,6 +541,39 @@ impl Engine {
     /// The client has shown a cookie, now or before this server was made.
     pub fn stop_awaiting_cookie(&mut self) {
         self.awaits_cookie = false;
+    }
+
+    /// Answer the ClientHello with this number, and forget it. Nothing sends the answer again (RFC 6347,
+    /// section 3.2.1): a client that has lost it sends its hello again, which has an answer of its own.
+    pub fn send_verify_request(
+        &mut self,
+        seq: u16,
+        request: &HelloVerifyRequest,
+    ) -> Result<(), Error> {
+        let mut body = self.buffers_free.pop();
+        request.serialize(&mut body);
+        let length = body.len() as u32;
+        let header = Header {
+            msg_type: MessageType::HelloVerifyRequest,
+            length,
+            message_seq: seq,
+            fragment_offset: 0,
+            fragment_length: length,
+        };
+        let sent = self.create_record(ContentType::Handshake, 0, |record| {
+            record.extend_from_slice(&header.to_bytes());
+            record.extend_from_slice(&body);
+        });
+        self.buffers_free.push(body);
+        // The next hello with the cookie has the next number. Neither this hello nor its answer is in the
+        // transcript (section 4.2.1). None has the last number, see `begin_with_hello`.
+        self.transcript = Transcript::new();
+        self.continue_after_verify_requests(seq.saturating_add(1));
+        match sent {
+            // Like one that is lost.
+            Err(Error::TransmitQueueFull) => Ok(()),
+            sent => sent,
+        }
     }
 
     pub fn awaits_cookie(&self) -> bool {
@@ -880,17 +905,12 @@ impl Engine {
     fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
 
-        if self.flight_no == VERIFY_REQUEST_FLIGHT {
-            // It answers the last hello, whether that has come again or the timer has run out.
-            self.answer_client_hello();
-        }
-
         if !self.release_app_data {
             // What is still there is of the same flight.
             self.queue_tx.clear();
         }
         // A server that keeps nothing before it has checked the cookie cannot put a ClientHello together,
-        // so that is never cut smaller. A HelloVerifyRequest is small.
+        // so that is never cut smaller.
         let can_be_smaller = self.flight_no > LAST_HELLO_FLIGHT;
         let has_gone = !self.flight.is_due();
         self.queue_tx
@@ -900,7 +920,7 @@ impl Engine {
                 Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 }))
                     if has_gone =>
                 {
-                    // Like one that is lost. The next answer to a hello has the number of the hello.
+                    // Like one that is lost.
                     self.flight.mark_lost(0);
                 }
                 result => return result,
@@ -975,7 +995,6 @@ impl Engine {
             }
         };
 
-        self.answered = Some(handshake.header.message_seq);
         *body = self.handshakes.accept().body;
         // As if it had come in one fragment (RFC 6347, section 4.2.6).
         self.transcript.add(&handshake.header.to_bytes());
@@ -1183,24 +1202,6 @@ impl Engine {
     /// Return a buffer to the buffer pool
     pub(crate) fn push_buffer(&mut self, buf: Buf) {
         self.buffers_free.push(buf);
-    }
-
-    /// Reset server handshake state after sending HelloVerifyRequest.
-    ///
-    /// Per RFC 6347 §4.2.2, the HelloVerifyRequest exchange is stateless. After sending
-    /// HVR, the server expects a fresh ClientHello containing the cookie with message_seq=1.
-    ///
-    /// The message flow per RFC 6347 §4.2.2:
-    ///   ClientHello (seq=0)  ------>
-    ///                    <------  HelloVerifyRequest (seq=0)
-    ///   ClientHello (seq=1)  ------>  (with cookie)
-    ///                    <------  ServerHello (seq=1)
-    pub fn reset_server_for_hello_verify_request(&mut self) {
-        self.transcript = Transcript::new();
-        // Note: Don't clear the flight here - the HelloVerifyRequest should
-        // still be resendable via timeout until we receive the valid ClientHello with cookie.
-        // The flight_begin(4) call when processing the cookie-bearing ClientHello will
-        // clear the old flight.
     }
 
     /// The cipher suite is known, and so are the hashes that a CertificateVerify can have. From now on
@@ -1612,6 +1613,7 @@ mod tests {
         for (is_client, seq, other) in [(true, 0, done), (false, 1, verify)] {
             let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
             engine.set_client(is_client);
+            engine.stop_awaiting_cookie();
             engine.handshakes.start_at(seq);
             let request = message(MessageType::HelloRequest, seq, &[]);
             give(&mut engine, &record(ContentType::Handshake, &request));
