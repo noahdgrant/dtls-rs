@@ -29,6 +29,7 @@ use crate::dtls12::Server;
 use crate::dtls12::auth::{CertificateAuth, proof_alert};
 use crate::dtls12::context::{AuthMode, PreSharedKey};
 use crate::dtls12::engine::Engine;
+use crate::dtls12::message::ClientCertificateType;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
 use crate::dtls12::message::{Body, CipherSuiteVec, ClientHello, ClientKeyExchange};
 use crate::dtls12::message::{ClientEcdhePskKeys, ClientPskKeys, ServerKeyExchangeParams};
@@ -1041,33 +1042,20 @@ impl State {
         // The hash that goes with the curve of our key, or another that the server lists and the key can
         // sign with (RFC 5246, section 7.4.8).
         let crypto = client.engine.crypto_context();
-        let Some(own) = crypto.private_key_default_hash_algorithm() else {
-            // The server asked for a type that we do not have. It decides what an empty
-            // Certificate message means.
-            debug!("Received CertificateRequest for a type of certificate we do not have");
-            return Ok(Self::AwaitServerHelloDone);
-        };
-
+        let own = crypto.private_key_default_hash_algorithm();
         let mut usable = crypto.private_key_supported_hash_algorithms();
         usable.retain(|hash| cr.supports_hash_algorithm(*hash));
-        let hash_algorithm = match usable.contains(&own) {
-            true => Some(own),
-            false => usable.first().copied(),
-        };
-        let Some(hash_algorithm) = hash_algorithm else {
-            return Err(Error::CertificateError(
-                crate::CertificateError::UnsupportedHashAlgorithm(own),
-            )
-            .into());
-        };
-
+        // All our keys are for ECDSA.
+        let ecdsa = ClientCertificateType::ECDSA_SIGN;
+        if !cr.certificate_types.contains(&ecdsa) {
+            usable.clear();
+        }
+        let own = own.filter(|own| usable.contains(own));
+        client.certificate_verify = own.or(usable.first().copied());
         debug!(
-            "Server supports CertificateVerify hash algorithm: {:?}",
-            hash_algorithm
+            "Received CertificateRequest; hash of our signature, if we have what it asks for: {:?}",
+            client.certificate_verify
         );
-
-        debug!("Received CertificateRequest; enabling client authentication path");
-        client.certificate_verify = Some(hash_algorithm);
 
         Ok(Self::AwaitServerHelloDone)
     }
@@ -1126,10 +1114,14 @@ impl State {
         // Start/restart flight timer for client Flight 5
         client.engine.flight_begin(5);
 
-        // Now use the engine with the stored data
+        // If nothing that we have fits, the list is empty, and the server decides what that means (RFC 5246,
+        // section 7.4.6).
+        let is_empty = client.certificate_verify.is_none();
         client
             .engine
-            .create_handshake(MessageType::Certificate, handshake_create_certificate)?;
+            .create_handshake(MessageType::Certificate, |body, engine| {
+                handshake_create_certificate(body, engine, is_empty)
+            })?;
 
         Ok(Self::SendClientKeyExchange)
     }
@@ -1507,7 +1499,15 @@ fn check_group_offered(client: &Client, group: NamedGroup) -> Result<(), Error> 
     }
 }
 
-fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
+fn handshake_create_certificate(
+    body: &mut Buf,
+    engine: &mut Engine,
+    is_empty: bool,
+) -> Result<(), Error> {
+    if is_empty {
+        body.extend_from_slice(&[0; 3]);
+        return Ok(());
+    }
     let crypto = engine.crypto_context();
     crypto
         .serialize_certificate(body)
@@ -1938,7 +1938,10 @@ mod tests {
         }
         fn no_proof(state: State, client: &mut Client) -> Result<State, InternalError> {
             let next = certificate_states(state, client)?;
-            client.certificate_verify = None;
+            // The certificate itself goes.
+            if next == State::SendClientKeyExchange {
+                client.certificate_verify = None;
+            }
             Ok(next)
         }
         fn no_certificate(state: State, client: &mut Client) -> Result<State, InternalError> {

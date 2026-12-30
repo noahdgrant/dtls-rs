@@ -1,7 +1,7 @@
 use super::{CertificateTypeVec, ClientCertificateType, DistinguishedName};
 use super::{SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec};
 use crate::buffer::Buf;
-use crate::util::{many0, many1};
+use crate::util::many0;
 use arrayvec::ArrayVec;
 use nom::Err;
 use nom::error::{Error, ErrorKind};
@@ -32,7 +32,11 @@ impl CertificateRequest {
         let original_input = input;
         let (input, cert_types_len) = be_u8(input)?;
         let (input, input_type) = take(cert_types_len)(input)?;
-        let (rest, certificate_types) = many1(
+        if input_type.is_empty() {
+            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
+        }
+        // Without any of ours, we have no certificate for this server.
+        let (rest, certificate_types) = many0(
             ClientCertificateType::parse,
             ClientCertificateType::is_supported,
         )(input_type)?;
@@ -198,6 +202,14 @@ mod test {
                 super::super::SignatureAlgorithm::ECDSA
             )
         );
+    }
+
+    #[test]
+    fn the_types_can_all_be_unknown_but_not_missing() {
+        let rsa_sign = ClientCertificateType::RSA_SIGN.as_u8();
+        let (_, parsed) = CertificateRequest::parse(&[1, rsa_sign, 0, 0, 0, 0], 0).unwrap();
+        assert!(parsed.certificate_types.is_empty());
+        assert!(CertificateRequest::parse(&[0, 0, 0, 0, 0], 0).is_err());
     }
 
     #[test]

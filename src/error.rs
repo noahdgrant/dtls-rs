@@ -412,8 +412,6 @@ pub enum CertificateError {
     ServerCertificateContextMustBeEmpty,
     /// A DTLS 1.3 client certificate carried a non-empty context.
     ClientCertificateContextMustBeEmpty,
-    /// The certificate operation needs an unsupported hash algorithm.
-    UnsupportedHashAlgorithm(HashAlgorithm),
     /// Certificate parsing failed.
     ParseFailed,
     /// A certificate omitted its EC curve parameter.
@@ -1135,9 +1133,6 @@ impl fmt::Display for CertificateError {
             }
             Self::ClientCertificateContextMustBeEmpty => {
                 write!(f, "client certificate context must be empty")
-            }
-            Self::UnsupportedHashAlgorithm(hash) => {
-                write!(f, "unsupported hash algorithm: {hash:?}")
             }
             Self::ParseFailed => write!(f, "failed to parse certificate"),
             Self::MissingEcCurveParameter => {

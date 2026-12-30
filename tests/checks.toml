@@ -474,7 +474,7 @@ name = "12-client-own-signature"
 what = "The client does not sign with a hash that the server did not ask for"
 rfc = "RFC 5246, section 7.4.8"
 tests = [
-  "refusals::dtls12::a_client_does_not_sign_with_what_was_not_requested",
+  "refusals::dtls12::a_client_without_a_suitable_certificate_sends_an_empty_list",
   "refusals::dtls12::the_hash_of_a_signature_is_not_that_of_the_suite_or_the_curve",
 ]
 
@@ -482,6 +482,39 @@ tests = [
 file = "src/dtls12/client.rs"
 code = 'cr.supports_hash_algorithm(*hash)'
 broken = '{ let _ = hash; true }'
+
+[[check]]
+name = "12-client-empty-certificate"
+what = "A client without a suitable certificate sends no certificate"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["refusals::dtls12::a_client_without_a_suitable_certificate_sends_an_empty_list"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.certificate_verify.is_none()'
+broken = 'false'
+
+[[check]]
+name = "12-client-empty-certificate/type"
+what = "A certificate is only suitable if its type is in the request"
+rfc = "RFC 5246, section 7.4.4"
+tests = ["refusals::dtls12::a_client_without_a_suitable_certificate_sends_an_empty_list"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'cr.certificate_types.contains(&ecdsa)'
+broken = '{ let _ = ecdsa; true }'
+
+[[check]]
+name = "12-client-empty-certificate/no-type"
+what = "A CertificateRequest has a type"
+rfc = "RFC 5246, section 7.4.4"
+tests = ["lib::dtls12::message::certificate_request::test::the_types_can_all_be_unknown_but_not_missing"]
+
+[[check.places]]
+file = "src/dtls12/message/certificate_request.rs"
+code = 'input_type.is_empty()'
+broken = 'false'
 
 [[check]]
 name = "12-server-signature"
@@ -553,7 +586,7 @@ tests = ["refusals::dtls12::a_client_signs_with_the_hash_of_its_curve_if_the_ser
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'usable.contains(&own)'
+code = 'usable.contains(own)'
 broken = 'false'
 
 [[check]]
@@ -4777,18 +4810,6 @@ tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_k
 file = "src/failure.rs"
 after = '| UnsupportedEcdheNamedGroup(_) =>'
 code = 'ILLEGAL_PARAMETER'
-broken = 'INTERNAL_ERROR'
-
-[[check]]
-name = "12-alert/hash"
-what = "A server that takes none of our signatures is told that it is our fault"
-rfc = "RFC 5246, section 7.2.2"
-tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
-
-[[check.places]]
-file = "src/failure.rs"
-after = 'UnsupportedHashAlgorithm(_) =>'
-code = 'HANDSHAKE_FAILURE'
 broken = 'INTERNAL_ERROR'
 
 [[check]]

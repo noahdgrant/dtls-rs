@@ -628,13 +628,52 @@ fn a_client_takes_a_hello_verify_request_of_any_version() {
     }
 }
 
-/// It would sign with a hash that the server does not take.
+/// RFC 5246, section 7.4.6: if the key does not go with a hash or a type that the server takes, the client
+/// sends a Certificate message without a certificate, and no CertificateVerify. Then the server decides.
 #[test]
-fn a_client_does_not_sign_with_what_was_not_requested() {
+fn a_client_without_a_suitable_certificate_sends_an_empty_list() {
     const ECDSA_SHA1: u16 = 0x0203;
-    let mut peer = honest();
-    peer.requested = vec![ECDSA_SHA1];
-    assert_refused(&client(peer));
+    const RSA_PKCS1_SHA256: u16 = 0x0401;
+    const ECDSA_SECP521R1_SHA512: u16 = 0x0603;
+    const RSA_SIGN: u8 = 1;
+    const ECDSA_SIGN: u8 = 64;
+    let ours = ECDSA_SECP256R1_SHA256;
+    for (types, requested, is_suitable) in [
+        (&[ECDSA_SIGN][..], ours, true),
+        (&[RSA_SIGN, ECDSA_SIGN], ours, true),
+        (&[RSA_SIGN], ours, false),
+        (&[ECDSA_SIGN], ECDSA_SHA1, false),
+        (&[ECDSA_SIGN], RSA_PKCS1_SHA256, false),
+        (&[ECDSA_SIGN], ECDSA_SECP521R1_SHA512, false),
+    ] {
+        for suite in suites().filter(|suite| !PSK_SUITES.contains(suite)) {
+            let mut peer = honest_with(suite);
+            peer.requested = vec![requested];
+            let request = Part::Message(CERTIFICATE_REQUEST);
+            let peer = peer.alter(request, |body| {
+                body.splice(..2, with_len::<1>(types));
+            });
+            let mut session = client(peer);
+            assert_connected(&mut session);
+            // The numbers of its messages show what it sent. ClientHello has 0.
+            let sent = |kind, number| {
+                let header = [kind, 0, 0, 3, 0, number, 0, 0, 0, 0, 0, 3, 0, 0, 0];
+                session.transcript.windows(15).any(|bytes| bytes == header)
+            };
+            assert_eq!(
+                sent(CERTIFICATE, 1),
+                !is_suitable,
+                "{types:?}, {requested:04x}"
+            );
+            let finished = if is_suitable { 4 } else { 3 };
+            let finished = [FINISHED, 0, 0, 12, 0, finished, 0, 0, 0, 0, 0, 12];
+            let mut messages = session.transcript.windows(12);
+            assert!(
+                messages.any(|bytes| bytes == finished),
+                "{types:?}, {requested:04x}"
+            );
+        }
+    }
 }
 
 #[test]
