@@ -390,6 +390,7 @@ pub use crypto::{KeyingMaterial, SrtpProfile};
 mod timer;
 
 mod flight;
+mod queue;
 mod reassembly;
 mod records;
 mod transcript;

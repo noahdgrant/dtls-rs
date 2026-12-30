@@ -1075,3 +1075,92 @@ fn dtls13_a_flight_can_be_longer_than_the_queue() {
         assert_eq!(most, 8);
     }
 }
+
+/// RFC 9147, section 4.4. The client closes as soon as it is connected, and the link takes only smaller
+/// datagrams and each ClientHello. For some of these sizes of a certificate, the last datagram of the flight
+/// has just no room for the close_notify.
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls13_a_close_notify_makes_no_small_datagram_larger() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    const HANDSHAKE_IN_PLAINTEXT: u8 = 22;
+    for len in 870..920 {
+        let mut now = Instant::now();
+        let mut ends = [true, false].map(|is_client| {
+            let chain = is_client.then(|| vec![1; len]);
+            let config = Config::builder().intermediates(chain).build();
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            Dtls::new_13(Arc::new(config.expect("build config")), certificate, now)
+        });
+        ends[0].set_active(true);
+        let mut connected = [false; 2];
+        let mut has_peer_closed = false;
+        for _ in 0..300 {
+            for from in [0, 1] {
+                ends[from].handle_timeout(now).expect("it goes on");
+                let mut sent = drain_outputs(&mut ends[from]);
+                if from == 0 && sent.connected {
+                    ends[0].close().expect("close");
+                    sent.packets.extend(drain_outputs(&mut ends[0]).packets);
+                }
+                connected[from] |= sent.connected;
+                has_peer_closed |= from == 1 && sent.close_notify;
+                for packet in sent.packets {
+                    let is_hello = from == 0 && packet[0] == HANDSHAKE_IN_PLAINTEXT;
+                    if packet.len() <= 508 || is_hello {
+                        let taken = ends[1 - from].handle_packet(&packet);
+                        taken.expect("accept a datagram");
+                    }
+                }
+            }
+            now += Duration::from_millis(100);
+        }
+        assert_eq!((connected, has_peer_closed), ([true; 2], true), "{len}");
+    }
+}
+
+/// RFC 9147, section 4.4: a flight that gets no answer goes in smaller datagrams. Both ends have a chain of
+/// certificates. A ClientHello keeps its size, so this link lets that through.
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls13_flights_get_through_a_link_for_small_datagrams() {
+    use dtls::certificate::generate_self_signed_certificate;
+
+    const HANDSHAKE_IN_PLAINTEXT: u8 = 22;
+    let mut now = Instant::now();
+    let mut ends = [(); 2].map(|_| {
+        let chain = (0..2).map(|_| vec![1; 900]);
+        let config = Config::builder().intermediates(chain).build();
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        Dtls::new_13(Arc::new(config.expect("build config")), certificate, now)
+    });
+    ends[0].set_active(true);
+    let mut connected = [false; 2];
+    let mut lost = [0; 2];
+    for _ in 0..1000 {
+        for from in [0, 1] {
+            ends[from].handle_timeout(now).expect("it goes on");
+            let sent = drain_outputs(&mut ends[from]);
+            connected[from] |= sent.connected;
+            for packet in sent.packets {
+                let is_hello = from == 0 && packet[0] == HANDSHAKE_IN_PLAINTEXT;
+                if packet.len() > 508 && !is_hello {
+                    lost[from] += 1;
+                } else {
+                    let taken = ends[1 - from].handle_packet(&packet);
+                    taken.expect("accept a datagram");
+                }
+            }
+        }
+        now += Duration::from_millis(100);
+    }
+    assert_eq!(connected, [true; 2]);
+    assert!(lost[0] > 0 && lost[1] > 0, "{lost:?}");
+    // The size of what comes after the handshake is not changed.
+    let data = ends[0].send_application_data(&[7; 1000]);
+    data.expect("send data");
+    let packets = drain_outputs(&mut ends[0]).packets;
+    assert_eq!(packets.len(), 1);
+    assert!(packets[0].len() > 1000);
+}

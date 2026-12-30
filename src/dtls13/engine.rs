@@ -7,7 +7,6 @@ use core::time::Duration;
 use arrayvec::ArrayVec;
 
 use super::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
-use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, ToBuf};
@@ -25,6 +24,7 @@ use crate::dtls13::message::MessageType;
 use crate::dtls13::message::ProtocolVersion;
 use crate::dtls13::message::Sequence;
 use crate::flight::{Flight, Sent};
+use crate::queue::QueueTx;
 use crate::reassembly::{Fragment, Reassembly, Seen};
 use crate::records::{self, Aead13, LAST_EPOCH, Next, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
@@ -166,10 +166,6 @@ pub struct Engine {
     /// Set when we detect gaps or partial flights during handshake.
     handshake_ack_deadline: Option<Instant>,
 
-    /// When true, the next record must start a fresh datagram instead of
-    /// appending to the current last buffer in queue_tx.
-    datagram_sealed: bool,
-
     /// Our last flight, to send it again.
     flight: Flight,
 
@@ -249,6 +245,7 @@ impl Engine {
 
         let buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
+        let queue_tx = QueueTx::new();
 
         Self {
             config,
@@ -261,7 +258,7 @@ impl Engine {
             has_new_keys: false,
             handshakes,
             app_data: VecDeque::new(),
-            queue_tx: QueueTx::new(),
+            queue_tx,
             cipher_suite: None,
             app_send_epoch: FIRST_DATA_EPOCH,
             app_send_secret: None,
@@ -273,7 +270,6 @@ impl Engine {
             transcript: Transcript::new(),
             received_record_numbers: ArrayVec::new(),
             handshake_ack_deadline: None,
-            datagram_sealed: false,
             flight: Flight::default(),
             sent: Sent::default(),
             handshake_epoch_ends: Timeout::Disabled,
@@ -777,12 +773,6 @@ impl Engine {
         PollOutput::Data(&buf[..len])
     }
 
-    /// Prevent subsequent records from being appended to the current last
-    /// datagram in queue_tx. The next record will start a fresh datagram.
-    fn seal_current_datagram(&mut self) {
-        self.datagram_sealed = true;
-    }
-
     fn poll_timeout(&self, now: Instant) -> Instant {
         let mut timeout = self.timers.poll_timeout(now);
 
@@ -819,18 +809,22 @@ impl Engine {
     fn flight_clear_resends(&mut self) {
         self.flight.clear();
         self.sent.clear();
+        self.queue_tx.begin_flight();
     }
 
     pub fn flight_resend(&mut self, reason: &str) -> Result<(), Error> {
         debug!("Resending flight due to {}", reason);
         // Start a new datagram. In one that still waits, the peer would get the same twice.
-        self.seal_current_datagram();
+        self.queue_tx.begin_datagram();
         // What had no room goes first. If it did not, a short queue would only ever have the same beginning.
         if !self.flight.is_due() {
-            self.flight.send_again();
             if self.is_closing() {
-                self.flight.mark_lost(self.app_send_epoch);
+                self.flight.send_once(self.app_send_epoch);
             }
+            // A server that has kept nothing cannot put a ClientHello together from more parts.
+            let can_be_smaller = !self.is_client || !self.records.is_sending(0);
+            self.queue_tx
+                .send_again(&mut self.flight, &self.config, can_be_smaller);
         }
         self.send_flight()?;
         if self.has_closed {
@@ -860,53 +854,28 @@ impl Engine {
     /// The states call this once they wait for the peer, so also after each record from it. It is not left to
     /// [`Self::poll_output`], as that cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
-        while self.flight.is_due() {
-            // The last datagram may have room for more.
-            let last = match self.datagram_sealed {
-                true => None,
-                false => self.queue_tx.pop_back(),
-            };
-            let mut datagram = match last {
-                Some(last) => last,
-                None if self.queue_tx.len() < self.config.max_queue_tx() => self.buffers_free.pop(),
-                None => return Err(self.transmit_queue_full()),
-            };
-            let (mtu, sent) = (self.config.mtu(), &mut self.sent);
-            let filled = self.flight.fill(
-                &mut self.records,
-                mtu,
-                &mut self.rng,
-                &mut datagram,
-                |number, piece| {
-                    // No ACK has to name a record without keys: see `process_ack`.
-                    if number.epoch > 0 {
-                        sent.add(number, piece);
-                    }
-                },
-            );
-            if !datagram.is_empty() {
-                self.queue_tx.push_back(datagram);
-            }
-            // It is full, if something is left.
-            self.datagram_sealed = self.flight.is_due();
-            match filled {
-                Err(error @ Error::SecurityError(SecurityError::EncryptionLimit)) => {
-                    return Err(self.end_session(INTERNAL_ERROR, error));
+        let sent = &mut self.sent;
+        let result = self.queue_tx.send(
+            &mut self.flight,
+            &mut self.records,
+            &self.config,
+            &mut self.rng,
+            &mut self.buffers_free,
+            &mut |number, piece| {
+                // No ACK has to name a record without keys: see `process_ack`.
+                if number.epoch > 0 {
+                    sent.add(number, piece);
                 }
-                filled => filled?,
+            },
+        );
+        match result {
+            Err(error @ Error::SecurityError(SecurityError::EncryptionLimit)) => {
+                return Err(self.end_session(INTERNAL_ERROR, error));
             }
+            result => result?,
         }
         self.stop_timer_after_close();
         Ok(())
-    }
-
-    fn transmit_queue_full(&self) -> Error {
-        warn!(
-            "Transmit queue full (max {}): {:?}",
-            self.config.max_queue_tx(),
-            self.queue_tx
-        );
-        Error::TransmitQueueFull
     }
 
     /// Whether the awaited handshake message is whole, whatever its type.
@@ -1032,15 +1001,13 @@ impl Engine {
         let mut fragment = self.buffers_free.pop();
         f(&mut fragment);
 
-        let can_append = !self.datagram_sealed
-            && self.queue_tx.back().is_some_and(|datagram| {
-                let room = self.config.mtu().saturating_sub(datagram.len());
-                let most = self.records.max_content(epoch, room);
-                most.is_some_and(|most| fragment.len() <= most)
-            });
+        let can_append = self.queue_tx.room(&self.config).is_some_and(|room| {
+            let most = self.records.max_content(epoch, room);
+            most.is_some_and(|most| fragment.len() <= most)
+        });
 
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
-            return Err(self.transmit_queue_full());
+            return Err(self.queue_tx.full(&self.config));
         }
 
         let mut datagram = match can_append {
@@ -1055,7 +1022,7 @@ impl Engine {
             &mut datagram,
         );
         if can_append || sealed.is_ok() {
-            self.queue_tx.push_back(datagram);
+            self.queue_tx.push(datagram);
         }
         let number = match sealed {
             Err(error @ Error::SecurityError(SecurityError::EncryptionLimit))
@@ -1065,7 +1032,6 @@ impl Engine {
             }
             sealed => sealed?,
         };
-        self.datagram_sealed = false;
         self.buffers_free.push(fragment);
 
         Ok(number)
@@ -2305,7 +2271,7 @@ mod tests {
                 peer.config = Arc::new(config.expect("a config"));
                 peer.create_record(ContentType::ApplicationData, 3, |body| body.push(1))
                     .expect("room for one");
-                peer.seal_current_datagram();
+                peer.queue_tx.begin_datagram();
             }
             peer.received_record_numbers = numbers.clone();
             send_messages(&mut sender, &[(MessageType::KeyUpdate, 0)]);
@@ -2974,6 +2940,67 @@ mod tests {
         assert!(engine.flight.is_empty());
     }
 
+    /// RFC 9147, section 4.4. A server that keeps nothing before it has checked the cookie cannot put a
+    /// ClientHello together, so that keeps its size.
+    #[test]
+    fn a_flight_is_cut_smaller_after_two_resends_but_no_hello() {
+        // A client that has read the ServerHello has sent no other flight than the ClientHello yet.
+        for (is_client, has_server_hello, flight_no, epoch, is_smaller) in [
+            (true, false, 1, 0, false),
+            (true, true, 1, 0, false),
+            (true, true, 5, 2, true),
+            (false, false, 4, 0, true),
+        ] {
+            let mut engine = protected_test_engine();
+            engine.set_client(is_client);
+            engine.peer_encryption_enabled = has_server_hello;
+            engine.flight_begin(flight_no);
+            engine.flight.push(epoch, 1, 0, &[7; 900]);
+            engine.send_flight().expect("send it");
+            let header = if epoch == 0 { 13 } else { 5 + 1 + 16 };
+            let whole = header + 12 + 900;
+            let smaller = if is_smaller { 508 } else { whole };
+            for largest in [whole, whole, whole, smaller, smaller] {
+                let packets = engine_packets(&mut engine, Instant::now());
+                assert_eq!(packets.iter().map(Vec::len).max(), Some(largest));
+                engine.flight_resend("test").expect("send it again");
+            }
+            // The next flight begins with the MTU again.
+            engine_packets(&mut engine, Instant::now());
+            engine.flight_begin(flight_no);
+            engine.flight.push(epoch, 1, 1, &[7; 900]);
+            engine.send_flight().expect("send it");
+            assert_eq!(engine_packets(&mut engine, Instant::now())[0].len(), whole);
+        }
+    }
+
+    /// RFC 9147, section 4.4: as there is no room for more of the smaller datagrams, all of the flight goes in
+    /// larger ones. They are new ones too.
+    #[test]
+    fn a_flight_with_too_many_small_datagrams_goes_whole_in_new_ones() {
+        const LEN: usize = 1800;
+        let now = Instant::now();
+        let mut engine = test_engine();
+        engine.config = Arc::new(Config::builder().max_queue_tx(4).build().expect("a config"));
+        engine.flight_begin(4);
+        engine.flight.push(0, 1, 0, &[7; LEN]);
+        engine.send_flight().expect("send it");
+        for _ in 0..2 {
+            engine_packets(&mut engine, now);
+            engine.flight_resend("a timeout").expect("send it again");
+        }
+        engine_packets(&mut engine, now);
+        let alert = engine.create_record(ContentType::Alert, 0, |body| {
+            body.extend_from_slice(&[1, 0]);
+        });
+        alert.expect("an alert that waits");
+        engine.flight_resend("a timeout").expect("send it again");
+        let packets = engine_packets(&mut engine, now);
+        assert_eq!(packets[0].len(), 13 + 2);
+        let sent = packets[1..].iter().map(|packet| packet.len() - 13 - 12);
+        assert_eq!((packets.len(), sent.sum()), (3, LEN));
+    }
+
     /// The datagrams of a flight that goes again are new ones. In one that still waits, the peer would get
     /// the same twice, or none if it is lost.
     #[test]
@@ -3012,7 +3039,7 @@ mod tests {
         engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
         engine.flight_begin(5);
         send_message(&mut engine, 2, 0);
-        engine.seal_current_datagram();
+        engine.queue_tx.begin_datagram();
         engine.received_record_numbers.push((2, 7));
         assert_eq!(engine.send_ack(), Ok(()));
         assert_eq!(engine_packets(&mut engine, now).len(), 1);

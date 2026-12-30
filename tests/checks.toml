@@ -4901,10 +4901,13 @@ broken = 'Ok(())'
 name = "12-smaller-datagrams"
 what = "A flight without an answer goes in smaller datagrams"
 rfc = "RFC 6347, section 4.1.1.1"
-tests = ["dtls12::credentials::chains_get_through_a_link_for_small_datagrams"]
+tests = [
+  "dtls12::credentials::chains_get_through_a_link_for_small_datagrams",
+  "dtls13::rcgen::retransmit::dtls13_flights_get_through_a_link_for_small_datagrams",
+]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
+file = "src/queue.rs"
 code = 'self.resends == RESENDS_WITH_MTU'
 broken = 'false'
 
@@ -4926,9 +4929,77 @@ rfc = "RFC 6347, section 4.1.1.1"
 tests = ["dtls12::credentials::a_flight_with_too_many_small_datagrams_keeps_its_size"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.flight_mtu < self.config.mtu()'
+file = "src/queue.rs"
+code = 'self.is_small'
+after = 'result == Err(Error::TransmitQueueFull)'
 broken = 'false'
+
+[[check]]
+name = "13-smaller-datagrams"
+what = "A ClientHello is cut smaller too"
+rfc = "RFC 9147, section 4.4"
+tests = ["lib::dtls13::engine::tests::a_flight_is_cut_smaller_after_two_resends_but_no_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.records.is_sending(0)'
+broken = 'true'
+
+[[check]]
+name = "13-smaller-datagrams/server-hello"
+what = "A ClientHello is cut smaller once the ServerHello is there"
+rfc = "RFC 9147, section 4.4"
+tests = ["lib::dtls13::engine::tests::a_flight_is_cut_smaller_after_two_resends_but_no_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = '!self.records.is_sending(0)'
+broken = 'self.peer_encryption_enabled'
+
+[[check]]
+name = "13-smaller-datagrams/filled-up"
+what = "What is not of the flight fills a smaller datagram up to the MTU"
+rfc = "RFC 9147, section 4.4"
+tests = ["dtls13::rcgen::retransmit::dtls13_a_close_notify_makes_no_small_datagram_larger"]
+
+[[check.places]]
+file = "src/queue.rs"
+code = 'self.most(config).saturating_sub(last.len())'
+broken = 'config.mtu().saturating_sub(last.len())'
+
+[[check]]
+name = "13-smaller-datagrams/rest"
+what = "Of a flight with too many of them, only the rest goes in larger ones"
+rfc = "RFC 9147, section 4.4"
+tests = ["lib::dtls13::engine::tests::a_flight_with_too_many_small_datagrams_goes_whole_in_new_ones"]
+
+[[check.places]]
+file = "src/queue.rs"
+after = 'self.truncate(waiting);'
+code = 'flight.send_again();'
+broken = '{}'
+
+[[check]]
+name = "13-smaller-datagrams/twice"
+what = "The larger ones begin in a datagram that waits already"
+rfc = "RFC 9147, section 4.4"
+tests = ["lib::dtls13::engine::tests::a_flight_with_too_many_small_datagrams_goes_whole_in_new_ones"]
+
+[[check.places]]
+file = "src/queue.rs"
+code = 'self.begins_datagram = begins_datagram;'
+broken = '{}'
+
+[[check]]
+name = "13-smaller-datagrams/for-good"
+what = "The next flight goes in smaller datagrams too"
+rfc = "RFC 9147, section 4.4"
+tests = ["lib::dtls13::engine::tests::a_flight_is_cut_smaller_after_two_resends_but_no_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.queue_tx.begin_flight();'
+broken = '{}'
 
 [[check]]
 name = "12-server-finished-computed-once"
@@ -5168,7 +5239,7 @@ tests = ["lib::dtls13::engine::tests::a_resend_begins_a_datagram"]
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'pub fn flight_resend('
-code = 'self.seal_current_datagram();'
+code = 'self.queue_tx.begin_datagram();'
 broken = '{}'
 
 [[check]]
@@ -5452,7 +5523,7 @@ tests = [
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'filled => filled?,'
+after = 'result => result?,'
 code = 'self.stop_timer_after_close();'
 broken = '{}'
 
@@ -5464,7 +5535,7 @@ tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_clos
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.flight.mark_lost(self.app_send_epoch);'
+code = 'self.flight.send_once(self.app_send_epoch);'
 broken = '{}'
 
 [[check]]

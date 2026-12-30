@@ -5,7 +5,6 @@ use core::time::Duration;
 
 use arrayvec::ArrayVec;
 
-use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool};
@@ -16,6 +15,7 @@ use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{ContentType, Dtls12CipherSuite, Handshake};
 use crate::dtls12::message::{HashAlgorithm, Header, MessageType, ProtocolVersion};
 use crate::flight::Flight;
+use crate::queue::QueueTx;
 use crate::reassembly::{Fragment, Reassembly, Seen};
 use crate::records::{Datagram, HEADER_LEN, Next, Protection, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
@@ -40,14 +40,6 @@ const VERIFY_REQUEST_FLIGHT: u8 = 2;
 
 /// The last flight with a ClientHello.
 const LAST_HELLO_FLIGHT: u8 = 3;
-
-/// How often a flight goes again in datagrams of the MTU, before it goes in smaller ones (RFC 6347,
-/// section 4.1.1.1).
-const RESENDS_WITH_MTU: u32 = 2;
-
-/// The size of the smaller ones. Every host takes an IPv4 packet of 576 bytes (RFC 791, section 3.1).
-/// Of these, the IP header takes up to 60 and that of UDP takes 8.
-const SMALL_DATAGRAM: usize = 508;
 
 /// How long a server answers a Finished that comes again: twice the maximum segment lifetime of TCP
 /// (RFC 6347, section 4.2.4), which is 2 minutes (RFC 793, section 3.3).
@@ -125,12 +117,6 @@ pub struct Engine {
     /// Our last flight, to send it again.
     flight: Flight,
 
-    /// How often it has gone again.
-    resends: u32,
-
-    /// The most bytes of a datagram with it.
-    flight_mtu: usize,
-
     /// The rest of it goes once the queue has room.
     waits_for_room: bool,
 
@@ -194,7 +180,7 @@ impl Engine {
         let crypto_context = CryptoContext::new(auth, Arc::clone(&config));
         let buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
-        let flight_mtu = config.mtu();
+        let queue_tx = QueueTx::new();
 
         Self {
             config,
@@ -211,7 +197,7 @@ impl Engine {
             hello_from: 0,
             has_change_cipher_spec: false,
             app_data: VecDeque::new(),
-            queue_tx: QueueTx::new(),
+            queue_tx,
             cipher_suite: None,
             crypto_context,
             peer_encryption_enabled: false,
@@ -219,8 +205,6 @@ impl Engine {
             next_handshake_seq_no: 0,
             transcript: Transcript::new(),
             flight: Flight::default(),
-            resends: 0,
-            flight_mtu,
             waits_for_room: false,
             last_flight_ends: Timeout::Disabled,
             timers,
@@ -732,8 +716,7 @@ impl Engine {
         self.timers.begin_flight(&mut self.rng);
         self.flight.clear();
         self.flight_no = flight_no;
-        self.resends = 0;
-        self.flight_mtu = self.config.mtu();
+        self.queue_tx.begin_flight();
         self.flight_dupe_timeout = Timeout::Disabled;
         // A server that has looked for a key only gets to its next flight with the right Finished, and no
         // record after that can be a wrong one.
@@ -803,12 +786,10 @@ impl Engine {
         }
         // A server that keeps nothing before it has checked the cookie cannot put a ClientHello together,
         // so that is never cut smaller. A HelloVerifyRequest is small.
-        if self.resends == RESENDS_WITH_MTU && self.flight_no > LAST_HELLO_FLIGHT {
-            self.flight_mtu = self.config.mtu().min(SMALL_DATAGRAM);
-        }
-        self.resends = self.resends.saturating_add(1);
+        let can_be_smaller = self.flight_no > LAST_HELLO_FLIGHT;
         let has_gone = !self.flight.is_due();
-        self.flight.send_again();
+        self.queue_tx
+            .send_again(&mut self.flight, &self.config, can_be_smaller);
         loop {
             match self.send_flight() {
                 Err(Error::CryptoError(CryptoError::SendSequenceNumberExhausted { epoch: 0 }))
@@ -827,49 +808,16 @@ impl Engine {
     /// The states call this once they wait for the peer. It is not left to [`Self::poll_output`], as that
     /// cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
-        let waiting = self.queue_tx.len();
-        let mut result = self.make_datagrams();
-        if result == Err(Error::TransmitQueueFull) && self.flight_mtu < self.config.mtu() {
-            // It has more of the smaller datagrams than may wait.
-            self.flight_mtu = self.config.mtu();
-            self.queue_tx.truncate(waiting);
-            self.flight.send_again();
-            result = self.make_datagrams();
-        }
+        let result = self.queue_tx.send(
+            &mut self.flight,
+            &mut self.records,
+            &self.config,
+            &mut self.rng,
+            &mut self.buffers_free,
+            &mut |_, _| {},
+        );
         self.waits_for_room = result == Err(Error::TransmitQueueFull);
         result
-    }
-
-    fn make_datagrams(&mut self) -> Result<(), Error> {
-        // The last datagram may have room for more.
-        let mut last = self.queue_tx.pop_back();
-        while self.flight.is_due() {
-            let mut datagram = match last.take() {
-                Some(last) => last,
-                None if self.queue_tx.len() < self.config.max_queue_tx() => self.buffers_free.pop(),
-                None => return Err(self.transmit_queue_full()),
-            };
-            let mtu = self.flight_mtu;
-            let records = &mut self.records;
-            let filled = self
-                .flight
-                .fill(records, mtu, &mut self.rng, &mut datagram, |_, _| {});
-            if !datagram.is_empty() {
-                self.queue_tx.push_back(datagram);
-            }
-            filled?;
-        }
-        self.queue_tx.extend(last);
-        Ok(())
-    }
-
-    fn transmit_queue_full(&self) -> Error {
-        warn!(
-            "Transmit queue full (max {}): {:?}",
-            self.config.max_queue_tx(),
-            self.queue_tx
-        );
-        Error::TransmitQueueFull
     }
 
     /// Whether the awaited handshake message is whole, whatever its type.
@@ -957,7 +905,7 @@ impl Engine {
             most.is_some_and(|most| fragment.len() <= most)
         });
         if !can_append && self.queue_tx.len() >= self.config.max_queue_tx() {
-            return Err(self.transmit_queue_full());
+            return Err(self.queue_tx.full(&self.config));
         }
 
         if can_append {

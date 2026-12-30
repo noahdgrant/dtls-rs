@@ -25,6 +25,7 @@ struct Item {
     /// The first byte that has to go out. All after it that the peer lacks has to go out too. `None` if
     /// all has gone.
     due: Option<u32>,
+    goes_once: bool,
     /// What the peer has acknowledged, in order. There is a gap between any two. An empty message counts
     /// as one byte.
     acknowledged: Vec<Range<u32>>,
@@ -60,6 +61,7 @@ impl Flight {
             epoch,
             content,
             due: Some(0),
+            goes_once: false,
             acknowledged: Vec::new(),
         });
     }
@@ -75,9 +77,15 @@ impl Flight {
 
     /// All of it that the peer lacks has to go out again.
     pub fn send_again(&mut self) {
-        for item in &mut self.0 {
+        for item in self.0.iter_mut().filter(|item| !item.goes_once) {
             item.due = item.lacking(0).map(|range| range.start);
         }
+    }
+
+    /// What was sent in this epoch does not go again. The peer can still acknowledge it.
+    pub fn send_once(&mut self, epoch: u16) {
+        let of_epoch = self.0.iter_mut().filter(|item| item.epoch == epoch);
+        of_epoch.for_each(|item| item.goes_once = true);
     }
 
     /// The peer has these bytes, so they never go again (RFC 9147, section 7.2).
