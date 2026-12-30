@@ -22,7 +22,9 @@ use arrayvec::ArrayVec;
 use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::{Buf, ToBuf};
-use crate::client_hello::{HANDSHAKE_FAILURE, VerifiedClientHello, compute_cookie, verify_cookie};
+use crate::client_hello::{
+    HANDSHAKE_FAILURE, VerifiedClientHello, compute_cookie, verify_cookie, verify_request,
+};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Client;
 use crate::dtls12::auth::CertificateAuth;
@@ -34,7 +36,7 @@ use crate::dtls12::message::SignatureAndHashAlgorithm;
 use crate::dtls12::message::{Body, CertificateRequest, CertificateTypeVec, Dtls12CipherSuite};
 use crate::dtls12::message::{ClientCertificateType, CompressionMethod, ContentType};
 use crate::dtls12::message::{CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
-use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgorithm};
+use crate::dtls12::message::{HashAlgorithm, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
@@ -660,10 +662,7 @@ impl AwaitHello {
 
         if let Some(cookie) = retry_cookie {
             debug!("Invalid/missing cookie; sending HelloVerifyRequest");
-
-            // RFC 6347 4.2.1: The server_version field in the HelloVerifyRequest
-            // message MUST be set to DTLS 1.0
-            let request = HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie);
+            let request = verify_request(message_seq, cookie);
             server.engine.send_verify_request(message_seq, &request)?;
             return Ok(None);
         }

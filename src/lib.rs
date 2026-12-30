@@ -712,7 +712,8 @@ impl Dtls {
     ///
     /// **Server role** (default): starts as a DTLS 1.3 server. If the
     /// peer's ClientHello does not offer DTLS 1.3 in `supported_versions`,
-    /// the server automatically falls back to DTLS 1.2.  This handles
+    /// the server automatically falls back to DTLS 1.2, once the hello has
+    /// its cookie ([`ConfigBuilder::use_server_cookie`]).  This handles
     /// fragmented ClientHellos (e.g. with post-quantum key shares)
     /// correctly because the DTLS 1.3 engine performs full reassembly
     /// before inspecting extensions.
