@@ -412,6 +412,8 @@ pub enum CertificateError {
     ClientCertificateContextMustBeEmpty,
     /// Certificate parsing failed.
     ParseFailed,
+    /// The chain of the peer has more than 32 certificates.
+    ChainTooLong,
     /// A certificate omitted its EC curve parameter.
     MissingEcCurveParameter,
     /// A certificate had an invalid EC curve parameter.
@@ -459,6 +461,9 @@ pub enum SecurityError {
     ServerSelectedDisallowedDtls13CipherSuite(Dtls13CipherSuite),
     /// The server selected an SRTP profile that the client did not offer.
     ServerSelectedDisallowedSrtpProfile(SrtpProfile),
+    /// The `use_srtp` of a server has more than one profile, or one that nobody knows (RFC 5764, section
+    /// 4.1.1).
+    ServerMustSelectOneSrtpProfile,
     /// The server sent an unsolicited `use_srtp` extension.
     UnexpectedUseSrtpExtension,
     /// More records failed authentication than a session takes with one key. It is closed.
@@ -499,6 +504,8 @@ pub enum SecurityError {
     ClientHelloMissingExtension(u16),
     /// A DTLS 1.3 ClientHello has a key share of a group that is not among its groups.
     KeyShareOfUnlistedGroup(NamedGroup),
+    /// A DTLS 1.3 ClientHello has more than one key share of this group.
+    RepeatedKeyShare(NamedGroup),
     /// A DTLS 1.3 ClientHello has a cookie, but this server asks for none. One that asks for them waits
     /// on after a wrong one.
     InvalidCookieInClientHello,
@@ -1152,6 +1159,7 @@ impl fmt::Display for CertificateError {
                 write!(f, "client certificate context must be empty")
             }
             Self::ParseFailed => write!(f, "failed to parse certificate"),
+            Self::ChainTooLong => write!(f, "more than 32 certificates in the chain"),
             Self::MissingEcCurveParameter => {
                 write!(f, "missing EC curve parameter in certificate")
             }
@@ -1211,6 +1219,9 @@ impl fmt::Display for SecurityError {
             Self::ServerSelectedDisallowedDtls13CipherSuite(suite) => {
                 write!(f, "server selected disallowed cipher suite: {suite:?}")
             }
+            Self::ServerMustSelectOneSrtpProfile => {
+                write!(f, "server must select one SRTP profile that we offered")
+            }
             Self::ServerSelectedDisallowedSrtpProfile(profile) => {
                 write!(f, "server selected disallowed SRTP profile: {profile}")
             }
@@ -1259,6 +1270,9 @@ impl fmt::Display for SecurityError {
                     f,
                     "ClientHello has a key share of a group that it does not list: {group:?}"
                 )
+            }
+            Self::RepeatedKeyShare(group) => {
+                write!(f, "ClientHello has two key shares of group {group:?}")
             }
             Self::InvalidCookieInClientHello => write!(f, "invalid cookie in ClientHello"),
             Self::InvalidLegacyCookieInClientHello => {

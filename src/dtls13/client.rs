@@ -774,13 +774,14 @@ impl State {
         if let Some(kind) = ee.misplaced() {
             return Err(Error::SecurityError(kind.refuse()).into());
         }
-        let profiles = ee.srtp_profiles();
+        let selected = ee.srtp_profile();
         let config = client.engine.config();
-        config.validate_use_srtp(profiles.is_some())?;
-        let selected = profiles.and_then(|profiles| profiles.first());
+        config.validate_use_srtp(selected.is_some())?;
         if let Some(profile) = selected {
-            config.validate_srtp_profile((*profile).into())?;
-            client.negotiated_srtp_profile = Some((*profile).into());
+            let error = Error::SecurityError(SecurityError::ServerMustSelectOneSrtpProfile);
+            let profile = profile.ok_or(error)?.into();
+            config.validate_srtp_profile(profile)?;
+            client.negotiated_srtp_profile = Some(profile);
         }
 
         Ok(Self::AwaitCertificateRequest)
@@ -853,7 +854,7 @@ impl State {
             .into());
         }
 
-        certificate.check_extensions(&client.defragment_buffer)?;
+        certificate.check(&client.defragment_buffer)?;
 
         if certificate.certificate_list.is_empty() {
             return Err((Error::CertificateError(
@@ -1280,7 +1281,7 @@ fn handshake_create_client_hello(
         group: kx_group,
         key_exchange_range: pub_key_range,
     });
-    let ks = KeyShareClientHello { entries };
+    let ks = KeyShareClientHello::new(entries);
     ks.serialize(extension_data, &mut ext_buf);
     let ks_end = ext_buf.len();
     extensions.push(Extension {
@@ -1365,6 +1366,7 @@ pub(crate) fn handshake_create_certificate(
     let certificate = Certificate {
         context_range: context_start..context_end,
         certificate_list,
+        is_too_long: false,
     };
 
     certificate.serialize(&src, body);

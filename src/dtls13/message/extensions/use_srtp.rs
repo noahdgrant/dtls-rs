@@ -1,5 +1,6 @@
 use crate::SrtpProfile;
 use crate::buffer::Buf;
+use crate::util::push_once;
 use arrayvec::ArrayVec;
 use nom::bytes::complete::take;
 use nom::error::{Error, ErrorKind};
@@ -106,20 +107,15 @@ impl UseSrtpExtension {
             let profile_input = profiles_rest;
             let (rest, value) = be_u16(profile_input)?;
             profiles_rest = rest;
-            match value {
-                0x0001 => profiles
-                    .try_push(SrtpProfileId::SRTP_AES128_CM_SHA1_80)
-                    .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?,
-                0x0007 => profiles
-                    .try_push(SrtpProfileId::SRTP_AEAD_AES_128_GCM)
-                    .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?,
-                0x0008 => profiles
-                    .try_push(SrtpProfileId::SRTP_AEAD_AES_256_GCM)
-                    .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?,
-                _ => {
-                    // Unknown SRTP profile: skip
-                }
-            }
+            let profile = match value {
+                0x0001 => SrtpProfileId::SRTP_AES128_CM_SHA1_80,
+                0x0007 => SrtpProfileId::SRTP_AEAD_AES_128_GCM,
+                0x0008 => SrtpProfileId::SRTP_AEAD_AES_256_GCM,
+                // Unknown SRTP profile: skip
+                _ => continue,
+            };
+            push_once(&mut profiles, profile)
+                .map_err(|_| Err::Failure(Error::new(profile_input, ErrorKind::LengthValue)))?;
         }
         if !profiles_rest.is_empty() {
             return Err(Err::Failure(Error::new(
@@ -223,25 +219,16 @@ mod tests {
     }
 
     #[test]
-    fn too_many_supported_srtp_profiles_are_rejected() {
-        let bytes = [
-            0x00, 0x08, // Four profile IDs.
-            0x00, 0x01, // SRTP_AES128_CM_SHA1_80.
-            0x00, 0x01, // SRTP_AES128_CM_SHA1_80.
-            0x00, 0x01, // SRTP_AES128_CM_SHA1_80.
-            0x00, 0x01, // SRTP_AES128_CM_SHA1_80.
-            0x00, // Empty MKI.
+    fn a_repeated_srtp_profile_counts_once() {
+        let mut bytes = vec![0, 82];
+        bytes.extend([0, 7].repeat(40));
+        bytes.extend([0, 1, 0]); // another one, and no MKI
+        let (_, parsed) = UseSrtpExtension::parse(&bytes).unwrap();
+        let once = [
+            SrtpProfileId::SRTP_AEAD_AES_128_GCM,
+            SrtpProfileId::SRTP_AES128_CM_SHA1_80,
         ];
-
-        let err = UseSrtpExtension::parse(&bytes).unwrap_err();
-
-        assert!(matches!(
-            err,
-            Err::Failure(Error {
-                code: ErrorKind::LengthValue,
-                ..
-            })
-        ));
+        assert_eq!(parsed.profiles[..], once);
     }
 
     #[test]

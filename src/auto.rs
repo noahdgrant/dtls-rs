@@ -160,7 +160,7 @@ impl HybridClientHello {
             group: group.name(),
             key_exchange_range: pub_key_start..pub_key_end,
         });
-        let ks = KeyShareClientHello { entries };
+        let ks = KeyShareClientHello::new(entries);
         ks.serialize(&key_data, &mut ext_buf);
         ext_entries.push((EXT_KEY_SHARE, start, ext_buf.len()));
 
@@ -266,7 +266,7 @@ impl HybridClientHello {
                 group,
                 key_exchange_range: 0..public_key.len(),
             });
-            KeyShareClientHello { entries }.serialize(public_key, data);
+            KeyShareClientHello::new(entries).serialize(public_key, data);
         });
     }
 
