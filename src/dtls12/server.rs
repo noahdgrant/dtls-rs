@@ -9,8 +9,6 @@
 //    CertificateVerify (if client cert), ChangeCipherSpec, Finished
 // 5. Server verifies Finished, then sends ChangeCipherSpec, Finished
 // 6. Handshake complete, application data can flow
-//
-// This implementation mirrors the client structure and ordering for a DTLS server.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -549,15 +547,21 @@ impl Server {
     fn run_states(&mut self) -> Result<(), Error> {
         loop {
             let before = self.state.name();
-            let is_ready = match self.take_state() {
+            // No step may return `TransmitQueueFull`: the session goes on after it, and the step has taken
+            // its state.
+            let step = match self.take_state() {
+                State::AwaitHello(state) => state.next(self),
+                State::AwaitKeyExchange(state) => state.next(self),
+                State::WithCertificate(hs, step) => step.next(hs, self),
+                State::AwaitCertificateVerify(state) => state.next(self),
+                State::AwaitFinished(state) => state.next(self),
                 // These two stay as they are if there is no room to send.
                 State::Finishing(state) => {
                     if let Err(error) = self.engine.send_flight() {
                         self.state = State::Finishing(state);
                         return Err(error);
                     }
-                    self.state = State::Open(state.complete(self));
-                    true
+                    Ok(Step::Ready(State::Open(state.complete(self))))
                 }
                 State::Open(client) => {
                     self.state = State::Open(client);
@@ -567,24 +571,18 @@ impl Server {
                     self.state = State::Closed(client);
                     return Ok(());
                 }
-                state => match state.next(self) {
-                    Ok(Step::Ready(state)) => {
-                        self.state = state;
-                        true
-                    }
-                    Ok(Step::Waiting(state)) => {
-                        self.state = state;
-                        false
-                    }
-                    Err(Failure { error, alert: None }) => return Err(error),
-                    Err(Failure {
-                        error,
-                        alert: Some(alert),
-                    }) => return Err(self.engine.end_session(alert, error)),
-                },
             };
-            if !is_ready {
-                return Ok(());
+            match step {
+                Ok(Step::Ready(state)) => self.state = state,
+                Ok(Step::Waiting(state)) => {
+                    self.state = state;
+                    return Ok(());
+                }
+                Err(Failure { error, alert: None }) => return Err(error),
+                Err(Failure {
+                    error,
+                    alert: Some(alert),
+                }) => return Err(self.engine.end_session(alert, error)),
             }
             trace!("{} -> {}", before, self.state.name());
         }
@@ -626,17 +624,6 @@ impl State {
             State::Finishing(_) => "CompleteHandshake",
             State::Open(_) => "AwaitApplicationData",
             State::Closed(_) => "Closed",
-        }
-    }
-
-    fn next(self, server: &mut Server) -> Result<Step, Failure> {
-        match self {
-            State::AwaitHello(state) => state.next(server),
-            State::AwaitKeyExchange(state) => state.next(server),
-            State::WithCertificate(hs, step) => step.next(hs, server),
-            State::AwaitCertificateVerify(state) => state.next(server),
-            State::AwaitFinished(state) => state.next(server),
-            State::Finishing(_) | State::Open(_) | State::Closed(_) => Ok(Step::Waiting(self)),
         }
     }
 }

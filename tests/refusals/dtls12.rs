@@ -7,8 +7,8 @@ use dtls::SecurityError::FatalAlert;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
 use dtls::{
-    CertificateError, Config, ConfigBuilder, CryptoError, Dtls, Error, PskError, PskResolver,
-    SecurityError, SrtpProfile,
+    CertificateError, Config, ConfigBuilder, Credentials, CryptoError, Dtls, Error, PeerRejected,
+    PeerVerifier, PskError, PskResolver, SecurityError, SrtpProfile,
 };
 
 use crate::hashes::{CountingHashes, provider_without_sha384};
@@ -626,6 +626,52 @@ fn a_client_takes_a_hello_verify_request_of_any_version() {
         let answer = records(&client.take());
         assert_eq!(answer.len(), 1, "{version:04x}");
         assert_eq!(answer[0][RECORD_HEADER], CLIENT_HELLO);
+    }
+}
+
+/// Trusts each client, and has a name for it.
+struct Names;
+
+impl PeerVerifier for Names {
+    fn verify_certificate(&self, _: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        Ok(Some("a client".into()))
+    }
+}
+
+/// The application can still ask who it was, however the session ended.
+#[test]
+fn a_server_knows_its_client_after_the_session() {
+    let with_name = || {
+        let config = Arc::new(config().build().expect("config"));
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let credentials = Credentials::new(Arc::new(Names)).with_certificate(certificate);
+        let now = Instant::now();
+        let server = Dtls::new_12_with_credentials(config, credentials, now).expect("server");
+        Session::connect(honest(), Subject::new(server, false, now))
+    };
+    let with_identity = || server(honest_psk());
+    let ends: [fn(&mut Session); 3] = [
+        |session| session.subject.dtls.close().expect("close"),
+        |session| session.give(ALERT, 1, &[1, 0]),
+        // A message that is wrong here.
+        |session| {
+            let wrong = message(CERTIFICATE, FINISHED_SEQ_OF_CLIENT + 1, &[0; 12]);
+            session.give(HANDSHAKE, 1, &wrong);
+        },
+    ];
+    for end in ends {
+        for (mut session, identity, name) in [
+            (with_identity(), Some(IDENTITY), None),
+            (with_name(), None, Some("a client")),
+        ] {
+            assert_connected(&mut session);
+            end(&mut session);
+            session.subject.wait();
+            let server = &session.subject.dtls;
+            assert!(server.is_closed());
+            assert_eq!(server.peer_psk_identity(), identity);
+            assert_eq!(server.peer_name(), name);
+        }
     }
 }
 

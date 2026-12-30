@@ -1137,6 +1137,18 @@ file = "src/dtls12/server.rs"
 code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
 broken = '{ let is_known = server.engine.config().psk_resolver().is_some_and(|keys| keys.resolve(identity).is_some()); (PreSharedKey::from(dummy), if is_known { Claim::Psk(identity.to_vec()) } else { Claim::UnknownPsk }) }'
 
+[[check]]
+name = "12-client-after-close"
+what = "A server still says who its client was after the session has closed"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::a_server_knows_its_client_after_the_session"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn end(&mut self) {'
+code = 'State::Closed(Some(client))'
+broken = 'State::Closed(None)'
+
 # DTLS 1.2: cookies
 
 [[check]]
