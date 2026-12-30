@@ -529,6 +529,117 @@ fn each_answer_to_a_hello_has_the_number_of_the_hello() {
     assert_eq!((answer[10], answer[13]), (20, 2));
 }
 
+/// RFC 6347, section 4.2.1: the number is that of the record, whatever is in front of the hello in it.
+#[test]
+fn the_answer_has_the_number_of_the_record_with_the_hello() {
+    let now = Instant::now();
+    let hello = drain(&mut new_client(now)).0.remove(0);
+    let mut server = new(server_config(), now);
+    server.handle_packet(&hello).expect("a hello");
+    drain(&mut server);
+    // A HelloRequest, which is ignored.
+    let mut both = hello.clone();
+    both.splice(13..13, [0; 12]);
+    let length = both.len() - 13;
+    both[11..13].copy_from_slice(&(length as u16).to_be_bytes());
+    for number in [7, 9] {
+        both[10] = number;
+        server.handle_packet(&both).expect("a hello");
+        let answer = drain(&mut server).0.remove(0);
+        assert_eq!((answer[10], answer[13]), (number, 3));
+    }
+}
+
+/// RFC 6347, section 3.2.1: an answer without room is like one that is lost.
+#[test]
+fn hellos_that_nobody_polls_for_are_no_error() {
+    let now = Instant::now();
+    for datagrams in [1, 2, 10] {
+        let mut client = new_client(now);
+        let first = drain(&mut client).0.remove(0);
+        let mut server = new(server_config().mtu(200).max_queue_tx(datagrams), now);
+        for _ in 0..100 {
+            assert_eq!(server.handle_packet(&first), Ok(()));
+        }
+        assert!(connect(&mut client, &mut server), "{datagrams}");
+    }
+}
+
+/// These bytes of the body of a hello, in a record of their own.
+fn part_of(hello: &[u8], range: std::ops::Range<usize>) -> Vec<u8> {
+    let (header, body) = hello.split_at(25);
+    let bytes = |number: usize| (number as u32).to_be_bytes();
+    let mut part = header[..11].to_vec();
+    part.extend(&bytes(12 + range.len())[2..]);
+    part.extend(&header[13..19]);
+    part.extend(&bytes(range.start)[1..]);
+    part.extend(&bytes(range.len())[1..]);
+    part.extend(&body[range]);
+    part
+}
+
+/// RFC 6347, section 4.2.1: what came before the cookie does not count for the handshake.
+#[test]
+fn a_handshake_counts_from_the_hello_with_its_cookie() {
+    let now = Instant::now();
+    let mut client = new_client(now);
+    let first = drain(&mut client).0.remove(0);
+    let mut part = part_of(&first, 0..first.len() - 30);
+    // It is of the same message as the hello with the cookie, and that is as long as this and the cookie.
+    part[18] = 1;
+    let most = first.len() + 50 + 5 * part.len();
+    let mut server = new(server_config().max_handshake_bytes(most), now);
+    for _ in 0..100 {
+        server.handle_packet(&first).expect("a hello");
+        let answers = drain(&mut server).0;
+        assert_eq!(answers.len(), 1);
+        client.handle_packet(&answers[0]).expect("a cookie");
+    }
+    for _ in 0..5 {
+        server.handle_packet(&part).expect("a part");
+    }
+    assert!(connect(&mut client, &mut server));
+}
+
+/// Each hello without a cookie has the limit for itself.
+#[test]
+fn the_parts_of_a_hello_have_the_limit_of_a_handshake() {
+    let now = Instant::now();
+    let hello = drain(&mut new_client(now)).0.remove(0);
+    let end = hello.len() - 25;
+    let parts = [part_of(&hello, 0..60), part_of(&hello, 60..end)];
+    let is_answered = |server: &mut Dtls, packet: &[u8]| {
+        server.handle_packet(packet).expect("take or drop it");
+        !drain(server).0.is_empty()
+    };
+
+    // What is no hello leaves all of it to the hello that follows.
+    let other = with_type(&parts[0], 11);
+    let most = hello.len() + 5 * other.len();
+    let mut server = new(server_config().max_handshake_bytes(most), now);
+    for _ in 0..5 {
+        assert!(!is_answered(&mut server, &other));
+    }
+    assert!(!is_answered(&mut server, &parts[0]));
+    assert!(is_answered(&mut server, &parts[1]));
+
+    // The parts take more than the hello.
+    let mut server = new(server_config().max_handshake_bytes(hello.len()), now);
+    for _ in 0..10 {
+        for part in &parts {
+            assert!(!is_answered(&mut server, part));
+        }
+    }
+    assert!(is_answered(&mut server, &hello));
+}
+
+/// The same with this type of message.
+fn with_type(packet: &[u8], kind: u8) -> Vec<u8> {
+    let mut packet = packet.to_vec();
+    packet[13] = kind;
+    packet
+}
+
 /// RFC 6347, sections 3.2.1 and 4.2.1: a hello that comes again gets an answer each time, with its number.
 /// Without one nothing goes.
 #[test]

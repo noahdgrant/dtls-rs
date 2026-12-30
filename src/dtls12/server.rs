@@ -263,7 +263,7 @@ impl Server {
             return Err(not_taken);
         }
         self.handle_timeout(now)?;
-        self.engine.stop_awaiting_cookie();
+        self.engine.stop_awaiting_cookie(0);
         self.engine
             .continue_after_verify_requests(hello.message_seq());
         self.handle_packet(hello.record())?;
@@ -525,7 +525,8 @@ impl State {
         }
 
         trace!("Accepted ClientHello cookie; proceeding with handshake");
-        server.engine.stop_awaiting_cookie();
+        let hello_bytes = server.defragment_buffer.len();
+        server.engine.stop_awaiting_cookie(hello_bytes);
 
         // Suites that do an ECDHE exchange are only usable with a group in common
         // with the client (RFC 8422 §5.1); otherwise a later suite may still work.

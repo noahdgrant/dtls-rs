@@ -18,6 +18,7 @@ const HANDSHAKE: u8 = 22;
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const ALERT: u8 = 21;
 const CERTIFICATE: u8 = 11;
+const CLIENT_HELLO: u8 = 1;
 const SERVER_KEY_EXCHANGE: u8 = 12;
 const CERTIFICATE_VERIFY: u8 = 15;
 
@@ -55,6 +56,17 @@ impl Endpoint {
             self,
             Endpoint::PskClient12 | Endpoint::PskServer12 | Endpoint::PskServer12WithoutCookie
         )
+    }
+
+    /// The same messages, with a type that it keeps. A server that waits for a cookie only keeps parts of a
+    /// hello (RFC 6347, section 4.2.1).
+    fn wants(self, mut packet: Vec<u8>) -> Vec<u8> {
+        let mut at = 0;
+        while matches!(self, Endpoint::PskServer12) && at < packet.len() {
+            packet[at + 13] = CLIENT_HELLO;
+            at += 13 + usize::from(u16::from_be_bytes([packet[at + 11], packet[at + 12]]));
+        }
+        packet
     }
 
     /// A record that comes before its keys.
@@ -376,14 +388,12 @@ fn forged_messages_that_fit_hold_no_more_than_the_limit() {
         for (shape, datagram) in SHAPES_THAT_FIT {
             let mut dtls = waiting(endpoint, Config::builder().max_queue_rx_bytes(SMALL_LIMIT));
             let what = format!("{endpoint:?}, {shape}");
-            let most = most_held(&mut dtls, (0..300).map(datagram));
+            let datagrams = || (0..300).map(datagram).map(|packet| endpoint.wants(packet));
+            let most = most_held(&mut dtls, datagrams());
             most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
-            // It has kept something. A server that waits for a cookie only keeps parts of a hello (RFC
-            // 6347, section 4.2.1).
-            let has_kept = most.kept > SMALL_LIMIT / 4;
-            let waits_for_cookie = matches!(endpoint, Endpoint::PskServer12);
-            assert!(has_kept || waits_for_cookie, "{what}: {most:?}");
-            let most = most_held(&mut all, (0..300).map(datagram));
+            // It has kept something.
+            assert!(most.kept > SMALL_LIMIT / 4, "{what}: {most:?}");
+            let most = most_held(&mut all, datagrams());
             most.assert_within(quarters(endpoint), SMALL_LIMIT, &what);
         }
     }

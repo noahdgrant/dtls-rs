@@ -106,6 +106,11 @@ impl Reassembly {
         self.parts.clear();
     }
 
+    /// Forget all fragments, and go on to await the same message.
+    pub fn forget_parts(&mut self) {
+        self.parts.clear();
+    }
+
     /// Take nothing more of an epoch before this one, and forget what came in it.
     ///
     /// This has to come before the first fragment of the new epoch.

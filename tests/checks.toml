@@ -4358,8 +4358,8 @@ tests = ["refusals::dtls12::alerts::nobody_is_told_of_what_is_dropped"]
 [[check.places]]
 file = "src/dtls12/server.rs"
 after = 'Accepted ClientHello cookie'
-code = 'server.engine.stop_awaiting_cookie();'
-broken = '{}'
+code = 'server.engine.stop_awaiting_cookie(hello_bytes);'
+broken = '{ let _ = hello_bytes; }'
 
 [[check]]
 name = "12-alert/key-share-psk"
@@ -4789,7 +4789,7 @@ tests = ["lib::dtls12::engine::tests::what_waits_for_its_keys_makes_way_for_mess
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = 'self.take_client_fragments(number, content, now)?;'
+after = 'self.take_fragments(number, content, now)?;'
 code = 'self.limit_waiting();'
 broken = '{}'
 
@@ -4870,8 +4870,99 @@ tests = ["client_hello::a_handshake_takes_no_more_bytes_than_it_may_have"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'handshake_bytes > self.config.max_handshake_bytes()'
+after = 'handshake_bytes = packet.len();'
+code = 'handshake_bytes > most'
 broken = 'false'
+
+[[check]]
+name = "12-handshake-bytes/no-hello"
+what = "What is no hello counts for the next hello"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_parts_of_a_hello_have_the_limit_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshakes.memory() == 0 || handshake_bytes > most'
+broken = 'handshake_bytes > most'
+
+[[check]]
+name = "12-handshake-bytes/give-way"
+what = "Parts of a hello take the limit of all that follow"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_parts_of_a_hello_have_the_limit_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshakes.memory() == 0 || handshake_bytes > most'
+broken = 'self.handshakes.memory() == 0'
+
+[[check]]
+name = "12-handshake-bytes/parts"
+what = "The parts of a hello may be more than the limit"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_parts_of_a_hello_have_the_limit_of_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshakes.forget_parts();'
+broken = '{}'
+
+[[check]]
+name = "12-handshake-bytes/cookie"
+what = "What came before the cookie counts for the handshake"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::a_handshake_counts_from_the_hello_with_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.handshake_bytes = hello_bytes;'
+broken = '{ let _ = hello_bytes; }'
+
+[[check]]
+name = "12-before-cookie"
+what = "A record of a later epoch is kept before the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["lib::dtls12::engine::tests::nothing_of_a_handshake_is_kept_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'datagram.take_early().filter(|_| !self.awaits_cookie)'
+broken = 'datagram.take_early()'
+
+[[check]]
+name = "12-before-cookie/change-cipher-spec"
+what = "A ChangeCipherSpec counts before the cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["lib::dtls12::engine::tests::nothing_of_a_handshake_is_kept_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'self.has_change_cipher_spec |= content == [1]'
+code = '!self.awaits_cookie'
+broken = 'true'
+
+[[check]]
+name = "12-answer-number/record"
+what = "The answer does not have the number of the record"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["client_hello::the_answer_has_the_number_of_the_record_with_the_hello"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.hello_number = number.sequence_number;'
+broken = '{}'
+
+[[check]]
+name = "12-verify-request-room"
+what = "An answer without room ends the session"
+rfc = "RFC 6347, section 3.2.1"
+tests = ["client_hello::hellos_that_nobody_polls_for_are_no_error"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'match sent {'
+code = 'Ok(())'
+broken = 'Err(Error::TransmitQueueFull)'
 
 [[check]]
 name = "12-queue-bytes"

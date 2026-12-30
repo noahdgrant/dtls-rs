@@ -303,8 +303,15 @@ impl Engine {
     /// Begin to read a datagram of the peer, or drop it if a handshake would read too much with it.
     pub fn begin_datagram(&mut self, packet: &[u8]) -> Option<Datagram> {
         if !self.release_app_data {
-            let handshake_bytes = self.handshake_bytes.saturating_add(packet.len());
-            if handshake_bytes > self.config.max_handshake_bytes() {
+            let most = self.config.max_handshake_bytes();
+            let mut handshake_bytes = self.handshake_bytes.saturating_add(packet.len());
+            // A hello without a cookie leaves no state (RFC 6347, section 4.2.1), so it counts alone. Parts
+            // that are too many give way to what comes next.
+            if self.awaits_cookie && (self.handshakes.memory() == 0 || handshake_bytes > most) {
+                self.handshakes.forget_parts();
+                handshake_bytes = packet.len();
+            }
+            if handshake_bytes > most {
                 debug!("Discarding packet: too much for a handshake");
                 return None;
             }
@@ -344,7 +351,9 @@ impl Engine {
                 Ok(Next::Refused(_)) if has_waited => {}
                 Ok(Next::Refused(kind)) => self.note_refused_record(kind),
                 Ok(Next::End) => {
-                    if let Some(early) = datagram.take_early() {
+                    // Before the cookie there is no handshake whose keys it could wait for.
+                    let early = datagram.take_early().filter(|_| !self.awaits_cookie);
+                    if let Some(early) = early {
                         self.keep_waiting(early);
                     }
                     return Ok(false);
@@ -358,7 +367,8 @@ impl Engine {
         match record.kind {
             ContentType::ChangeCipherSpec => {
                 // RFC 5246, section 7.1: it is a single byte with the value 1.
-                self.has_change_cipher_spec |= content == [1];
+                // Before the cookie it can belong to nothing (RFC 6347, section 4.2.1).
+                self.has_change_cipher_spec |= content == [1] && !self.awaits_cookie;
             }
             ContentType::Alert => {
                 if epoch == 0 {
@@ -369,11 +379,7 @@ impl Engine {
                 self.take_alert(epoch, content)?;
             }
             ContentType::Handshake => {
-                if self.is_client || epoch > 0 {
-                    self.take_fragments(number, content, now)?;
-                } else {
-                    self.take_client_fragments(number, content, now)?;
-                }
+                self.take_fragments(number, content, now)?;
                 self.limit_waiting();
             }
             ContentType::ApplicationData => {
@@ -509,19 +515,6 @@ impl Engine {
         Ok(())
     }
 
-    /// The same for a plaintext record of a client, which has this number.
-    fn take_client_fragments(
-        &mut self,
-        number: Sequence,
-        content: &[u8],
-        now: Instant,
-    ) -> Result<(), Error> {
-        if content.first() == Some(&MessageType::ClientHello.as_u8()) {
-            self.hello_number = number.sequence_number;
-        }
-        self.take_fragments(number, content, now)
-    }
-
     /// A server that has not accepted a cookie keeps no state for a client (RFC 6347, section 4.2.1), so a
     /// ClientHello with a number that is not awaited begins anew, and all else is dropped. False if this is
     /// to be dropped.
@@ -538,9 +531,11 @@ impl Engine {
         true
     }
 
-    /// The client has shown a cookie, now or before this server was made.
-    pub fn stop_awaiting_cookie(&mut self) {
+    /// The client has shown a cookie, now or before this server was made. Of what has been read so far, only
+    /// this many bytes of its hello count for the handshake.
+    pub fn stop_awaiting_cookie(&mut self, hello_bytes: usize) {
         self.awaits_cookie = false;
+        self.handshake_bytes = hello_bytes;
     }
 
     /// Answer the ClientHello with this number, and forget it. Nothing sends the answer again (RFC 6347,
@@ -626,6 +621,8 @@ impl Engine {
             Seen::Kept if self.release_app_data => Err(Error::RenegotiationAttempt),
             Seen::Kept if msg_type == MessageType::ClientHello && is_awaited => {
                 if !self.is_client {
+                    // Our answer has the number of the record, whatever else is in that.
+                    self.hello_number = number.sequence_number;
                     self.timers.start_handshake(now);
                 }
                 Ok(())
@@ -1407,6 +1404,25 @@ mod tests {
         }
     }
 
+    /// RFC 6347, section 4.2.1.
+    #[test]
+    fn nothing_of_a_handshake_is_kept_before_the_cookie() {
+        let mut ciphertext = record(ContentType::Handshake, &[7; 300]);
+        ciphertext[4] = 1;
+        let change = record(ContentType::ChangeCipherSpec, &[1]);
+        for awaits_cookie in [true, false] {
+            let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+            engine.set_client(false);
+            if !awaits_cookie {
+                engine.stop_awaiting_cookie(0);
+            }
+            give(&mut engine, &ciphertext);
+            give(&mut engine, &change);
+            assert_eq!(engine.waiting.is_none(), awaits_cookie);
+            assert_eq!(engine.has_change_cipher_spec(), !awaits_cookie);
+        }
+    }
+
     /// The messages may come before what waits for its keys, or after it.
     #[test]
     fn what_waits_for_its_keys_makes_way_for_messages() {
@@ -1613,7 +1629,7 @@ mod tests {
         for (is_client, seq, other) in [(true, 0, done), (false, 1, verify)] {
             let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
             engine.set_client(is_client);
-            engine.stop_awaiting_cookie();
+            engine.stop_awaiting_cookie(0);
             engine.handshakes.start_at(seq);
             let request = message(MessageType::HelloRequest, seq, &[]);
             give(&mut engine, &record(ContentType::Handshake, &request));
