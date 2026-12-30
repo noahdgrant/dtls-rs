@@ -399,13 +399,11 @@ impl ClientPending {
         Ok(client)
     }
 
-    /// If the last one has not gone yet, there is nothing to repeat.
+    /// The timer of the last one only runs once that has gone, so this does not replace it.
     fn send_hello(&mut self) {
-        if self.packet.is_none() {
-            let number = self.take_number();
-            let hello = &self.hybrid.handshake_fragment;
-            self.packet = Some(plain_record(ContentType::Handshake, number, hello));
-        }
+        let number = self.take_number();
+        let hello = &self.hybrid.handshake_fragment;
+        self.packet = Some(plain_record(ContentType::Handshake, number, hello));
     }
 
     fn take_number(&mut self) -> Sequence {
@@ -514,15 +512,21 @@ impl ClientPending {
     /// Keep a record until the version is known. The oldest make way, as the server sends its own again.
     fn keep(&mut self, record: &[u8]) {
         let max_bytes = self.config.max_queue_rx_bytes();
-        let used = self.handshakes.memory() + record.len();
-        while used + self.kept.len() > max_bytes {
-            let Some((oldest, _)) = split_first(&self.kept) else {
-                return;
+        let room = max_bytes.saturating_sub(self.handshakes.memory());
+        let mut gone = 0;
+        while self.kept.len() - gone + record.len() > room {
+            let Some((oldest, _)) = split_first(&self.kept[gone..]) else {
+                break;
             };
-            self.kept = self.kept[oldest.len()..].to_vec();
+            gone += oldest.len();
         }
-        self.kept.reserve_exact(record.len());
-        self.kept.extend_from_slice(record);
+        self.kept.drain(..gone);
+        let len = self.kept.len() + record.len();
+        self.kept.shrink_to(len);
+        if len <= room {
+            self.kept.reserve_exact(record.len());
+            self.kept.extend_from_slice(record);
+        }
     }
 
     /// End the session for this error, and tell the server.

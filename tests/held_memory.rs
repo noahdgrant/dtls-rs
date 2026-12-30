@@ -366,10 +366,12 @@ fn most_held_and_error(
 }
 
 /// The queue has the limit, and so have the buffers that wait to be used
-/// again. The auto server also keeps the datagrams for a DTLS 1.2 server.
+/// again. The auto server also keeps the datagrams for a DTLS 1.2 server. All that the auto client keeps has
+/// one limit.
 fn quarters(endpoint: Endpoint) -> (usize, usize) {
     match endpoint {
         Endpoint::AutoServer => (12, 16),
+        Endpoint::AutoClient => (4, 8),
         _ => (8, 12),
     }
 }

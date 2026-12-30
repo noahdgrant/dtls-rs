@@ -1,7 +1,7 @@
 //! A client of DTLS 1.2 and 1.3 until the first message of the server tells it the version.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::{Config, ConfigBuilder, Dtls, Error, NamedGroup, ProtocolVersion, SecurityError};
@@ -138,10 +138,57 @@ fn what_cannot_be_read_does_not_tell_the_version() {
                 assert_eq!(client.error, None, "{why}");
                 assert_eq!(client.dtls.protocol_version(), None, "{why}");
             }
-            // It also reads what comes after a record that it drops.
+            // It goes on as if nothing had come.
             assert_connects(version, |_| {}, client);
         }
     }
+}
+
+/// RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2: a record that is dropped does not take those after
+/// it with it.
+#[test]
+fn what_follows_a_dropped_record_in_a_datagram_counts() {
+    for (dropped, why) in [
+        (record(HANDSHAKE, 1, 0, &[0; 40]), "epoch 1"),
+        (vec![0x2e, 0, 1, 0, 3, 7, 7, 7], "a protected record of 1.3"),
+        (record(CHANGE_CIPHER_SPEC, 0, 0, &[1]), "a ChangeCipherSpec"),
+        (
+            record(HANDSHAKE, 0, 0, &message(0, 0, &[])),
+            "a HelloRequest",
+        ),
+        (record(HANDSHAKE, 0, 0, &[2, 0]), "a header that is cut"),
+    ] {
+        let mut client = default_client();
+        client.take();
+        let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 1, 7]);
+        client.give(&[dropped, record(HANDSHAKE, 0, 1, &request)].concat());
+        assert_eq!(client.error, None, "{why}");
+        let version = client.dtls.protocol_version();
+        assert_eq!(version, Some(ProtocolVersion::DTLS1_2), "{why}");
+        assert_eq!(client.take().len(), 1, "{why}: the second ClientHello");
+    }
+}
+
+/// RFC 9147, section 5.5, and RFC 6347, section 4.2.3: the client of the version gets each record with a part
+/// that counts, whatever else is in it.
+#[test]
+fn a_part_counts_though_the_one_behind_it_does_not() {
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 2, 7, 8]);
+    let (header, body) = request.split_at(MESSAGE_HEADER);
+    let part = |from: u8, to: u8| {
+        let place = [0, 0, from, 0, 0, to - from];
+        [&header[..6], &place, &body[from.into()..to.into()]].concat()
+    };
+    let far_ahead = message(CERTIFICATE, 500, &[0; 9]);
+    let mut client = default_client();
+    client.take();
+    client.give(&record(HANDSHAKE, 0, 0, &[part(0, 2), far_ahead].concat()));
+    assert_eq!(client.dtls.protocol_version(), None);
+    client.give(&record(HANDSHAKE, 0, 1, &part(2, 5)));
+    assert_eq!(client.error, None);
+    let version = client.dtls.protocol_version();
+    assert_eq!(version, Some(ProtocolVersion::DTLS1_2));
+    assert_eq!(client.take().len(), 1, "the ClientHello with the cookie");
 }
 
 /// RFC 9147, section 5.5, and RFC 6347, section 4.2.3
@@ -258,6 +305,20 @@ fn another_message_in_place_of_the_first_ends_the_handshake() {
     }
 }
 
+/// RFC 8446, section 6.2: the session is over once the alert has gone.
+#[test]
+fn a_client_that_refuses_the_first_message_is_closing_until_its_alert_has_gone() {
+    let mut client = default_client();
+    assert!(!client.dtls.is_closing());
+    let other = record(HANDSHAKE, 0, 0, &message(CERTIFICATE, 0, &[0; 40]));
+    client.dtls.handle_packet(&other).expect_err("refused");
+    assert!(client.dtls.is_closing() && !client.dtls.is_closed());
+    client.take();
+    client.take_output();
+    assert_eq!(client.take(), [record(ALERT, 0, 1, &[2, 10])]);
+    assert!(!client.dtls.is_closing() && client.dtls.is_closed());
+}
+
 /// RFC 8446, section 4.2.1: only a server of DTLS 1.3 sends the version in an extension.
 #[test]
 fn another_version_in_supported_versions_ends_the_handshake() {
@@ -311,6 +372,24 @@ fn an_alert_ends_the_handshake_only_if_the_application_wants_it() {
     expected(client.dtls.poll_alert());
     client.wait();
     assert!(client.take().is_empty());
+}
+
+/// RFC 9147, sections 4.2 and 5.8.1: the time for the next repeat begins when the last one has gone.
+#[test]
+fn a_client_hello_that_has_not_gone_is_not_repeated() {
+    let mut client = default_client();
+    client.take();
+    let now = Instant::now();
+    for seconds in [5, 10, 15] {
+        let result = client
+            .dtls
+            .handle_timeout(now + Duration::from_secs(seconds));
+        result.expect("in time");
+    }
+    client.take_output();
+    let hellos = client.take();
+    assert_eq!(hellos.len(), 1);
+    assert_eq!(dtls12::seq(&hellos[0]), 1);
 }
 
 /// RFC 9147, sections 4.2 and 5.2
