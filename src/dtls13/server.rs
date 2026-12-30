@@ -44,11 +44,10 @@ use crate::dtls13::client::handshake_create_certificate_verify;
 use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
-use crate::dtls13::engine::Engine;
+use crate::dtls13::engine::{Engine, done_if_full};
 use crate::dtls13::failure::MISSING_EXTENSION;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::CompressionMethod;
-use crate::dtls13::message::ContentType;
 use crate::dtls13::message::Dtls13CipherSuite;
 use crate::dtls13::message::Extension;
 use crate::dtls13::message::ExtensionType;
@@ -341,7 +340,15 @@ impl Server {
                 }
             }
         }
-        self.engine.poll_output(buf, self.last_now)
+        match self.engine.poll_output(buf, self.last_now) {
+            // There is room now for what is left.
+            Output::Timeout(_)
+                if self.state == State::AwaitApplicationData && !self.queued_data.is_empty() =>
+            {
+                Output::Timeout(self.last_now)
+            }
+            output => output,
+        }
     }
 
     /// Handle a timeout event.
@@ -389,14 +396,10 @@ impl Server {
             return Ok(());
         }
 
-        let epoch = self.engine.app_send_epoch();
-        let sent = self
-            .engine
-            .create_record(ContentType::ApplicationData, epoch, |body| {
-                body.extend_from_slice(data);
-            });
+        let queued = self.engine.send_queued_data(&mut self.queued_data);
+        let sent = queued.and_then(|()| self.engine.send_data(data));
         self.close_if_ended();
-        sent.map(drop)
+        sent
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -409,14 +412,9 @@ impl Server {
             self.state = State::Closed;
             return Ok(());
         }
-        let epoch = self.engine.app_send_epoch();
-        self.engine
-            .create_record(ContentType::Alert, epoch, |body| {
-                body.push(1); // level: legacy (ignored in DTLS 1.3)
-                body.push(0); // description: close_notify
-            })?;
-        self.engine.cancel_flights();
-        self.state = if self.engine.close_notify_received() {
+        self.engine.send_queued_data(&mut self.queued_data)?;
+        self.engine.close()?;
+        self.state = if self.engine.is_over() {
             State::Closed
         } else {
             State::HalfClosedLocal
@@ -1096,7 +1094,7 @@ impl State {
         drop(maybe);
 
         // ACK the client's epoch-2 flight so it stops retransmitting
-        server.engine.send_ack_retransmittable()?;
+        server.engine.send_ack()?;
 
         // Emit Connected event
         server.local_events.push_back(LocalEvent::Connected);
@@ -1118,7 +1116,7 @@ impl State {
 
         server
             .engine
-            .release_application_data_retaining_handshake_keys()?;
+            .release_application_data_retaining_handshake_keys(server.last_now)?;
 
         debug!("Handshake complete; ready for application data");
 
@@ -1130,21 +1128,7 @@ impl State {
             server.initiate_key_update()?;
         }
 
-        // Send queued application data
-        if !server.queued_data.is_empty() {
-            let epoch = server.engine.app_send_epoch();
-            debug!(
-                "Sending queued application data: {}",
-                server.queued_data.len()
-            );
-            for data in server.queued_data.drain(..) {
-                server
-                    .engine
-                    .create_record(ContentType::ApplicationData, epoch, |body| {
-                        body.extend_from_slice(&data);
-                    })?;
-            }
-        }
+        done_if_full(server.engine.send_queued_data(&mut server.queued_data))?;
 
         // Check for incoming KeyUpdate
         if server.engine.has_complete_handshake(MessageType::KeyUpdate) {
@@ -1191,7 +1175,7 @@ impl State {
             }
         }
 
-        if server.engine.close_notify_received() {
+        if server.engine.is_over() {
             return Ok(State::Closed);
         }
 
@@ -1569,6 +1553,8 @@ mod tests {
     /// One byte of a ClientHello of this length.
     #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
     fn client_hello_part(length: u8, at: u8) -> Vec<u8> {
+        use crate::dtls13::message::ContentType;
+
         let mut packet = vec![ContentType::Handshake.as_u8(), 0xfe, 0xfd, 0, 0];
         packet.extend_from_slice(&[0, 0, 0, 0, 0, at]);
         packet.extend_from_slice(&[0, 13]);

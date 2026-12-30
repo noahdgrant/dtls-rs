@@ -33,7 +33,7 @@ use crate::buffer::Buf;
 use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls13::Server;
-use crate::dtls13::engine::Engine;
+use crate::dtls13::engine::{Engine, done_if_full};
 use crate::dtls13::failure::ILLEGAL_PARAMETER;
 use crate::dtls13::message::Asn1Cert;
 use crate::dtls13::message::Body;
@@ -41,7 +41,6 @@ use crate::dtls13::message::Certificate;
 use crate::dtls13::message::CertificateEntry;
 use crate::dtls13::message::ClientHello;
 use crate::dtls13::message::CompressionMethod;
-use crate::dtls13::message::ContentType;
 use crate::dtls13::message::Cookie;
 use crate::dtls13::message::Dtls13CipherSuite;
 use crate::dtls13::message::Extension;
@@ -292,7 +291,15 @@ impl Client {
                 }
             }
         }
-        self.engine.poll_output(buf, self.last_now)
+        match self.engine.poll_output(buf, self.last_now) {
+            // There is room now for what is left.
+            Output::Timeout(_)
+                if self.state == State::AwaitApplicationData && !self.queued_data.is_empty() =>
+            {
+                Output::Timeout(self.last_now)
+            }
+            output => output,
+        }
     }
 
     /// Explicitly start the handshake process by sending a ClientHello
@@ -335,14 +342,10 @@ impl Client {
             return Ok(());
         }
 
-        let epoch = self.engine.app_send_epoch();
-        let sent = self
-            .engine
-            .create_record(ContentType::ApplicationData, epoch, |body| {
-                body.extend_from_slice(data);
-            });
+        let queued = self.engine.send_queued_data(&mut self.queued_data);
+        let sent = queued.and_then(|()| self.engine.send_data(data));
         self.close_if_ended();
-        sent.map(drop)
+        sent
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -355,14 +358,9 @@ impl Client {
             self.state = State::Closed;
             return Ok(());
         }
-        let epoch = self.engine.app_send_epoch();
-        self.engine
-            .create_record(ContentType::Alert, epoch, |body| {
-                body.push(1); // level: legacy (ignored in DTLS 1.3)
-                body.push(0); // description: close_notify
-            })?;
-        self.engine.cancel_flights();
-        self.state = if self.engine.close_notify_received() {
+        self.engine.send_queued_data(&mut self.queued_data)?;
+        self.engine.close()?;
+        self.state = if self.engine.is_over() {
             State::Closed
         } else {
             State::HalfClosedLocal
@@ -1149,21 +1147,7 @@ impl State {
             client.initiate_key_update()?;
         }
 
-        // Send queued application data
-        if !client.queued_data.is_empty() {
-            let epoch = client.engine.app_send_epoch();
-            debug!(
-                "Sending queued application data: {}",
-                client.queued_data.len()
-            );
-            for data in client.queued_data.drain(..) {
-                client
-                    .engine
-                    .create_record(ContentType::ApplicationData, epoch, |body| {
-                        body.extend_from_slice(&data);
-                    })?;
-            }
-        }
+        done_if_full(client.engine.send_queued_data(&mut client.queued_data))?;
 
         // Check for incoming KeyUpdate
         if client.engine.has_complete_handshake(MessageType::KeyUpdate) {
@@ -1210,7 +1194,7 @@ impl State {
             }
         }
 
-        if client.engine.close_notify_received() {
+        if client.engine.is_over() {
             return Ok(State::Closed);
         }
 
@@ -1583,6 +1567,7 @@ mod tests {
     use super::*;
     use crate::Config;
     use crate::certificate::generate_self_signed_certificate;
+    use crate::dtls13::message::ContentType;
     use crate::{CryptoError, SecurityError};
 
     #[derive(Debug)]

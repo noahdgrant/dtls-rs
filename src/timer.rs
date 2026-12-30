@@ -71,6 +71,11 @@ impl HandshakeTimers {
         self.flight = Timeout::Disabled;
     }
 
+    /// Whether a flight can go again.
+    pub fn has_flight(&self) -> bool {
+        self.flight != Timeout::Disabled
+    }
+
     pub fn finish_handshake(&mut self) {
         self.handshake = Timeout::Disabled;
     }

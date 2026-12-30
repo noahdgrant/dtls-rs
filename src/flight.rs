@@ -103,6 +103,12 @@ impl Flight {
         self.0.iter().all(|item| item.lacking(0).is_none())
     }
 
+    /// Whether the peer lacks something that we sent in this epoch.
+    pub fn lacks(&self, epoch: u16) -> bool {
+        let mut of_epoch = self.0.iter().filter(|item| item.epoch == epoch);
+        of_epoch.any(|item| item.lacking(0).is_some())
+    }
+
     /// The numbers of the messages of which the peer lacks something.
     #[cfg(all(
         test,
