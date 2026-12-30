@@ -42,7 +42,7 @@ const HANDSHAKE_BODY: usize = RECORD_HEADER_LEN + HANDSHAKE_HEADER_LEN;
 // ClientHello legacy_version (2) and random (32) precede the session id.
 const SESSION_ID_LENGTH: usize = HANDSHAKE_BODY + 34;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Version {
     Dtls12,
     Dtls13,
@@ -1254,8 +1254,17 @@ fn server_clock_start_depends_on_fragment_structure_not_body_validity() {
                 .handle_packet(&input)
                 .expect("discard or defer unrelated input");
             let output = drain(&mut server);
-            assert!(output.0.is_empty(), "{version:?}: {label}");
-            if matches!(label, "malformed complete body" | "short complete body") {
+            // A server that has not accepted a cookie has no state for a client, so it answers a hello with
+            // any number (RFC 6347, section 4.2.1).
+            let is_answered =
+                version == Version::Dtls12 && label == "unexpected handshake sequence";
+            assert_eq!(
+                output.0.len(),
+                usize::from(is_answered),
+                "{version:?}: {label}"
+            );
+            let is_whole = matches!(label, "malformed complete body" | "short complete body");
+            if is_whole || is_answered {
                 assert_eq!(output.1, base + BUDGET, "{version:?}: {label}");
                 assert_expires_at(&mut server, base + BUDGET);
                 continue;

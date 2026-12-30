@@ -143,6 +143,10 @@
 //! until [`Output::Timeout`] and send what comes. Then drop the `Dtls` instance,
 //! and start a fresh handshake if you still need a connection.
 //!
+//! In DTLS 1.2, nothing protects the messages of a handshake before the keys are
+//! in use. So whoever can send with the address of the peer can end a handshake
+//! with a message that is wrong. The application then begins a new one.
+//!
 //! The session goes on after these:
 //!
 //! - [`Error::RecordTooLarge`] of `send_application_data`: nothing was sent.
@@ -337,6 +341,7 @@ pub use types::{
 // DTLS version-specific modules
 mod dtls12;
 mod dtls13;
+mod failure;
 
 use dtls12::{Client as Client12, Server as Server12};
 use dtls13::{Client as Client13, Server as Server13};

@@ -2739,7 +2739,7 @@ rfc = "RFC 8446, section 5.2"
 tests = ["refusals::dtls13::a_record_has_at_most_2_14_bytes_of_content"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'RecordOverflow =>'
 code = 'RECORD_OVERFLOW'
 broken = 'DECODE_ERROR'
@@ -2995,7 +2995,7 @@ rfc = "RFC 8446, appendix D.1"
 tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'Error::IncompleteServerHello =>'
 code = 'PROTOCOL_VERSION'
 broken = 'DECODE_ERROR'
@@ -3007,7 +3007,7 @@ rfc = "RFC 9147, section 5.5"
 tests = ["refusals::dtls13::alerts::a_message_that_cannot_be_put_together_ends_the_session"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'ContradictingFragments =>'
 code = 'ILLEGAL_PARAMETER'
 broken = 'INTERNAL_ERROR'
@@ -3019,7 +3019,7 @@ rfc = "RFC 8446, section 6.2"
 tests = ["refusals::dtls13::alerts::a_message_that_cannot_be_put_together_ends_the_session"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'MessageTooLarge =>'
 code = 'INTERNAL_ERROR'
 broken = 'ILLEGAL_PARAMETER'
@@ -3031,7 +3031,7 @@ rfc = "RFC 8446, section 6.2"
 tests = ["refusals::dtls13::alerts::a_fatal_alert_gets_no_answer_and_closes_the_session"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'FatalAlert { .. } =>'
 code = 'return None'
 broken = 'INTERNAL_ERROR'
@@ -3081,7 +3081,7 @@ rfc = "RFC 8446, section 4.1.4"
 tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'UnexpectedSecondHelloRetryRequest =>'
 code = 'UNEXPECTED_MESSAGE'
 broken = 'ILLEGAL_PARAMETER'
@@ -3098,7 +3098,7 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'SignatureSchemeCertificateCurveMismatch { .. } =>'
 code = 'ILLEGAL_PARAMETER'
 broken = 'DECODE_ERROR'
@@ -3110,7 +3110,7 @@ rfc = "RFC 8446, section 4.4.3"
 tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'InvalidSignatureFormat =>'
 code = 'DECRYPT_ERROR'
 broken = 'BAD_CERTIFICATE'
@@ -3122,7 +3122,7 @@ rfc = "RFC 8446, section 4.4.4"
 tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = '| SignatureTooLarge =>'
 code = 'DECRYPT_ERROR'
 broken = 'HANDSHAKE_FAILURE'
@@ -3134,7 +3134,7 @@ rfc = "RFC 8446, section 6"
 tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = '| CertificateRequestExtensionsTruncated =>'
 code = 'DECODE_ERROR'
 broken = 'UNEXPECTED_MESSAGE'
@@ -3146,7 +3146,7 @@ rfc = "RFC 8446, section 4.4.2.4"
 tests = ["refusals::dtls13::alerts::either_side_is_told_that_it_showed_no_certificate"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'NoServerCertificateReceived =>'
 code = 'DECODE_ERROR'
 broken = 'CERTIFICATE_REQUIRED'
@@ -3158,7 +3158,7 @@ rfc = "RFC 8446, section 4.4.2.4"
 tests = ["refusals::dtls13::alerts::either_side_is_told_that_it_showed_no_certificate"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'NoClientCertificateReceived =>'
 code = 'CERTIFICATE_REQUIRED'
 broken = 'DECODE_ERROR'
@@ -3174,7 +3174,7 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = '| ServerDidNotNegotiateDtls13 =>'
 code = 'PROTOCOL_VERSION'
 broken = 'ILLEGAL_PARAMETER'
@@ -3216,7 +3216,7 @@ rfc = "RFC 8446, section 9.2"
 tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'ServerMissingKeyShare =>'
 code = 'MISSING_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
@@ -3246,7 +3246,7 @@ rfc = "RFC 8446, section 4.2"
 tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_srtp_profile_that_was_not_offered"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'UnexpectedUseSrtpExtension =>'
 code = 'UNSUPPORTED_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
@@ -3328,7 +3328,7 @@ rfc = "RFC 8446, section 5.4"
 tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
 
 [[check.places]]
-file = "src/dtls13/failure.rs"
+file = "src/failure.rs"
 after = 'HandshakeOutOfOrder | EmptyRecord =>'
 code = 'UNEXPECTED_MESSAGE'
 broken = 'DECODE_ERROR'
@@ -4225,6 +4225,331 @@ code = '1 << 36'
 broken = '1 << 40'
 
 [[check]]
+name = "12-alert"
+what = "An error ends the session, and its alert tells the peer"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "refusals::dtls12::alerts::a_server_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls12::alerts::a_client_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange",
+  "refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_finished",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn end_if_failed('
+code = 'self.engine.fail(error)'
+broken = 'error'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn end_if_failed('
+code = 'self.engine.fail(error)'
+broken = 'error'
+
+[[check]]
+name = "12-alert/closed"
+what = "The session goes on after an error"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "refusals::dtls12::alerts::a_session_that_gives_up_waiting_is_closed_and_silent",
+  "refusals::dtls12::alerts::a_fatal_alert_gets_no_answer_and_closes_the_session",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn end_if_failed('
+code = 'self.engine.has_ended()'
+broken = 'false'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn end_if_failed('
+code = 'self.engine.has_ended()'
+broken = 'false'
+
+[[check]]
+name = "12-alert/after-close"
+what = "An alert follows our close_notify"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end_session('
+code = 'self.has_closed'
+broken = 'false'
+
+[[check]]
+name = "12-alert/first"
+what = "A later error takes the place of the alert of the first"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end_session('
+code = 'self.has_ended'
+broken = 'false'
+
+[[check]]
+name = "12-alert/key-share"
+what = "A share that is no key is taken for a damaged certificate"
+rfc = "RFC 8422, section 5.11"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.end_session(ILLEGAL_PARAMETER, error.into())'
+broken = 'error.into()'
+
+[[check]]
+name = "12-alert/no-extensions"
+what = "A ServerHello without extensions gets the alert of DTLS 1.3"
+rfc = "RFC 7627, section 5.2"
+tests = ["refusals::dtls12::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'Error::IncompleteServerHello if is_12 =>'
+code = 'HANDSHAKE_FAILURE'
+broken = 'PROTOCOL_VERSION'
+
+[[check]]
+name = "12-hello-number"
+what = "A server that awaits a cookie takes one number only"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_answers_any_hello_before_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = '!is_repeated && !self.handshakes.awaits(fragment.seq)'
+broken = 'false'
+
+[[check]]
+name = "12-hello-number/lower"
+what = "It does not begin anew with the number 0"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::half_a_hello_does_not_hold_up_a_server_before_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = '!is_repeated && !self.handshakes.awaits(fragment.seq)'
+broken = '!is_repeated && !self.handshakes.awaits(fragment.seq) && fragment.seq > 0'
+
+[[check]]
+name = "12-hello-number/last"
+what = "It answers the last number"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_drops_a_hello_with_the_last_number"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'fragment.seq == u16::MAX'
+broken = 'false'
+
+[[check]]
+name = "12-hello-number/repeated"
+what = "The first part that comes again begins anew"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answered"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = '!is_repeated && !self.handshakes.awaits(fragment.seq)'
+broken = '!is_repeated'
+
+[[check]]
+name = "12-hello-number/after-cookie"
+what = "A hello begins anew after the cookie was accepted"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::nobody_is_told_of_what_is_dropped"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'Accepted ClientHello cookie'
+code = 'server.engine.stop_awaiting_cookie();'
+broken = '{}'
+
+[[check]]
+name = "12-alert/key-share-psk"
+what = "The same for a client with a pre-shared key"
+rfc = "RFC 8422, section 5.11"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'let public_key_range = keys.ecdh.public_key_range.clone();'
+code = 'server.engine.refuse_key_share(error)'
+broken = 'Error::from(error)'
+
+[[check]]
+name = "12-alert/group"
+what = "A group that was not offered is taken for our own fault"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = '| UnsupportedEcdheNamedGroup(_) =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "12-alert/hash"
+what = "A server that takes none of our signatures is told that it is our fault"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'UnsupportedHashAlgorithm(_) =>'
+code = 'HANDSHAKE_FAILURE'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "12-alert/epoch"
+what = "An alert is protected before our ChangeCipherSpec has gone"
+rfc = "RFC 5246, section 7.1"
+tests = ["refusals::dtls12::alerts::an_alert_is_in_plaintext_until_our_change_cipher_spec_has_gone"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// was still in the queue is lost.'
+code = 'u16::from(self.has_changed_cipher_spec)'
+broken = 'u16::from(self.records.is_reading(1))'
+
+[[check]]
+name = "12-alert/epoch-after"
+what = "An alert is in plaintext after our ChangeCipherSpec"
+rfc = "RFC 5246, section 7.1"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_finished"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// was still in the queue is lost.'
+code = 'u16::from(self.has_changed_cipher_spec)'
+broken = '0'
+
+[[check]]
+name = "12-alert/timers"
+what = "The timers go on after the end of a session"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end(&mut self)'
+code = 'self.timers.stop()'
+broken = '{}'
+
+[[check]]
+name = "12-alert/late"
+what = "The time for the alert for a wrong key goes on after the end of a session"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::an_alert_that_is_still_to_go_does_not_go_after_a_close"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end(&mut self)'
+code = 'self.decrypt_error_timeout = Timeout::Disabled'
+broken = '{}'
+
+[[check]]
+name = "12-alert/end-after-close"
+what = "An error after our close_notify ends nothing"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// The queue can have our close_notify.'
+code = 'self.end();'
+broken = '{}'
+
+[[check]]
+name = "12-alert/timers-after-close"
+what = "A timer goes on after our close_notify and an error"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '// The queue can have our close_notify.'
+code = 'self.end();'
+broken = 'self.has_ended = true;'
+
+[[check]]
+name = "12-alert/after-answer"
+what = "An alert follows our answer to a close_notify"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn await_application_data'
+code = 'client.engine.note_closed();'
+broken = '{}'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn await_application_data'
+code = 'server.engine.note_closed();'
+broken = '{}'
+
+[[check]]
+name = "12-hello-number/other-message"
+what = "Another message begins a handshake"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::another_message_changes_nothing_before_the_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'is_hello && fragment.is_sound()'
+broken = 'fragment.is_sound()'
+
+[[check]]
+name = "12-hello-number/later-part"
+what = "A later part of a hello begins anew"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answered"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'fragment.offset == 0'
+broken = 'true'
+
+[[check]]
+name = "12-hello-number/unsound"
+what = "What is no hello begins anew"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_hello_whose_first_part_comes_twice_is_answered"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'is_hello && fragment.is_sound()'
+broken = 'is_hello'
+
+[[check]]
+name = "12-hello-number/answered"
+what = "The last hello is not another one after one with another number"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::alerts::a_server_answers_any_hello_before_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn begin_with_hello('
+code = 'self.answered = None;'
+broken = '{}'
+
+[[check]]
 name = "12-end-in-plaintext"
 what = "A server that has not sent its ChangeCipherSpec yet tells the end in plaintext"
 rfc = "RFC 5246, section 7.1"
@@ -4232,8 +4557,19 @@ tests = ["refusals::dtls12::a_server_that_ends_before_its_finished_says_so_in_pl
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'self.is_client || self.release_app_data'
-broken = 'true'
+code = 'u16::from(self.has_changed_cipher_spec)'
+broken = '1'
+
+[[check]]
+name = "12-end-in-plaintext/always"
+what = "The alert is always in plaintext"
+rfc = "RFC 5246, section 7.1"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_finished"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'u16::from(self.has_changed_cipher_spec)'
+broken = '0'
 
 [[check]]
 name = "12-record-with-no-tag"
@@ -4300,7 +4636,7 @@ broken = '{}'
 name = "12-connected-after-flight/lost"
 what = "A flight that has never gone counts as lost"
 rfc = "RFC 6347, section 4.1"
-tests = ["client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect"]
+tests = ["lib::dtls12::engine::tests::a_flight_that_has_never_gone_is_not_lost"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
@@ -4320,30 +4656,6 @@ code = 'self.psk_lookup_began = None;'
 broken = '{}'
 
 [[check]]
-name = "12-flight-goes-on-client"
-what = "The rest of a flight of a client goes, whatever comes meanwhile"
-rfc = "RFC 6347, section 4.2.4"
-tests = ["client_hello::a_flight_goes_on_whatever_comes_meanwhile"]
-
-[[check.places]]
-file = "src/dtls12/client.rs"
-after = "let result = self.run_states();"
-code = 'self.engine.send_flight()'
-broken = 'if result.is_err() { Ok(()) } else { self.engine.send_flight() }'
-
-[[check]]
-name = "12-flight-goes-on"
-what = "The rest of a flight of a server goes, whatever comes meanwhile"
-rfc = "RFC 6347, section 4.2.4"
-tests = ["client_hello::a_flight_goes_on_whatever_comes_meanwhile"]
-
-[[check.places]]
-file = "src/dtls12/server.rs"
-after = "let result = self.run_states();"
-code = 'self.engine.send_flight()'
-broken = 'if result.is_err() { Ok(()) } else { self.engine.send_flight() }'
-
-[[check]]
 name = "12-flight-goes-on-at-once"
 what = "The rest of a flight goes as soon as there is room"
 rfc = "RFC 6347, section 4.2.4"
@@ -4352,30 +4664,20 @@ tests = ["client_hello::the_rest_of_a_flight_goes_as_soon_as_there_is_room"]
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = "fn poll_timeout(&self, now: Instant) -> Instant {"
-code = 'self.waits_for_room && self.flight.is_due()'
+code = 'self.flight.is_due()'
 broken = 'false'
-
-[[check]]
-name = "12-flight-goes-on-at-once/any-error"
-what = "Only a full queue asks for the next call at once"
-rfc = "RFC 6347, section 4.1"
-tests = ["client_hello::a_server_without_a_number_for_its_last_flight_does_not_connect"]
-
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.waits_for_room && self.flight.is_due()'
-broken = 'self.flight.is_due()'
 
 [[check]]
 name = "12-flight-error-is-told"
 what = "The application of a client hears that a flight has not gone"
 rfc = "RFC 6347, section 4.2.4"
-tests = ["client_hello::a_flight_goes_on_whatever_comes_meanwhile"]
+tests = ["client_hello::nothing_of_a_flight_goes_after_an_error"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'result.and(sent)'
-broken = '{ let _ = sent; result }'
+after = 'self.run_states()?;'
+code = 'self.engine.send_flight()'
+broken = '{ let _ = self.engine.send_flight(); Ok(()) }'
 
 [[check]]
 name = "12-flight-ends-with-close"
@@ -4643,7 +4945,7 @@ broken = 'false'
 name = "12-messages-ahead"
 what = "A message far ahead of the next is dropped"
 rfc = "RFC 6347, section 4.2.2"
-tests = ["refusals::dtls12::a_message_far_ahead_is_not_kept"]
+tests = ["lib::reassembly::tests::a_message_far_ahead_is_dropped"]
 
 [[check.places]]
 file = "src/reassembly.rs"
@@ -4654,7 +4956,7 @@ broken = 'false'
 name = "12-messages-ahead/one-more"
 what = "The limit is one too high"
 rfc = "RFC 6347, section 4.2.2"
-tests = ["refusals::dtls12::a_message_far_ahead_is_not_kept"]
+tests = ["lib::reassembly::tests::a_message_far_ahead_is_dropped"]
 
 [[check.places]]
 file = "src/reassembly.rs"

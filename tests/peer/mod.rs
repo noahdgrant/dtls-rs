@@ -207,6 +207,8 @@ pub struct Peer {
     pub without_messages: Vec<u8>,
     /// The message that comes with a number too high, as if there was another before it.
     pub gap_before: Option<u8>,
+    /// The message whose record goes nowhere but into the session, for the test to send.
+    pub held_back: Option<u8>,
     /// Whether each message comes in three parts. The last one comes before the one in the middle.
     pub in_parts: bool,
     /// Whether a server of DTLS 1.3 leaves out its ACK for the Finished of the client.
@@ -237,6 +239,7 @@ impl Peer {
             requested: Vec::new(),
             without_messages: Vec::new(),
             gap_before: None,
+            held_back: None,
             in_parts: false,
             without_ack: false,
             data_before_finished: None,

@@ -509,10 +509,7 @@ fn a_server_cannot_leave_out_its_certificate_or_its_proof() {
     const SERVER_KEY_EXCHANGE: u8 = 12;
     let (us, peer) = (Identity::new(), Identity::new());
     for certificate_type in [RawPublicKey, X509] {
-        for (kind, state) in [
-            (CERTIFICATE, "AwaitCertificate"),
-            (SERVER_KEY_EXCHANGE, "AwaitServerKeyExchange"),
-        ] {
+        for kind in [CERTIFICATE, SERVER_KEY_EXCHANGE] {
             let mut client = endpoint(us.credentials(&[certificate_type], &peer).0, true);
             let mut server = endpoint(peer.credentials(&[certificate_type], &us).0, false);
             let outcome = tampered_handshake(&mut client, &mut server, |from_server, packet| {
@@ -523,7 +520,9 @@ fn a_server_cannot_leave_out_its_certificate_or_its_proof() {
             });
             let what = format!("{certificate_type:?} without {kind}: {client:?}, {outcome:?}");
             assert!(outcome.nobody_connected(), "{what}");
-            assert!(format!("{client:?}").contains(state), "{what}");
+            assert!(client.is_closed(), "{what}");
+            // unexpected_message
+            assert_eq!(outcome.server_error, alert(10), "{what}");
             assert_eq!(outcome.client.peer_cert, None, "{what}");
             assert_eq!(outcome.client.peer_raw_public_key, None, "{what}");
         }

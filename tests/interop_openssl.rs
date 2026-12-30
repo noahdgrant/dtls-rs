@@ -444,3 +444,9 @@ fn a_finished_in_fragments_comes_again_whole() {
     };
     PEER.completes_with(Side::Server, Auth::RawPublicKey, 340, faults);
 }
+
+#[test]
+fn it_is_told_why_the_handshake_ends() {
+    // It names the alert.
+    interop::alerts::peer_is_told(new_peer, "alert decrypt error");
+}
