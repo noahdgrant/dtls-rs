@@ -24,6 +24,11 @@ pub mod verify_requests;
 /// No handshake takes this long with a link that gets better after a while.
 const TOO_LONG: Duration = Duration::from_secs(600);
 
+/// The faults of a seed end by then. Each wait for an answer is twice as long as the one before, so a few
+/// losses in a row take minutes. A server of DTLS 1.2 may end its answers to a Finished that comes again
+/// after 4 minutes (RFC 6347, section 4.2.4), and with no answer no client can complete.
+const FAULTS_END: Duration = Duration::from_secs(60);
+
 /// No handshake with its data takes this many datagrams. An endpoint that answers each datagram at once
 /// would go on without end, as the time of the link hardly moves.
 const TOO_MANY: usize = 2000;
@@ -136,8 +141,8 @@ pub struct Faults {
 #[derive(Debug, Clone)]
 pub struct RandomFaults {
     random: Random,
-    /// The link has faults for this many datagrams, and none afterwards. So an endpoint that gives up
-    /// has no excuse.
+    /// The link has faults for this many datagrams, or until `FAULTS_END`, and none afterwards. So an
+    /// endpoint that gives up has no excuse.
     remaining: usize,
 }
 
@@ -240,7 +245,7 @@ impl Faults {
     }
 
     /// When the copies of a datagram arrive, counted from now. None if it is lost.
-    fn delays(&mut self, from: Side, number: usize) -> Vec<Duration> {
+    fn delays(&mut self, now: Duration, from: Side, number: usize) -> Vec<Duration> {
         if self.lost.contains(&(from, number)) {
             return Vec::new();
         }
@@ -248,7 +253,8 @@ impl Faults {
         if let Some((_, _, delay)) = late.find(|late| (late.0, late.1) == (from, number)) {
             return vec![*delay];
         }
-        let Some(faults) = self.random.as_mut().filter(|faults| faults.remaining > 0) else {
+        let random = self.random.as_mut();
+        let Some(faults) = random.filter(|faults| faults.remaining > 0 && now < FAULTS_END) else {
             return vec![self.travel.unwrap_or(TRAVEL)];
         };
         faults.remaining -= 1;
@@ -443,7 +449,7 @@ impl Link {
                 let is_silent = self.is_silent(from, number);
                 let delays = match is_silent {
                     true => Vec::new(),
-                    false => self.faults.delays(from, number),
+                    false => self.faults.delays(self.now, from, number),
                 };
                 if !is_connected {
                     self.seen.add(from, &datagram);
