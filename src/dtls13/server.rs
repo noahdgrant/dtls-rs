@@ -596,6 +596,14 @@ impl State {
                 crate::SecurityError::NoCommonCipherSuite,
             ))?;
 
+        // RFC 8446, sections 4.1.1 and 4.4.3. A key without a scheme fails when it has to sign.
+        let ours = server.engine.signing_scheme();
+        let listed = client_hello.signature_algorithms();
+        if ours.is_some_and(|ours| !listed.is_some_and(|listed| listed.contains(&ours))) {
+            let error = crate::SecurityError::NoCommonSignatureAlgorithm;
+            return Err(Error::SecurityError(error).into());
+        }
+
         // After a retry it is the group that was asked for (RFC 8446, section 4.1.4).
         let group = server.asked_group.or_else(|| {
             select_key_exchange_group(server.engine.config(), client_groups, key_shares)

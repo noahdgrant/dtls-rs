@@ -1,11 +1,14 @@
-//! What a peer lists: a value that is there twice, and more than there may be (RFC 8446).
+//! What a peer lists: a value that is there twice, and one that has to be there (RFC 8446).
 
 use dtls::CertificateError::ChainTooLong;
-use dtls::SecurityError::{RepeatedKeyShare, ServerMustSelectOneSrtpProfile};
+use dtls::SecurityError::{
+    NoCommonSignatureAlgorithm, RepeatedKeyShare, ServerMustSelectOneSrtpProfile,
+};
 
 use super::*;
 
 const BAD_CERTIFICATE: u8 = 42;
+const HANDSHAKE_FAILURE: u8 = 40;
 const ILLEGAL_PARAMETER: u8 = 47;
 
 /// The number of times that a value is there, up to more than any list of ours has room for.
@@ -140,5 +143,32 @@ fn neither_side_takes_a_chain_of_more_than_32_certificates() {
                 assert!(session.subject.connected);
             }
         }
+    }
+}
+
+/// RFC 8446, sections 4.1.1 and 4.4.3. The key of the server is one of P-256.
+#[test]
+fn a_server_signs_only_with_an_algorithm_that_the_client_lists() {
+    const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+    const ED25519: u16 = 0x0807;
+    let list = |schemes: &[u16]| {
+        let data = with_len::<2>(&numbers(schemes));
+        with_extension(SIGNATURE_ALGORITHMS, data)
+    };
+    for start in SERVERS {
+        for schemes in [
+            &[ECDSA_SECP384R1_SHA384][..],
+            &[ED25519],
+            &[RSA_PSS_RSAE_SHA256],
+            &[ED25519, RSA_PSS_RSAE_SHA256, ECDSA_SECP384R1_SHA384],
+        ] {
+            let why = format!("{schemes:x?}");
+            let error = NoCommonSignatureAlgorithm;
+            assert_told(start(list(schemes)), error, HANDSHAKE_FAILURE, &why);
+        }
+        let last = [ED25519, ECDSA_SECP384R1_SHA384, ECDSA_SECP256R1_SHA256];
+        let session = start(list(&last));
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
     }
 }

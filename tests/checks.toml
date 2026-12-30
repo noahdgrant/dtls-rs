@@ -3426,6 +3426,17 @@ code = 'self.is_too_long'
 broken = 'false'
 
 [[check]]
+name = "13-server-signature-listed"
+what = "The server signs only with an algorithm that the client lists"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::lists::a_server_signs_only_with_an_algorithm_that_the_client_lists"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'ours.is_some_and(|ours| !listed.is_some_and(|listed| listed.contains(&ours)))'
+broken = '{ let _ = (ours, listed); false }'
+
+[[check]]
 name = "13-server-version"
 what = "The server refuses a client without DTLS 1.3"
 rfc = "RFC 8446, section 4.2.1"
