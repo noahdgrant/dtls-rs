@@ -2067,8 +2067,8 @@ tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'server_hello.selected_version() != Some(ProtocolVersion::DTLS1_3)'
-broken = 'false'
+code = 'check_version(client, server_hello, error)?'
+broken = '{ let _ = error; }'
 
 [[check]]
 name = "13-client-retry-version"
@@ -2078,8 +2078,8 @@ tests = ["refusals::dtls13::a_client_refuses_a_wrong_retry"]
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = '!hrr_version_ok'
-broken = 'false'
+code = 'check_version(client, server_hello, SecurityError::HrrDidNotSelectDtls13)?'
+broken = '()'
 
 [[check]]
 name = "13-client-compression"
@@ -2734,14 +2734,15 @@ broken = 'text.iter().rposition(|byte| *byte != 0) > Some(MAX_CONTENT)'
 
 [[check]]
 name = "13-most-content/alert"
-what = "The peer is not told"
+what = "The peer gets another alert"
 rfc = "RFC 8446, section 5.2"
 tests = ["refusals::dtls13::a_record_has_at_most_2_14_bytes_of_content"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.end_session(description, error)'
-broken = 'error'
+file = "src/dtls13/failure.rs"
+after = 'RecordOverflow =>'
+code = 'RECORD_OVERFLOW'
+broken = 'DECODE_ERROR'
 
 [[check]]
 name = "13-most-content/sent"
@@ -2889,6 +2890,380 @@ code = 'record.kind.as_u8() == 0'
 broken = 'false'
 
 [[check]]
+name = "13-alert"
+what = "An error ends the session, and its alert tells the peer"
+rfc = "RFC 8446, section 6.2"
+tests = [
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof",
+  "refusals::dtls13::alerts::a_fatal_alert_gets_no_answer_and_closes_the_session",
+]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'let result = self.take_packet(packet);'
+code = 'self.engine.fail(error)'
+broken = 'error'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'let result = self.take_packet(packet);'
+code = 'self.engine.fail(error)'
+broken = 'error'
+
+[[check]]
+name = "13-alert/timeout"
+what = "The session goes on after it has given up waiting"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::alerts::a_session_that_gives_up_waiting_is_closed_and_rests"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'let result = self.take_timeout(now);'
+code = 'self.engine.fail(error)'
+broken = 'error'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'let result = self.take_timeout(now);'
+code = 'self.engine.fail(error)'
+broken = 'error'
+
+[[check]]
+name = "13-alert/plaintext"
+what = "There is no alert before there are keys"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn newest_send_epoch('
+code = 'self.records.is_sending(HANDSHAKE_EPOCH)'
+broken = 'true'
+
+[[check]]
+name = "13-alert/client-epoch"
+what = "A client that has not sent its Finished tells the server under keys that it does not read yet"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::alerts::a_server_can_read_why_a_client_has_no_proof"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.is_client && !self.release_app_data'
+broken = 'false'
+
+[[check]]
+name = "13-alert/server-epoch"
+what = "A server that has sent no ServerHello tells the client under keys that it does not have"
+rfc = "RFC 8446, section 2"
+tests = ["refusals::dtls13::alerts::a_client_can_read_why_a_server_has_no_proof"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'so the client has no keys.'
+code = '!self.is_client'
+broken = 'false'
+
+[[check]]
+name = "13-alert/server-within-flight"
+what = "A server whose flight has gone in part tells the client in plaintext"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::the_alert_of_a_server_within_its_flight_is_protected"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'so the client has no keys.'
+code = 'self.newest_send_epoch()'
+broken = 'if self.is_client || self.release_app_data { self.newest_send_epoch() } else { 0 }'
+
+[[check]]
+name = "13-alert/timeout-of-both-versions"
+what = "A client of both versions goes on after it has given up waiting"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::alerts::a_session_that_gives_up_waiting_is_closed_and_rests"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.close()?;'
+broken = '{}'
+
+[[check]]
+name = "13-alert/no-extensions"
+what = "A ServerHello without extensions gets another alert"
+rfc = "RFC 8446, appendix D.1"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'Error::IncompleteServerHello =>'
+code = 'PROTOCOL_VERSION'
+broken = 'DECODE_ERROR'
+
+[[check]]
+name = "13-alert/contradiction"
+what = "Fragments that do not agree get another alert"
+rfc = "RFC 9147, section 5.5"
+tests = ["refusals::dtls13::alerts::a_message_that_cannot_be_put_together_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'ContradictingFragments =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "13-alert/too-large"
+what = "A message that is too large for us gets another alert"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::a_message_that_cannot_be_put_together_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'MessageTooLarge =>'
+code = 'INTERNAL_ERROR'
+broken = 'ILLEGAL_PARAMETER'
+
+[[check]]
+name = "13-alert/answers-an-alert"
+what = "An alert answers the alert of the peer"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::a_fatal_alert_gets_no_answer_and_closes_the_session"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'FatalAlert { .. } =>'
+code = 'return None'
+broken = 'INTERNAL_ERROR'
+
+[[check]]
+name = "13-alert/queue-full"
+what = "A full queue ends the handshake"
+rfc = "RFC 8446, section 6.2"
+tests = ["refusals::dtls13::alerts::a_flight_that_does_not_fit_in_the_queue_goes_on_when_there_is_room"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'matches!(error, Error::Dtls12Fallback | Error::TransmitQueueFull)'
+broken = 'matches!(error, Error::Dtls12Fallback)'
+
+[[check]]
+name = "13-alert/queue-full-rests"
+what = "What is left of a flight waits for the timer"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::alerts::a_flight_that_does_not_fit_in_the_queue_goes_on_when_there_is_room"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'What is left of a flight has room now.'
+code = 'self.flight.is_due()'
+broken = 'false'
+
+[[check]]
+name = "13-alert/queue-full-ack"
+what = "An ACK that finds no room holds up the end of the handshake"
+rfc = "RFC 9147, section 7.1"
+tests = [
+  "lib::dtls13::engine::tests::an_ack_that_finds_no_room_goes_with_the_next_resend",
+  "refusals::dtls13::alerts::a_server_with_a_full_queue_is_connected_by_the_last_flight",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'it goes when the client repeats its flight.'
+code = 'Ok(())'
+broken = 'Err(Error::TransmitQueueFull)'
+
+[[check]]
+name = "13-alert/second-retry"
+what = "A second HelloRetryRequest gets another alert"
+rfc = "RFC 8446, section 4.1.4"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'UnexpectedSecondHelloRetryRequest =>'
+code = 'UNEXPECTED_MESSAGE'
+broken = 'ILLEGAL_PARAMETER'
+
+[[check]]
+name = "13-alert/illegal-parameter"
+what = "What can be read and is wrong gets another alert"
+rfc = "RFC 8446, section 6"
+tests = [
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry",
+  "refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof",
+]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'SignatureSchemeCertificateCurveMismatch { .. } =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'DECODE_ERROR'
+
+[[check]]
+name = "13-alert/signature"
+what = "A wrong signature gets another alert"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'InvalidSignatureFormat =>'
+code = 'DECRYPT_ERROR'
+broken = 'BAD_CERTIFICATE'
+
+[[check]]
+name = "13-alert/finished"
+what = "A wrong Finished gets another alert"
+rfc = "RFC 8446, section 4.4.4"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = '| SignatureTooLarge =>'
+code = 'DECRYPT_ERROR'
+broken = 'HANDSHAKE_FAILURE'
+
+[[check]]
+name = "13-alert/decode-error"
+what = "What cannot be read gets another alert"
+rfc = "RFC 8446, section 6"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = '| CertificateRequestExtensionsTruncated =>'
+code = 'DECODE_ERROR'
+broken = 'UNEXPECTED_MESSAGE'
+
+[[check]]
+name = "13-alert/no-server-certificate"
+what = "A server without a certificate gets another alert"
+rfc = "RFC 8446, section 4.4.2.4"
+tests = ["refusals::dtls13::alerts::either_side_is_told_that_it_showed_no_certificate"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'NoServerCertificateReceived =>'
+code = 'DECODE_ERROR'
+broken = 'CERTIFICATE_REQUIRED'
+
+[[check]]
+name = "13-alert/no-client-certificate"
+what = "A client without a certificate gets another alert"
+rfc = "RFC 8446, section 4.4.2.4"
+tests = ["refusals::dtls13::alerts::either_side_is_told_that_it_showed_no_certificate"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'NoClientCertificateReceived =>'
+code = 'CERTIFICATE_REQUIRED'
+broken = 'DECODE_ERROR'
+
+[[check]]
+name = "13-alert/version"
+what = "A hello without this version gets another alert"
+rfc = "RFC 8446, appendix D"
+tests = [
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry",
+]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = '| ServerDidNotNegotiateDtls13 =>'
+code = 'PROTOCOL_VERSION'
+broken = 'ILLEGAL_PARAMETER'
+
+[[check]]
+name = "13-alert/version-not-offered"
+what = "A version that was not offered gets another alert"
+rfc = "RFC 8446, section 4.2.1"
+tests = [
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry",
+]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'fn check_version('
+code = 'client.engine.end_session(ILLEGAL_PARAMETER, error.into())'
+broken = 'error.into()'
+
+[[check]]
+name = "13-alert/key-share"
+what = "A key share that is no key gets another alert"
+rfc = "RFC 8446, section 6"
+tests = [
+  "refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello",
+  "refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn refuse_key_share('
+code = 'self.end_session(ILLEGAL_PARAMETER, error.into())'
+broken = 'error.into()'
+
+[[check]]
+name = "13-alert/no-key-share"
+what = "A ServerHello without a key share gets another alert"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'ServerMissingKeyShare =>'
+code = 'MISSING_EXTENSION'
+broken = 'ILLEGAL_PARAMETER'
+
+[[check]]
+name = "13-alert/missing-extension"
+what = "A ClientHello without a key share or groups gets another alert"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'CannotSendSecondHelloRetryRequest.into();'
+code = 'server.engine.end_session(MISSING_EXTENSION, error)'
+broken = 'error'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'NoCommonKeyExchangeGroup.into();'
+code = 'server.engine.end_session(MISSING_EXTENSION, error)'
+broken = 'error'
+
+[[check]]
+name = "13-alert/unsupported-extension"
+what = "An answer to an extension that was not sent gets another alert"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_srtp_profile_that_was_not_offered"]
+
+[[check.places]]
+file = "src/dtls13/failure.rs"
+after = 'UnexpectedUseSrtpExtension =>'
+code = 'UNSUPPORTED_EXTENSION'
+broken = 'ILLEGAL_PARAMETER'
+
+[[check]]
+name = "13-alert/key-update"
+what = "A KeyUpdate that asks for something unknown gets another alert"
+rfc = "RFC 8446, section 4.6.3"
+tests = ["refusals::dtls13::alerts::a_wrong_message_after_the_handshake_ends_the_session"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'asks for something that there is not.'
+code = 'self.end_session(ILLEGAL_PARAMETER, error)'
+broken = 'error'
+
+[[check]]
 name = "13-empty-record"
 what = "An empty alert or handshake record ends the session"
 rfc = "RFC 8446, section 5.4"
@@ -2948,14 +3323,15 @@ broken = 'is_empty'
 
 [[check]]
 name = "13-empty-record/alert"
-what = "The peer is not told"
-rfc = "RFC 8446, section 6"
+what = "The peer gets another alert"
+rfc = "RFC 8446, section 5.4"
 tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
 
 [[check.places]]
-file = "src/dtls13/engine.rs"
-code = 'self.end_session(UNEXPECTED_MESSAGE, error)'
-broken = 'error'
+file = "src/dtls13/failure.rs"
+after = 'HandshakeOutOfOrder | EmptyRecord =>'
+code = 'UNEXPECTED_MESSAGE'
+broken = 'DECODE_ERROR'
 
 [[check]]
 name = "13-number-mask-counter"
@@ -4709,7 +5085,7 @@ broken = '!self.is_client && !self.release_app_data'
 name = "13-flight-rest"
 what = "A resend begins anew before all of the flight has gone"
 rfc = "RFC 9147, section 5.8.1"
-tests = ["dtls13::rcgen::retransmit::dtls13_a_flight_can_be_longer_than_the_queue"]
+tests = ["lib::dtls13::engine::tests::a_resend_begins_with_what_had_no_room"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"

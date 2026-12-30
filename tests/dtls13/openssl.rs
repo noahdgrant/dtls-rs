@@ -64,6 +64,8 @@ fn check_small_peer_mtu(dtls_rs_is_client: bool) {
 }
 
 impl Peer for OsslDtlsImpl {
+    const DECRYPT_ERROR: &str = "alert decrypt error";
+
     fn new(is_server: bool) -> Self {
         let mut openssl = OsslDtlsCert::new(DtlsCertOptions::default())
             .new_dtls_impl()

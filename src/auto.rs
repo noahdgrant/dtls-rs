@@ -386,19 +386,19 @@ impl ClientPending {
         if self.closed {
             return Ok(());
         }
-        let resend = self
-            .timers
-            .handle_timeout(now, &mut self.rng)
-            .map_err(|error| {
-                Error::Timeout(match error {
+        match self.timers.handle_timeout(now, &mut self.rng) {
+            Ok(resend) => {
+                self.needs_send |= resend;
+                Ok(())
+            }
+            Err(error) => {
+                self.close()?;
+                Err(Error::Timeout(match error {
                     TimeoutError::Handshake => TimeoutError::HybridClientHello,
                     other => other,
-                })
-            })?;
-        if resend {
-            self.needs_send = true;
+                }))
+            }
         }
-        Ok(())
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {

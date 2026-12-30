@@ -1023,8 +1023,8 @@ fn collect_handshake_outputs(endpoint: &mut Dtls, out: &mut DrainedOutputs) {
     out.packets.extend(next.packets);
 }
 
-/// What finds no room in the queue goes with the timer, before what has gone already. So a flight that is
-/// longer than the queue comes through, also if nothing else calls.
+/// What finds no room in the queue goes with the next call. So a flight that is longer than the queue comes
+/// through, also if the application only calls when it is asked to.
 #[test]
 #[cfg(feature = "rcgen")]
 fn dtls13_a_flight_can_be_longer_than_the_queue() {

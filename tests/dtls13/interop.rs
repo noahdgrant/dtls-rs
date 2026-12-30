@@ -11,10 +11,16 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVersion};
+use dtls::crypto::{
+    CryptoProvider, Digest, HashAlgorithm, HmacProvider, SignatureAlgorithm, SignatureVerifier,
+};
+use dtls::{
+    Config, ConfigBuilder, CryptoError, Dtls, DtlsCertificate, NamedGroup, ProtocolVersion,
+};
 
 use crate::common::{DrainedOutputs, drain_outputs};
 
@@ -56,6 +62,8 @@ macro_rules! interop_tests {
             server_handles_out_of_order,
             server_recovers_from_corruption,
             server_small_mtu,
+            peer_is_told_about_a_wrong_signature,
+            peer_is_told_about_a_wrong_finished,
         }
     };
     (@each $peer:ty; $($(#[$attr:meta])* $name:ident,)*) => {
@@ -72,6 +80,9 @@ pub(crate) use interop_tests;
 
 /// A DTLS 1.3 implementation to test dtls-rs against.
 pub trait Peer: Sized {
+    /// What its error says when the alert `decrypt_error` has come.
+    const DECRYPT_ERROR: &str;
+
     /// Create the endpoint with its own certificate. A client must have its first
     /// flight ready to poll.
     fn new(is_server: bool) -> Self;
@@ -497,6 +508,125 @@ pub fn server_small_mtu<P: Peer>() {
 /// WolfSSL doesn't answer a fragmented one.
 fn config() -> ConfigBuilder {
     Config::builder().kx_groups(&[NamedGroup::X25519])
+}
+
+// =============================================================================
+// What dtls-rs says when the peer has no right proof
+// =============================================================================
+
+/// Says of each signature that it is wrong, once a test wants that. The configuration checks the provider
+/// before.
+#[derive(Debug, Default)]
+struct WrongSignature {
+    is_on: AtomicBool,
+}
+
+impl SignatureVerifier for WrongSignature {
+    fn verify_signature(
+        &self,
+        cert_der: &[u8],
+        digest: &Digest,
+        signature: &[u8],
+        algorithm: SignatureAlgorithm,
+    ) -> Result<(), CryptoError> {
+        if !self.is_on.load(Ordering::Relaxed) {
+            let default = Config::default().crypto_provider().signature_verification;
+            return default.verify_signature(cert_der, digest, signature, algorithm);
+        }
+        Err(CryptoError::SignatureVerificationFailed {
+            signature: algorithm,
+            hash: digest.algorithm(),
+            group: NamedGroup::Secp256r1,
+        })
+    }
+
+    fn check_public_key(&self, public_key: &[u8]) -> Result<(), CryptoError> {
+        let default = Config::default().crypto_provider().signature_verification;
+        default.check_public_key(public_key)
+    }
+}
+
+/// HMAC as in the default provider, but the key of one Finished is another one (RFC 8446, section 4.4.4).
+#[derive(Debug)]
+struct WrongFinished {
+    /// How many keys of a Finished come before that one.
+    before: AtomicUsize,
+}
+
+impl HmacProvider for WrongFinished {
+    fn hmac(
+        &self,
+        hash: HashAlgorithm,
+        key: &[u8],
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        let default = Config::default().crypto_provider().hmac_provider;
+        let len = default.hmac(hash, key, data, out)?;
+        let label = b"dtls13finished";
+        let is_finished = data.windows(label.len()).any(|bytes| bytes == label);
+        if is_finished && self.before.fetch_sub(1, Ordering::Relaxed) == 0 {
+            out[0] ^= 1;
+        }
+        Ok(len)
+    }
+}
+
+/// The error of the peer, whose handshake dtls-rs refuses.
+fn refused<P: Peer>(is_client: bool, config: Arc<Config>) -> String {
+    let mut link = match is_client {
+        true => Link::<P>::client(config),
+        false => Link::<P>::server(config),
+    };
+    let mut events = VecDeque::new();
+    for _ in 0..50 {
+        let _ = link.dtls_rs.handle_timeout(link.now);
+        let mut packets = link.drain_dtls_rs();
+        while let Some(packet) = link.peer.poll_datagram() {
+            let _ = link.dtls_rs.handle_packet(&packet);
+            packets.extend(link.drain_dtls_rs());
+        }
+        for packet in packets {
+            if let Err(error) = link.peer.handle_receive(&packet, &mut events) {
+                assert!(!link.dtls_rs_connected);
+                return error;
+            }
+        }
+        link.now += Duration::from_millis(10);
+    }
+    panic!("the peer got no alert");
+}
+
+fn assert_decrypt_error<P: Peer>(error: &str) {
+    assert!(error.contains(P::DECRYPT_ERROR), "{error}");
+}
+
+/// RFC 8446, section 4.4.3.
+pub fn peer_is_told_about_a_wrong_signature<P: Peer>() {
+    for is_client in [true, false] {
+        let verifier: &WrongSignature = Box::leak(Box::default());
+        let provider = CryptoProvider {
+            signature_verification: verifier,
+            ..Config::default().crypto_provider().clone()
+        };
+        let config = build(config().with_crypto_provider(provider));
+        verifier.is_on.store(true, Ordering::Relaxed);
+        assert_decrypt_error::<P>(&refused::<P>(is_client, config));
+    }
+}
+
+/// RFC 8446, section 4.4.4. A client checks that of the server before it makes its own, and a server does
+/// so after it.
+pub fn peer_is_told_about_a_wrong_finished<P: Peer>() {
+    for (is_client, before) in [(true, 0), (false, 1)] {
+        let before = AtomicUsize::new(before);
+        let provider = CryptoProvider {
+            hmac_provider: Box::leak(Box::new(WrongFinished { before })),
+            ..Config::default().crypto_provider().clone()
+        };
+        let config = build(config().with_crypto_provider(provider));
+        assert_decrypt_error::<P>(&refused::<P>(is_client, config));
+    }
 }
 
 fn build(builder: ConfigBuilder) -> Arc<Config> {
