@@ -187,3 +187,9 @@ fn a_server_with_a_pre_shared_key_and_other_fragments() {
 fn a_client_gets_through_with_more_than_one_verify_request() {
     interop::verify_requests::complete(new_peer);
 }
+
+#[test]
+fn it_is_told_why_the_handshake_ends() {
+    // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE
+    interop::alerts::peer_is_told(new_peer, "Error(-30592)");
+}

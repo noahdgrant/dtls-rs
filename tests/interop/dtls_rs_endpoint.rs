@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dtls::crypto::Dtls12CipherSuite;
+use dtls::crypto::{CryptoProvider, Dtls12CipherSuite};
 use dtls::{Config, ConfigBuilder, Credentials, Dtls, DtlsCertificate, Instant, Output};
 use dtls::{NamedGroup, PeerRejected, PeerVerifier, PskResolver, VerifiedClientHello};
 
@@ -57,6 +57,10 @@ impl DtlsRs {
             .flight_retries(12)
             .handshake_timeout(Duration::from_secs(500));
         Self::with(config, setup)
+    }
+
+    pub fn with_provider(provider: CryptoProvider, setup: &Setup) -> Self {
+        Self::with(Config::builder().with_crypto_provider(provider), setup)
     }
 
     /// It waits as long as it does by default.

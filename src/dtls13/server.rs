@@ -45,7 +45,6 @@ use crate::dtls13::client::signature_scheme_to_components;
 #[cfg(feature = "_crypto-common")]
 use crate::dtls13::client::verify_scheme_curve;
 use crate::dtls13::engine::{Engine, done_if_full};
-use crate::dtls13::failure::MISSING_EXTENSION;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::CompressionMethod;
 use crate::dtls13::message::Dtls13CipherSuite;
@@ -66,6 +65,7 @@ use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
+use crate::failure::MISSING_EXTENSION;
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;

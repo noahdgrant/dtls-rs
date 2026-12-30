@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::time::Duration;
 
+pub mod alerts;
 pub mod dtls_rs_endpoint;
 pub mod refragment;
 pub mod scenarios;

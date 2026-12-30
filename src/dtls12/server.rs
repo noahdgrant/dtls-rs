@@ -40,10 +40,10 @@ use crate::dtls12::message::{HashAlgorithm, HelloVerifyRequest, KeyExchangeAlgor
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId, SignatureAlgorithm};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
-use crate::records::{Datagram, MAX_CONTENT};
+use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, Credentials, Error, InternalError, Output, SecurityError, SeededRng};
+use crate::{Config, Credentials, Error, InternalError, Output, SeededRng};
 
 /// Length of the random dummy PSK used when identity resolution fails.
 /// Fixed so handshake timing does not leak the failure, and long enough
@@ -67,9 +67,6 @@ pub struct Server {
 
     /// Cookie secret for HMAC, drawn per-server instance
     cookie_secret: Option<[u8; 32]>,
-
-    /// Whether the handshake began with a hello whose cookie was checked before
-    has_verified_client: bool,
 
     /// Storage for extension data
     extension_data: Buf,
@@ -184,7 +181,6 @@ impl Server {
             random: None,
             session_id: None,
             cookie_secret,
-            has_verified_client: false,
             extension_data,
             negotiated_srtp_profile: None,
             client_supported_groups: None,
@@ -267,7 +263,7 @@ impl Server {
             return Err(not_taken);
         }
         self.handle_timeout(now)?;
-        self.has_verified_client = true;
+        self.engine.stop_awaiting_cookie();
         self.engine
             .continue_after_verify_requests(hello.message_seq());
         self.handle_packet(hello.record())?;
@@ -278,12 +274,29 @@ impl Server {
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        if self.engine.has_ended() {
+            return Ok(());
+        }
+        let result = self.take_packet(packet);
+        self.end_if_failed(result)
+    }
+
+    /// An error of the handshake or of the peer ends the session.
+    fn end_if_failed(&mut self, result: Result<(), Error>) -> Result<(), Error> {
+        let result = result.map_err(|error| self.engine.fail(error));
+        if self.engine.has_ended() {
+            self.state = State::Closed;
+        }
+        result
+    }
+
+    fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         self.ensure_random()?;
         let Some(mut datagram) = self.engine.begin_datagram(packet) else {
             return Ok(());
         };
         loop {
-            while self.take_record(&mut datagram)? {
+            while self.engine.take_record(&mut datagram, self.last_now)? {
                 self.make_progress()?;
             }
             match self.engine.next_datagram(datagram) {
@@ -291,14 +304,6 @@ impl Server {
                 None => return Ok(()),
             }
         }
-    }
-
-    fn take_record(&mut self, datagram: &mut Datagram) -> Result<bool, Error> {
-        let result = self.engine.take_record(datagram, self.last_now);
-        if let Err(Error::SecurityError(SecurityError::AuthenticationFailureLimit)) = result {
-            self.state = State::Closed;
-        }
-        result
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -328,6 +333,14 @@ impl Server {
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
+        if self.engine.has_ended() {
+            return Ok(());
+        }
+        let result = self.take_timeout(now);
+        self.end_if_failed(result)
+    }
+
+    fn take_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;
         self.make_progress()
@@ -374,15 +387,15 @@ impl Server {
             body.push(1); // level: warning
             body.push(0); // description: close_notify
         })?;
+        self.engine.note_closed();
         self.state = State::Closed;
         Ok(())
     }
 
     /// Let the states run until they wait, and send what they have to say.
     fn make_progress(&mut self) -> Result<(), Error> {
-        let result = self.run_states();
-        let sent = self.engine.send_flight();
-        result.and(sent)
+        self.run_states()?;
+        self.engine.send_flight()
     }
 
     fn run_states(&mut self) -> Result<(), Error> {
@@ -464,7 +477,6 @@ impl State {
         server.engine.answer_client_hello();
 
         if let Some(version) = ch.version_without_dtls12() {
-            server.state = State::Closed;
             server.engine.abort_with_version(version);
             let error = crate::SecurityError::UnsupportedClientVersion(version);
             return Err(Error::SecurityError(error).into());
@@ -485,8 +497,7 @@ impl State {
         );
 
         // One that was verified before this server was made has its cookie from there.
-        let needs_cookie =
-            server.engine.config().use_server_cookie() && !server.has_verified_client;
+        let needs_cookie = server.engine.awaits_cookie();
         let client_random = ch.random;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
         let retry_cookie = if needs_cookie {
@@ -524,6 +535,7 @@ impl State {
         }
 
         trace!("Accepted ClientHello cookie; proceeding with handshake");
+        server.engine.stop_awaiting_cookie();
 
         // Suites that do an ECDHE exchange are only usable with a group in common
         // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
@@ -564,11 +576,11 @@ impl State {
 
         let Some(cs) = selected else {
             if let Some(Err(refusal)) = certificate_types {
-                return refuse(server, refusal.alert, refusal.error);
+                return server.engine.refuse(refusal.alert, refusal.error);
             }
             // RFC 5246, section 7.4.1.3.
             let error = crate::SecurityError::NoMutuallyAcceptableCipherSuite;
-            return refuse(server, HANDSHAKE_FAILURE, error);
+            return server.engine.refuse(HANDSHAKE_FAILURE, error);
         };
 
         // The answers of RFC 7250 only belong in a hello that comes before a certificate or key.
@@ -636,7 +648,9 @@ impl State {
         server.server_name = match server_name {
             Some(Ok(name)) => name.map(String::from),
             Some(Err(alert)) => {
-                return refuse(server, alert, crate::SecurityError::MalformedServerName);
+                return server
+                    .engine
+                    .refuse(alert, crate::SecurityError::MalformedServerName);
             }
             None => None,
         };
@@ -913,7 +927,7 @@ impl State {
                 alert: 40, // handshake_failure
                 error: crate::CertificateError::NoClientCertificateReceived,
             };
-            return refuse(server, refusal.alert, refusal.error);
+            return server.engine.refuse(refusal.alert, refusal.error);
         } else {
             // Store and verify via callback
             debug!(
@@ -939,7 +953,9 @@ impl State {
             let has_verifier = auth.has_verifier();
             match auth.verify_peer(&server.client_certificates) {
                 Ok(name) => server.peer_name = name,
-                Err(refusal) => return refuse(server, refusal.alert, refusal.error),
+                Err(refusal) => {
+                    return server.engine.refuse(refusal.alert, refusal.error);
+                }
             }
 
             // Without a verifier, the application gets the certificate at once.
@@ -997,9 +1013,10 @@ impl State {
                     let buf = Buf::new();
                     let client_pub = &server.defragment_buffer[public_key_range];
                     let crypto = server.engine.crypto_context_mut();
-                    crypto
-                        .compute_shared_secret(client_pub, buf)
-                        .map_err(Error::CryptoError)?;
+                    if let Err(error) = crypto.compute_shared_secret(client_pub, buf) {
+                        return Err(server.engine.refuse_key_share(error).into());
+                    }
+                    let crypto = server.engine.crypto_context_mut();
                     crypto.set_psk(psk);
                     crypto
                         .compute_ecdhe_psk_pre_master_secret()
@@ -1039,11 +1056,10 @@ impl State {
 
             // Compute shared secret
             let buf = Buf::new();
-            server
-                .engine
-                .crypto_context_mut()
-                .compute_shared_secret(client_pub, buf)
-                .map_err(Error::CryptoError)?;
+            let crypto = server.engine.crypto_context_mut();
+            if let Err(error) = crypto.compute_shared_secret(client_pub, buf) {
+                return Err(server.engine.refuse_key_share(error).into());
+            }
         }
 
         // The session hash is of all messages up to and including ClientKeyExchange (RFC 7627, section 3).
@@ -1162,7 +1178,7 @@ impl State {
         };
         if let Err(error) = verified {
             let is_raw = server.engine.crypto_context().peer_has_raw_public_key();
-            return refuse(server, proof_alert(&error, is_raw), error);
+            return server.engine.refuse(proof_alert(&error, is_raw), error);
         }
 
         debug!("Client CertificateVerify verified successfully");
@@ -1358,6 +1374,7 @@ impl State {
                 body.push(1); // level: warning
                 body.push(0); // description: close_notify
             })?;
+            server.engine.note_closed();
             return Ok(State::Closed);
         }
 
@@ -1368,13 +1385,6 @@ impl State {
             Err(error) => Err(error.into()),
         }
     }
-}
-
-/// End the handshake, and tell the client why.
-fn refuse<T>(server: &mut Server, alert: u8, error: impl Into<Error>) -> Result<T, InternalError> {
-    server.state = State::Closed;
-    server.engine.abort_with_alert(alert)?;
-    Err(error.into().into())
 }
 
 /// The server's cookie secret: drawn from the random source the first time, then kept.

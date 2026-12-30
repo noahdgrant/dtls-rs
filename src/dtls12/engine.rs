@@ -14,6 +14,7 @@ use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{ContentType, Dtls12CipherSuite, Handshake};
 use crate::dtls12::message::{HashAlgorithm, Header, MessageType, ProtocolVersion};
+use crate::failure::{self, ILLEGAL_PARAMETER};
 use crate::flight::Flight;
 use crate::queue::QueueTx;
 use crate::reassembly::{Fragment, Reassembly, Seen};
@@ -22,7 +23,7 @@ use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
 use crate::types::Sequence;
-use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
+use crate::{Config, CryptoError, Error, InternalError, Output, SecurityError, SeededRng};
 
 /// A server tells a client that its Finished does not fit the pre-shared key only when a whole number
 /// of these has passed since the ClientKeyExchange came. The resolver runs in between, and may take
@@ -33,7 +34,6 @@ const DECRYPT_ERROR_STEP: Duration = Duration::from_millis(100);
 
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
-const BAD_RECORD_MAC: u8 = 20;
 
 /// The flight of a server that is only a HelloVerifyRequest.
 const VERIFY_REQUEST_FLIGHT: u8 = 2;
@@ -117,9 +117,6 @@ pub struct Engine {
     /// Our last flight, to send it again.
     flight: Flight,
 
-    /// The rest of it goes once the queue has room.
-    waits_for_room: bool,
-
     /// When the last flight of a server goes. This wakes nobody.
     last_flight_ends: Timeout,
 
@@ -138,6 +135,21 @@ pub struct Engine {
 
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
+
+    /// The number of the last message that a state has taken.
+    answered: Option<u16>,
+
+    /// Whether this is a server that no ClientHello with its cookie has come to yet.
+    awaits_cookie: bool,
+
+    /// Whether a datagram with our ChangeCipherSpec has gone.
+    has_changed_cipher_spec: bool,
+
+    /// Whether we have sent close_notify.
+    has_closed: bool,
+
+    /// Whether the session is over. Nothing is read or sent by itself then.
+    has_ended: bool,
 
     /// Alerts of the peer that the application has not taken.
     alerts: AlertQueue,
@@ -165,6 +177,18 @@ fn failure_limit(suite: Dtls12CipherSuite) -> u64 {
         }
         _ => 1 << 36,
     }
+}
+
+/// Whether one of the records in a datagram of ours has this type.
+fn has_record_of(mut datagram: &[u8], kind: ContentType) -> bool {
+    while let Some((header, rest)) = datagram.split_first_chunk::<HEADER_LEN>() {
+        if header[0] == kind.as_u8() {
+            return true;
+        }
+        let len = usize::from(u16::from_be_bytes([header[11], header[12]]));
+        datagram = rest.get(len..).unwrap_or_default();
+    }
+    false
 }
 
 impl Engine {
@@ -205,13 +229,17 @@ impl Engine {
             next_handshake_seq_no: 0,
             transcript: Transcript::new(),
             flight: Flight::default(),
-            waits_for_room: false,
             last_flight_ends: Timeout::Disabled,
             timers,
             flight_dupe_timeout: Timeout::Disabled,
             release_app_data: false,
             close_notify_received: false,
             close_notify_reported: false,
+            answered: None,
+            awaits_cookie: false,
+            has_changed_cipher_spec: false,
+            has_closed: false,
+            has_ended: false,
             alerts: AlertQueue::default(),
             psk_lookup_began: None,
             decrypt_error_timeout: Timeout::Disabled,
@@ -220,6 +248,7 @@ impl Engine {
 
     pub fn set_client(&mut self, is_client: bool) {
         self.is_client = is_client;
+        self.awaits_cookie = !is_client && self.config.use_server_cookie();
         self.verify_requests = is_client.then(|| Reassembly::new(self.config.max_queue_rx_bytes()));
     }
 
@@ -327,10 +356,7 @@ impl Engine {
                     }
                     return Ok(false);
                 }
-                Err(error) => {
-                    self.end_after_forged_records();
-                    return Err(error);
-                }
+                Err(error) => return Err(error),
             }
         };
         let number = record.number;
@@ -402,20 +428,69 @@ impl Engine {
         }
     }
 
-    /// End the session, as more records failed to authenticate than it takes, and tell the peer (RFC
-    /// 6347, section 4.1.2.7).
-    fn end_after_forged_records(&mut self) {
+    /// End the session for this error, with the alert that belongs to it. The peer that ended the session
+    /// itself gets none, and neither does one that is silent.
+    pub fn fail(&mut self, error: Error) -> Error {
+        if matches!(error, Error::TransmitQueueFull) {
+            // There will be room again for what is left of our flight.
+            return error;
+        }
+        match failure::alert(&error, ProtocolVersion::DTLS1_2) {
+            Some(description) => self.end_session(description, error),
+            None => {
+                self.abort();
+                error
+            }
+        }
+    }
+
+    /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
+    /// The first error does so, and nothing after it takes its alert away.
+    fn end_session(&mut self, description: u8, error: Error) -> Error {
+        if self.has_ended {
+            return error;
+        }
+        if self.has_closed {
+            // The queue can have our close_notify.
+            self.end();
+            return error;
+        }
         self.abort();
-        self.records.stop_reading(1);
-        // A server that has not answered Finished yet sends in plaintext.
-        let epoch = u16::from(self.is_client || self.release_app_data);
+        // Once our ChangeCipherSpec has gone, the peer reads nothing else (RFC 5246, section 7.1). One that
+        // was still in the queue is lost.
+        let epoch = u16::from(self.has_changed_cipher_spec);
         let told = self.create_record(ContentType::Alert, epoch, |body| {
             body.push(2); // fatal
-            body.push(BAD_RECORD_MAC);
+            body.push(description);
         });
         if let Err(error) = told {
             debug!("No alert for the end of the session: {}", error);
         }
+        error
+    }
+
+    /// The same with the alert that the caller has chosen, for what a state returns.
+    pub fn refuse<T>(&mut self, alert: u8, error: impl Into<Error>) -> Result<T, InternalError> {
+        Err(self.end_session(alert, error.into()).into())
+    }
+
+    /// The key exchange cannot go on. A share that is no key is the fault of the peer (RFC 8422, section
+    /// 5.11), and the same error is of its certificate elsewhere.
+    pub fn refuse_key_share(&mut self, error: CryptoError) -> Error {
+        match error {
+            CryptoError::InvalidPublicKey(_) => self.end_session(ILLEGAL_PARAMETER, error.into()),
+            _ => error.into(),
+        }
+    }
+
+    /// Whether the session is over, as [`Self::abort`] or an error has ended it.
+    pub fn has_ended(&self) -> bool {
+        self.has_ended
+    }
+
+    /// Our close_notify is the last that we send.
+    pub fn note_closed(&mut self) {
+        self.has_closed = true;
     }
 
     fn take_alert(&mut self, epoch: u16, content: &[u8]) -> Result<(), Error> {
@@ -454,6 +529,32 @@ impl Engine {
         self.take_fragments(number, content, now)
     }
 
+    /// A server that has not accepted a cookie keeps no state for a client (RFC 6347, section 4.2.1), so a
+    /// ClientHello that is neither awaited nor the last one again begins anew. False if it is to be dropped.
+    fn begin_with_hello(&mut self, fragment: &Fragment<'_>) -> bool {
+        let is_hello = fragment.kind == MessageType::ClientHello.as_u8();
+        if is_hello && fragment.seq == u16::MAX {
+            // Our answer has the same number, and nothing can follow it.
+            return false;
+        }
+        let is_repeated = self.answered == Some(fragment.seq);
+        let is_other = !is_repeated && !self.handshakes.awaits(fragment.seq);
+        if is_hello && fragment.is_sound() && fragment.offset == 0 && is_other {
+            self.answered = None;
+            self.continue_after_verify_requests(fragment.seq);
+        }
+        true
+    }
+
+    /// The client has shown a cookie, now or before this server was made.
+    pub fn stop_awaiting_cookie(&mut self) {
+        self.awaits_cookie = false;
+    }
+
+    pub fn awaits_cookie(&self) -> bool {
+        self.awaits_cookie
+    }
+
     /// The next record is the answer to the ClientHello that has come, so it has its number (RFC 6347,
     /// section 4.2.1).
     pub fn answer_client_hello(&mut self) {
@@ -489,6 +590,9 @@ impl Engine {
         }
         if self.is_client && msg_type == MessageType::HelloVerifyRequest && epoch == 0 {
             return self.take_verify_request(number.sequence_number, fragment);
+        }
+        if self.awaits_cookie && !self.begin_with_hello(fragment) {
+            return Ok(());
         }
         let is_awaited = self.handshakes.awaits(fragment.seq);
         match self.handshakes.insert(epoch, fragment)? {
@@ -689,6 +793,7 @@ impl Engine {
             .queue_tx
             .pop_front()
             .expect("queue front checked above");
+        self.has_changed_cipher_spec |= has_record_of(&p, ContentType::ChangeCipherSpec);
         let len = p.len();
         buf[..len].copy_from_slice(&p);
 
@@ -696,8 +801,8 @@ impl Engine {
     }
 
     fn poll_timeout(&self, now: Instant) -> Instant {
-        if self.waits_for_room && self.flight.is_due() {
-            // The queue is empty now.
+        if self.flight.is_due() {
+            // It waits for room, and the queue is empty now.
             return now;
         }
         [self.flight_dupe_timeout, self.decrypt_error_timeout]
@@ -808,16 +913,14 @@ impl Engine {
     /// The states call this once they wait for the peer. It is not left to [`Self::poll_output`], as that
     /// cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
-        let result = self.queue_tx.send(
+        self.queue_tx.send(
             &mut self.flight,
             &mut self.records,
             &self.config,
             &mut self.rng,
             &mut self.buffers_free,
             &mut |_, _| {},
-        );
-        self.waits_for_room = result == Err(Error::TransmitQueueFull);
-        result
+        )
     }
 
     /// Whether the awaited handshake message is whole, whatever its type.
@@ -872,6 +975,7 @@ impl Engine {
             }
         };
 
+        self.answered = Some(handshake.header.message_seq);
         *body = self.handshakes.accept().body;
         // As if it had come in one fragment (RFC 6347, section 4.2.6).
         self.transcript.add(&handshake.header.to_bytes());
@@ -1048,23 +1152,18 @@ impl Engine {
     /// disable timers so that no further packets are emitted.
     pub fn abort(&mut self) {
         self.queue_tx.clear();
+        self.end();
+    }
+
+    /// The session is over, and nothing goes any more but what is in the queue.
+    fn end(&mut self) {
+        self.has_ended = true;
         self.end_last_flight();
         self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
     }
 
-    /// Abort the connection, and tell the peer why with a fatal alert.
-    ///
-    /// Only before our ChangeCipherSpec, as the alert goes in epoch 0.
-    pub fn abort_with_alert(&mut self, description: u8) -> Result<(), Error> {
-        self.abort();
-        self.create_record(ContentType::Alert, 0, |body| {
-            body.push(2); // fatal
-            body.push(description);
-        })
-    }
-
-    /// The same for a client that does not have DTLS 1.2, but this version.
+    /// End the handshake with a client that does not have DTLS 1.2, but this version.
     pub fn abort_with_version(&mut self, version: ProtocolVersion) {
         self.abort();
         let alert = refuse_version(version, self.records.next_plain());
@@ -1598,6 +1697,23 @@ mod tests {
         assert_eq!(deadline, emitted_at + engine.timers.rto());
         repeat_finished(&mut engine);
         assert_eq!(poll_packets(&mut engine, emitted_at), (0, deadline));
+    }
+
+    /// Without a number for its ChangeCipherSpec, the peer cannot read the rest (RFC 6347, section 4.1).
+    #[test]
+    fn a_flight_that_has_never_gone_is_not_lost() {
+        let config = |max_queue_tx| {
+            let config = Config::builder().max_queue_tx(max_queue_tx).build();
+            Arc::new(config.expect("valid config"))
+        };
+        let mut engine = Engine::new(config(0), AuthMode::Psk);
+        engine.records.answer_as(1 << 48);
+        engine.flight_begin(6);
+        engine.create_change_cipher_spec();
+        assert_eq!(engine.send_flight(), Err(Error::TransmitQueueFull));
+        engine.config = config(10);
+        let exhausted = CryptoError::SendSequenceNumberExhausted { epoch: 0 };
+        assert_eq!(engine.flight_resend("a test"), Err(exhausted.into()));
     }
 
     #[test]

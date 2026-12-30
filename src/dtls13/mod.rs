@@ -31,7 +31,6 @@ pub mod message;
 
 mod client;
 mod engine;
-mod failure;
 mod server;
 
 pub use client::Client;

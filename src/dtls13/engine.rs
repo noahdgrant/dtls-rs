@@ -6,7 +6,6 @@ use core::time::Duration;
 
 use arrayvec::ArrayVec;
 
-use super::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool, ToBuf};
@@ -23,6 +22,7 @@ use crate::dtls13::message::KeyUpdateRequest;
 use crate::dtls13::message::MessageType;
 use crate::dtls13::message::ProtocolVersion;
 use crate::dtls13::message::Sequence;
+use crate::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
 use crate::flight::{Flight, Sent};
 use crate::queue::QueueTx;
 use crate::reassembly::{Fragment, Reassembly, Seen};
@@ -533,7 +533,7 @@ impl Engine {
         if goes_on {
             return error;
         }
-        match failure::alert(&error) {
+        match failure::alert(&error, ProtocolVersion::DTLS1_3) {
             Some(description) => self.end_session(description, error),
             None => {
                 self.abort();

@@ -287,7 +287,7 @@ impl<'a> Fragment<'a> {
     }
 
     /// Whether it can be of a message: it is inside of it, and has some of it if there is some.
-    fn is_sound(&self) -> bool {
+    pub fn is_sound(&self) -> bool {
         // A ClientHello without a body is none, and it must not look like the start of a handshake.
         let may_be_empty = self.total == 0 && self.kind != CLIENT_HELLO;
         self.end() <= self.total && (!self.bytes.is_empty() || may_be_empty)

@@ -149,6 +149,8 @@ pub struct Session {
     pub seq: [u64; 2],
     /// The records of dtls-rs that were read.
     pub received: Vec<Vec<u8>>,
+    /// The record that was held back.
+    pub held: Vec<u8>,
     /// What protects what we send, and what dtls-rs sends.
     keys: Option<[Protection; 2]>,
 }
@@ -172,6 +174,7 @@ impl Session {
             arrived: Vec::new(),
             seq: [0; 2],
             received: Vec::new(),
+            held: Vec::new(),
             keys: None,
         }
     }
@@ -390,6 +393,10 @@ impl Session {
             self.subject.give(&datagram.concat());
             return;
         }
+        if self.peer.held_back == Some(kind) {
+            self.held = self.record(HANDSHAKE, epoch, &message);
+            return;
+        }
         for part in self.peer.cut(&message) {
             self.give(HANDSHAKE, epoch, &part);
         }
@@ -424,6 +431,19 @@ impl Session {
         sealed
             .map(|record| theirs.open(record).expect("a record of dtls-rs"))
             .collect()
+    }
+
+    /// The alerts of dtls-rs so far, each with the epoch that it came in.
+    pub fn alerts(&mut self) -> Vec<(u16, Vec<u8>)> {
+        self.received.append(&mut self.arrived);
+        self.received.extend(records(&self.subject.take()));
+        let alerts = self.received.iter().filter(|record| record[0] == ALERT);
+        let content = |record: &Vec<u8>| match (record[4], &self.keys) {
+            (0, _) => (0, record[RECORD_HEADER..].to_vec()),
+            (_, Some([_, theirs])) => (1, theirs.open(record).expect("a record of dtls-rs")),
+            (_, None) => panic!("an alert under keys that the peer does not have"),
+        };
+        alerts.map(content).collect()
     }
 
     /// The next handshake message of dtls-rs, which then counts, or nothing if it sent no more.

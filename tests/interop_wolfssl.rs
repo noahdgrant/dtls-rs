@@ -213,3 +213,10 @@ fn an_acknowledgement_names_an_earlier_server_hello() {
 fn a_client_gets_through_with_more_than_one_verify_request() {
     interop::verify_requests::complete(new_peer);
 }
+
+#[test]
+#[cfg(feature = "rust-crypto")]
+fn it_is_told_why_the_handshake_ends() {
+    // FATAL_ERROR: a fatal alert has come.
+    interop::alerts::peer_is_told(new_peer, "Error(-313)");
+}

@@ -212,6 +212,8 @@ pub struct Peer {
     pub without_messages: Vec<u8>,
     /// The message that comes with a number too high, as if there was another before it.
     pub gap_before: Option<u8>,
+    /// The message whose record goes nowhere but into the session, for the test to send.
+    pub held_back: Option<u8>,
     /// Whether each message comes in three parts. The last one comes before the one in the middle.
     pub in_parts: bool,
     /// Whether a byte that is no message follows each message in its record.
@@ -244,6 +246,7 @@ impl Peer {
             requested: Vec::new(),
             without_messages: Vec::new(),
             gap_before: None,
+            held_back: None,
             in_parts: false,
             is_followed: false,
             without_ack: false,
