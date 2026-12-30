@@ -1324,6 +1324,14 @@ fn the_last_flight_goes_again_after_our_close() {
                 let count = session.opened().len();
                 assert!(!session.subject.dtls.is_closed());
 
+                // Until then it takes no more data from the application, and gives it none that the peer
+                // sent after its own close_notify.
+                let more = session.subject.dtls.send_application_data(b"more");
+                assert_eq!(more, Err(Error::ConnectionClosed));
+                session.give(APPLICATION_DATA, DATA_EPOCH, b"from the peer");
+                let came = usize::from(!closes_first);
+                assert_eq!(session.subject.data.len(), came);
+
                 if has_ack && !closes_first {
                     session.acknowledge_flight();
                 }

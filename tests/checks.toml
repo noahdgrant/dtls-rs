@@ -5461,6 +5461,18 @@ code = 'self.stop_timer_after_close();'
 broken = '{}'
 
 [[check]]
+name = "13-last-flight-closed/data"
+what = "One that has closed takes more data from the application"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_after_our_close"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'pub fn send_application_data('
+code = 'self.state == State::HalfClosedLocal'
+broken = 'false'
+
+[[check]]
 name = "13-last-flight-closed/over"
 what = "A session is over before the last flight has gone for the last time"
 rfc = "RFC 9147, section 5.8.1"
