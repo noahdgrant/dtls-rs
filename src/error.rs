@@ -488,12 +488,14 @@ pub enum SecurityError {
     UnaskedExtension(u16),
     /// No mutually acceptable cipher suite was found.
     NoMutuallyAcceptableCipherSuite,
-    /// A DTLS 1.3 ClientHello did not use the required DTLS 1.2 legacy version.
-    ClientHelloLegacyVersionNotDtls12,
     /// A DTLS 1.3 ClientHello did not contain a recognized DTLS 1.3 version.
     ClientHelloMissingDtls13SupportedVersions,
-    /// A ClientHello did not offer null compression.
+    /// A DTLS 1.3 ClientHello has more or less than null compression.
     ClientHelloMustOfferNullCompression,
+    /// A DTLS 1.3 ClientHello lacks an extension that it has to have. This is its type.
+    ClientHelloMissingExtension(u16),
+    /// A DTLS 1.3 ClientHello has a key share of a group that is not among its groups.
+    KeyShareOfUnlistedGroup(NamedGroup),
     /// The ClientHello cookie did not match the expected cookie.
     InvalidCookieInClientHello,
     /// A DTLS 1.3 ClientHello carried a non-empty legacy_cookie field.
@@ -1234,14 +1236,20 @@ impl fmt::Display for SecurityError {
             Self::NoMutuallyAcceptableCipherSuite => {
                 write!(f, "no mutually acceptable cipher suite")
             }
-            Self::ClientHelloLegacyVersionNotDtls12 => {
-                write!(f, "ClientHello legacy_version must be DTLS 1.2")
-            }
             Self::ClientHelloMissingDtls13SupportedVersions => {
                 write!(f, "ClientHello missing DTLS 1.3 supported_versions")
             }
             Self::ClientHelloMustOfferNullCompression => {
-                write!(f, "ClientHello must offer null compression")
+                write!(f, "ClientHello must offer null compression and no other")
+            }
+            Self::ClientHelloMissingExtension(kind) => {
+                write!(f, "ClientHello lacks extension {kind}")
+            }
+            Self::KeyShareOfUnlistedGroup(group) => {
+                write!(
+                    f,
+                    "ClientHello has a key share of a group that it does not list: {group:?}"
+                )
             }
             Self::InvalidCookieInClientHello => write!(f, "invalid cookie in ClientHello"),
             Self::InvalidLegacyCookieInClientHello => {

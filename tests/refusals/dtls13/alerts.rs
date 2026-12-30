@@ -52,9 +52,6 @@ fn assert_told(mut session: Session, epoch: u16, description: u8, why: &str) {
     assert!(session.subject.dtls.is_closed(), "{why}");
 }
 
-/// The hello of a server, and of a client, up to its session ID, which is empty in both.
-const RANDOM_END: usize = 34;
-
 fn client_with(config: ConfigBuilder, peer: Peer) -> Session {
     Session::accept(peer, subject(config, true))
 }
@@ -267,21 +264,70 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
         peer
     };
     let hello = Part::Message(CLIENT_HELLO);
-    let mut old = honest();
-    old.version = 0xfeff; // DTLS 1.0
+    // Behind the random are an empty session ID, an empty cookie, the suite, and one compression method.
+    const SUITE: usize = RANDOM_END + 4;
+    const COMPRESSION: usize = SUITE + 2;
+    let compressed = |methods: &'static [u8]| {
+        honest().alter(hello, move |body: &mut Vec<u8>| {
+            body.splice(COMPRESSION..COMPRESSION + 2, with_len::<1>(methods));
+        })
+    };
+    let with_suite =
+        |suite: [u8; 2]| move |body: &mut Vec<u8>| body[SUITE..COMPRESSION].copy_from_slice(&suite);
+    let another_group = |body: &mut Vec<u8>| {
+        let groups = [SUPPORTED_GROUPS.to_be_bytes(), [0, 4], [0, 2]].concat();
+        let mut places = body.windows(groups.len());
+        let at = places.position(|bytes| bytes == groups).expect("groups");
+        body[at + groups.len() + 1] += 1;
+    };
+    let of_an_unlisted_group = honest().alter(hello, another_group);
     let legacy_cookie = |body: &mut Vec<u8>| {
         body[RANDOM_END + 1] = 1;
         body.insert(RANDOM_END + 2, 7);
     };
-    // The group is one that the server does not have, so it asks for its own, and gets the same again.
-    let of_another_group = |body: &mut Vec<u8>| {
-        let share = [&SECP256R1.to_be_bytes()[..], &[0, 65]].concat();
-        let mut places = body.windows(share.len());
-        let at = places.position(|bytes| bytes == share).expect("share");
-        body[at + 1] = 0xee;
-    };
     for (peer, alert, why) in [
-        (old, PROTOCOL_VERSION, "DTLS 1.0"),
+        (
+            without(&[SUPPORTED_VERSIONS]).alter(hello, with_suite([0xc0, 0x2b])),
+            PROTOCOL_VERSION,
+            "a hello of DTLS 1.2",
+        ),
+        (
+            honest().alter(hello, with_suite([0x13, 0xee])),
+            HANDSHAKE_FAILURE,
+            "only a suite that nobody knows",
+        ),
+        (
+            honest().alter(hello, with_suite([0xc0, 0x2b])),
+            HANDSHAKE_FAILURE,
+            "only a suite of DTLS 1.2",
+        ),
+        (compressed(&[1]), ILLEGAL_PARAMETER, "compression"),
+        (
+            compressed(&[0, 1]),
+            ILLEGAL_PARAMETER,
+            "compression or none",
+        ),
+        (
+            compressed(&[0, 0]),
+            ILLEGAL_PARAMETER,
+            "no compression twice",
+        ),
+        (compressed(&[]), ILLEGAL_PARAMETER, "no list of compression"),
+        (
+            without(&[SIGNATURE_ALGORITHMS]),
+            MISSING_EXTENSION,
+            "no signature algorithms",
+        ),
+        (
+            without(&[SUPPORTED_GROUPS]),
+            MISSING_EXTENSION,
+            "a key share, but no groups",
+        ),
+        (
+            of_an_unlisted_group,
+            ILLEGAL_PARAMETER,
+            "a key share of a group that is not listed",
+        ),
         (
             without(&[SUPPORTED_VERSIONS]),
             PROTOCOL_VERSION,
@@ -297,13 +343,9 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
             ILLEGAL_PARAMETER,
             "a cookie of DTLS 1.2",
         ),
+        (without(&[KEY_SHARE]), MISSING_EXTENSION, "no key share"),
         (
-            without(&[KEY_SHARE]),
-            MISSING_EXTENSION,
-            "no key share after a retry",
-        ),
-        (
-            honest().alter(hello, of_another_group),
+            honest().alter(hello, key_share_of_no_known_group),
             ILLEGAL_PARAMETER,
             "another group after a retry",
         ),
@@ -625,6 +667,27 @@ fn a_fatal_alert_gets_no_answer_and_closes_the_session() {
         assert!(session.subject.data.is_empty());
         assert!(session.subject.take().is_empty());
         assert!(session.subject.dtls.is_closed());
+    }
+}
+
+/// RFC 9147, section 4.5.2: a ClientHello without a cipher suite, or with half of one, cannot be read.
+#[test]
+fn a_hello_whose_list_of_suites_cannot_be_read_is_dropped() {
+    for suites in [&[][..], &[0x13, 1, 0x13]] {
+        let mut hello = DTLS_1_2.to_be_bytes().to_vec();
+        hello.extend([7; 32]);
+        hello.extend([0, 0]); // no session ID, and no cookie
+        hello.extend(with_len::<2>(suites));
+        hello.extend([1, 0]); // no compression
+        hello.extend(with_len::<2>(&[0, 43, 0, 3, 2, 0xfe, 0xfc]));
+        let mut peer = honest();
+        let forged = record(HANDSHAKE, 0, 90, &message(CLIENT_HELLO, 0, &hello));
+        peer.forged = vec![(Part::Message(CLIENT_HELLO), forged)];
+        let mut session = server(peer);
+        session.opened();
+        assert_eq!(session.subject.error, None, "{suites:?}");
+        assert!(session.subject.connected, "{suites:?}");
+        assert_eq!(session.alerts, [], "{suites:?}");
     }
 }
 

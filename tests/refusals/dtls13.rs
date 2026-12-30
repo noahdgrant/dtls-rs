@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
-    AuthenticationFailureLimit, CipherSuiteChangedAfterRetry, FatalAlert, RecordOverflow,
-    SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
+    AuthenticationFailureLimit, CannotSendSecondHelloRetryRequest, CipherSuiteChangedAfterRetry,
+    FatalAlert, RecordOverflow, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
@@ -333,10 +333,6 @@ fn neither_side_connects_when_a_number_is_left_out() {
 
 #[test]
 fn neither_side_takes_another_version_or_compression() {
-    let mut version = honest();
-    version.version = 0xfeff; // DTLS 1.0
-    assert_refused(&server(version));
-
     for start in [client, server] {
         let mut without_versions = honest();
         without_versions.without_extensions = vec![SUPPORTED_VERSIONS];
@@ -344,8 +340,7 @@ fn neither_side_takes_another_version_or_compression() {
 
         let mut compression = honest();
         compression.compression = 1;
-        // A server drops this hello, as one that it cannot read.
-        assert!(!start(compression).subject.connected);
+        assert_refused(&start(compression));
     }
 }
 
@@ -360,6 +355,42 @@ fn a_client_ignores_the_legacy_version() {
             let error = &session.subject.error;
             assert!(session.subject.connected, "{version:#x}: {error:?}");
         }
+    }
+}
+
+/// RFC 8446, section 4.2.1. An automatic server does not take it for DTLS 1.2 either.
+#[test]
+fn a_server_ignores_the_legacy_version() {
+    let automatic = |peer| {
+        let now = Instant::now();
+        let config = Arc::new(config().build().expect("config"));
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let server = Dtls::new_auto(config, certificate, now);
+        Session::connect(peer, Subject::new(server, false, now))
+    };
+    for start in [server, server_with_cookie, automatic] {
+        for version in [0xfeff, 0xfefc, 0x0303, 0] {
+            let mut peer = honest();
+            peer.version = version;
+            let session = start(peer);
+            let error = &session.subject.error;
+            assert!(session.subject.connected, "{version:#x}: {error:?}");
+        }
+    }
+}
+
+/// RFC 8446, sections 4.1.2 and 9.3.
+#[test]
+fn a_server_ignores_the_suites_that_it_does_not_know() {
+    // Behind the random, an empty session ID and an empty cookie.
+    let more_suites = |body: &mut Vec<u8>| {
+        let suites = [0x0a, 0x0a, 0xc0, 0x2b, 0x13, 0x01, 0x13, 0xee];
+        body.splice(36..40, with_len::<2>(&suites));
+    };
+    for start in [server, server_with_cookie] {
+        let session = start(honest().alter(Part::Message(CLIENT_HELLO), more_suites));
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
     }
 }
 
@@ -553,11 +584,36 @@ fn the_messages_are_hashed_until_the_handshake_is_complete() {
 }
 
 /// It asks for a key share, and the client leaves it out again.
+/// The hello of a server, and of a client, up to its session ID, which is empty in both.
+const RANDOM_END: usize = 34;
+
+/// The ClientHello lists a group that nobody knows beside P-256, and its key share is of that one.
+fn key_share_of_no_known_group(body: &mut Vec<u8>) {
+    const OF_NOBODY: [u8; 2] = [0, 0xee];
+    let place = |body: &[u8], what: &[u8]| {
+        let mut places = body.windows(what.len());
+        places.position(|bytes| bytes == what).expect("extension")
+    };
+    let share = place(body, &[SECP256R1.to_be_bytes(), [0, 65]].concat());
+    body[share..share + 2].copy_from_slice(&OF_NOBODY);
+    let listed = [SUPPORTED_GROUPS.to_be_bytes(), [0, 4], [0, 2]].concat();
+    let groups = place(body, &listed);
+    body[groups + 3] += 2;
+    body[groups + 5] += 2;
+    body.splice(groups + 8..groups + 8, OF_NOBODY);
+    // Behind the random are two empty fields, one suite and one compression method.
+    let len = RANDOM_END + 8;
+    let extensions = (body.len() - len - 2) as u16;
+    body[len..len + 2].copy_from_slice(&extensions.to_be_bytes());
+}
+
 #[test]
 fn a_server_asks_for_another_hello_only_once() {
-    let mut peer = honest();
-    peer.without_extensions = vec![KEY_SHARE];
-    assert_refused(&server(peer));
+    let hello = Part::Message(CLIENT_HELLO);
+    let session = server(honest().alter(hello, key_share_of_no_known_group));
+    let error = Some(Error::SecurityError(CannotSendSecondHelloRetryRequest));
+    assert_eq!(session.subject.error, error);
+    assert_refused(&session);
 }
 
 #[test]

@@ -1393,7 +1393,7 @@ mod test {
                                     .map(|id| (*id).into())
                                     .collect()
                             } else {
-                                dtls13::message::ClientHello::parse_allow_unknown_suites(body, 0)
+                                dtls13::message::ClientHello::parse(body, 0)
                                     .expect("parse DTLS 1.3 or hybrid ClientHello")
                                     .1
                                     .srtp_profiles()
@@ -1591,14 +1591,6 @@ mod test {
         body
     }
 
-    fn dtls13_ch_body_with_extension(extension_type: u16, extension_data: &[u8]) -> Vec<u8> {
-        let mut extensions = Vec::new();
-        extensions.extend_from_slice(&extension_type.to_be_bytes());
-        extensions.extend_from_slice(&(extension_data.len() as u16).to_be_bytes());
-        extensions.extend_from_slice(extension_data);
-        dtls13_ch_body_with_extensions(&extensions)
-    }
-
     fn dtls13_ch_body_with_extensions(extensions: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0xFE, 0xFD]); // legacy_version
@@ -1782,6 +1774,8 @@ mod test {
         ));
     }
 
+    const SIGNATURE_ALGORITHMS: [u8; 8] = [0, 0x0D, 0, 4, 0, 2, 4, 3];
+
     #[test]
     fn dtls13_server_accepts_distinct_supported_key_shares_before_cookie_hrr() {
         let supported_versions = [
@@ -1814,6 +1808,7 @@ mod test {
         extensions.extend_from_slice(&0x0033u16.to_be_bytes()); // key_share
         extensions.extend_from_slice(&(key_share.len() as u16).to_be_bytes());
         extensions.extend_from_slice(&key_share);
+        extensions.extend_from_slice(&SIGNATURE_ALGORITHMS);
 
         let body = dtls13_ch_body_with_extensions(&extensions);
         let len = body.len() as u32;
@@ -1835,7 +1830,12 @@ mod test {
             0xFE, 0xFD, // DTLS 1.2.
             0xFE, 0xFF, // DTLS 1.0.
         ];
-        let body = dtls13_ch_body_with_extension(0x002B, &supported_versions);
+        let mut extensions = vec![0, 0x2B, 0, supported_versions.len() as u8];
+        extensions.extend_from_slice(&supported_versions);
+        extensions.extend_from_slice(&[0, 0x0A, 0, 4, 0, 2, 0, 23]); // supported_groups: secp256r1
+        extensions.extend_from_slice(&[0, 0x33, 0, 2, 0, 0]); // key_share: none yet
+        extensions.extend_from_slice(&SIGNATURE_ALGORITHMS);
+        let body = dtls13_ch_body_with_extensions(&extensions);
         let len = body.len() as u32;
         let hs = make_handshake(0x01, len, 0, len, &body);
         let pkt = make_record(0x16, &hs);

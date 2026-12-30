@@ -945,7 +945,7 @@ impl Engine {
         wanted: MessageType,
         body: &mut Buf,
     ) -> Result<Option<Handshake>, Error> {
-        self.take_handshake(wanted, body, false, true)
+        self.take_handshake(wanted, body, true)
     }
 
     /// Like [`Self::next_handshake`], for a hello. The caller adds it to the transcript once it accepts it.
@@ -954,16 +954,7 @@ impl Engine {
         wanted: MessageType,
         body: &mut Buf,
     ) -> Result<Option<Handshake>, Error> {
-        self.take_handshake(wanted, body, false, false)
-    }
-
-    /// Like [`Self::next_hello`], for a ClientHello that may be for DTLS 1.2: also if we have none of its
-    /// cipher suites.
-    pub(crate) fn next_client_hello_for_auto_sense(
-        &mut self,
-        body: &mut Buf,
-    ) -> Result<Option<Handshake>, Error> {
-        self.take_handshake(MessageType::ClientHello, body, true, false)
+        self.take_handshake(wanted, body, false)
     }
 
     /// Like [`Self::next_handshake`], for a message after the handshake. No transcript has it, and another
@@ -976,14 +967,13 @@ impl Engine {
         if !self.has_complete_handshake(wanted) {
             return Ok(None);
         }
-        self.take_handshake(wanted, body, false, false)
+        self.take_handshake(wanted, body, false)
     }
 
     fn take_handshake(
         &mut self,
         wanted: MessageType,
         body: &mut Buf,
-        any_cipher_suites: bool,
         in_transcript: bool,
     ) -> Result<Option<Handshake>, Error> {
         let Some(message) = self.handshakes.peek() else {
@@ -996,13 +986,8 @@ impl Engine {
                 UnexpectedMessageError::HandshakeOutOfOrder,
             ));
         }
-        let handshake = Handshake::from_body(
-            msg_type,
-            message.seq,
-            &message.body,
-            self.cipher_suite,
-            any_cipher_suites,
-        );
+        let handshake =
+            Handshake::from_body(msg_type, message.seq, &message.body, self.cipher_suite);
         let handshake = match handshake {
             Ok(handshake) => handshake,
             Err(_) if self.peer_encryption_enabled => {

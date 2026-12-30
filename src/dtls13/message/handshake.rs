@@ -113,17 +113,14 @@ impl Handshake {
     /// this refuses can be dropped as if it never came: no state and no transcript knows of it. What a
     /// message says is for the states.
     ///
-    /// `any_cipher_suites` takes a ClientHello also if we have none of its cipher suites.
     #[allow(private_interfaces)]
     pub fn from_body(
         msg_type: MessageType,
         message_seq: u16,
         body: &[u8],
         cipher_suite: Option<Dtls13CipherSuite>,
-        any_cipher_suites: bool,
     ) -> Result<Handshake, crate::InternalError> {
-        let (rest, parsed) =
-            Body::parse_with_options(body, 0, msg_type, cipher_suite, any_cipher_suites)?;
+        let (rest, parsed) = Body::parse(body, 0, msg_type, cipher_suite)?;
         if !rest.is_empty() && msg_type.rejects_trailing_body_bytes() {
             debug!("{msg_type:?} with {} bytes after its end", rest.len());
             return Err(crate::InternalError::parse_incomplete());
@@ -250,30 +247,15 @@ impl Default for Body {
 }
 
 impl Body {
-    #[cfg(test)]
     pub fn parse(
         input: &[u8],
         base_offset: usize,
         m: MessageType,
         c: Option<Dtls13CipherSuite>,
     ) -> IResult<&[u8], Body> {
-        Self::parse_with_options(input, base_offset, m, c, false)
-    }
-
-    fn parse_with_options(
-        input: &[u8],
-        base_offset: usize,
-        m: MessageType,
-        c: Option<Dtls13CipherSuite>,
-        allow_unknown_client_hello_suites: bool,
-    ) -> IResult<&[u8], Body> {
         match m {
             MessageType::ClientHello => {
-                let (input, client_hello) = if allow_unknown_client_hello_suites {
-                    ClientHello::parse_allow_unknown_suites(input, base_offset)?
-                } else {
-                    ClientHello::parse(input, base_offset)?
-                };
+                let (input, client_hello) = ClientHello::parse(input, base_offset)?;
                 Ok((input, Body::ClientHello(client_hello)))
             }
             MessageType::ServerHello => {
@@ -407,7 +389,7 @@ mod tests {
                 _ => {}
             }
         }
-        let whole = Handshake::from_body(kind, 0, body, None, false);
+        let whole = Handshake::from_body(kind, 0, body, None);
         assert_eq!(whole.is_ok(), accepted, "{kind:?}: {body:02x?}");
     }
 
@@ -635,7 +617,7 @@ mod tests {
         ] {
             let read = |body: &[u8]| {
                 let suite = Some(Dtls13CipherSuite::AES_128_GCM_SHA256);
-                Handshake::from_body(kind, 0, body, suite, false).is_ok()
+                Handshake::from_body(kind, 0, body, suite).is_ok()
             };
             assert!(read(body), "{kind:?}");
             assert_eq!(read(&[body, &[0]].concat()), may_have_more, "{kind:?}");
@@ -683,7 +665,7 @@ mod tests {
                     let share = &hello.key_share().expect("retained key share").entries[0];
                     assert_eq!(share.key_exchange(&source), &[7]);
                 }
-                let whole = Handshake::from_body(MessageType::ClientHello, 0, &body, None, false);
+                let whole = Handshake::from_body(MessageType::ClientHello, 0, &body, None);
                 assert_eq!(whole.is_ok(), accepted, "extension {kind}");
             }
         }

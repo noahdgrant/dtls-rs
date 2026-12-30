@@ -11,7 +11,7 @@ use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
 use crate::buffer::Buf;
-use crate::util::{many0, many1};
+use crate::util::many0;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -20,7 +20,8 @@ pub struct ClientHello {
     pub legacy_session_id: SessionId,
     pub legacy_cookie: Cookie,
     pub cipher_suites: ArrayVec<Dtls13CipherSuite, 3>,
-    pub legacy_compression_methods: ArrayVec<CompressionMethod, 1>,
+    /// Of the peer only the first two, which is enough to see whether there is just one.
+    pub legacy_compression_methods: ArrayVec<CompressionMethod, 2>,
     pub extensions: ArrayVec<Extension, 8>,
     // Receive-side values; outbound serialization uses the raw extensions above.
     parsed_extensions: ParsedExtensions,
@@ -41,7 +42,7 @@ impl ClientHello {
         legacy_session_id: SessionId,
         legacy_cookie: Cookie,
         cipher_suites: ArrayVec<Dtls13CipherSuite, 3>,
-        legacy_compression_methods: ArrayVec<CompressionMethod, 1>,
+        legacy_compression_methods: ArrayVec<CompressionMethod, 2>,
     ) -> Self {
         ClientHello {
             legacy_version,
@@ -56,21 +57,6 @@ impl ClientHello {
     }
 
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], ClientHello> {
-        Self::parse_with_options(input, base_offset, false)
-    }
-
-    pub(crate) fn parse_allow_unknown_suites(
-        input: &[u8],
-        base_offset: usize,
-    ) -> IResult<&[u8], ClientHello> {
-        Self::parse_with_options(input, base_offset, true)
-    }
-
-    fn parse_with_options(
-        input: &[u8],
-        base_offset: usize,
-        allow_unknown_suites: bool,
-    ) -> IResult<&[u8], ClientHello> {
         let original_input = input;
         let (input, legacy_version) = ProtocolVersion::parse(input)?;
         let (input, random) = Random::parse(input)?;
@@ -81,21 +67,18 @@ impl ClientHello {
             return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
         }
         let (input, input_cipher) = take(cipher_suites_len)(input)?;
-        let (rest, cipher_suites) = if allow_unknown_suites {
-            many0(Dtls13CipherSuite::parse, Dtls13CipherSuite::is_supported)(input_cipher)?
-        } else {
-            many1(Dtls13CipherSuite::parse, Dtls13CipherSuite::is_supported)(input_cipher)?
-        };
+        // There may be none that we know, as in a hello of DTLS 1.2.
+        let (rest, cipher_suites) =
+            many0(Dtls13CipherSuite::parse, Dtls13CipherSuite::is_supported)(input_cipher)?;
         if !rest.is_empty() {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
         let (input, compression_methods_len) = be_u8(input)?;
         let (input, input_compression) = take(compression_methods_len)(input)?;
-        let (rest, legacy_compression_methods) =
-            many1(CompressionMethod::parse, CompressionMethod::is_supported)(input_compression)?;
-        if !rest.is_empty() {
-            return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
-        }
+        let methods = input_compression.iter().take(2);
+        let legacy_compression_methods = methods
+            .map(|method| CompressionMethod::from_u8(*method))
+            .collect();
 
         let consumed = input.as_ptr() as usize - original_input.as_ptr() as usize;
         let extensions_base_offset = base_offset + consumed;
@@ -307,33 +290,24 @@ mod tests {
         // the DTLS 1.3 suite filter, but the ClientHello is structurally valid.
         message[40..44].copy_from_slice(&[0xC0, 0x2B, 0xC0, 0x2C]);
 
-        let (rest, parsed) = ClientHello::parse_allow_unknown_suites(&message, 0).unwrap();
+        let (rest, parsed) = ClientHello::parse(&message, 0).unwrap();
 
         assert!(rest.is_empty());
         assert!(parsed.cipher_suites.is_empty());
     }
 
     #[test]
-    fn dtls12_only_cipher_suites_are_rejected_by_normal_parse() {
-        let mut message = MESSAGE.to_vec();
-        message[40..44].copy_from_slice(&[0xC0, 0x2B, 0xC0, 0x2C]);
-
-        assert!(ClientHello::parse(&message, 0).is_err());
-    }
-
-    #[test]
-    fn empty_cipher_suites_is_malformed_in_both_modes() {
+    fn empty_cipher_suites_is_malformed() {
         let mut message = Vec::new();
         message.extend_from_slice(&MESSAGE[..38]);
         message.extend_from_slice(&[0x00, 0x00]);
         message.extend_from_slice(&MESSAGE[44..]);
 
         assert!(ClientHello::parse(&message, 0).is_err());
-        assert!(ClientHello::parse_allow_unknown_suites(&message, 0).is_err());
     }
 
     #[test]
-    fn odd_cipher_suites_is_malformed_in_both_modes() {
+    fn odd_cipher_suites_is_malformed() {
         let mut message = Vec::new();
         message.extend_from_slice(&MESSAGE[..38]);
         message.extend_from_slice(&[0x00, 0x03]);
@@ -341,7 +315,6 @@ mod tests {
         message.extend_from_slice(&MESSAGE[44..]);
 
         assert!(ClientHello::parse(&message, 0).is_err());
-        assert!(ClientHello::parse_allow_unknown_suites(&message, 0).is_err());
     }
 
     #[test]
