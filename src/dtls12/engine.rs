@@ -549,26 +549,10 @@ impl Engine {
 
     /// Answer the ClientHello with this number, and forget it. Nothing sends the answer again (RFC 6347,
     /// section 3.2.1): a client that has lost it sends its hello again, which has an answer of its own.
-    pub fn send_verify_request(
-        &mut self,
-        seq: u16,
-        request: &HelloVerifyRequest,
-    ) -> Result<(), Error> {
-        let mut body = self.buffers_free.pop();
-        request.serialize(&mut body);
-        let length = body.len() as u32;
-        let header = Header {
-            msg_type: MessageType::HelloVerifyRequest,
-            length,
-            message_seq: seq,
-            fragment_offset: 0,
-            fragment_length: length,
-        };
+    pub fn send_verify_request(&mut self, seq: u16, request: &[u8]) -> Result<(), Error> {
         let sent = self.create_record(ContentType::Handshake, 0, |record| {
-            record.extend_from_slice(&header.to_bytes());
-            record.extend_from_slice(&body);
+            record.extend_from_slice(request);
         });
-        self.buffers_free.push(body);
         // The next hello with the cookie has the next number. Neither this hello nor its answer is in the
         // transcript (section 4.2.1). None has the last number, see `begin_with_hello`.
         self.transcript = Transcript::new();

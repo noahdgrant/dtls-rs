@@ -10,8 +10,9 @@
 //! ClientHello in fragments. See
 //! [Pion's interoperability notes](https://joturk.net/posts/dtls#why-tls-falls-apart-on-postcards).
 //!
-//! A server needs nothing of this: it is one of DTLS 1.3, and gives [`Error::Dtls12Fallback`] if a
-//! ClientHello does not offer that.
+//! A server needs nothing of this: it is one of DTLS 1.3, which asks a client without that for the cookie
+//! of DTLS 1.2 too. It gives [`Error::Dtls12Fallback`] for the ClientHello that has it, or for the first
+//! one if the configuration asks for no cookie.
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;

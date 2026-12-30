@@ -926,7 +926,8 @@ fn a_server_answers_a_hello_at_once_or_not_at_all() {
             for content in &contents {
                 server.give(&record(HANDSHAKE, 0, 3, content));
             }
-            assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+            let answers = records(&server.take());
+            assert_eq!(answers.len(), 1, "a HelloRetryRequest");
             server.pass(Duration::from_secs(1));
             assert_eq!(server.take(), [[0; 0]; 0], "nothing by itself");
             server.give(&record(ALERT, 0, 4, &[1, 90]));

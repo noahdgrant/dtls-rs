@@ -35,8 +35,10 @@ use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
+use crate::client_hello::{compute_cookie, verify_cookie, verify_request};
 use crate::crypto::CryptoProvider;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
+use crate::dtls12::message::ClientHello as ClientHello12;
 use crate::dtls13::Client;
 use crate::dtls13::client::LocalEvent;
 use crate::dtls13::client::handshake_create_certificate;
@@ -128,20 +130,30 @@ pub struct Server {
     /// The group that the client was asked for in it.
     asked_group: Option<NamedGroup>,
 
-    /// Whether a HelloRetryRequest with a cookie was sent, to anyone.
+    /// Whether a HelloRetryRequest or a HelloVerifyRequest with a cookie was sent, to anyone.
     has_sent_cookie: bool,
 
     /// Cookie secret for HMAC-based DoS protection.
     cookie_secret: Option<[u8; 32]>,
 
+    /// The same for DTLS 1.2. It is another one, so that no cookie of one version is good in the other.
+    cookie_secret_12: Option<[u8; 32]>,
+
     /// When true, a ClientHello without DTLS 1.3 in `supported_versions`
-    /// returns [`Error::Dtls12Fallback`] instead of a security error.
-    /// Used by the auto-sense server path.
+    /// returns [`Error::Dtls12Fallback`] instead of a security error, once it
+    /// has its cookie. Used by the auto-sense server path.
     auto_mode: bool,
 
-    /// The ClientHello that led to [`Error::Dtls12Fallback`], in datagrams for a server of DTLS 1.2,
-    /// and what came behind it.
-    hello_of_12: Vec<Buf>,
+    hello_of_12: HelloOf12,
+}
+
+/// The ClientHello that led to [`Error::Dtls12Fallback`].
+#[derive(Default)]
+pub struct HelloOf12 {
+    /// It is in datagrams for a server of DTLS 1.2, and what came behind it too.
+    pub datagrams: Vec<Buf>,
+    /// Its number, if it has its cookie.
+    pub verified: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,7 +185,8 @@ impl Server {
     /// In auto-sense mode, if the ClientHello does not offer DTLS 1.3
     /// in `supported_versions`, the server returns [`Error::Dtls12Fallback`]
     /// instead of a fatal security error, allowing the caller to switch
-    /// to a DTLS 1.2 server.
+    /// to a DTLS 1.2 server. If the config asks for a cookie, the server
+    /// first answers with a HelloVerifyRequest and keeps nothing.
     pub fn new_auto(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
         let engine = Engine::new(config, certificate);
         Self::new_with_engine(engine, now, true)
@@ -181,6 +194,7 @@ impl Server {
 
     pub fn new_with_engine(mut engine: Engine, now: Instant, auto_mode: bool) -> Server {
         engine.set_client(false);
+        engine.set_takes_dtls12(auto_mode);
         // Preserve the seeded sequence while deferring provider draws until needed.
         let cookie_secret = engine.seeded_random_arr();
         let extension_data = engine.pop_buffer();
@@ -208,8 +222,9 @@ impl Server {
             asked_group: None,
             has_sent_cookie: false,
             cookie_secret,
+            cookie_secret_12: None,
             auto_mode,
-            hello_of_12: Vec::new(),
+            hello_of_12: HelloOf12::default(),
         }
     }
 
@@ -228,7 +243,7 @@ impl Server {
     ///
     /// 1. Switching a server pending (auto-mode) to dtls12 server
     /// 2. set_active(true), turning a server pending (auto-mode) to a ClientPending
-    pub fn into_parts(self) -> (Arc<Config>, DtlsCertificate, Instant, Vec<Buf>, Timeout) {
+    pub fn into_parts(self) -> (Arc<Config>, DtlsCertificate, Instant, HelloOf12, Timeout) {
         let (config, cert, deadline) = self.engine.into_fallback();
         (config, cert, self.last_now, self.hello_of_12, deadline)
     }
@@ -270,7 +285,8 @@ impl Server {
                     .and_then(InternalError::into_public_error)
                 {
                     if matches!(error, Error::Dtls12Fallback) && !datagram.rest().is_empty() {
-                        self.hello_of_12.push(datagram.rest().to_buf());
+                        let rest = datagram.rest().to_buf();
+                        self.hello_of_12.datagrams.push(rest);
                     }
                     return Err(error);
                 }
@@ -471,12 +487,15 @@ impl State {
             unreachable!()
         };
 
-        let next = self.take_client_hello(server, client_hello);
-        if let Err(InternalError::Fatal(Error::Dtls12Fallback)) = next {
-            let seq = handshake.header.message_seq;
-            let body = &server.defragment_buffer;
-            server.hello_of_12 = server.engine.hello_for_dtls12(seq, body);
+        let seq = handshake.header.message_seq;
+        if seq > 1 && client_hello.offers_dtls13() {
+            // RFC 9147, section 5.2. Only one of DTLS 1.2 can have a higher number.
+            return Ok(self);
         }
+        let next = match self.take_client_hello(server, client_hello) {
+            Err(InternalError::Fatal(Error::Dtls12Fallback)) => self.take_hello_of_12(server, seq),
+            next => next,
+        };
         if !server.engine.awaits_cookie() {
             return next;
         }
@@ -489,6 +508,43 @@ impl State {
             }
             next => next,
         }
+    }
+
+    /// Take a ClientHello that does not offer DTLS 1.3. If it still needs its cookie, a HelloVerifyRequest is
+    /// all that comes of it (RFC 6347, section 4.2.1). Otherwise it is for a server of DTLS 1.2.
+    fn take_hello_of_12(self, server: &mut Server, seq: u16) -> Result<Self, InternalError> {
+        let body = &server.defragment_buffer;
+        let mut verified = None;
+        if server.engine.awaits_cookie() {
+            let Ok(([], hello)) = ClientHello12::parse(body, 0) else {
+                debug!("Discarding a ClientHello that cannot be read");
+                return Ok(self);
+            };
+            if hello.version_without_dtls12().is_none() {
+                let secret =
+                    server_cookie_secret(&mut server.cookie_secret_12, &mut server.engine)?;
+                let hmac = server.engine.config().crypto_provider().hmac_provider;
+                // This server has one client, and does not know its address.
+                if !verify_cookie(hmac, &secret, &[], body, &hello.cookie) {
+                    let cookie = compute_cookie(hmac, &secret, &[], body)?;
+                    server
+                        .engine
+                        .send_verify_request(&verify_request(seq, cookie))?;
+                    server.has_sent_cookie = true;
+                    return Ok(self);
+                }
+                verified = Some(seq);
+            } else if server.has_sent_cookie {
+                // As for one of DTLS 1.3
+                debug!("Discarding a ClientHello without DTLS 1.2");
+                return Ok(self);
+            }
+        }
+        server.hello_of_12 = HelloOf12 {
+            datagrams: server.engine.hello_for_dtls12(seq, body),
+            verified,
+        };
+        Err(Error::Dtls12Fallback.into())
     }
 
     fn take_client_hello(
@@ -525,10 +581,7 @@ impl State {
 
         // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` does
         // not count (section 4.2.1).
-        let supported_versions_ok = client_hello
-            .supported_versions()
-            .is_some_and(|sv| sv.versions.contains(&ProtocolVersion::DTLS1_3));
-        if !supported_versions_ok {
+        if !client_hello.offers_dtls13() {
             if server.auto_mode && !server.hello_retry {
                 return Err((Error::Dtls12Fallback).into());
             }

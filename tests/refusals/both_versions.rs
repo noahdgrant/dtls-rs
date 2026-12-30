@@ -169,6 +169,240 @@ fn a_server_of_both_versions_answers_with_the_number_of_the_record() {
     assert_eq!(sent[0][5..11], [0, 0, 0, 0, 0, 9]);
 }
 
+fn server_with_cookie() -> Subject {
+    subject(Dtls::new_auto, config().use_server_cookie(true), false)
+}
+
+/// The message in the only record of a client that begins.
+fn hello_of(new: New) -> Vec<u8> {
+    // Room for the longest key share
+    subject(new, config().mtu(2000), true).take().concat()[RECORD_HEADER..].to_vec()
+}
+
+/// The same message with this number
+fn numbered(message: &[u8], number: u16) -> Vec<u8> {
+    let mut message = message.to_vec();
+    message[4..6].copy_from_slice(&number.to_be_bytes());
+    message
+}
+
+/// What a server answers a message in a record with this number.
+fn answers(server: &mut Subject, number: u64, message: &[u8]) -> Vec<Vec<u8>> {
+    server.give(&record(HANDSHAKE, 0, number, message));
+    server.take()
+}
+
+#[track_caller]
+fn assert_connects(mut client: Subject, mut server: Subject, version: ProtocolVersion) {
+    for _ in 0..10 {
+        let sent = client.take();
+        if sent.is_empty() && !client.connected {
+            client.wait();
+        }
+        sent.iter().for_each(|sent| server.give(sent));
+        server.take().iter().for_each(|sent| client.give(sent));
+    }
+    for side in [client, server] {
+        assert_eq!(side.error, None);
+        assert!(side.connected);
+        assert_eq!(side.dtls.protocol_version(), Some(version));
+    }
+}
+
+/// It keeps nothing of a hello without its cookie (RFC 6347, section 4.2.1, and RFC 9147, section 5.1).
+#[test]
+fn a_server_takes_the_version_of_the_hello_with_its_cookie() {
+    let of_12 = hello_of(Dtls::new_12);
+    let of_13 = hello_of(Dtls::new_13);
+    let clients = [
+        (Dtls::new_12 as New, ProtocolVersion::DTLS1_2),
+        (Dtls::new_13, ProtocolVersion::DTLS1_3),
+        (Dtls::new_auto, ProtocolVersion::DTLS1_3),
+    ];
+    for before in [&[&of_12][..], &[&of_13], &[&of_12, &of_13, &of_12]] {
+        for (client, version) in clients {
+            let mut server = server_with_cookie();
+            for hello in before {
+                assert_eq!(answers(&mut server, 0, hello).len(), 1);
+                assert_eq!(server.dtls.protocol_version(), None);
+            }
+            assert_connects(subject(client, config(), true), server, version);
+        }
+    }
+}
+
+#[test]
+fn a_server_without_cookies_takes_the_version_of_the_first_hello() {
+    let mut server = subject(Dtls::new_auto, config(), false);
+    assert!(!answers(&mut server, 0, &hello_of(Dtls::new_12)).is_empty());
+    let version = server.dtls.protocol_version();
+    assert_eq!(version, Some(ProtocolVersion::DTLS1_2));
+}
+
+/// The hello with the cookie is answered as it is, with its numbers (RFC 6347, sections 4.2.1 and 4.2.2).
+#[test]
+fn a_server_asks_a_client_of_dtls_12_for_its_cookie_once() {
+    let mut client = subject(Dtls::new_12, config(), true);
+    let mut server = server_with_cookie();
+    server.give(&client.take().concat());
+    client.give(&server.take().concat());
+    let hello = client.take().concat();
+    let answer = answers(&mut server, 9, &hello[RECORD_HEADER..]).concat();
+    assert_eq!(answer[RECORD_HEADER], SERVER_HELLO);
+    assert_eq!(answer[RECORD_HEADER + 4..][..2], [0, 1]);
+    assert_eq!(answer[5..11], [0, 0, 0, 0, 0, 9]);
+}
+
+#[test]
+fn a_server_drops_a_hello_of_dtls_12_that_cannot_be_read() {
+    // Version, random, no session ID, no cookie, a suite, and no compression method
+    let mut body = [&DTLS_1_2.to_be_bytes()[..], &[7; 32], &[0, 0, 0, 2]].concat();
+    body.extend(ECDHE_ECDSA_AES128_GCM_SHA256.to_be_bytes());
+    body.push(0);
+    let mut server = server_with_cookie();
+    assert!(answers(&mut server, 0, &message(CLIENT_HELLO, 0, &body)).is_empty());
+    let client = subject(Dtls::new_13, config(), true);
+    assert_connects(client, server, ProtocolVersion::DTLS1_3);
+}
+
+/// The client of a server that has begun anew gets another HelloVerifyRequest for its cookie, and its next
+/// hello has the next number (RFC 6347, section 4.2.2).
+#[test]
+fn a_client_with_the_cookie_of_another_server_gets_a_new_one() {
+    let mut client = subject(Dtls::new_12, config(), true);
+    for number in 0..4 {
+        if number > 1 {
+            // It answers the first request at once, and any other when its timer runs out.
+            client.wait();
+        }
+        let sent = client.take().concat();
+        assert_eq!(sent[RECORD_HEADER + 4..][..2], [0, number]);
+        let mut server = server_with_cookie();
+        server.give(&sent);
+        let answer = server.take().concat();
+        assert_eq!(answer[RECORD_HEADER], HELLO_VERIFY_REQUEST);
+        assert_eq!(answer[RECORD_HEADER + 4..][..2], [0, number]);
+        assert_eq!(server.dtls.protocol_version(), None);
+        client.give(&answer);
+    }
+    assert_connects(client, server_with_cookie(), ProtocolVersion::DTLS1_2);
+}
+
+/// Only a hello of DTLS 1.2 can have a number above 1: with 1.3 there is one HelloRetryRequest at most (RFC
+/// 9147, section 5.2, and RFC 8446, section 4.1.4). Nothing could follow the answer to the last number.
+#[test]
+fn a_server_looks_at_the_number_of_a_hello() {
+    let hellos = [
+        (Dtls::new_12 as New, u16::MAX - 1),
+        (Dtls::new_13, 1),
+        (Dtls::new_auto, 1),
+    ];
+    for (client, last) in hellos {
+        let hello = hello_of(client);
+        for number in [0, 1, 2, 3, 100, u16::MAX - 1, u16::MAX] {
+            let mut server = server_with_cookie();
+            let sent = answers(&mut server, 0, &numbered(&hello, number));
+            assert_eq!(sent.len(), usize::from(number <= last), "{number}");
+            assert_eq!(server.error, None);
+            assert_connects(
+                subject(Dtls::new_13, config(), true),
+                server,
+                ProtocolVersion::DTLS1_3,
+            );
+        }
+    }
+}
+
+/// The number of a ClientHello is only for the HelloVerifyRequest that answers it (RFC 6347, section 4.2.1).
+#[test]
+fn the_records_of_a_server_go_on_after_a_verify_request() {
+    const LAST: u64 = (1 << 48) - 1;
+    let mut server = server_with_cookie();
+    let of_12 = hello_of(Dtls::new_12);
+    let of_13 = hello_of(Dtls::new_13);
+    for (hello, number, answer) in [
+        (&of_12, LAST, LAST),
+        (&of_13, 5, 0),
+        (&of_12, 7, 7),
+        (&of_13, 5, 1),
+    ] {
+        let sent = answers(&mut server, number, hello);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][5..11], answer.to_be_bytes()[2..]);
+    }
+    let client = subject(Dtls::new_13, config(), true);
+    assert_connects(client, server, ProtocolVersion::DTLS1_3);
+}
+
+/// Once a client may have its cookie, one without it does not end the handshake.
+#[test]
+fn a_wrong_hello_of_dtls_12_leaves_room_for_the_one_with_the_cookie() {
+    let of_12 = hello_of(Dtls::new_12);
+    let mut of_dtls_10 = of_12.clone();
+    of_dtls_10[MESSAGE_HEADER + 1] = 0xff;
+    for first in [&of_12, &hello_of(Dtls::new_13)] {
+        for (client, version) in [
+            (Dtls::new_12 as New, ProtocolVersion::DTLS1_2),
+            (Dtls::new_13, ProtocolVersion::DTLS1_3),
+        ] {
+            let mut server = server_with_cookie();
+            assert_eq!(answers(&mut server, 0, first).len(), 1);
+            assert_eq!(answers(&mut server, 1, &of_dtls_10).len(), 0);
+            assert_connects(subject(client, config(), true), server, version);
+        }
+    }
+    // As long as nobody has one, the client is told.
+    let mut server = server_with_cookie();
+    let sent = answers(&mut server, 0, &of_dtls_10);
+    let error = SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
+    assert_eq!(server.error, Some(Error::SecurityError(error)));
+    assert_eq!(sent[0][RECORD_HEADER..], [2, 70], "protocol_version");
+}
+
+/// The one of DTLS 1.2 is a tag of the hello, and what the one of 1.3 is a tag of can look the same.
+#[test]
+fn a_cookie_of_dtls_12_is_none_of_13() {
+    // Of the hello, the tag is of the version, the random, the session ID, the suites, and the compression
+    // methods. A length of 8 bytes is in front. In DTLS 1.3 it is of the random and of what the cookie says:
+    // a suite, a group, and a hash.
+    let mut random = [7; 32];
+    random[22..26].copy_from_slice(&[0x13, 0x01, 0, 0]);
+    let mut before = DTLS_1_2.to_be_bytes().to_vec();
+    before.extend(random);
+    before.extend([1, 9]);
+    let mut after = vec![0, 20];
+    after.extend(ECDHE_ECDSA_AES128_GCM_SHA256.to_be_bytes());
+    after.extend([0xfa; 18]); // unknown
+    after.extend([1, 0]);
+    let hello = message(CLIENT_HELLO, 0, &[&before[..], &[0], &after].concat());
+    let mut server = server_with_cookie();
+    let request = answers(&mut server, 0, &hello).concat();
+    let tag = &request[RECORD_HEADER + MESSAGE_HEADER + 3..];
+    assert_eq!(tag.len(), 32);
+    let tagged = [&[0; 8][..], &before, &after].concat();
+    let (random, said) = tagged.split_at(32);
+    assert_eq!(said.len(), 2 + 2 + 32);
+
+    let mut body = hello_of(Dtls::new_13)[MESSAGE_HEADER..].to_vec();
+    body[2..34].copy_from_slice(random);
+    // No session ID and no cookie come before the suites.
+    let suites = 36;
+    let methods = suites + 2 + usize::from(body[suites + 1]);
+    let extensions = methods + 1 + usize::from(body[methods]);
+    let cookie = with_len::<2>(&[said, tag].concat());
+    body.extend(COOKIE.to_be_bytes());
+    body.extend(with_len::<2>(&cookie));
+    let len = (body.len() - extensions - 2) as u16;
+    body[extensions..extensions + 2].copy_from_slice(&len.to_be_bytes());
+    let sent = answers(&mut server, 1, &message(CLIENT_HELLO, 1, &body));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0][0], &sent[0][RECORD_HEADER..]),
+        (ALERT, &[2, 47][..]),
+        "illegal_parameter"
+    );
+}
+
 #[test]
 fn a_server_without_dtls_13_does_not_say_that_it_has_it() {
     for (new, config) in [
