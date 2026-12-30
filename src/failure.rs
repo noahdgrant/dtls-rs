@@ -14,7 +14,7 @@ const DECODE_ERROR: u8 = 50;
 const DECRYPT_ERROR: u8 = 51;
 const PROTOCOL_VERSION: u8 = 70;
 pub const INTERNAL_ERROR: u8 = 80;
-pub const MISSING_EXTENSION: u8 = 109;
+const MISSING_EXTENSION: u8 = 109;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 const CERTIFICATE_REQUIRED: u8 = 116;
 
@@ -188,6 +188,7 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | ServerSelectedDisallowedDtls13CipherSuite(_)
         | ServerSelectedDisallowedSrtpProfile(_)
         | ClientHelloMustOfferNullCompression
+        | KeyShareOfUnlistedGroup(_)
         | InvalidCookieInClientHello
         | InvalidLegacyCookieInClientHello
         | CannotSendSecondHelloRetryRequest
@@ -211,11 +212,11 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         // RFC 8446, appendix D
         UnsupportedServerVersion(_)
         | UnsupportedClientVersion(_)
-        | ClientHelloLegacyVersionNotDtls12
         | ClientHelloMissingDtls13SupportedVersions
         | HrrDidNotSelectDtls13
         | ServerDidNotNegotiateDtls13 => PROTOCOL_VERSION,
-        ServerMissingKeyShare => MISSING_EXTENSION, // RFC 8446, section 9.2
+        // RFC 8446, section 9.2
+        ServerMissingKeyShare | ClientHelloMissingExtension(_) => MISSING_EXTENSION,
         // RFC 5246, section 7.4.1.4, and RFC 8446, section 4.2
         UnexpectedUseSrtpExtension | UnaskedExtension(_) => UNSUPPORTED_EXTENSION,
         EncryptionLimit => INTERNAL_ERROR,

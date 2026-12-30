@@ -275,7 +275,7 @@ broken = 'false'
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = '!has_null_compression'
+code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
 broken = 'false'
 
 [[check.places]]
@@ -3096,15 +3096,70 @@ code = 'self.is_supported() || is_of_12'
 broken = 'self.is_supported() || (is_of_12 && false)'
 
 [[check]]
-name = "13-server-legacy-version"
-what = "The server refuses a ClientHello with another legacy version"
-rfc = "RFC 9147, section 5.3"
-tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
+name = "13-server-ignores-legacy-version"
+what = "The server refuses another legacy version"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::dtls13::a_server_ignores_the_legacy_version"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'client_hello.legacy_version != ProtocolVersion::DTLS1_2'
-broken = 'false'
+code = '!supported_versions_ok'
+broken = '!supported_versions_ok || client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+
+[[check]]
+name = "13-server-other-compression"
+what = "The server takes compression beside none"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_compression_methods[..] != [CompressionMethod::Null]'
+broken = '!client_hello.legacy_compression_methods.contains(&CompressionMethod::Null)'
+
+[[check]]
+name = "13-server-missing-extension"
+what = "The server takes a ClientHello without signature algorithms"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!listed.any(|ext| ext.extension_type == kind)'
+broken = 'kind != ExtensionType::SignatureAlgorithms && !listed.any(|ext| ext.extension_type == kind)'
+
+[[check]]
+name = "13-server-missing-extension/groups"
+what = "It takes one without groups"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!listed.any(|ext| ext.extension_type == kind)'
+broken = 'kind != ExtensionType::SupportedGroups && !listed.any(|ext| ext.extension_type == kind)'
+
+[[check]]
+name = "13-server-missing-extension/key-share"
+what = "It takes one without a key share"
+rfc = "RFC 8446, section 9.2"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!listed.any(|ext| ext.extension_type == kind)'
+broken = 'kind != ExtensionType::KeyShare && !listed.any(|ext| ext.extension_type == kind)'
+
+[[check]]
+name = "13-server-unlisted-group"
+what = "The server takes a key share of a group that the client does not list"
+rfc = "RFC 8446, section 4.2.8"
+tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!client_groups.contains(group)'
+broken = '{ let _ = group; false }'
 
 [[check]]
 name = "13-server-version"
@@ -4152,27 +4207,9 @@ tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hell
 
 [[check.places]]
 file = "src/failure.rs"
-after = 'ServerMissingKeyShare =>'
+after = 'ServerMissingKeyShare | ClientHelloMissingExtension(_) =>'
 code = 'MISSING_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
-
-[[check]]
-name = "13-alert/missing-extension"
-what = "A ClientHello without a key share or groups gets another alert"
-rfc = "RFC 8446, section 9.2"
-tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hello"]
-
-[[check.places]]
-file = "src/dtls13/server.rs"
-after = 'CannotSendSecondHelloRetryRequest.into();'
-code = 'server.engine.end_session(MISSING_EXTENSION, error)'
-broken = 'error'
-
-[[check.places]]
-file = "src/dtls13/server.rs"
-after = 'NoCommonKeyExchangeGroup.into();'
-code = 'server.engine.end_session(MISSING_EXTENSION, error)'
-broken = 'error'
 
 [[check]]
 name = "13-alert/unsupported-extension"
@@ -7249,4 +7286,15 @@ tests = ["refusals::dtls13::a_gap_is_answered_with_an_ack_at_once"]
 file = "src/dtls13/engine.rs"
 after = 'let delay = if '
 code = 'self.handshakes.has_gap()'
+broken = 'false'
+
+[[check]]
+name = "13-suites-of-hello"
+what = "A server reads a ClientHello without a cipher suite, or with half of one"
+rfc = "RFC 8446, section 4.1.2, and RFC 9147, section 4.5.2"
+tests = ["refusals::dtls13::alerts::a_hello_whose_list_of_suites_cannot_be_read_is_dropped"]
+
+[[check.places]]
+file = "src/dtls13/message/client_hello.rs"
+code = 'cipher_suites_len == 0 || cipher_suites_len % 2 != 0'
 broken = 'false'

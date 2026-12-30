@@ -65,7 +65,6 @@ use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
-use crate::failure::MISSING_EXTENSION;
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
@@ -485,15 +484,9 @@ impl State {
     fn await_client_hello(self, server: &mut Server) -> Result<Self, InternalError> {
         let was_whole = server.engine.has_awaited_handshake();
 
-        let maybe = if server.auto_mode && !server.hello_retry {
-            server
-                .engine
-                .next_client_hello_for_auto_sense(&mut server.defragment_buffer)?
-        } else {
-            server
-                .engine
-                .next_hello(MessageType::ClientHello, &mut server.defragment_buffer)?
-        };
+        let maybe = server
+            .engine
+            .next_hello(MessageType::ClientHello, &mut server.defragment_buffer)?;
 
         let Some(handshake) = maybe else {
             if was_whole {
@@ -507,19 +500,8 @@ impl State {
             unreachable!()
         };
 
-        // Validate legacy_version
-        if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
-            // The DTLS 1.2 server tells a client that has nothing we have.
-            if server.auto_mode && !server.hello_retry {
-                return Err((Error::Dtls12Fallback).into());
-            }
-            return Err(Error::SecurityError(
-                crate::SecurityError::ClientHelloLegacyVersionNotDtls12,
-            )
-            .into());
-        }
-
-        // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2).
+        // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` does
+        // not count (section 4.2.1).
         let supported_versions_ok = client_hello
             .supported_versions()
             .is_some_and(|sv| sv.versions.contains(&ProtocolVersion::DTLS1_3));
@@ -540,15 +522,25 @@ impl State {
             .into());
         }
 
-        // Validate null compression is offered
-        let has_null_compression = client_hello
-            .legacy_compression_methods
-            .contains(&CompressionMethod::Null);
-        if !has_null_compression {
+        // RFC 8446, section 4.1.2
+        if client_hello.legacy_compression_methods[..] != [CompressionMethod::Null] {
             return Err(Error::SecurityError(
                 crate::SecurityError::ClientHelloMustOfferNullCompression,
             )
             .into());
+        }
+
+        // RFC 8446, section 9.2
+        for kind in [
+            ExtensionType::SignatureAlgorithms,
+            ExtensionType::SupportedGroups,
+            ExtensionType::KeyShare,
+        ] {
+            let mut listed = client_hello.extensions.iter();
+            if !listed.any(|ext| ext.extension_type == kind) {
+                let error = crate::SecurityError::ClientHelloMissingExtension(kind.as_u16());
+                return Err(Error::SecurityError(error).into());
+            }
         }
 
         let key_shares = client_hello
@@ -559,6 +551,12 @@ impl State {
             .supported_groups()
             .map(|groups| groups.as_slice())
             .unwrap_or(&[]);
+        // RFC 8446, section 4.2.8
+        let mut shared = key_shares.iter().map(|entry| entry.group);
+        if let Some(group) = shared.find(|group| !client_groups.contains(group)) {
+            let error = crate::SecurityError::KeyShareOfUnlistedGroup(group);
+            return Err(Error::SecurityError(error).into());
+        }
         let client_srtp_profiles = client_hello.srtp_profiles();
         let mut client_cookie_data: Option<ArrayVec<u8, 32>> = None;
         for ext in &client_hello.extensions {
@@ -614,12 +612,9 @@ impl State {
             .add_to_transcript(MessageType::ClientHello, &server.defragment_buffer);
         if retry_cookie.is_some() || retry_group.is_some() {
             if server.hello_retry {
-                let error = crate::SecurityError::CannotSendSecondHelloRetryRequest.into();
-                return Err(match client_hello.key_share() {
-                    Some(_) => error,
-                    // RFC 8446, section 9.2
-                    None => server.engine.end_session(MISSING_EXTENSION, error),
-                }
+                return Err(Error::SecurityError(
+                    crate::SecurityError::CannotSendSecondHelloRetryRequest,
+                )
                 .into());
             }
             send_hello_retry_request(
@@ -632,13 +627,9 @@ impl State {
         }
 
         let Some(entry) = matching_entry else {
-            let error = crate::SecurityError::NoCommonKeyExchangeGroup.into();
-            return Err(match client_hello.supported_groups() {
-                Some(_) => error,
-                // RFC 8446, section 9.2
-                None => server.engine.end_session(MISSING_EXTENSION, error),
-            }
-            .into());
+            return Err(
+                Error::SecurityError(crate::SecurityError::NoCommonKeyExchangeGroup).into(),
+            );
         };
         let selected_group = entry.group;
         let peer_key_range = entry.key_exchange_range.clone();
