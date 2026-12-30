@@ -8,12 +8,13 @@ use std::time::{Duration, Instant};
 use dtls::CertificateError::{NoClientCertificateReceived, NoServerCertificateReceived};
 use dtls::SecurityError::{
     AuthenticationFailureLimit, CannotSendSecondHelloRetryRequest, CipherSuiteChangedAfterRetry,
-    FatalAlert, RecordOverflow, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
+    ClientHelloMissingDtls13SupportedVersions, FatalAlert, InvalidCookieInClientHello,
+    RecordOverflow, SignatureSchemeCertificateCurveMismatch, SignatureSchemeNotOffered,
 };
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup, SignatureScheme};
-use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile, TimeoutError};
+use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, Error, SrtpProfile, TimeoutError};
 
 use crate::hashes::{CountingHashes, provider_without_sha384};
 use crate::peer::dtls13::*;
@@ -619,31 +620,39 @@ const RANDOM_END: usize = 34;
 
 /// The ClientHello lists a group that nobody knows beside P-256, and its key share is of that one.
 fn key_share_of_no_known_group(body: &mut Vec<u8>) {
-    const OF_NOBODY: [u8; 2] = [0, 0xee];
-    let place = |body: &[u8], what: &[u8]| {
-        let mut places = body.windows(what.len());
-        places.position(|bytes| bytes == what).expect("extension")
-    };
-    let share = place(body, &[SECP256R1.to_be_bytes(), [0, 65]].concat());
-    body[share..share + 2].copy_from_slice(&OF_NOBODY);
-    let listed = [SUPPORTED_GROUPS.to_be_bytes(), [0, 4], [0, 2]].concat();
-    let groups = place(body, &listed);
+    const OF_NOBODY: u16 = 0xee;
+    list_group(body, OF_NOBODY);
+    let share = place_of(body, KEY_SHARE) + 6;
+    body[share..share + 2].copy_from_slice(&OF_NOBODY.to_be_bytes());
+}
+
+/// The ClientHello lists this group too, as the last one.
+fn list_group(body: &mut Vec<u8>, group: u16) {
+    let groups = place_of(body, SUPPORTED_GROUPS);
+    let end = groups + 4 + usize::from(body[groups + 3]);
     body[groups + 3] += 2;
     body[groups + 5] += 2;
-    body.splice(groups + 8..groups + 8, OF_NOBODY);
-    // Behind the random are two empty fields, one suite and one compression method.
-    let len = RANDOM_END + 8;
-    let extensions = (body.len() - len - 2) as u16;
+    body.splice(end..end, group.to_be_bytes());
+    let len = EXTENSIONS - 2;
+    let extensions = (body.len() - EXTENSIONS) as u16;
     body[len..len + 2].copy_from_slice(&extensions.to_be_bytes());
+}
+
+/// Behind the random are two empty fields, one suite, one compression method, and the length.
+const EXTENSIONS: usize = RANDOM_END + 10;
+
+/// Where the extension of this type is in a ClientHello.
+fn place_of(body: &[u8], kind: u16) -> usize {
+    let mut at = EXTENSIONS;
+    while body[at..at + 2] != kind.to_be_bytes() {
+        at += 4 + usize::from(u16::from_be_bytes([body[at + 2], body[at + 3]]));
+    }
+    at
 }
 
 /// Give the extension of this type one that nobody knows, so that the ClientHello has none of it.
 fn hide_extension(body: &mut [u8], kind: u16) {
-    // Behind the random are two empty fields, one suite, one compression method, and the length.
-    let mut at = RANDOM_END + 10;
-    while body[at..at + 2] != kind.to_be_bytes() {
-        at += 4 + usize::from(u16::from_be_bytes([body[at + 2], body[at + 3]]));
-    }
+    let at = place_of(body, kind);
     body[at..at + 2].copy_from_slice(&[0xfa, 0xfa]);
 }
 
@@ -657,22 +666,337 @@ fn a_server_asks_for_another_hello_only_once() {
     assert_refused(&session);
 }
 
+/// A server of this version, or of both, that asks for a cookie.
+fn asks_for_cookie(new: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls) -> Subject {
+    let now = Instant::now();
+    let config = config().use_server_cookie(true).build().expect("config");
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    Subject::new(new(Arc::new(config), certificate, now), false, now)
+}
+
+/// RFC 9147, section 5.1: it is told with `illegal_parameter`. Nothing was kept of the client then, so the
+/// server still takes another.
+#[track_caller]
+fn assert_cookie_is_refused(peer: Peer, server: Subject) {
+    let mut session = Session::connect(peer, server);
+    session.opened();
+    assert_eq!(session.alerts, [(0, vec![2, 47])]);
+    assert!(!session.subject.connected);
+    assert_eq!(session.subject.error, None);
+    let session = Session::connect(honest(), session.subject);
+    assert!(session.subject.connected, "{:?}", session.subject.error);
+}
+
 #[test]
 fn a_server_refuses_a_cookie_that_it_did_not_make() {
-    assert!(server_with_cookie(honest()).subject.connected);
-    for damage in DAMAGE {
-        assert_refused(&server_with_cookie(honest().alter(Part::Cookie, damage)));
+    for new in [Dtls::new_13, Dtls::new_auto] {
+        let of_another = Rc::new(RefCell::new(Vec::new()));
+        let kept = of_another.clone();
+        let keep = move |cookie: &mut Vec<u8>| kept.borrow_mut().clone_from(cookie);
+        let session = Session::connect(honest().alter(Part::Cookie, keep), asks_for_cookie(new));
+        assert!(session.subject.connected);
+
+        let cookie = |change| honest().alter(Part::Cookie, change);
+        for damage in DAMAGE {
+            assert_cookie_is_refused(cookie(damage), asks_for_cookie(new));
+        }
+        // Behind what the cookie says is a tag of 32 bytes.
+        let changes: [fn(&mut Vec<u8>); 9] = [
+            |cookie| *cookie.iter_mut().nth_back(31).expect("a tag") ^= 1,
+            |cookie| *cookie.iter_mut().nth_back(1).expect("a tag") ^= 1,
+            |cookie| cookie.truncate(1),
+            |cookie| cookie.truncate(31),
+            |cookie| cookie.truncate(32),
+            |cookie| cookie.truncate(35),
+            |cookie| cookie.truncate(cookie.len() - 1),
+            |cookie| cookie.push(0),
+            |cookie| cookie.resize(1000, 0),
+        ];
+        for change in changes {
+            assert_cookie_is_refused(cookie(change), asks_for_cookie(new));
+        }
+        let of_another = of_another.borrow().clone();
+        let peer = honest().alter(Part::Cookie, move |cookie| cookie.clone_from(&of_another));
+        assert_cookie_is_refused(peer, asks_for_cookie(new));
+
+        // It is for the random of one ClientHello.
+        for at in [2, RANDOM_END - 1] {
+            let mut has_first = false;
+            let another = move |body: &mut Vec<u8>| {
+                if std::mem::replace(&mut has_first, true) {
+                    body[at] ^= 1;
+                }
+            };
+            let peer = honest().alter(Part::Message(CLIENT_HELLO), another);
+            assert_cookie_is_refused(peer, asks_for_cookie(new));
+        }
     }
-    // It is for the random of one ClientHello.
-    let mut has_first = false;
-    let another = move |body: &mut Vec<u8>| {
-        if std::mem::replace(&mut has_first, true) {
-            body[2] ^= 1;
+}
+
+/// A server that asks for none has made none, and a client must not begin with one (RFC 8446, section
+/// 4.2.2).
+#[test]
+fn a_server_without_cookies_refuses_any() {
+    let mut peer = honest();
+    peer.more_extensions = vec![(COOKIE, vec![0, 1, 7])];
+    let session = server(peer);
+    let error = Some(Error::SecurityError(InvalidCookieInClientHello));
+    assert_eq!(session.subject.error, error);
+}
+
+/// A part of the ClientHello with this body.
+fn hello_part(seq: u16, body: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let whole = message(CLIENT_HELLO, seq, body);
+    let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
+    [&whole[..6], &place[0][1..], &place[1][1..], &body[from..to]].concat()
+}
+
+/// What an honest client sends in its first ClientHello.
+fn first_hello() -> Vec<u8> {
+    let hello = Rc::new(RefCell::new(Vec::new()));
+    let kept = hello.clone();
+    let mut peer = honest().alter(Part::Message(CLIENT_HELLO), move |body| {
+        kept.borrow_mut().clone_from(body);
+    });
+    peer.version = DTLS_1_2;
+    server(peer);
+    hello.take()
+}
+
+/// RFC 9147, sections 3.1 and 5.1: the cookie has all that there is to know of a ClientHello, so each has
+/// its own answer, whatever came before it, and that never goes by itself.
+#[test]
+fn a_server_that_waits_for_its_cookie_keeps_nothing_of_a_hello() {
+    let first = first_hello();
+    for new in [Dtls::new_13, Dtls::new_auto] {
+        let mut server = asks_for_cookie(new);
+        let mut give = |seq: u64, hello: &[u8]| {
+            let number = (seq % 2) as u16;
+            let message = message(CLIENT_HELLO, number, hello);
+            server.give(&record(HANDSHAKE, 0, seq, &message));
+            let sent = server.take();
+            server.pass(Duration::from_secs(1));
+            assert_eq!(server.take(), [[0; 0]; 0], "nothing by itself");
+            assert_eq!(server.error, None);
+            sent
+        };
+        let mut cookies = Vec::new();
+        for seq in 0..30 {
+            let mut hello = first.clone();
+            hello[RANDOM_END - 1] = (seq / 3) as u8;
+            let sent = give(seq, &hello);
+            assert_eq!(sent.len(), 1);
+            // Behind the number of the record
+            cookies.push(sent[0][RECORD_HEADER..].to_vec());
+        }
+        for (at, same) in cookies.chunks(3).enumerate() {
+            assert!(same.iter().all(|cookie| *cookie == same[0]), "{at}");
+        }
+        cookies.dedup();
+        assert_eq!(cookies.len(), 10);
+        // One that is wrong is of no use to anyone.
+        let mut wrong = first.clone();
+        wrong[RANDOM_END + 5] = 0xee;
+        assert_eq!(give(30, &wrong), [[0; 0]; 0]);
+        // No client numbers it like this.
+        let late = message(CLIENT_HELLO, 2, &first);
+        server.give(&record(HANDSHAKE, 0, 31, &late));
+        // RFC 8446, section 4.2.2
+        server.give(&record(CHANGE_CIPHER_SPEC, 0, 32, &[1]));
+        assert_eq!(server.take(), [[0; 0]; 0]);
+        let session = Session::connect(honest(), server);
+        assert!(session.subject.connected, "{:?}", session.subject.error);
+    }
+}
+
+/// The server asks for a key share and a cookie at once, and the cookie says so.
+#[test]
+fn a_cookie_has_the_group_that_was_asked_for() {
+    for suite in SUITES {
+        let mut is_first = true;
+        let change = move |body: &mut Vec<u8>| {
+            if std::mem::take(&mut is_first) {
+                key_share_of_no_known_group(body);
+            }
+        };
+        let session = server_with_cookie(peer(suite).alter(Part::Message(CLIENT_HELLO), change));
+        assert!(session.subject.connected, "{:?}", session.subject.error);
+    }
+    let hello = Part::Message(CLIENT_HELLO);
+    let session = server_with_cookie(honest().alter(hello, key_share_of_no_known_group));
+    let error = Some(Error::SecurityError(CannotSendSecondHelloRetryRequest));
+    assert_eq!(session.subject.error, error);
+
+    const SECP384R1: u16 = 24;
+    // RFC 8446, section 4.1.4: the server asks for P-384. That it has P-256 too does not count then.
+    for uses_cookie in [false, true] {
+        let mut is_first = true;
+        let change = move |body: &mut Vec<u8>| {
+            list_group(body, SECP384R1);
+            if std::mem::take(&mut is_first) {
+                key_share_of_no_known_group(body);
+            }
+        };
+        let config = config()
+            .use_server_cookie(uses_cookie)
+            .kx_groups(&[NamedGroup::Secp384r1, NamedGroup::Secp256r1]);
+        let session = Session::connect(honest().alter(hello, change), subject(config, false));
+        assert_eq!(session.subject.error, error);
+    }
+}
+
+/// With its cookie a client is one of DTLS 1.3, also for a server that has both versions.
+#[test]
+fn a_client_with_a_cookie_cannot_go_on_with_dtls_12() {
+    let mut is_first = true;
+    let change = move |body: &mut Vec<u8>| {
+        if !std::mem::take(&mut is_first) {
+            hide_extension(body, SUPPORTED_VERSIONS);
         }
     };
-    assert_refused(&server_with_cookie(
-        honest().alter(Part::Message(CLIENT_HELLO), another),
+    let peer = honest().alter(Part::Message(CLIENT_HELLO), change);
+    let session = Session::connect(peer, asks_for_cookie(Dtls::new_auto));
+    let error = Some(Error::SecurityError(
+        ClientHelloMissingDtls13SupportedVersions,
     ));
+    assert_eq!(session.subject.error, error);
+}
+
+/// A part of a first ClientHello that comes late takes nothing from the second one.
+#[test]
+fn parts_of_both_hellos_can_come_in_any_order() {
+    let first = first_hello();
+    for order in [[0, 1, 2, 3], [3, 0, 1, 2], [2, 0, 1, 3], [0, 2, 3, 1]] {
+        // The peer sends something else in place of its second hello.
+        let second = Rc::new(RefCell::new(Vec::new()));
+        let kept = second.clone();
+        let mut is_first = true;
+        let change = move |body: &mut Vec<u8>| {
+            if !std::mem::take(&mut is_first) {
+                *kept.borrow_mut() = std::mem::replace(body, vec![0; 3]);
+            }
+        };
+        let peer = honest().alter(Part::Message(CLIENT_HELLO), change);
+        let mut server = server_with_cookie(peer).subject;
+        server.take();
+        let second = second.borrow();
+        let parts = [
+            hello_part(1, &second, 0, 50),
+            hello_part(0, &first, 0, 50),
+            hello_part(1, &second, 50, second.len()),
+            hello_part(0, &first, 50, first.len()),
+        ];
+        for (seq, at) in order.into_iter().enumerate() {
+            server.give(&record(HANDSHAKE, 0, seq as u64, &parts[at]));
+        }
+        assert_eq!(server.error, None);
+        let sent = records(&server.take());
+        assert!(sent.len() > 1, "a flight after {order:?}: {}", sent.len());
+    }
+}
+
+/// RFC 9147, sections 3.1 and 5.1: a ClientHello is answered when it comes. None waits for a later time, also
+/// if two come at once.
+#[test]
+fn a_server_answers_a_hello_at_once_or_not_at_all() {
+    let first = first_hello();
+    let mut of_dtls12 = first.clone();
+    hide_extension(&mut of_dtls12, SUPPORTED_VERSIONS);
+    let second = message(CLIENT_HELLO, 1, &first);
+    let second_of_dtls12 = message(CLIENT_HELLO, 1, &of_dtls12);
+    let whole = message(CLIENT_HELLO, 0, &first);
+    let parts = [
+        hello_part(0, &first, 0, 50),
+        hello_part(0, &first, 50, first.len()),
+    ];
+    for contents in [
+        vec![[&second[..], &whole].concat()],
+        vec![[&whole[..], &second].concat()],
+        vec![[&second_of_dtls12[..], &whole].concat()],
+        vec![[&second[..], &parts[0]].concat(), parts[1].clone()],
+        vec![
+            [&second_of_dtls12[..], &parts[0]].concat(),
+            parts[1].clone(),
+        ],
+    ] {
+        for new in [Dtls::new_13, Dtls::new_auto] {
+            let mut server = asks_for_cookie(new);
+            for content in &contents {
+                server.give(&record(HANDSHAKE, 0, 3, content));
+            }
+            assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+            server.pass(Duration::from_secs(1));
+            assert_eq!(server.take(), [[0; 0]; 0], "nothing by itself");
+            server.give(&record(ALERT, 0, 4, &[1, 90]));
+            assert_eq!(server.take(), [[0; 0]; 0], "nothing with another record");
+            assert_eq!(server.error, None);
+            let session = Session::connect(honest(), server);
+            assert!(session.subject.connected, "{:?}", session.subject.error);
+        }
+    }
+}
+
+/// RFC 9147, section 5.1: what is left of another ClientHello takes nothing from the one with the cookie.
+#[test]
+fn a_part_of_a_first_hello_makes_way_for_the_second() {
+    let part = hello_part(0, &first_hello(), 0, 50);
+    for new in [Dtls::new_13, Dtls::new_auto] {
+        let mut peer = honest();
+        peer.forged = vec![(Part::Cookie, record(HANDSHAKE, 0, 5, &part))];
+        let session = Session::connect(peer, asks_for_cookie(new));
+        assert!(session.subject.connected, "{:?}", session.subject.error);
+    }
+}
+
+/// RFC 9147, section 5.5: a fragment that is outside of its message is none.
+#[test]
+fn a_fragment_that_cannot_be_right_is_not_the_begin_of_a_hello() {
+    let first = first_hello();
+    // They end behind the message, or have nothing of it.
+    let mut too_long = hello_part(1, &first, 0, 50);
+    too_long[3] = 49;
+    too_long[2] = 0;
+    let empty = hello_part(1, &first, 50, 50);
+    for wrong in [too_long, empty] {
+        let mut server = asks_for_cookie(Dtls::new_13);
+        let parts = [
+            hello_part(0, &first, 0, 50),
+            wrong,
+            hello_part(0, &first, 50, first.len()),
+        ];
+        for (seq, part) in parts.iter().enumerate() {
+            server.give(&record(HANDSHAKE, 0, seq as u64, part));
+        }
+        assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+        assert_eq!(server.error, None);
+    }
+}
+
+/// An answer without room is like one that is lost: the client sends its hello again.
+#[test]
+fn a_server_without_room_for_an_answer_waits_on() {
+    let first = first_hello();
+    let mut with_wrong_cookie = first.clone();
+    let cookie = [
+        &COOKIE.to_be_bytes()[..],
+        &with_len::<2>(&with_len::<2>(&[7; 84])),
+    ]
+    .concat();
+    with_wrong_cookie.extend(cookie);
+    let len = (with_wrong_cookie.len() - EXTENSIONS) as u16;
+    with_wrong_cookie[EXTENSIONS - 2..EXTENSIONS].copy_from_slice(&len.to_be_bytes());
+    for hello in [first, with_wrong_cookie] {
+        let config = config().use_server_cookie(true).max_queue_tx(1);
+        let mut server = subject(config, false);
+        for seq in 0..100 {
+            let hello = record(HANDSHAKE, 0, seq, &message(CLIENT_HELLO, 0, &hello));
+            // The application takes no output in between.
+            assert_eq!(server.dtls.handle_packet(&hello), Ok(()));
+        }
+        server.take_output();
+        assert_eq!(server.take().len(), 1);
+        assert_eq!(server.error, None);
+    }
 }
 
 /// The first ClientHello can come late, and with the number of the second. It does not take the place
@@ -716,10 +1040,12 @@ fn a_hello_without_the_cookie_leaves_room_for_the_one_with_it() {
     for (change, why) in changes {
         let mut hello = hello.borrow().clone();
         change(&mut hello);
-        let mut peer = honest();
-        let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, 1, &hello));
-        peer.forged = vec![(Part::Message(CLIENT_HELLO), late)];
-        assert!(server_with_cookie(peer).subject.connected, "{why}");
+        for number in [0, 1] {
+            let mut peer = honest();
+            let late = record(HANDSHAKE, 0, 7, &message(CLIENT_HELLO, number, &hello));
+            peer.forged = vec![(Part::Cookie, late)];
+            assert!(server_with_cookie(peer).subject.connected, "{why}");
+        }
     }
 }
 
@@ -1600,22 +1926,31 @@ fn an_ack_in_plaintext_acknowledges_no_server_hello() {
     assert_eq!(again[0][RECORD_HEADER], SERVER_HELLO);
 }
 
-/// RFC 9147, section 7.1: only what the client itself has sent answers a flight. Anyone can send a part of the
-/// second ClientHello in plaintext.
+/// RFC 9147, section 3.1: a retry is only the answer to a ClientHello, also if it has no cookie. Anyone can
+/// send a part of the second ClientHello in plaintext, and that is no reason to forget the answer.
 #[test]
-fn a_part_of_a_hello_does_not_end_the_retry() {
-    let mut server = subject(config().use_server_cookie(true), false);
-    for hello in subject(config(), true).take() {
-        server.give(&hello);
+fn a_retry_goes_again_with_each_repeated_hello() {
+    let mut hello = first_hello();
+    key_share_of_no_known_group(&mut hello);
+    for uses_cookie in [false, true] {
+        let mut server = subject(config().use_server_cookie(uses_cookie), false);
+        let whole = message(CLIENT_HELLO, 0, &hello);
+        server.give(&record(HANDSHAKE, 0, 0, &whole));
+        let retry = server.take();
+        assert_eq!(retry.len(), 1, "a HelloRetryRequest");
+        let second = message(CLIENT_HELLO, 1, &[0; 100]);
+        let part = [&second[..11], &[10], &second[12..22]].concat();
+        server.give(&record(HANDSHAKE, 0, 9, &part));
+        server.pass(Duration::from_secs(10));
+        assert_eq!(server.take(), [[0; 0]; 0], "nothing by itself");
+        for seq in 10..13 {
+            server.give(&record(HANDSHAKE, 0, seq, &whole));
+            let again = server.take();
+            assert_eq!(again.len(), 1);
+            assert_eq!(again[0][RECORD_HEADER..], retry[0][RECORD_HEADER..]);
+        }
+        assert_eq!(server.error, None);
     }
-    assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
-    let hello = message(CLIENT_HELLO, 1, &[0; 100]);
-    let part = [&hello[..11], &[10], &hello[12..22]].concat();
-    server.give(&record(HANDSHAKE, 0, 9, &part));
-    assert!(server.take().is_empty());
-    server.pass(Duration::from_secs(2));
-    assert_eq!(server.take().len(), 1, "it comes again");
-    assert_eq!(server.error, None);
 }
 
 /// RFC 9147, section 7.1: the flight of a client acknowledges that of the server, from its first message

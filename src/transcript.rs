@@ -16,6 +16,9 @@ use crate::crypto::{Digest, HashAlgorithm, HashContext, HashProvider};
 /// That of the cipher suite, and another one for signatures.
 const MAX_HASHES: usize = 2;
 
+/// The type of the message that stands for the first ClientHello.
+const MESSAGE_HASH: u8 = 254;
+
 #[derive(Debug)]
 pub struct Hash {
     algorithm: HashAlgorithm,
@@ -53,6 +56,22 @@ impl Transcript {
         }
     }
 
+    /// Add a message with the header of TLS 1.3 (RFC 9147, section 5.2).
+    pub fn add_message(&mut self, kind: u8, body: &[u8]) {
+        let mut header = (body.len() as u32).to_be_bytes();
+        header[0] = kind;
+        self.add(&header);
+        self.add(body);
+    }
+
+    /// Begin with the hash of the first ClientHello, which takes its place once there is a
+    /// HelloRetryRequest: `message_hash` (RFC 8446, section 4.4.1).
+    pub fn after_retry(hello: &Digest) -> Self {
+        let mut transcript = Transcript::new();
+        transcript.add_message(MESSAGE_HASH, hello.as_ref());
+        transcript
+    }
+
     /// Hash the messages so far and those to come in each of these ways, and keep them no longer. This
     /// only counts once. One that the provider does not have is left out.
     pub fn run(
@@ -77,8 +96,7 @@ impl Transcript {
         *self = Transcript::Running(hashes);
     }
 
-    /// The hash of the first ClientHello takes its place once there is a HelloRetryRequest: `message_hash`
-    /// (RFC 8446, section 4.4.1).
+    /// The hash of the first ClientHello takes its place: see [`Self::after_retry`].
     pub fn replace_with_hash(
         &mut self,
         algorithm: HashAlgorithm,
@@ -87,9 +105,7 @@ impl Transcript {
         self.run([algorithm], provider);
         let hello = self.digest(algorithm);
         let hello = hello.ok_or(CryptoError::UnsupportedHash(algorithm))?;
-        *self = Transcript::new();
-        self.add(&[254, 0, 0, hello.as_ref().len() as u8]);
-        self.add(hello.as_ref());
+        *self = Transcript::after_retry(&hello);
         self.run([algorithm], provider);
         Ok(())
     }

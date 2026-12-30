@@ -269,6 +269,9 @@ impl Session {
                 .map(|mut cookie| take_with_len::<2>(&mut cookie).to_vec());
             if let Some(cookie) = &mut cookie {
                 (self.peer.alter)(Part::Cookie, cookie);
+                for datagram in self.peer.forged_before(Part::Cookie) {
+                    self.subject.give(datagram);
+                }
             }
             self.send_client_hello(&ours, cookie.as_deref());
             hello = self.read_server_hello()?;

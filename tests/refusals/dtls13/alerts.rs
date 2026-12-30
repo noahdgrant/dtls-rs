@@ -399,6 +399,8 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
     let groups = config().kx_groups(&[NamedGroup::Secp384r1]);
     let session = server_with(groups, honest());
     assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no group in common");
+    let session = server_with_cookie(compressed(&[1]));
+    assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "no use for a cookie");
     // The rules are the same for the ClientHello after a retry.
     let second = |change: fn(&mut Vec<u8>)| {
         let mut has_first = false;
@@ -422,8 +424,6 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
     ] {
         assert_told(server_with_cookie(second(change)), PLAINTEXT, alert, why);
     }
-    let session = server_with_cookie(honest().alter(Part::Cookie, damage));
-    assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "a wrong cookie");
 }
 
 /// RFC 8446, sections 4.2 and 4.3.1: one that we know has a message of its own, and another was not asked for.
@@ -845,35 +845,6 @@ fn nobody_is_told_of_what_is_dropped() {
             assert_eq!(session.alerts, [], "before message {kind}");
         }
     }
-}
-
-/// A server that has asked for another hello drops the first one that comes again, as it has no cookie
-/// (RFC 9147, section 5.1).
-#[test]
-fn a_server_that_waits_for_the_cookie_drops_a_repeated_hello() {
-    let captured = Rc::new(RefCell::new(Vec::new()));
-    let keep = captured.clone();
-    let hello = Part::Message(CLIENT_HELLO);
-    server_with_cookie(honest().alter(hello, move |body| {
-        keep.borrow_mut().push(body.clone());
-    }));
-    let first = &captured.borrow()[0];
-    let mut server = subject(config().use_server_cookie(true), false);
-    server.give(&record(HANDSHAKE, 0, 0, &message(CLIENT_HELLO, 0, first)));
-    assert_eq!(server.take().len(), 1, "a retry");
-    for seq in 1..20 {
-        let number = (seq % 2) as u16;
-        server.give(&record(
-            HANDSHAKE,
-            0,
-            seq,
-            &message(CLIENT_HELLO, number, first),
-        ));
-        assert_eq!(server.error, None);
-    }
-    let sent = records(&server.take());
-    assert!(sent.iter().all(|record| record[0] == HANDSHAKE));
-    assert!(!server.dtls.is_closed());
 }
 
 /// Who gives up says nothing, as nobody is there. It is closed and wants no more calls.

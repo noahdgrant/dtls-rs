@@ -25,8 +25,10 @@ use crate::dtls13::message::Sequence;
 use crate::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
 use crate::flight::{Flight, Sent};
 use crate::queue::QueueTx;
-use crate::reassembly::{Fragment, Reassembly, Seen};
-use crate::records::{self, Aead13, LAST_EPOCH, Next, Records, RecvEpoch, SendEpoch};
+use crate::reassembly::{FRAGMENT_HEADER_LEN, Fragment, Reassembly, Seen};
+use crate::records::{
+    self, Aead13, HEADER_LEN, LAST_EPOCH, MAX_CONTENT, Next, Records, RecvEpoch, SendEpoch,
+};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
@@ -149,6 +151,12 @@ pub struct Engine {
     /// Whether we have sent an ACK since the peer protects what it sends.
     has_acknowledged: bool,
 
+    /// Whether this is a server that no ClientHello with its cookie has come to yet.
+    awaits_cookie: bool,
+
+    /// The record number of the last fragment of the ClientHello that is awaited, or was.
+    hello_number: u64,
+
     /// Whether an ACK has sent the rest of our flight since its timer ran out last.
     has_sent_rest: bool,
 
@@ -233,6 +241,13 @@ struct Owed {
     has_ack_for_part: bool,
 }
 
+impl Datagram {
+    /// The records behind those that were read.
+    pub fn rest(&self) -> &[u8] {
+        self.records.rest()
+    }
+}
+
 enum PollOutput<'a> {
     Data(&'a [u8]),
     BufferTooSmall { needed: usize },
@@ -273,6 +288,8 @@ impl Engine {
             app_recv_secret: None,
             peer_encryption_enabled: false,
             has_acknowledged: false,
+            awaits_cookie: false,
+            hello_number: 0,
             has_sent_rest: false,
             signing_key,
             is_client: false,
@@ -307,6 +324,7 @@ impl Engine {
 
     pub fn set_client(&mut self, is_client: bool) {
         self.is_client = is_client;
+        self.awaits_cookie = !is_client && self.config.use_server_cookie();
     }
 
     /// Inject a pre-built hybrid ClientHello into this engine.
@@ -475,7 +493,9 @@ impl Engine {
                 Ok(Next::Refused(_)) => {}
                 Err(error) => return Err(error),
                 Ok(Next::End) => {
-                    if let Some(early) = records.take_early() {
+                    // Before the cookie there is no handshake whose keys it could wait for.
+                    let early = records.take_early().filter(|_| !self.awaits_cookie);
+                    if let Some(early) = early {
                         self.keep_waiting(early);
                     }
                     if mem::take(&mut owed.needs_ack) {
@@ -638,7 +658,7 @@ impl Engine {
                 break;
             };
             content = rest;
-            match self.take_fragment(epoch, &fragment, now)? {
+            match self.take_fragment(sequence, &fragment, now)? {
                 Seen::Old => {
                     has_old = true;
                     // After the handshake it asks for an ACK.
@@ -693,11 +713,15 @@ impl Engine {
 
     fn take_fragment(
         &mut self,
-        epoch: u16,
+        number: Sequence,
         fragment: &Fragment<'_>,
         now: Instant,
     ) -> Result<Seen, Error> {
+        let epoch = number.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
+        if self.awaits_cookie && !self.begin_with_hello(fragment) {
+            return Ok(Seen::Dropped);
+        }
         let is_awaited = self.handshakes.awaits(fragment.seq);
         let seen = self.handshakes.insert(epoch, fragment)?;
         if seen != Seen::Kept {
@@ -715,9 +739,23 @@ impl Engine {
             return Err(Error::RenegotiationAttempt);
         }
         if !self.is_client && is_awaited && msg_type == MessageType::ClientHello {
+            self.hello_number = number.sequence_number;
             self.timers.start_handshake(now);
         }
         Ok(seen)
+    }
+
+    /// Whether a fragment can be of a first ClientHello or of the one with the cookie, whose numbers are 0
+    /// and 1. As nothing is kept of a hello that was answered, either can come at any time.
+    fn begin_with_hello(&mut self, fragment: &Fragment<'_>) -> bool {
+        let is_hello = fragment.kind == MessageType::ClientHello.as_u8();
+        if !is_hello || fragment.seq > 1 || !fragment.is_sound() {
+            return false;
+        }
+        if !self.handshakes.awaits(fragment.seq) {
+            self.handshakes.go_to(fragment.seq);
+        }
+        true
     }
 
     /// Whether a fragment that has come before says that the peer waits for our flight.
@@ -1031,9 +1069,85 @@ impl Engine {
         Ok(Some(handshake))
     }
 
-    /// Await a hello again that [`Self::next_hello`] has given, as if it never came.
-    pub fn await_again(&mut self, handshake: &Handshake) {
-        self.handshakes.start_at(handshake.header.message_seq);
+    /// Whether this is a server that no ClientHello with its cookie has come to yet.
+    pub fn awaits_cookie(&self) -> bool {
+        self.awaits_cookie
+    }
+
+    /// The last ClientHello in records for a server of DTLS 1.2, each in a datagram. They have the number of
+    /// the one that it came in, as the answer is to have it too (RFC 6347, section 4.2.1).
+    pub fn hello_for_dtls12(&self, seq: u16, body: &[u8]) -> Vec<Buf> {
+        const MOST: usize = MAX_CONTENT - FRAGMENT_HEADER_LEN;
+        let number = self.hello_number.to_be_bytes();
+        let pieces = body.chunks(MOST).enumerate();
+        let datagrams = pieces.map(|(at, bytes)| {
+            let fragment = Fragment {
+                kind: MessageType::ClientHello.as_u8(),
+                seq,
+                total: body.len(),
+                offset: at * MOST,
+                bytes,
+            };
+            let len = (FRAGMENT_HEADER_LEN + bytes.len()) as u16;
+            let mut datagram = Buf::new();
+            datagram.push(ContentType::Handshake.as_u8());
+            datagram.extend_from_slice(&ProtocolVersion::DTLS1_2.as_u16().to_be_bytes());
+            datagram.extend_from_slice(&[0, 0]); // epoch
+            datagram.extend_from_slice(&number[2..]);
+            datagram.extend_from_slice(&len.to_be_bytes());
+            datagram.extend_from_slice(&fragment.header());
+            datagram.extend_from_slice(bytes);
+            datagram
+        });
+        datagrams.collect()
+    }
+
+    /// Answer a first ClientHello with this HelloRetryRequest, and forget both. Nothing sends the answer
+    /// again (RFC 9147, section 3.1): a client that has lost it sends its hello again, which has an answer of
+    /// its own.
+    pub fn send_retry(&mut self, retry: &[u8]) -> Result<(), Error> {
+        // There is always room for a part (see `ConfigBuilder::mtu`).
+        let most = self.config.mtu() - HEADER_LEN - FRAGMENT_HEADER_LEN;
+        for (at, bytes) in retry.chunks(most).enumerate() {
+            let fragment = Fragment {
+                kind: MessageType::ServerHello.as_u8(),
+                seq: 0,
+                total: retry.len(),
+                offset: at * most,
+                bytes,
+            };
+            self.send_and_forget(ContentType::Handshake, |record| {
+                record.extend_from_slice(&fragment.header());
+                record.extend_from_slice(bytes);
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Tell a client that its cookie is wrong. That is no end, as there is no handshake yet.
+    pub fn refuse_cookie(&mut self) -> Result<(), Error> {
+        self.send_and_forget(ContentType::Alert, |record| {
+            record.push(2); // fatal
+            record.push(ILLEGAL_PARAMETER);
+        })
+    }
+
+    /// Without room it is like one that is lost.
+    fn send_and_forget(
+        &mut self,
+        content_type: ContentType,
+        write: impl FnOnce(&mut Buf),
+    ) -> Result<(), Error> {
+        done_if_full(self.create_record(content_type, 0, write).map(drop))
+    }
+
+    /// The client has shown its cookie. Go on where a server is that has sent this HelloRetryRequest for a
+    /// ClientHello with this hash (RFC 8446, section 4.4.1).
+    pub fn continue_after_retry(&mut self, hello: &Digest, retry: &[u8]) {
+        self.awaits_cookie = false;
+        self.next_handshake_seq_no = 1;
+        self.transcript = Transcript::after_retry(hello);
+        self.add_to_transcript(MessageType::ServerHello, retry);
     }
 
     /// Send a record that is not of our flight. It goes after that. Gives its number.
@@ -1895,10 +2009,7 @@ impl Engine {
 
     /// Add a message, with the header of TLS 1.3 (RFC 9147, section 5.2).
     pub fn add_to_transcript(&mut self, msg_type: MessageType, body: &[u8]) {
-        let mut header = (body.len() as u32).to_be_bytes();
-        header[0] = msg_type.as_u8();
-        self.transcript.add(&header);
-        self.transcript.add(body);
+        self.transcript.add_message(msg_type.as_u8(), body);
     }
 
     /// The cipher suite is known, and with it how to hash the messages.
@@ -1912,6 +2023,22 @@ impl Engine {
         let provider = self.config.crypto_provider().hash_provider;
         self.transcript
             .replace_with_hash(self.hash_algorithm(), provider)
+    }
+
+    /// The hash that stands for a first ClientHello with this body if this suite is chosen (RFC 8446, section
+    /// 4.4.1).
+    pub fn hash_of_hello(
+        &self,
+        body: &[u8],
+        suite: Dtls13CipherSuite,
+    ) -> Result<Digest, CryptoError> {
+        let algorithm = suite.hash_algorithm();
+        let provider = self.config.crypto_provider().hash_provider;
+        let mut transcript = Transcript::new();
+        transcript.add_message(MessageType::ClientHello.as_u8(), body);
+        transcript.run([algorithm], provider);
+        let digest = transcript.digest(algorithm);
+        digest.ok_or(CryptoError::UnsupportedHash(algorithm))
     }
 
     /// The hash of all messages so far.
@@ -2175,6 +2302,19 @@ mod tests {
             }
         }
         assert!(engine.waiting.is_none());
+    }
+
+    /// RFC 9147, section 5.1.
+    #[test]
+    fn nothing_waits_for_its_keys_before_the_cookie() {
+        let ciphertext = [&[0x2e, 0, 0, 0, 100][..], &[7; 100]].concat();
+        for awaits_cookie in [true, false] {
+            let mut engine = test_engine();
+            engine.set_client(false);
+            engine.awaits_cookie = awaits_cookie;
+            engine.take_datagram(&ciphertext).expect("drop or keep it");
+            assert_eq!(engine.waiting.is_none(), awaits_cookie);
+        }
     }
 
     #[test]

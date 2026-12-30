@@ -30,6 +30,7 @@
 pub mod message;
 
 mod client;
+mod cookie;
 mod engine;
 mod server;
 

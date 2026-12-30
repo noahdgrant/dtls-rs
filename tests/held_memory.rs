@@ -61,10 +61,14 @@ impl Endpoint {
     }
 
     /// The same messages, with a type that it keeps. A server that waits for a cookie only keeps parts of a
-    /// hello (RFC 6347, section 4.2.1).
+    /// hello (RFC 6347, section 4.2.1, and RFC 9147, section 5.1).
     fn wants(self, mut packet: Vec<u8>) -> Vec<u8> {
         let mut at = 0;
-        while matches!(self, Endpoint::PskServer12) && at < packet.len() {
+        let awaits_cookie = matches!(
+            self,
+            Endpoint::PskServer12 | Endpoint::Server13 | Endpoint::AutoServer
+        );
+        while awaits_cookie && at < packet.len() {
             packet[at + 13] = CLIENT_HELLO;
             at += 13 + usize::from(u16::from_be_bytes([packet[at + 11], packet[at + 12]]));
         }
@@ -366,11 +370,9 @@ fn most_held_and_error(
 }
 
 /// The queue has the limit, and so have the buffers that wait to be used
-/// again. The auto server also keeps the datagrams for a DTLS 1.2 server. All that the auto client keeps has
-/// one limit.
+/// again. All that the auto client keeps has one limit.
 fn quarters(endpoint: Endpoint) -> (usize, usize) {
     match endpoint {
-        Endpoint::AutoServer => (12, 16),
         Endpoint::AutoClient => (4, 8),
         _ => (8, 12),
     }
@@ -441,7 +443,7 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
             let datagram = pieces(0, records, messages, body);
             let copies = match endpoint {
                 // The records too, for the version that is found out.
-                Endpoint::AutoServer | Endpoint::AutoClient => 2,
+                Endpoint::AutoClient => 2,
                 _ => 1,
             };
             let records = records as usize;
@@ -471,10 +473,8 @@ fn ciphertext_that_waits_holds_no_more_than_the_limit() {
             [piece, endpoint.early_record(i, &ciphertext)].concat()
         });
         let most = most_held(&mut dtls, datagrams);
-        // The buffers to be used again have the same limit, and so has what an auto server keeps for a
-        // DTLS 1.2 server.
-        let limits = 2 + usize::from(endpoint == Endpoint::AutoServer);
-        let bound = limits * SMALL_LIMIT + 1024;
+        // The buffers to be used again have the same limit.
+        let bound = 2 * SMALL_LIMIT + 1024;
         assert!(most.kept <= bound, "{endpoint:?}: {most:?}, not {bound}");
         assert!(most.kept > SMALL_LIMIT / 4, "{endpoint:?}: {most:?}");
     }
