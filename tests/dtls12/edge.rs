@@ -470,60 +470,58 @@ fn dtls12_discards_unauthenticated_close_notify() {
 }
 
 #[test]
-fn dtls12_rejects_renegotiation() {
-    //! After a completed handshake, inject a ClientHello record to simulate
-    //! a renegotiation attempt. Verify it is rejected (either silently dropped
-    //! or returns `Error::RenegotiationAttempt`).
+fn dtls12_ignores_a_plaintext_client_hello_after_the_handshake() {
+    //! Only what is protected can ask for a renegotiation. A ClientHello of
+    //! epoch 0 after the handshake is dropped (RFC 6347, section 4.1.2.7).
 
     let _ = env_logger::try_init();
     let now = Instant::now();
-    let (_client, mut server, _now) = setup_connected_12_pair(now);
+    let (mut client, mut server, now) = setup_connected_12_pair(now);
 
-    // Craft a ClientHello record at epoch 0 to simulate a renegotiation attempt.
-    // This is a plaintext handshake record with a minimal ClientHello.
-    let renegotiation_hello = vec![
+    let mut body = vec![0xFE, 0xFD]; // client_version: DTLS 1.2
+    body.extend([7; 32]); // random
+    body.extend([0, 0]); // no session_id, no cookie
+    body.extend([0, 2, 0xC0, 0x2B]); // one cipher suite
+    body.extend([1, 0]); // no compression
+    let length = body.len() as u8;
+
+    let mut hello = vec![
         22, // content_type: handshake
-        0xFE, 0xFD, // version: DTLS 1.2
-        0x00, 0x00, // epoch: 0
-        0x00, 0x00, 0x00, 0x00, 0x01, 0x00, // sequence number
-        0x00, 0x2F, // length: 47 bytes of handshake payload
-        // Handshake header
-        0x01, // msg_type: ClientHello
-        0x00, 0x00, 0x23, // length: 35
-        0x00, 0x01, // message_seq: 1
-        0x00, 0x00, 0x00, // fragment_offset: 0
-        0x00, 0x00, 0x23, // fragment_length: 35
-        // ClientHello body
-        0xFE, 0xFD, // client_version: DTLS 1.2
-        // random (32 bytes)
-        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
-        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E,
-        0x1F, 0x20, 0x00, // session_id length: 0
-        0x00, // cookie length: 0
-        0x00, // cipher_suites length will make this invalid, but that's fine
+        0xFE,
+        0xFD, // version: DTLS 1.2
+        0,
+        0, // epoch: 0
+        0,
+        0,
+        0,
+        0,
+        1,
+        0, // sequence number
+        0,
+        12 + length, // length of the handshake message
+        1,           // msg_type: ClientHello
+        0,
+        0,
+        length, // length
+        0,
+        1, // message_seq
+        0,
+        0,
+        0, // fragment_offset
+        0,
+        0,
+        length, // fragment_length
     ];
+    hello.extend(body);
 
-    // The server should reject the renegotiation attempt.
-    // It may return an error or silently discard it.
-    let result = server.handle_packet(&renegotiation_hello);
-    match result {
-        Ok(()) => {
-            // Silently discarded — acceptable (epoch 0 record post-handshake)
-        }
-        Err(e) => {
-            // RenegotiationAttempt or other error — also acceptable
-            eprintln!("Renegotiation attempt correctly rejected with error: {}", e);
-        }
-    }
+    assert_eq!(server.handle_packet(&hello), Ok(()));
+    server.handle_timeout(now).expect("server timeout");
+    assert!(drain_outputs(&mut server).packets.is_empty());
 
-    // Verify the connection still works after the renegotiation attempt — we need
-    // a client to send data, so re-create using the existing pair's server.
-    // Since _client was moved, just verify server can still queue data.
-    let result = server.send_application_data(b"post-reneg");
-    assert!(
-        result.is_ok(),
-        "Server should still accept sends after renegotiation attempt was rejected"
-    );
+    // The session goes on.
+    client.send_application_data(b"goes on").expect("send");
+    deliver_packets(&drain_outputs(&mut client).packets, &mut server);
+    assert_eq!(drain_outputs(&mut server).app_data, [b"goes on"]);
 }
 
 #[test]

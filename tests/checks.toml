@@ -1751,6 +1751,29 @@ code = 'self.owes_no_renegotiation |= fragment.offset == 0'
 broken = 'self.owes_no_renegotiation = true'
 
 [[check]]
+name = "12-renegotiation/parts-in-one-record"
+what = "Only the last part in a record says whether a ClientHello has begun"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["refusals::dtls12::renegotiation::a_hello_whose_parts_come_in_one_record_is_answered_once"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.owes_no_renegotiation |= fragment.offset == 0'
+broken = 'self.owes_no_renegotiation = fragment.offset == 0'
+
+[[check]]
+name = "12-renegotiation/sound"
+what = "What cannot be a ClientHello gets an answer"
+rfc = "RFC 6347, section 4.2.2"
+tests = ["refusals::dtls12::renegotiation::what_cannot_be_a_hello_gets_no_answer"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn asks_to_renegotiate'
+code = 'msg_type == first && fragment.is_sound()'
+broken = 'msg_type == first'
+
+[[check]]
 name = "12-renegotiation/one-waits"
 what = "An answer goes when the queue has no room, and is lost"
 rfc = "RFC 5246, section 7.2.2"
@@ -1773,6 +1796,18 @@ file = "src/dtls12/engine.rs"
 after = 'fn send_no_renegotiation'
 code = 'self.has_closed || self.has_ended'
 broken = 'self.has_ended'
+
+[[check]]
+name = "12-renegotiation/after-end"
+what = "A warning follows our fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::renegotiation::no_answer_follows_a_fatal_alert"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn send_no_renegotiation'
+code = 'self.has_closed || self.has_ended'
+broken = 'self.has_closed'
 
 [[check]]
 name = "12-renegotiation-info"
@@ -1834,6 +1869,17 @@ tests = ["refusals::dtls12::renegotiation::a_server_acknowledges_only_who_asks_f
 file = "src/dtls12/message/client_hello.rs"
 code = 'input_cipher.as_chunks().0.contains(&RENEGOTIATION_SCSV)'
 broken = 'false'
+
+[[check]]
+name = "12-renegotiation-info/scsv-place"
+what = "The value that stands for the extension is found across two cipher suites"
+rfc = "RFC 5746, section 3.3"
+tests = ["refusals::dtls12::renegotiation::a_server_finds_the_value_only_where_a_cipher_suite_is"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'input_cipher.as_chunks().0.contains(&RENEGOTIATION_SCSV)'
+broken = 'input_cipher.windows(2).any(|pair| pair == RENEGOTIATION_SCSV)'
 
 [[check]]
 name = "12-renegotiation-info/unasked"

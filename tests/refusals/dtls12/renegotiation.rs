@@ -132,6 +132,22 @@ fn a_server_acknowledges_only_who_asks_for_it() {
     }
 }
 
+/// RFC 5746, section 3.3: it is a cipher suite, and not the end of one and the start of the next.
+#[test]
+fn a_server_finds_the_value_only_where_a_cipher_suite_is() {
+    let peer = with_info(honest(), None).alter(Part::Message(CLIENT_HELLO), |hello| {
+        add_scsv(hello);
+        // Behind the first suite.
+        let at = 2 + 32 + 2 + 4;
+        assert_eq!(hello[at..at + 2], SCSV);
+        hello[at - 3] = 6;
+        hello.splice(at..at + 2, [0xc0, SCSV[0], SCSV[1], 0x01]);
+    });
+    let mut session = server(peer);
+    assert_eq!(session.extension_of_hello(RENEGOTIATION_INFO), None);
+    assert_connected(&mut session);
+}
+
 /// RFC 5746, section 3.6.
 #[test]
 fn a_server_refuses_a_renegotiation_info_that_is_not_empty() {
@@ -161,24 +177,26 @@ fn who_asks_for_another_handshake_is_told_that_there_is_none() {
     }
 }
 
+/// A part of the message `whole`, from one byte of its body to another.
+fn part(whole: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let (header, body) = whole.split_at(MESSAGE_HEADER);
+    let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
+    let place = place.each_ref().map(|bytes| &bytes[1..]).concat();
+    [&header[..6], &place, &body[from..to]].concat()
+}
+
 /// A ClientHello in parts gets one answer.
 #[test]
 fn a_hello_in_parts_is_answered_once_and_leaves_nothing() {
     let next = FINISHED_SEQ_OF_CLIENT + 1;
     let mut session = server(honest());
     let hello = ask(false, next);
-    let (header, body) = hello.split_at(MESSAGE_HEADER);
-    let part = |from: usize, to: usize| {
-        let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
-        let place = place.each_ref().map(|bytes| &bytes[1..]).concat();
-        [&header[..6], &place, &body[from..to]].concat()
-    };
     for (from, to) in [(40, 60), (0, 20), (20, 40)] {
-        session.give(HANDSHAKE, 1, &part(from, to));
+        session.give(HANDSHAKE, 1, &part(&hello, from, to));
     }
     let told = (1, vec![1, NO_RENEGOTIATION]);
     assert_eq!(session.alerts(), vec![told.clone(); 1]);
-    session.give(HANDSHAKE, 1, &part(0, 20));
+    session.give(HANDSHAKE, 1, &part(&hello, 0, 20));
     assert_eq!(session.alerts(), [told.clone(), told.clone()]);
     assert_connected(&mut session);
 
@@ -186,6 +204,33 @@ fn a_hello_in_parts_is_answered_once_and_leaves_nothing() {
     session.give(HANDSHAKE, 1, &message(CERTIFICATE, next, &[0; 12]));
     let ended = (1, vec![2, UNEXPECTED_MESSAGE]);
     assert_eq!(session.alerts(), [told.clone(), told, ended]);
+}
+
+/// The part that is the start counts wherever it is in the record.
+#[test]
+fn a_hello_whose_parts_come_in_one_record_is_answered_once() {
+    let hello = ask(false, FINISHED_SEQ_OF_CLIENT + 1);
+    let (start, rest) = (part(&hello, 0, 20), part(&hello, 20, 60));
+    for parts in [[&start, &rest], [&rest, &start]] {
+        let mut session = server(honest());
+        session.give(HANDSHAKE, 1, &parts.map(Vec::as_slice).concat());
+        assert_eq!(session.alerts(), [(1, vec![1, NO_RENEGOTIATION])]);
+        assert_connected(&mut session);
+    }
+}
+
+/// RFC 6347, section 4.2.2. A ClientHello has a body, and no part goes beyond the end of its message.
+#[test]
+fn what_cannot_be_a_hello_gets_no_answer() {
+    let next = FINISHED_SEQ_OF_CLIENT + 1;
+    let mut session = server(honest());
+    session.give(HANDSHAKE, 1, &message(CLIENT_HELLO, next, &[]));
+    let mut too_long = part(&ask(false, next), 0, 20);
+    // The length of the message.
+    too_long[1..4].copy_from_slice(&[0, 0, 5]);
+    session.give(HANDSHAKE, 1, &too_long);
+    assert_eq!(session.alerts(), []);
+    assert_connected(&mut session);
 }
 
 /// Another ClientHello does not stand in the way of a server that has to send its last flight again (RFC
@@ -231,6 +276,22 @@ fn many_questions_fill_nothing() {
         assert!(opened[..sent].iter().all(|content| content[..] == data));
         assert_eq!(opened[sent], [1, NO_RENEGOTIATION]);
         assert_eq!(session.alerts().len(), 1);
+    }
+}
+
+/// RFC 5246, section 7.2.2: a fatal alert is the last that is sent. What was asked in the same datagram
+/// gets no answer.
+#[test]
+fn no_answer_follows_a_fatal_alert() {
+    let next = FINISHED_SEQ_OF_CLIENT + 1;
+    for (start, is_client) in BOTH {
+        let mut session = start(honest());
+        let question = session.record(HANDSHAKE, 1, &ask(is_client, next));
+        let wrong = session.record(HANDSHAKE, 1, &message(CERTIFICATE, next, &[0; 12]));
+        session.subject.give(&[question, wrong].concat());
+        session.subject.wait();
+        assert_eq!(session.alerts(), [(1, vec![2, UNEXPECTED_MESSAGE])]);
+        assert!(session.subject.dtls.is_closed());
     }
 }
 
