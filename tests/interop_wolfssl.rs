@@ -142,10 +142,11 @@ fn a_client_with_a_pre_shared_key_gets_through_a_bad_link() {
     PEER.completes(Side::Client, Auth::Psk, Kind::BadLink, 10);
 }
 
+/// With the last seed, two copies of the last flight of the server arrive in one datagram.
 #[test]
 #[cfg(feature = "rust-crypto")]
 fn a_server_with_a_pre_shared_key_gets_through_a_bad_link() {
-    PEER.completes(Side::Server, Auth::Psk, Kind::BadLink, 10);
+    PEER.completes_and(Side::Server, Auth::Psk, Kind::BadLink, 10, &[52]);
 }
 
 #[test]

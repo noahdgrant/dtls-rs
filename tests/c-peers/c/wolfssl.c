@@ -158,6 +158,11 @@ static int reason(struct wolfssl_peer *peer, int ret)
 int wolfssl_peer_handshake(struct wolfssl_peer *peer)
 {
     int ret = wolfSSL_negotiate(peer->ssl);
+    /* wolfSSL can have completed the handshake though this says that it waits: it has gone on to the record
+     * behind the Finished of the other side, in the same datagram, and dropped that. It has no timer any
+     * more, so nothing else would call it. The next call says that it is done. */
+    if (ret != WOLFSSL_SUCCESS && reason(peer, ret) == 0 && wolfSSL_is_init_finished(peer->ssl))
+        ret = wolfSSL_negotiate(peer->ssl);
     return ret == WOLFSSL_SUCCESS ? 1 : reason(peer, ret);
 }
 
