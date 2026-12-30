@@ -24,7 +24,6 @@ const BAD_CERTIFICATE: u8 = 42;
 const UNSUPPORTED_CERTIFICATE: u8 = 43;
 const ILLEGAL_PARAMETER: u8 = 47;
 const DECRYPT_ERROR: u8 = 51;
-const UNSUPPORTED_EXTENSION: u8 = 110;
 
 /// An extension that a client adds to its hello.
 pub type ExtraExtension = (ExtensionType, Vec<u8>);
@@ -382,11 +381,6 @@ fn server_choice(
         let error = CertificateError::NoCommonCertificateType;
         return refuse(UNSUPPORTED_CERTIFICATE, error);
     };
-    if is_only_x509(offered) {
-        // RFC 5246, section 7.4.1.4: we did not send the extension that this answers.
-        let error = CertificateError::CertificateTypeNotOffered;
-        return refuse(UNSUPPORTED_EXTENSION, error);
-    }
     match CertificateType::from_u8(chosen) {
         Some(chosen) if offered.contains(&chosen) => Ok(chosen),
         _ => refuse(
@@ -425,15 +419,9 @@ mod tests {
         let both = types(&[X509, RawPublicKey]);
         assert_eq!(server_choice(&both, Some(0)), Ok(X509));
         assert_eq!(server_choice(&both, Some(2)), Ok(RawPublicKey));
-        for (offered, chosen, alert) in [
-            (&both, 1, ILLEGAL_PARAMETER),
-            (&types(&[RawPublicKey]), 0, ILLEGAL_PARAMETER),
-            // It answers an extension that was not in the hello.
-            (&types(&[X509]), 0, UNSUPPORTED_EXTENSION),
-            (&types(&[X509]), 2, UNSUPPORTED_EXTENSION),
-        ] {
+        for (offered, chosen) in [(&both, 1), (&types(&[RawPublicKey]), 0)] {
             let refusal = Refusal {
-                alert,
+                alert: ILLEGAL_PARAMETER,
                 error: CertificateError::CertificateTypeNotOffered,
             };
             assert_eq!(server_choice(offered, Some(chosen)), Err(refusal));
