@@ -272,7 +272,7 @@ impl Server {
             return Err(not_taken);
         }
         self.handle_timeout(now)?;
-        self.engine.stop_awaiting_cookie();
+        self.engine.stop_awaiting_cookie(0);
         self.engine
             .continue_after_verify_requests(hello.message_seq());
         self.handle_packet(hello.record())?;
@@ -512,6 +512,7 @@ impl State {
         // One that was verified before this server was made has its cookie from there.
         let needs_cookie = server.engine.awaits_cookie();
         let client_random = ch.random;
+        let message_seq = handshake.header.message_seq;
         let hmac_provider = server.engine.config().crypto_provider().hmac_provider;
         let retry_cookie = if needs_cookie {
             let secret = server_cookie_secret(&mut server.cookie_secret, &mut server.engine.rng)?;
@@ -529,26 +530,16 @@ impl State {
         if let Some(cookie) = retry_cookie {
             debug!("Invalid/missing cookie; sending HelloVerifyRequest");
 
-            // Start/restart flight timer for server Flight 2 (HelloVerifyRequest)
-            server.engine.flight_begin(2);
-            server
-                .engine
-                .create_handshake(MessageType::HelloVerifyRequest, |body, _engine| {
-                    // RFC 6347 4.2.1: The server_version field in the HelloVerifyRequest
-                    // message MUST be set to DTLS 1.0
-                    let hvr = HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie);
-                    hvr.serialize(body);
-                    Ok(())
-                })?;
-
-            // The HelloVerifyRequest exchange is stateless per RFC 6347.
-            // Reset all handshake state so the next ClientHello (with cookie) is processed fresh.
-            server.engine.reset_server_for_hello_verify_request();
+            // RFC 6347 4.2.1: The server_version field in the HelloVerifyRequest
+            // message MUST be set to DTLS 1.0
+            let request = HelloVerifyRequest::new(ProtocolVersion::DTLS1_0, cookie);
+            server.engine.send_verify_request(message_seq, &request)?;
             return Ok(self);
         }
 
         trace!("Accepted ClientHello cookie; proceeding with handshake");
-        server.engine.stop_awaiting_cookie();
+        let hello_bytes = server.defragment_buffer.len();
+        server.engine.stop_awaiting_cookie(hello_bytes);
 
         // Suites that do an ECDHE exchange are only usable with a group in common
         // with the client (RFC 8422 §5.1); otherwise a later suite may still work.

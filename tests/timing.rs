@@ -72,6 +72,12 @@ fn config() -> Arc<Config> {
     )
 }
 
+/// Whether a server sends its answer to a hello without a cookie again by itself. A HelloVerifyRequest goes
+/// only once for each hello (RFC 6347, section 3.2.1).
+fn has_timer_for_cookie(version: Version) -> bool {
+    version != Version::Dtls12
+}
+
 fn drain(endpoint: &mut Dtls) -> (Vec<Vec<u8>>, Instant) {
     let mut packets = Vec::new();
     let mut buffer = vec![0; 65536];
@@ -540,16 +546,17 @@ fn too_small_retry_output_does_not_start_or_exhaust_flight_timers() {
     let base = Instant::now();
     let certificate = generate_self_signed_certificate().expect("certificate");
     let initial_rto = Duration::from_millis(20);
-    let config = Arc::new(
-        Config::builder()
-            .dangerously_set_rng_seed(42)
-            .handshake_timeout(Duration::from_secs(10))
-            .flight_start_rto(initial_rto)
-            .flight_retries(1)
-            .build()
-            .expect("retry configuration"),
-    );
     for &version in VERSIONS {
+        let config = Arc::new(
+            Config::builder()
+                .dangerously_set_rng_seed(42)
+                .use_server_cookie(has_timer_for_cookie(version))
+                .handshake_timeout(Duration::from_secs(10))
+                .flight_start_rto(initial_rto)
+                .flight_retries(1)
+                .build()
+                .expect("retry configuration"),
+        );
         for active in [false, true] {
             let (mut endpoint, original, retry_at) =
                 start_endpoint(version, active, config.clone(), &certificate, base);
@@ -623,16 +630,17 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
         Duration::from_millis(20),
     ] {
         for retries in [0, 1, 3] {
-            let config = Arc::new(
-                Config::builder()
-                    .dangerously_set_rng_seed(42)
-                    .handshake_timeout(Duration::from_secs(3600))
-                    .flight_start_rto(initial_rto)
-                    .flight_retries(retries)
-                    .build()
-                    .expect("valid retry configuration"),
-            );
             for &version in VERSIONS {
+                let config = Arc::new(
+                    Config::builder()
+                        .dangerously_set_rng_seed(42)
+                        .use_server_cookie(has_timer_for_cookie(version))
+                        .handshake_timeout(Duration::from_secs(3600))
+                        .flight_start_rto(initial_rto)
+                        .flight_retries(retries)
+                        .build()
+                        .expect("valid retry configuration"),
+                );
                 for active in [false, true] {
                     let (mut endpoint, original, mut deadline) =
                         start_endpoint(version, active, config.clone(), &certificate, base);
@@ -662,10 +670,13 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
                             endpoint.handle_timeout(deadline).expect("retry available");
                             now = deadline;
                             let output = drain(&mut endpoint);
-                            assert_eq!(
-                                output.0.len(),
-                                original.len(),
-                                "{version:?}, active={active}"
+                            // The datagrams of a flight that nobody answers get smaller (RFC 6347,
+                            // section 4.1.1.1), so there can be more of them. A hello is never cut.
+                            let can_be_more = !active && !has_timer_for_cookie(version);
+                            let (sent, first) = (output.0.len(), original.len());
+                            assert!(
+                                sent == first || can_be_more && sent > first,
+                                "{version:?}, active={active}: {sent}, first {first}"
                             );
                             deadline = output.1;
                         }
@@ -736,6 +747,16 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                 assert!(!original.is_empty());
                 let suppress_duplicate_bursts =
                     server.protocol_version() == Some(ProtocolVersion::DTLS1_2);
+                if suppress_duplicate_bursts && use_cookie {
+                    // Nothing is kept of a hello without a cookie, so each has an answer (RFC 6347,
+                    // section 4.2.1).
+                    for _ in 0..5 {
+                        server.handle_packet(&hello[0]).expect("the same hello");
+                        let output = drain(&mut server);
+                        assert_eq!(output, (original.clone(), retry_at));
+                    }
+                    continue;
+                }
                 let mut now = base;
                 for _ in 0..timed_retries {
                     server.handle_timeout(retry_at).expect("timer retry");
@@ -1334,10 +1355,16 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
             .handle_timeout(client_retry)
             .expect("retry ClientHello");
         assert!(!drain(&mut client).0.is_empty());
+        let goes_again = server.protocol_version() != Some(ProtocolVersion::DTLS1_2);
+        if !goes_again {
+            // A HelloVerifyRequest does not go again by itself (RFC 6347, section 3.2.1).
+            assert_eq!(server_retry, base + BUDGET);
+            server_retry = client_retry;
+        }
         server
             .handle_timeout(server_retry)
             .expect("retry cookie challenge");
-        assert!(!drain(&mut server).0.is_empty());
+        assert_eq!(!drain(&mut server).0.is_empty(), goes_again);
         let now = client_retry.max(server_retry) + Duration::from_millis(1);
         client
             .handle_timeout(now)

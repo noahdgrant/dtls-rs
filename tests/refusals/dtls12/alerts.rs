@@ -457,16 +457,24 @@ fn a_server_answers_any_hello_before_its_cookie() {
     }
 }
 
-/// Only a ClientHello begins a handshake.
+/// RFC 6347, section 4.2.1: without state, there is nothing that another message could belong to.
 #[test]
 fn another_message_changes_nothing_before_the_cookie() {
+    let hello = first_hello();
     let mut server = server_that_asks();
-    let other = message(CERTIFICATE, 300, &[0; 12]);
-    server.give(&record(HANDSHAKE, 0, 90, &other));
-    assert!(server.take().is_empty());
-    server.give(&first_hello());
-    assert_eq!(server.take().len(), 1);
-    assert_eq!(server.error, None);
+    for _ in 0..2 {
+        // Those that are awaited before and after the hello are among them.
+        for number in [0, 1, 2, 300, u16::MAX] {
+            for kind in [CERTIFICATE, CLIENT_KEY_EXCHANGE, FINISHED, SERVER_HELLO, 99] {
+                let other = message(kind, number, &[0; 12]);
+                server.give(&record(HANDSHAKE, 0, 90, &other));
+            }
+        }
+        assert!(server.take().is_empty());
+        assert_eq!(server.error, None);
+        server.give(&hello);
+        assert_eq!(server.take().len(), 1);
+    }
 }
 
 /// The answer has the same number, and none can follow.
