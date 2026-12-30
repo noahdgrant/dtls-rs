@@ -325,7 +325,10 @@ impl HybridClientHello {
 /// Anyone can send what comes here, so all that cannot be read is as if it never came (RFC 6347, section
 /// 4.1.2.7, and RFC 9147, section 4.5.2).
 pub(crate) struct ClientPending {
-    hybrid: HybridClientHello,
+    /// `None` if there can be none, for example without random bytes.
+    hybrid: Option<Box<HybridClientHello>>,
+    /// Why there is none, until the application has the error.
+    failure: Option<Error>,
     config: Arc<Config>,
     certificate: DtlsCertificate,
     /// What is to be sent.
@@ -355,7 +358,7 @@ pub(crate) struct Told<'a> {
 
 /// What a client of one version goes on with, once the server has told the version.
 pub(crate) struct Begun {
-    pub hybrid: HybridClientHello,
+    pub hybrid: Box<HybridClientHello>,
     pub config: Arc<Config>,
     pub certificate: DtlsCertificate,
     pub now: Instant,
@@ -365,18 +368,19 @@ pub(crate) struct Begun {
 }
 
 impl ClientPending {
-    pub fn new(
-        config: Arc<Config>,
-        certificate: DtlsCertificate,
-        now: Instant,
-    ) -> Result<Self, Error> {
-        let hybrid = HybridClientHello::new(&config)?;
+    /// If there can be no ClientHello, [`Self::handle_timeout`] gives the error.
+    pub fn new(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Self {
+        let (hybrid, failure) = match HybridClientHello::new(&config) {
+            Ok(hybrid) => (Some(Box::new(hybrid)), None),
+            Err(error) => (None, Some(error)),
+        };
         let mut rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
         let mut timers = HandshakeTimers::new(&config, &mut rng);
         timers.begin_flight(&mut rng);
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
         let mut client = ClientPending {
             hybrid,
+            failure,
             config,
             certificate,
             packet: None,
@@ -389,23 +393,15 @@ impl ClientPending {
             has_ended: false,
         };
         client.send_hello();
-        Ok(client)
+        client
     }
 
     /// The timer of the last one only runs once that has gone, so this does not replace it.
     fn send_hello(&mut self) {
-        let number = self.take_number();
-        let hello = &self.hybrid.handshake_fragment;
+        let Some(hybrid) = &self.hybrid else { return };
+        let number = take_number(&mut self.next_number);
+        let hello = &hybrid.handshake_fragment;
         self.packet = Some(plain_record(ContentType::Handshake, number, hello));
-    }
-
-    fn take_number(&mut self) -> Sequence {
-        let sequence_number = self.next_number;
-        self.next_number += 1;
-        Sequence {
-            epoch: 0,
-            sequence_number,
-        }
     }
 
     /// Take a datagram, until the server has told its version. Alerts go to `alerts`, but not those in what
@@ -428,7 +424,8 @@ impl ClientPending {
         packet: &'a [u8],
         alerts: &mut AlertQueue,
     ) -> Result<Option<Told<'a>>, Error> {
-        let mut rest = packet;
+        // Without a ClientHello nothing is an answer.
+        let mut rest = if self.hybrid.is_some() { packet } else { &[] };
         while let Some((record, after)) = split_first(rest) {
             // The version of the record does not count yet, and only plaintext can come before a ServerHello.
             let plain = first_plain(record, ProtocolVersion::DTLS1_3);
@@ -467,7 +464,9 @@ impl ClientPending {
             }
             return Ok(None);
         };
-        let version = version_of(message)?;
+        // The client of the version drops a record that has another version (RFC 6347, section 4.1).
+        let fits = |version: &ProtocolVersion| first_plain(record, *version).is_some();
+        let version = version_of(message)?.filter(fits);
         if version.is_none() {
             debug!("Discarding the first message of the server: it cannot be read");
             // As if it never came, and so are the records with its parts. Any others in there come again.
@@ -526,7 +525,7 @@ impl ClientPending {
     fn fail(&mut self, error: Error) -> Error {
         self.close();
         if let Some(description) = failure::alert(&error, ProtocolVersion::DTLS1_3) {
-            let number = self.take_number();
+            let number = take_number(&mut self.next_number);
             let fatal = [2, description];
             self.packet = Some(plain_record(ContentType::Alert, number, &fatal));
         }
@@ -537,6 +536,10 @@ impl ClientPending {
         self.last_now = now;
         if self.has_ended {
             return Ok(());
+        }
+        if let Some(error) = self.failure.take() {
+            self.close();
+            return Err(error);
         }
         match self.timers.handle_timeout(now, &mut self.rng) {
             Ok(true) => self.send_hello(),
@@ -554,6 +557,9 @@ impl ClientPending {
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8]) -> Output<'a> {
         let Some(packet) = &self.packet else {
+            if self.failure.is_some() {
+                return Output::Timeout(self.last_now);
+            }
             return Output::Timeout(self.timers.poll_timeout(self.last_now));
         };
         let len = packet.len();
@@ -582,23 +588,31 @@ impl ClientPending {
     pub fn close(&mut self) {
         if !self.has_ended {
             self.has_ended = true;
+            self.failure = None;
             self.packet = None;
             self.timers.stop();
         }
     }
 
-    pub fn into_begun(self) -> Begun {
+    /// The ClientHello, for the client that goes on.
+    pub fn take_hello(&mut self) -> Option<Box<HybridClientHello>> {
+        self.hybrid.take()
+    }
+
+    pub fn into_begun(self, hybrid: Box<HybridClientHello>) -> Begun {
         // Bind the fields first: CodeQL treats a value holding `self.certificate`
         // directly as sensitive data and taints every element, including `config`.
         let Self {
-            hybrid,
             config,
             certificate,
             last_now,
-            timers,
+            mut timers,
             next_number,
             ..
         } = self;
+        // A repeat of the ClientHello that has not gone is as one that the network lost.
+        timers.start_handshake(last_now);
+        timers.flight_sent(last_now);
         Begun {
             hybrid,
             config,
@@ -611,6 +625,15 @@ impl ClientPending {
 }
 
 const HELLO_REQUEST: u8 = 0;
+
+fn take_number(next_number: &mut u64) -> Sequence {
+    let sequence_number = *next_number;
+    *next_number += 1;
+    Sequence {
+        epoch: 0,
+        sequence_number,
+    }
+}
 
 fn plain_record(kind: ContentType, number: Sequence, content: &[u8]) -> Buf {
     let mut record = Buf::new();

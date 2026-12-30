@@ -73,9 +73,6 @@ pub struct Client {
     /// Random unique data. Used for ClientHello.
     random: Option<Random>,
 
-    /// Legacy session ID echoed from ServerHello.
-    session_id: Option<SessionId>,
-
     /// Original auto-sense offer, retained for cookie retries.
     hybrid: Option<Box<HybridClientHello>>,
 
@@ -145,7 +142,6 @@ impl Client {
             state: State::SendClientHello,
             engine,
             random: None,
-            session_id: None,
             hybrid: None,
             extension_data,
             negotiated_srtp_profile: None,
@@ -197,8 +193,7 @@ impl Client {
             state: State::AwaitServerHello,
             engine,
             random: Some(hybrid.random),
-            session_id: None,
-            hybrid: Some(Box::new(hybrid)),
+            hybrid: Some(hybrid),
             extension_data,
             negotiated_srtp_profile: None,
             server_certificates: Vec::with_capacity(3),
@@ -574,22 +569,41 @@ impl State {
             unreachable!()
         };
 
-        let has_srtp = server_hello
-            .extensions
-            .iter()
-            .flatten()
-            .any(|ext| ext.extension_type == ExtensionType::UseSrtp);
-        client.engine.config().validate_use_srtp(has_srtp)?;
+        let is_retry = server_hello.is_hello_retry_request();
+        if is_retry && client.hello_retry {
+            return Err(Error::SecurityError(
+                crate::SecurityError::UnexpectedSecondHelloRetryRequest,
+            )
+            .into());
+        }
 
-        // Check for HelloRetryRequest (magic random)
-        if server_hello.is_hello_retry_request() {
-            if client.hello_retry {
-                return Err(Error::SecurityError(
-                    crate::SecurityError::UnexpectedSecondHelloRetryRequest,
-                )
-                .into());
-            }
+        // The version comes before anything that a server of DTLS 1.2 may choose (RFC 8446, appendix D.1).
+        // `legacy_version` does not count (section 4.2.1).
+        if !is_retry && server_hello.extensions.is_none() {
+            return Err(Error::IncompleteServerHello.into());
+        }
+        let error = match is_retry {
+            true => SecurityError::HrrDidNotSelectDtls13,
+            false => SecurityError::ServerDidNotNegotiateDtls13,
+        };
+        check_version(client, server_hello, error)?;
 
+        // Neither may differ in a HelloRetryRequest (RFC 8446, section 4.1.4).
+        if server_hello.legacy_compression_method != CompressionMethod::Null {
+            return Err((Error::SecurityError(
+                crate::SecurityError::ServerHelloCompressionMustBeNull,
+            ))
+            .into());
+        }
+        // Ours is empty (RFC 8446, section 4.1.3).
+        if !server_hello.legacy_session_id.is_empty() {
+            return Err(Error::SecurityError(SecurityError::ServerHelloSessionIdNotEchoed).into());
+        }
+        if let Some(kind) = server_hello.misplaced() {
+            return Err(Error::SecurityError(kind.refuse()).into());
+        }
+
+        if is_retry {
             debug!("Received HelloRetryRequest");
 
             client.hrr_selected_group = server_hello.retry_group();
@@ -618,8 +632,16 @@ impl State {
             }
             client.engine.set_cipher_suite(server_hello.cipher_suite);
 
-            // Validate HRR supported_versions
-            check_version(client, server_hello, SecurityError::HrrDidNotSelectDtls13)?;
+            // RFC 8446, section 4.2.8. Without a retry before it, the share that has gone is of this group.
+            if let Some(group) = client.hrr_selected_group {
+                let sent = client.active_key_exchange.as_ref().map(|key| key.group());
+                if sent == Some(group) || client.engine.find_kx_group(group).is_none() {
+                    let error = SecurityError::HrrSelectedWrongGroup(group);
+                    return Err(Error::SecurityError(error).into());
+                }
+            } else if client.saved_cookie.is_none() {
+                return Err(Error::SecurityError(SecurityError::HrrChangesNothing).into());
+            }
 
             client
                 .engine
@@ -639,28 +661,6 @@ impl State {
             }
 
             return Ok(Self::SendClientHello);
-        }
-
-        // Validate legacy_version (must be DTLS 1.2)
-        if server_hello.legacy_version != ProtocolVersion::DTLS1_2 {
-            return Err(Error::SecurityError(
-                crate::SecurityError::ServerHelloLegacyVersionNotDtls12,
-            )
-            .into());
-        }
-        // Before anything that a server of DTLS 1.2 may choose (RFC 8446, appendix D.1).
-        if server_hello.extensions.is_none() {
-            return Err(Error::IncompleteServerHello.into());
-        }
-        let error = SecurityError::ServerDidNotNegotiateDtls13;
-        check_version(client, server_hello, error)?;
-
-        // Validate legacy_compression_method (must be null)
-        if server_hello.legacy_compression_method != CompressionMethod::Null {
-            return Err((Error::SecurityError(
-                crate::SecurityError::ServerHelloCompressionMustBeNull,
-            ))
-            .into());
         }
 
         debug!(
@@ -696,7 +696,6 @@ impl State {
         client
             .engine
             .add_to_transcript(MessageType::ServerHello, &client.defragment_buffer);
-        client.session_id = Some(server_hello.legacy_session_id);
 
         let key_share = server_hello.key_share().ok_or(Error::SecurityError(
             crate::SecurityError::ServerMissingKeyShare,
@@ -766,6 +765,9 @@ impl State {
             unreachable!()
         };
 
+        if let Some(kind) = ee.misplaced() {
+            return Err(Error::SecurityError(kind.refuse()).into());
+        }
         let profiles = ee.srtp_profiles();
         let config = client.engine.config();
         config.validate_use_srtp(profiles.is_some())?;

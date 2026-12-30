@@ -193,7 +193,7 @@ impl Client {
             cookie: None,
             newest_cookie: None,
             asked_extensions: types_of(&hybrid),
-            hybrid: Some(Box::new(hybrid)),
+            hybrid: Some(hybrid),
             extension_data,
             negotiated_srtp_profile: None,
             server_random: None,

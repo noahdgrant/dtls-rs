@@ -333,11 +333,11 @@ fn neither_side_connects_when_a_number_is_left_out() {
 
 #[test]
 fn neither_side_takes_another_version_or_compression() {
-    for start in [client, server] {
-        let mut version = honest();
-        version.version = 0xfeff; // DTLS 1.0
-        assert_refused(&start(version));
+    let mut version = honest();
+    version.version = 0xfeff; // DTLS 1.0
+    assert_refused(&server(version));
 
+    for start in [client, server] {
         let mut without_versions = honest();
         without_versions.without_extensions = vec![SUPPORTED_VERSIONS];
         assert_refused(&start(without_versions));
@@ -347,6 +347,31 @@ fn neither_side_takes_another_version_or_compression() {
         // A server drops this hello, as one that it cannot read.
         assert!(!start(compression).subject.connected);
     }
+}
+
+/// RFC 8446, section 4.2.1: only `supported_versions` counts, in a HelloRetryRequest too.
+#[test]
+fn a_client_ignores_the_legacy_version() {
+    for start in [client, client_with_retry] {
+        for version in [0xfeff, 0xfefc, 0x0303, 0] {
+            let mut peer = honest();
+            peer.version = version;
+            let session = start(peer);
+            let error = &session.subject.error;
+            assert!(session.subject.connected, "{version:#x}: {error:?}");
+        }
+    }
+}
+
+/// RFC 8446, section 4.3.1: the groups of the server are only for later sessions.
+#[test]
+fn a_client_takes_the_groups_of_a_server_in_encrypted_extensions() {
+    let groups = |body: &mut Vec<u8>| {
+        let groups = with_len::<2>(&with_len::<2>(&SECP256R1.to_be_bytes()));
+        *body = with_len::<2>(&[&SUPPORTED_GROUPS.to_be_bytes()[..], &groups].concat());
+    };
+    let session = client(honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), groups));
+    assert!(session.subject.connected, "{:?}", session.subject.error);
 }
 
 #[test]

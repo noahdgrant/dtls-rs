@@ -80,8 +80,10 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
         peer.without_extensions = vec![kind];
         peer
     };
-    let mut old = honest();
-    old.version = 0xfeff; // DTLS 1.0
+    let with_session_id = |body: &mut Vec<u8>| {
+        body[RANDOM_END] = 1;
+        body.insert(RANDOM_END + 1, 7);
+    };
     let of_12 = |body: &mut Vec<u8>| {
         let version = [
             SUPPORTED_VERSIONS.to_be_bytes(),
@@ -107,6 +109,15 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
     let suite_of_12 =
         |body: &mut Vec<u8>| body[RANDOM_END + 1..][..2].copy_from_slice(&[0xc0, 0x2b]);
     let without_extensions = |body: &mut Vec<u8>| body.truncate(RANDOM_END + 4);
+    let mut all_of_12 = without(SUPPORTED_VERSIONS);
+    all_of_12.more_extensions = vec![
+        (EXTENDED_MASTER_SECRET, vec![]),
+        (RENEGOTIATION_INFO, vec![0]),
+    ];
+    let all_of_12 = all_of_12.alter(hello, move |body| {
+        suite_of_12(body);
+        with_session_id(body);
+    });
     for (peer, alert, why) in [
         (
             without(SUPPORTED_VERSIONS).alter(hello, suite_of_12),
@@ -114,11 +125,15 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
             "no version, and a suite of DTLS 1.2",
         ),
         (
+            all_of_12,
+            PROTOCOL_VERSION,
+            "no version, and a session ID and extensions of DTLS 1.2",
+        ),
+        (
             honest().alter(hello, without_extensions),
             PROTOCOL_VERSION,
             "no extensions",
         ),
-        (old, PROTOCOL_VERSION, "DTLS 1.0"),
         (without(SUPPORTED_VERSIONS), PROTOCOL_VERSION, "no version"),
         (
             honest().alter(hello, of_12),
@@ -126,6 +141,11 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
             "a version that was not offered",
         ),
         (compression, ILLEGAL_PARAMETER, "compression"),
+        (
+            honest().alter(hello, with_session_id),
+            ILLEGAL_PARAMETER,
+            "a session ID that was not sent",
+        ),
         (honest().alter(hello, of_nobody), ILLEGAL_PARAMETER, "suite"),
         (without(KEY_SHARE), MISSING_EXTENSION, "no key share"),
         (
@@ -146,14 +166,22 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
     assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "a suite not offered");
 }
 
-/// RFC 8446, sections 4.1.4 and 4.2.8.
+/// RFC 8446, sections 4.1.4, 4.2 and 4.2.8.
 #[test]
 fn a_server_is_told_what_is_wrong_with_its_retry() {
     const VERSION: &[u8] = &[0, 43, 0, 2, 0xfe, 0xfc];
     const OLDER: &[u8] = &[0, 43, 0, 2, 0xfe, 0xfd];
     const COOKIE: &[u8] = &[0, 44, 0, 3, 0, 1, 7];
+    const SECP256R1: &[u8] = &[0, 51, 0, 2, 0, 23];
     const SECP384R1: &[u8] = &[0, 51, 0, 2, 0, 24];
+    const GROUPS: &[u8] = &[0, 10, 0, 4, 0, 2, 0, 23];
+    const UNKNOWN: &[u8] = &[0xfa, 0xfa, 0, 0];
     let right = retry(AES_128_GCM_SHA256, &[VERSION, COOKIE].concat());
+    let mut with_compression = right.clone();
+    with_compression[RANDOM_END + 3] = 1;
+    let mut with_session_id = right.clone();
+    with_session_id[RANDOM_END] = 1;
+    with_session_id.insert(RANDOM_END + 1, 7);
     let retry_with = |extensions: &[&[u8]]| retry(AES_128_GCM_SHA256, &extensions.concat());
     for (retries, alert, why) in [
         (
@@ -180,6 +208,37 @@ fn a_server_is_told_what_is_wrong_with_its_retry() {
             vec![retry(0x13ee, &[VERSION, COOKIE].concat())],
             ILLEGAL_PARAMETER,
             "a suite that was not offered",
+        ),
+        (
+            vec![retry_with(&[VERSION])],
+            ILLEGAL_PARAMETER,
+            "nothing to change",
+        ),
+        (
+            vec![retry_with(&[VERSION, SECP256R1])],
+            ILLEGAL_PARAMETER,
+            "the group of the share that was sent",
+        ),
+        (
+            vec![retry_with(&[VERSION, COOKIE, SECP256R1])],
+            ILLEGAL_PARAMETER,
+            "the group of the share that was sent, and a cookie",
+        ),
+        (vec![with_compression], ILLEGAL_PARAMETER, "compression"),
+        (
+            vec![with_session_id],
+            ILLEGAL_PARAMETER,
+            "a session ID that was not sent",
+        ),
+        (
+            vec![retry_with(&[VERSION, COOKIE, GROUPS])],
+            ILLEGAL_PARAMETER,
+            "an extension of another message",
+        ),
+        (
+            vec![retry_with(&[VERSION, COOKIE, UNKNOWN])],
+            UNSUPPORTED_EXTENSION,
+            "an extension that was not offered",
         ),
     ] {
         let mut client = subject(config(), true);
@@ -269,6 +328,57 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
     assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no group in common");
     let session = server_with_cookie(honest().alter(Part::Cookie, damage));
     assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "a wrong cookie");
+}
+
+/// RFC 8446, sections 4.2 and 4.3.1: one that we know has a message of its own, and another was not asked for.
+#[test]
+fn a_server_is_told_about_an_extension_that_a_message_must_not_have() {
+    const ALPN: u16 = 16;
+    const EXTENDED_MASTER_SECRET: u16 = 23;
+    const EARLY_DATA: u16 = 42;
+    const OF_NOBODY: u16 = 0xfafa;
+    let extension = |kind: u16| {
+        let data = match kind {
+            SUPPORTED_VERSIONS => DTLS_1_3.to_be_bytes().to_vec(),
+            COOKIE => with_len::<2>(b"cookie"),
+            USE_SRTP => SRTP_WITH_AES_128_GCM.to_vec(),
+            _ => Vec::new(),
+        };
+        (kind, data)
+    };
+    for (kind, alert) in [
+        (COOKIE, ILLEGAL_PARAMETER),
+        (USE_SRTP, ILLEGAL_PARAMETER),
+        (SUPPORTED_GROUPS, ILLEGAL_PARAMETER),
+        (SIGNATURE_ALGORITHMS, ILLEGAL_PARAMETER),
+        (EXTENDED_MASTER_SECRET, ILLEGAL_PARAMETER),
+        (ALPN, UNSUPPORTED_EXTENSION),
+        (EARLY_DATA, UNSUPPORTED_EXTENSION),
+        (OF_NOBODY, UNSUPPORTED_EXTENSION),
+    ] {
+        let mut peer = honest();
+        peer.more_extensions = vec![extension(kind)];
+        let why = format!("{kind} in ServerHello");
+        assert_told(client(peer), PLAINTEXT, alert, &why);
+    }
+    for (kind, alert) in [
+        (COOKIE, ILLEGAL_PARAMETER),
+        (KEY_SHARE, ILLEGAL_PARAMETER),
+        (SUPPORTED_VERSIONS, ILLEGAL_PARAMETER),
+        (SIGNATURE_ALGORITHMS, ILLEGAL_PARAMETER),
+        (EXTENDED_MASTER_SECRET, ILLEGAL_PARAMETER),
+        (ALPN, UNSUPPORTED_EXTENSION),
+        (EARLY_DATA, UNSUPPORTED_EXTENSION),
+        (OF_NOBODY, UNSUPPORTED_EXTENSION),
+    ] {
+        let (_, data) = extension(kind);
+        let add = move |body: &mut Vec<u8>| {
+            *body = with_len::<2>(&[&kind.to_be_bytes()[..], &with_len::<2>(&data)].concat());
+        };
+        let peer = honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), add);
+        let why = format!("{kind} in EncryptedExtensions");
+        assert_told(client(peer), HANDSHAKE_EPOCH, alert, &why);
+    }
 }
 
 /// RFC 8446, sections 4.2 and 4.3.1, and RFC 5764, section 4.1.1.

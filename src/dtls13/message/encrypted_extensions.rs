@@ -14,12 +14,14 @@ pub struct EncryptedExtensions {
     pub extensions: ArrayVec<Extension, 5>,
     // Receive-side values; outbound serialization uses the raw extensions above.
     srtp_profiles: Option<ArrayVec<SrtpProfileId, 3>>,
+    misplaced: Option<ExtensionType>,
 }
 
 impl EncryptedExtensions {
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], EncryptedExtensions> {
         let original_input = input;
         let mut srtp_profiles = None;
+        let mut misplaced = None;
         let (input, extensions_len) = be_u16(input)?;
         let (input, extensions_data) = take(extensions_len)(input)?;
 
@@ -35,6 +37,12 @@ impl EncryptedExtensions {
             let parsed_len = before_len - new_rest.len();
             current_offset += parsed_len;
 
+            if !matches!(
+                ext.extension_type,
+                ExtensionType::SupportedGroups | ExtensionType::UseSrtp
+            ) {
+                misplaced.get_or_insert(ext.extension_type);
+            }
             if ext.extension_type.is_supported() {
                 if extensions
                     .iter()
@@ -59,6 +67,7 @@ impl EncryptedExtensions {
             EncryptedExtensions {
                 extensions,
                 srtp_profiles,
+                misplaced,
             },
         ))
     }
@@ -68,11 +77,17 @@ impl EncryptedExtensions {
         Self {
             extensions,
             srtp_profiles: None,
+            misplaced: None,
         }
     }
 
     pub fn srtp_profiles(&self) -> Option<&ArrayVec<SrtpProfileId, 3>> {
         self.srtp_profiles.as_ref()
+    }
+
+    /// The first extension that this message must not have (RFC 8446, sections 4.2 and 4.3.1).
+    pub fn misplaced(&self) -> Option<ExtensionType> {
+        self.misplaced
     }
 
     #[cfg(test)]

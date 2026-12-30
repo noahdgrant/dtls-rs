@@ -476,8 +476,8 @@ impl ConfigBuilder {
     ///
     /// A flight of the handshake that has gone again twice without an answer goes in datagrams of at most
     /// 508 bytes (RFC 6347, section 4.1.1.1, and RFC 9147, section 4.4). It does not if they would be more
-    /// than [`max_queue_tx`](Self::max_queue_tx), and a ClientHello that offers
-    /// DTLS 1.2 never does.
+    /// than [`max_queue_tx`](Self::max_queue_tx). The ClientHellos of a client of DTLS 1.2 never
+    /// do, nor does the first one of a client of both versions.
     pub fn mtu(mut self, mtu: usize) -> Self {
         self.mtu = mtu;
         self
