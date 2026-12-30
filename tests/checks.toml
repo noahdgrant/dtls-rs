@@ -2240,7 +2240,10 @@ broken = '{}'
 name = "12-renegotiation-info/acknowledged"
 what = "A client takes a server that does not acknowledge renegotiation_info"
 rfc = "RFC 9325, section 3.5"
-tests = ["refusals::dtls12::renegotiation::a_client_refuses_a_server_that_does_not_acknowledge"]
+tests = [
+  "refusals::dtls12::renegotiation::a_client_refuses_a_server_that_does_not_acknowledge",
+  "refusals::dtls12::renegotiation::a_client_of_both_versions_wants_it_after_a_verify_request_too",
+]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
