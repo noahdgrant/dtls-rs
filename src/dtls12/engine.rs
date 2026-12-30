@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::time::Duration;
 
 use arrayvec::ArrayVec;
@@ -1060,6 +1061,28 @@ impl Engine {
     /// Whether close-related output remains to be polled.
     pub fn has_pending_close_output(&self) -> bool {
         !self.queue_tx.is_empty() || self.close_notify_pending()
+    }
+
+    /// Send what the application gave us before the end of the handshake, in its order. What has no room
+    /// stays, which is the error [`Error::TransmitQueueFull`].
+    pub fn send_queued_data(&mut self, queued: &mut Vec<Buf>) -> Result<(), Error> {
+        let mut count = 0;
+        let mut result = Ok(());
+        for data in queued.iter() {
+            result = self.send_data(data);
+            if result.is_err() {
+                break;
+            }
+            count += 1;
+        }
+        queued.drain(..count);
+        result
+    }
+
+    pub fn send_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.create_record(ContentType::ApplicationData, 1, |body| {
+            body.extend_from_slice(data);
+        })
     }
 
     /// Discard the data that waits to go out (RFC 5246, section 7.2.1).

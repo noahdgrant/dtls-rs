@@ -315,7 +315,15 @@ impl Server {
                 }
             }
         }
-        self.engine.poll_output(buf, self.last_now)
+        match self.engine.poll_output(buf, self.last_now) {
+            // There is room now for what is left.
+            Output::Timeout(_)
+                if self.state == State::AwaitApplicationData && !self.queued_data.is_empty() =>
+            {
+                Output::Timeout(self.last_now)
+            }
+            output => output,
+        }
     }
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
@@ -347,14 +355,8 @@ impl Server {
             return Ok(());
         }
 
-        // Use the engine's create_record to send application data
-        // The encryption is now handled in the engine
-        self.engine
-            .create_record(ContentType::ApplicationData, 1, |body| {
-                body.extend_from_slice(data);
-            })?;
-
-        Ok(())
+        self.engine.send_queued_data(&mut self.queued_data)?;
+        self.engine.send_data(data)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -367,6 +369,7 @@ impl Server {
             self.state = State::Closed;
             return Ok(());
         }
+        self.engine.send_queued_data(&mut self.queued_data)?;
         self.engine.create_record(ContentType::Alert, 1, |body| {
             body.push(1); // level: warning
             body.push(0); // description: close_notify
@@ -1359,21 +1362,11 @@ impl State {
         }
 
         // Now send any application data that was queued before we were connected.
-        if !server.queued_data.is_empty() {
-            debug!(
-                "Sending queued application data: {}",
-                server.queued_data.len()
-            );
-            for data in server.queued_data.drain(..) {
-                server
-                    .engine
-                    .create_record(ContentType::ApplicationData, 1, |body| {
-                        body.extend_from_slice(&data);
-                    })?;
-            }
+        match server.engine.send_queued_data(&mut server.queued_data) {
+            // The rest goes once there is room.
+            Ok(()) | Err(Error::TransmitQueueFull) => Ok(self),
+            Err(error) => Err(error.into()),
         }
-
-        Ok(self)
     }
 }
 
