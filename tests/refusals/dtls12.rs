@@ -17,6 +17,7 @@ use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
 mod alerts;
+mod renegotiation;
 
 const IDENTITY: &[u8] = b"device-01";
 const KEY: &[u8] = b"a key that both have";
@@ -1242,14 +1243,6 @@ fn a_fatal_alert_ends_the_session() {
             Some(Error::SecurityError(FatalAlert { .. }))
         ));
     }
-}
-
-#[test]
-fn another_handshake_is_refused() {
-    let mut session = server(honest());
-    let hello = message(CLIENT_HELLO, FINISHED_SEQ_OF_CLIENT + 1, &[0; 50]);
-    session.give(HANDSHAKE, 1, &hello);
-    assert!(session.subject.error.is_some());
 }
 
 /// Until then the peer may be one that changed the handshake.

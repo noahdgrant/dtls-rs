@@ -1680,15 +1680,218 @@ broken = '(head.is_of(e.epoch) || head.epoch > e.epoch)'
 
 [[check]]
 name = "12-renegotiation"
-what = "A new handshake after the first is refused"
-rfc = "RFC 5246, section 7.4.1.1"
-tests = ["refusals::dtls12::another_handshake_is_refused"]
+what = "A handshake message after the handshake is not refused"
+rfc = "RFC 5246, section 7.4"
+tests = ["refusals::dtls12::alerts::a_wrong_message_after_the_handshake_ends_the_session"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = '// There is no renegotiation.'
+after = '// No message begins or belongs to another handshake'
 code = 'self.release_app_data'
 broken = 'false'
+
+[[check]]
+name = "12-renegotiation/told"
+what = "A peer that asks for another handshake is not told that there is none"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::renegotiation::who_asks_for_another_handshake_is_told_that_there_is_none"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn poll_output'
+code = 'self.send_no_renegotiation();'
+broken = '{}'
+
+[[check]]
+name = "12-renegotiation/goes-on"
+what = "A question for another handshake ends the session, or stays there"
+rfc = "RFC 7925, section 17"
+tests = [
+  "refusals::dtls12::renegotiation::who_asks_for_another_handshake_is_told_that_there_is_none",
+  "refusals::dtls12::renegotiation::a_hello_in_parts_is_answered_once_and_leaves_nothing",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.release_app_data && self.asks_to_renegotiate(msg_type, fragment)'
+broken = 'false'
+
+[[check]]
+name = "12-renegotiation/client"
+what = "A client does not answer a HelloRequest"
+rfc = "RFC 7925, section 17"
+tests = ["refusals::dtls12::renegotiation::who_asks_for_another_handshake_is_told_that_there_is_none"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn asks_to_renegotiate'
+code = 'MessageType::HelloRequest'
+broken = 'MessageType::ClientHello'
+
+[[check]]
+name = "12-renegotiation/early"
+what = "A question in a handshake that goes on gets an answer after it"
+rfc = "RFC 5246, section 7.4.1.1"
+tests = ["refusals::dtls12::renegotiation::nobody_else_is_told_and_nobody_at_another_time"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.release_app_data && self.asks_to_renegotiate(msg_type, fragment)'
+broken = 'self.asks_to_renegotiate(msg_type, fragment)'
+
+[[check]]
+name = "12-renegotiation/parts"
+what = "Each part of a ClientHello gets an answer"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::renegotiation::a_hello_in_parts_is_answered_once_and_leaves_nothing"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.owes_no_renegotiation |= fragment.offset == 0'
+broken = 'self.owes_no_renegotiation = true'
+
+[[check]]
+name = "12-renegotiation/parts-in-one-record"
+what = "Only the last part in a record says whether a ClientHello has begun"
+rfc = "RFC 6347, section 4.2.3"
+tests = ["refusals::dtls12::renegotiation::a_hello_whose_parts_come_in_one_record_is_answered_once"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.owes_no_renegotiation |= fragment.offset == 0'
+broken = 'self.owes_no_renegotiation = fragment.offset == 0'
+
+[[check]]
+name = "12-renegotiation/sound"
+what = "What cannot be a ClientHello gets an answer"
+rfc = "RFC 6347, section 4.2.2"
+tests = ["refusals::dtls12::renegotiation::what_cannot_be_a_hello_gets_no_answer"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn asks_to_renegotiate'
+code = 'msg_type == first && fragment.is_sound()'
+broken = 'msg_type == first'
+
+[[check]]
+name = "12-renegotiation/one-waits"
+what = "An answer goes when the queue has no room, and is lost"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::renegotiation::many_questions_fill_nothing"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn send_no_renegotiation'
+code = '!self.queue_tx.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-renegotiation/after-close"
+what = "A warning follows our close_notify"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::renegotiation::nobody_else_is_told_and_nobody_at_another_time"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn send_no_renegotiation'
+code = 'self.has_closed || self.has_ended'
+broken = 'self.has_ended'
+
+[[check]]
+name = "12-renegotiation/after-end"
+what = "A warning follows our fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::renegotiation::no_answer_follows_a_fatal_alert"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn send_no_renegotiation'
+code = 'self.has_closed || self.has_ended'
+broken = 'self.has_closed'
+
+[[check]]
+name = "12-renegotiation-info"
+what = "A client does not say that it knows renegotiation_info"
+rfc = "RFC 5746, section 3.4"
+tests = ["refusals::dtls12::renegotiation::a_client_always_sends_an_empty_renegotiation_info"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+after = '// There was no handshake before this one'
+code = 'ranges.push((ExtensionType::RenegotiationInfo, start_pos, buf.len()));'
+broken = '{}'
+
+[[check]]
+name = "12-renegotiation-info/acknowledged"
+what = "A client takes a server that does not acknowledge renegotiation_info"
+rfc = "RFC 9325, section 3.5"
+tests = ["refusals::dtls12::renegotiation::a_client_refuses_a_server_that_does_not_acknowledge"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!has_info && client.engine.config().require_renegotiation_info()'
+broken = 'false'
+
+[[check]]
+name = "12-renegotiation-info/default"
+what = "A client takes such a server unless it is told not to"
+rfc = "RFC 9325, section 3.5"
+tests = ["refusals::dtls12::renegotiation::a_client_refuses_a_server_that_does_not_acknowledge"]
+
+[[check.places]]
+file = "src/config.rs"
+after = 'ignore_unprotected_alerts: true,'
+code = 'true'
+broken = 'false'
+
+[[check]]
+name = "12-renegotiation-info/empty"
+what = "A renegotiation_info that is not empty is taken in a first handshake"
+rfc = "RFC 5746, sections 3.4 and 3.6"
+tests = [
+  "refusals::dtls12::renegotiation::a_client_refuses_an_acknowledgement_that_is_not_empty",
+  "refusals::dtls12::renegotiation::a_server_refuses_a_renegotiation_info_that_is_not_empty",
+]
+
+[[check.places]]
+file = "src/dtls12/message/extension.rs"
+after = 'fn has_renegotiation_info('
+code = 'Err(SecurityError::RenegotiationInfoNotEmpty.into())'
+broken = 'Ok(true)'
+
+[[check]]
+name = "12-renegotiation-info/scsv"
+what = "A server does not know the value that stands for the extension"
+rfc = "RFC 5746, section 3.6"
+tests = ["refusals::dtls12::renegotiation::a_server_acknowledges_only_who_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'input_cipher.as_chunks().0.contains(&RENEGOTIATION_SCSV)'
+broken = 'false'
+
+[[check]]
+name = "12-renegotiation-info/scsv-place"
+what = "The value that stands for the extension is found across two cipher suites"
+rfc = "RFC 5746, section 3.3"
+tests = ["refusals::dtls12::renegotiation::a_server_finds_the_value_only_where_a_cipher_suite_is"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'input_cipher.as_chunks().0.contains(&RENEGOTIATION_SCSV)'
+broken = 'input_cipher.windows(2).any(|pair| pair == RENEGOTIATION_SCSV)'
+
+[[check]]
+name = "12-renegotiation-info/unasked"
+what = "A server sends an extension that the client did not ask for"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::renegotiation::a_server_acknowledges_only_who_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+after = '// Only if the client has asked for it'
+code = 'renegotiation_info'
+broken = 'true'
 
 [[check]]
 name = "12-data-after-close"

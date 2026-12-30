@@ -51,12 +51,14 @@ impl ServerHello {
     /// - Includes Extended Master Secret if the flag is set
     /// - Includes the certificate types that are to be told to the client
     /// - Includes Encrypt-then-MAC (RFC 7366) if the flag is set
+    /// - Includes an empty `renegotiation_info` (RFC 5746) if the flag is set
     pub fn with_extensions(
         mut self,
         buf: &mut Buf,
         srtp_profile: Option<SrtpProfileId>,
         certificate_types: SelectedTypes,
         encrypt_then_mac: bool,
+        renegotiation_info: bool,
     ) -> Self {
         // Clear the buffer and collect extension byte ranges
         buf.clear();
@@ -84,10 +86,12 @@ impl ServerHello {
             ranges.push((ExtensionType::EncryptThenMac, start, start));
         }
 
-        // Renegotiation Info (RFC 5746) - empty for initial handshake
-        let start = buf.len();
-        buf.push(0); // renegotiated_connection length = 0
-        ranges.push((ExtensionType::RenegotiationInfo, start, buf.len()));
+        // Only if the client has asked for it, and empty in a first handshake (RFC 5746, section 3.6)
+        if renegotiation_info {
+            let start = buf.len();
+            buf.push(0); // renegotiated_connection length = 0
+            ranges.push((ExtensionType::RenegotiationInfo, start, buf.len()));
+        }
 
         for (extension_type, value) in [
             (

@@ -92,6 +92,9 @@ pub struct Server {
     /// The types of certificate or key to tell the client in our ServerHello
     certificate_types: SelectedTypes,
 
+    /// Whether our ServerHello has `renegotiation_info`
+    renegotiation_info: bool,
+
     /// Client certificates, or its raw public key
     client_certificates: Vec<Buf>,
 
@@ -192,6 +195,7 @@ impl Server {
             client_random: None,
             server_name: None,
             certificate_types: SelectedTypes::default(),
+            renegotiation_info: false,
             client_certificates: Vec::with_capacity(3),
             peer_name: None,
             psk_identity: None,
@@ -627,6 +631,8 @@ impl State {
             .into());
         }
 
+        server.renegotiation_info = ch.asks_for_renegotiation_info(&server.defragment_buffer)?;
+
         // Select a shared SRTP profile in the server's configured or default order.
         if let Some(profiles) = client_srtp_profiles {
             let mut selected_profile: Option<SrtpProfile> = None;
@@ -686,6 +692,7 @@ impl State {
         let random = server.random.unwrap();
         let negotiated_srtp_profile = server.negotiated_srtp_profile;
         let certificate_types = server.certificate_types;
+        let renegotiation_info = server.renegotiation_info;
         let extension_data = &mut server.extension_data;
 
         // Send ServerHello
@@ -699,6 +706,7 @@ impl State {
                     session_id,
                     negotiated_srtp_profile,
                     certificate_types,
+                    renegotiation_info,
                     extension_data,
                 )
             })?;
@@ -1444,6 +1452,7 @@ fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(
         .map_err(Error::CryptoError)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handshake_create_server_hello(
     body: &mut Buf,
     engine: &mut Engine,
@@ -1451,6 +1460,7 @@ fn handshake_create_server_hello(
     session_id: SessionId,
     negotiated_srtp_profile: Option<SrtpProfile>,
     certificate_types: SelectedTypes,
+    renegotiation_info: bool,
     extension_data: &mut Buf,
 ) -> Result<(), Error> {
     let server_version = ProtocolVersion::DTLS1_2;
@@ -1483,6 +1493,7 @@ fn handshake_create_server_hello(
         srtp_pid,
         certificate_types,
         encrypt_then_mac,
+        renegotiation_info,
     );
 
     sh.serialize(extension_data, body);

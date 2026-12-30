@@ -175,7 +175,10 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | NoCommonCipherSuite
         | NoCommonKeyExchangeGroup
         | UnsupportedKeyExchangeAlgorithm
-        | ExtendedMasterSecretNotNegotiated => HANDSHAKE_FAILURE,
+        | ExtendedMasterSecretNotNegotiated
+        // RFC 5746, sections 3.4 and 3.6
+        | RenegotiationInfoNotAcknowledged
+        | RenegotiationInfoNotEmpty => HANDSHAKE_FAILURE,
         // RFC 8446, sections 4.1.2 to 4.1.4, 4.2.8 and 4.4.3, RFC 9147, sections 5.1 and 5.3, and RFC 5764,
         // section 4.1.1
         Downgrade

@@ -14,11 +14,14 @@ use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
 use super::OfferedTypes;
-use super::extension::ExtensionVec;
+use super::extension::{ExtensionVec, has_renegotiation_info};
 use super::extensions::certificate_type::parse_offered;
 use crate::Config;
 use crate::buffer::Buf;
 use crate::util::{many0, many1};
+
+/// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746, section 3.3).
+const RENEGOTIATION_SCSV: [u8; 2] = [0x00, 0xff];
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ClientHello {
@@ -29,6 +32,8 @@ pub struct ClientHello {
     pub cipher_suites: CipherSuiteVec,
     pub compression_methods: CompressionMethodVec,
     pub extensions: ExtensionVec,
+    /// Whether TLS_EMPTY_RENEGOTIATION_INFO_SCSV is among the cipher suites (RFC 5746, section 3.3).
+    has_renegotiation_scsv: bool,
     // Receive-side values; outbound serialization uses the raw extensions above.
     parsed_extensions: ParsedExtensions,
 }
@@ -60,6 +65,7 @@ impl ClientHello {
             cipher_suites,
             compression_methods,
             extensions: ArrayVec::new(),
+            has_renegotiation_scsv: false,
             parsed_extensions: ParsedExtensions::default(),
         }
     }
@@ -141,6 +147,11 @@ impl ClientHello {
             start_pos, // No data at all
         ));
 
+        // There was no handshake before this one (RFC 5746, section 3.4).
+        let start_pos = buf.len();
+        buf.push(0); // the length of renegotiated_connection
+        ranges.push((ExtensionType::RenegotiationInfo, start_pos, buf.len()));
+
         for (extension_type, data) in extra {
             let start_pos = buf.len();
             buf.extend_from_slice(data);
@@ -175,6 +186,7 @@ impl ClientHello {
         if !rest.is_empty() {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
+        let has_renegotiation_scsv = input_cipher.as_chunks().0.contains(&RENEGOTIATION_SCSV);
         let (input, compression_methods_len) = be_u8(input)?;
         let (input, input_compression) = take(compression_methods_len)(input)?;
         let (rest, compression_methods) =
@@ -202,6 +214,7 @@ impl ClientHello {
                 cipher_suites,
                 compression_methods,
                 extensions,
+                has_renegotiation_scsv,
                 parsed_extensions,
             },
         ))
@@ -306,6 +319,12 @@ impl ClientHello {
         }
 
         Ok((remaining, extensions))
+    }
+
+    /// Whether the ServerHello has to have `renegotiation_info`. `body` is what this hello was read from.
+    pub fn asks_for_renegotiation_info(&self, body: &[u8]) -> Result<bool, crate::Error> {
+        // The value alone is as good as an empty extension (RFC 5746, section 3.6).
+        Ok(has_renegotiation_info(&self.extensions, body)? || self.has_renegotiation_scsv)
     }
 
     pub fn supported_groups(&self) -> Option<&NamedGroupVec> {
