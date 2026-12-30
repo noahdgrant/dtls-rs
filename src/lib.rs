@@ -747,7 +747,9 @@ impl Dtls {
     /// Returns the negotiated DTLS protocol version.
     ///
     /// Returns `None` for auto-sense instances that have not yet completed
-    /// version negotiation (i.e. still in a `Pending` state).
+    /// version negotiation (i.e. still in a `Pending` state). For a server that is
+    /// so until a hello has its cookie, or until the first one if
+    /// [`ConfigBuilder::use_server_cookie`] is false.
     pub fn protocol_version(&self) -> Option<ProtocolVersion> {
         match self.inner.as_ref()? {
             Inner::Client12(_) | Inner::Server12(_) => Some(ProtocolVersion::DTLS1_2),
@@ -1008,7 +1010,7 @@ impl Dtls {
 
     /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, which
     /// has to be given the datagrams that this returns: the ClientHello that is not of DTLS 1.3, and what
-    /// came behind it.
+    /// came behind it. If its cookie was checked, the new server asks for no other.
     ///
     /// Not inlined: the parts of a session take kilobytes of stack while they are moved, and
     /// [`Self::handle_packet`] would need them for every datagram.
@@ -1019,14 +1021,17 @@ impl Dtls {
             let Inner::Server13(server) = inner else {
                 return inner;
             };
-            let (config, cert, now, buffered, deadline) = server.into_parts();
+            let (config, cert, now, hello, deadline) = server.into_parts();
 
             // A Server12 instance is either cert-auth or PSK-auth — the auth
             // mode must be chosen before construction. Peek at the buffered
             // ClientHello to see which cipher suite the server would pick,
             // so PSK clients survive the fallback.
             let use_psk = config.psk().is_some()
-                && buffered.iter().any(|p| client_hello_wants_psk(p, &config));
+                && hello
+                    .datagrams
+                    .iter()
+                    .any(|p| client_hello_wants_psk(p, &config));
 
             let has_dtls13 = config.dtls13_cipher_suites().next().is_some();
             let mut server12 = if use_psk {
@@ -1036,7 +1041,10 @@ impl Dtls {
             };
             server12.set_handshake_deadline(deadline);
             server12.set_has_dtls13(has_dtls13);
-            result = server12.handle_timeout(now).map(|()| buffered);
+            result = server12.handle_timeout(now).map(|()| hello.datagrams);
+            if let Some(message_seq) = hello.verified {
+                server12.await_verified(message_seq);
+            }
             Inner::Server12(server12)
         });
         result

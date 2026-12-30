@@ -587,6 +587,9 @@ impl ConfigBuilder {
     ///
     /// When false, the server skips the cookie exchange. A DTLS 1.3 server
     /// can still send a HelloRetryRequest to request a different key share.
+    /// A server of both versions ([`Dtls::new_auto`](crate::Dtls::new_auto))
+    /// then takes the version of the first hello that comes. With the cookie, it
+    /// takes that of the first hello that has its cookie.
     ///
     /// Until a client has shown its cookie, the server keeps nothing of it (RFC
     /// 6347, section 4.2.1, and RFC 9147, section 5.1), but for the parts of a

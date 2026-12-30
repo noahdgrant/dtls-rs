@@ -352,14 +352,18 @@ impl Server {
             return Err(not_taken);
         }
         self.handle_timeout(now)?;
-        self.engine.stop_awaiting_cookie(0);
-        self.engine
-            .continue_after_verify_requests(hello.message_seq());
+        self.await_verified(hello.message_seq());
         self.handle_packet(hello.record())?;
         if matches!(self.state, State::AwaitHello(_)) {
             return Err(not_taken);
         }
         Ok(())
+    }
+
+    /// Await a hello with this number whose cookie was checked before this server was made.
+    pub fn await_verified(&mut self, message_seq: u16) {
+        self.engine.stop_awaiting_cookie(0);
+        self.engine.continue_after_verify_requests(message_seq);
     }
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
