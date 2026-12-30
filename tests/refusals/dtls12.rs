@@ -17,6 +17,7 @@ use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
 mod alerts;
+mod point_formats;
 mod renegotiation;
 
 const IDENTITY: &[u8] = b"device-01";
@@ -161,6 +162,14 @@ fn suites() -> impl Iterator<Item = u16> {
 fn assert_refused_for(session: &Session, error: impl Into<Error>) {
     assert!(!session.subject.connected, "it connected");
     assert_eq!(session.subject.error, Some(error.into()));
+}
+
+/// It also tells the peer so in plaintext, and closes the session.
+#[track_caller]
+fn assert_refused_with(session: &mut Session, error: impl Into<Error>, alert: u8) {
+    assert_refused_for(session, error);
+    assert_eq!(session.alerts(), [(0, vec![2, alert])]);
+    assert!(session.subject.dtls.is_closed());
 }
 
 #[track_caller]

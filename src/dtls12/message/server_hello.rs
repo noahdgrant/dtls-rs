@@ -1,6 +1,7 @@
 use super::SrtpProfileVec;
 use super::extension::ExtensionVec;
 use super::extensions::certificate_type::{SelectedTypes, parse_selected};
+use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use super::extensions::use_srtp::{SrtpProfileId, UseSrtpExtension};
 use super::{CompressionMethod, Dtls12CipherSuite, Extension, ExtensionType};
 use super::{ProtocolVersion, Random, SessionId};
@@ -21,6 +22,8 @@ pub struct ServerHello {
     // Receive-side values; outbound serialization uses the raw extensions above.
     srtp_profiles: Option<SrtpProfileVec>,
     certificate_types: SelectedTypes,
+    /// Whether the uncompressed point format is in ec_point_formats, if the server sends that
+    has_uncompressed: Option<bool>,
 }
 
 impl ServerHello {
@@ -41,6 +44,7 @@ impl ServerHello {
             extensions,
             srtp_profiles: None,
             certificate_types: SelectedTypes::default(),
+            has_uncompressed: None,
         }
     }
 
@@ -52,6 +56,7 @@ impl ServerHello {
     /// - Includes the certificate types that are to be told to the client
     /// - Includes Encrypt-then-MAC (RFC 7366) if the flag is set
     /// - Includes an empty `renegotiation_info` (RFC 5746) if the flag is set
+    /// - Includes `ec_point_formats` (RFC 8422) if the flag is set
     pub fn with_extensions(
         mut self,
         buf: &mut Buf,
@@ -59,6 +64,7 @@ impl ServerHello {
         certificate_types: SelectedTypes,
         encrypt_then_mac: bool,
         renegotiation_info: bool,
+        point_formats: bool,
     ) -> Self {
         // Clear the buffer and collect extension byte ranges
         buf.clear();
@@ -91,6 +97,13 @@ impl ServerHello {
             let start = buf.len();
             buf.push(0); // renegotiated_connection length = 0
             ranges.push((ExtensionType::RenegotiationInfo, start, buf.len()));
+        }
+
+        // Only if the client has sent its own, for a suite with a curve (RFC 8422, section 5.2)
+        if point_formats {
+            let start = buf.len();
+            buf.extend_from_slice(&UNCOMPRESSED_ONLY);
+            ranges.push((ExtensionType::EcPointFormats, start, buf.len()));
         }
 
         for (extension_type, value) in [
@@ -126,6 +139,7 @@ impl ServerHello {
         let original_input = input;
         let mut srtp_profiles = None;
         let mut certificate_types = SelectedTypes::default();
+        let mut has_uncompressed = None;
         let (input, server_version) = ProtocolVersion::parse(input)?;
         let (input, random) = Random::parse(input)?;
         let (input, session_id) = SessionId::parse(input)?;
@@ -181,6 +195,9 @@ impl ServerHello {
                             ExtensionType::UseSrtp => {
                                 srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
                             }
+                            ExtensionType::EcPointFormats => {
+                                has_uncompressed = Some(parse_has_uncompressed(data)?.1);
+                            }
                             ExtensionType::ClientCertificateType => {
                                 certificate_types.client = Some(parse_selected(data)?.1);
                             }
@@ -220,12 +237,19 @@ impl ServerHello {
                 extensions,
                 srtp_profiles,
                 certificate_types,
+                has_uncompressed,
             },
         ))
     }
 
     pub fn srtp_profiles(&self) -> Option<&SrtpProfileVec> {
         self.srtp_profiles.as_ref()
+    }
+
+    /// Whether the server leaves the uncompressed format out of its ec_point_formats, where it has to be (RFC
+    /// 8422, section 5.2).
+    pub fn lacks_uncompressed_points(&self) -> bool {
+        self.has_uncompressed == Some(false)
     }
 
     /// The certificate types of RFC 7250 that the server selected.
