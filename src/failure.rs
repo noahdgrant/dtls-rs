@@ -83,17 +83,16 @@ fn of_crypto(error: &CryptoError) -> u8 {
         | InvalidSubjectPublicKey
         | InvalidPublicKey(_) => BAD_CERTIFICATE,
         UnsupportedPublicKeyAlgorithm | UnsupportedEcCurve => UNSUPPORTED_CERTIFICATE,
-        // A retry asks for a group that we do not have (RFC 8446, section 4.2.8), or the peer signed in a
-        // way that we did not offer (section 4.4.3).
-        KeyExchangeGroupNotFound(_)
-        | UnsupportedSignatureVerification { .. }
+        // The peer signed in a way that we did not offer (RFC 8446, section 4.4.3).
+        UnsupportedSignatureVerification { .. }
         | SignatureAlgorithmNotOfferedByClient
         | SignatureAlgorithmNotRequested
         | SignatureAlgorithmMismatch { .. }
         // Or a server of DTLS 1.2 took a group that we did not offer.
         | UnsupportedEcdheNamedGroup(_) => ILLEGAL_PARAMETER,
         // Our own faults
-        NoSupportedKeyExchangeGroups
+        KeyExchangeGroupNotFound(_)
+        | NoSupportedKeyExchangeGroups
         | NoDtls12KeyExchangeGroupsConfigured
         | SendSequenceNumberExhausted { .. }
         | NoEpochLeft
@@ -194,6 +193,7 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | CannotSendSecondHelloRetryRequest
         | HrrSelectedDisallowedCipherSuite
         | HrrChangesNothing
+        | ClientHelloTooLong
         | HrrSelectedWrongGroup(_)
         | CipherSuiteChangedAfterRetry(_)
         | ServerHelloCompressionMustBeNull
@@ -202,7 +202,6 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | ServerKeyShareGroupMismatch { .. }
         | SignatureSchemeNotOffered(_)
         | SignatureAlgorithmMismatch { .. }
-        | UnsupportedSignatureScheme(_)
         | SignatureSchemeCertificateCurveMismatch { .. } => ILLEGAL_PARAMETER,
         MalformedServerName => DECODE_ERROR,
         // RFC 8446, sections 4.4.3 and 4.4.4. None of ours is too large to be right.
@@ -216,10 +215,13 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | HrrDidNotSelectDtls13
         | ServerDidNotNegotiateDtls13 => PROTOCOL_VERSION,
         // RFC 8446, section 9.2
-        ServerMissingKeyShare | ClientHelloMissingExtension(_) => MISSING_EXTENSION,
+        ServerMissingKeyShare
+        | ClientHelloMissingExtension(_)
+        | CertificateRequestMissingSignatureAlgorithms => MISSING_EXTENSION,
         // RFC 5246, section 7.4.1.4, and RFC 8446, section 4.2
         UnexpectedUseSrtpExtension | UnaskedExtension(_) => UNSUPPORTED_EXTENSION,
-        EncryptionLimit => INTERNAL_ERROR,
+        // We offer the schemes that we can check, and look at that before.
+        UnsupportedSignatureScheme(_) | EncryptionLimit => INTERNAL_ERROR,
     };
     Some(alert)
 }

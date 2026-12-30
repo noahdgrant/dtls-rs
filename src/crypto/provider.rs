@@ -297,6 +297,9 @@ pub trait ActiveKeyExchange: CryptoSafe {
     /// Complete exchange with peer's public key, returning shared secret.
     ///
     /// For KEM-based groups the server provides a ciphertext in its key share.
+    ///
+    /// If `peer_pub` is wrong, the error is [`CryptoError::InvalidPublicKey`], and the peer is told so.
+    /// Any other counts as a fault of our own.
     fn complete(self: Box<Self>, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError>;
 
     /// Get the named group for this exchange.
@@ -343,6 +346,9 @@ pub trait SupportedKxGroup: CryptoSafe {
     ///
     /// Replaces `public_key` with the server's key share and `shared_secret` with
     /// the negotiated secret.
+    ///
+    /// If `peer_pub` is wrong, the error is [`CryptoError::InvalidPublicKey`], and the peer is told so.
+    /// Any other counts as a fault of our own.
     fn complete_exchange(
         &self,
         _peer_pub: &[u8],

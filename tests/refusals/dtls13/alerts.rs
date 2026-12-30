@@ -467,6 +467,14 @@ fn either_side_is_told_what_is_wrong_with_its_proof() {
         body[0] = 1;
         body.insert(1, 7);
     };
+    // At the certificate. It has none, so its list ends with a length of 0.
+    let with_extension = |extension: &'static [u8]| {
+        honest().alter(Part::Message(CERTIFICATE), move |body| {
+            let list = body[4..body.len() - 2].to_vec();
+            let list = [list, with_len::<2>(extension)].concat();
+            *body = [&[0], &with_len::<3>(&list)[..]].concat();
+        })
+    };
     let cut = |body: &mut Vec<u8>| body.truncate(5);
     let without_certificate = || {
         let mut peer = honest();
@@ -478,6 +486,26 @@ fn either_side_is_told_what_is_wrong_with_its_proof() {
         for (peer, alert, why) in [
             (without_certificate(), UNEXPECTED_MESSAGE, "no Certificate"),
             (altered(CERTIFICATE, cut), DECODE_ERROR, "a cut Certificate"),
+            (
+                altered(CERTIFICATE, with_context),
+                ILLEGAL_PARAMETER,
+                "a context",
+            ),
+            (
+                with_extension(&[0, 5, 0, 0]),
+                UNSUPPORTED_EXTENSION,
+                "a status_request that was not asked for",
+            ),
+            (
+                with_extension(&[0, 51, 0, 0]),
+                ILLEGAL_PARAMETER,
+                "a key_share",
+            ),
+            (
+                with_extension(&[0, 5, 0]),
+                DECODE_ERROR,
+                "an extension that is cut",
+            ),
             (
                 with_certificate(&[1, 2, 3]),
                 BAD_CERTIFICATE,
@@ -496,8 +524,27 @@ fn either_side_is_told_what_is_wrong_with_its_proof() {
             assert_told(start(peer), epoch, alert, why);
         }
     }
-    let session = client(altered(CERTIFICATE, with_context));
-    assert_told(session, HANDSHAKE_EPOCH, ILLEGAL_PARAMETER, "a context");
+}
+
+/// RFC 8446, sections 4.2 and 4.3.2.
+#[test]
+fn a_server_is_told_what_is_wrong_with_its_certificate_request() {
+    const SCHEMES: [u8; 8] = [0, 13, 0, 4, 0, 2, 4, 3];
+    let of_nobody = &[0xfa, 0xfa, 0, 0][..];
+    let key_share = [&SCHEMES[..], &[0, 51, 0, 0]].concat();
+    for (extensions, alert, why) in [
+        (of_nobody, MISSING_EXTENSION, "no signature algorithms"),
+        (&key_share, ILLEGAL_PARAMETER, "a key_share"),
+        (&[], DECODE_ERROR, "no extensions"),
+        (&[&SCHEMES[..]; 2].concat(), DECODE_ERROR, "the same twice"),
+    ] {
+        let body = [&[0], &with_len::<2>(extensions)[..]].concat();
+        let mut peer = honest().alter(Part::Message(CERTIFICATE_REQUEST), move |request| {
+            request.clone_from(&body);
+        });
+        peer.requested = vec![ECDSA_SECP256R1_SHA256];
+        assert_told(client(peer), HANDSHAKE_EPOCH, alert, why);
+    }
 }
 
 /// RFC 8446, section 4.4.2.4.

@@ -914,6 +914,16 @@ impl State {
             unreachable!()
         };
 
+        // Our request had none (RFC 8446, section 4.4.2).
+        if !certificate.context_range.is_empty() {
+            return Err(Error::CertificateError(
+                crate::CertificateError::ClientCertificateContextMustBeEmpty,
+            )
+            .into());
+        }
+
+        certificate.check_extensions(&server.defragment_buffer)?;
+
         if certificate.certificate_list.is_empty() {
             return Err(Error::CertificateError(
                 crate::CertificateError::NoClientCertificateReceived,

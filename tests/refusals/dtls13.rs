@@ -283,6 +283,37 @@ fn neither_side_goes_on_without_a_certificate() {
     }
 }
 
+/// RFC 8446, sections 4.3.2, 4.4.2 and 4.4.3: if the server does not take the signature of our key, the client
+/// sends a Certificate message without a certificate, and no CertificateVerify. Then the server decides.
+#[test]
+fn a_client_without_a_suitable_certificate_sends_an_empty_list() {
+    const RSA_PSS_RSAE_SHA256: u16 = 0x0804;
+    // The key of our client is for P-256.
+    let (ours, other) = (ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384);
+    for (requested, is_suitable) in [
+        (&[ours][..], true),
+        (&[RSA_PSS_RSAE_SHA256, other, ours], true),
+        (&[other], false),
+        (&[RSA_PSS_RSAE_SHA256], false),
+    ] {
+        for context in [&[][..], &[7, 8]] {
+            let with_context = |body: &mut Vec<u8>| {
+                body.splice(..1, with_len::<1>(context));
+            };
+            let request = Part::Message(CERTIFICATE_REQUEST);
+            let mut peer = honest().alter(request, with_context);
+            peer.requested = requested.to_vec();
+            let session = client(peer);
+            let why = format!("{requested:04x?}: {:?}", session.subject.error);
+            assert!(session.subject.connected, "{why}");
+            let body = [&with_len::<1>(context)[..], &[0, 0, 0]].concat();
+            let empty = [&[CERTIFICATE], &with_len::<3>(&body)[..], &[FINISHED, 0, 0]].concat();
+            let mut sent = session.transcript.windows(empty.len());
+            assert_eq!(sent.any(|bytes| bytes == empty), !is_suitable, "{why}");
+        }
+    }
+}
+
 #[test]
 fn a_client_refuses_a_certificate_with_a_context() {
     let with_context = |body: &mut Vec<u8>| {

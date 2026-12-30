@@ -14,6 +14,9 @@ use crate::buffer::Buf;
 pub struct CertificateRequest {
     body: Range<usize>,
     context: Range<usize>,
+    /// Where the list of `signature_algorithms` is, without its length.
+    schemes: Option<Range<usize>>,
+    misplaced: Option<ExtensionType>,
 }
 
 impl CertificateRequest {
@@ -30,7 +33,8 @@ impl CertificateRequest {
         if !rest.is_empty() {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
-        let mut seen_signatures = false;
+        let mut schemes = None;
+        let mut misplaced = None;
         let mut seen_authorities = false;
         while !extensions.is_empty() {
             let offset = base_offset + original.len() - extensions.len();
@@ -39,11 +43,11 @@ impl CertificateRequest {
             let data = &original[range.start - base_offset..range.end - base_offset];
             match extension.extension_type {
                 ExtensionType::SignatureAlgorithms => {
-                    if seen_signatures {
+                    if schemes.is_some() {
                         return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
                     }
-                    seen_signatures = true;
                     SignatureAlgorithmsExtension::parse(data)?;
+                    schemes = Some(range.start + 2..range.end);
                 }
                 ExtensionType::CertificateAuthorities => {
                     if seen_authorities {
@@ -60,6 +64,7 @@ impl CertificateRequest {
                         names = DistinguishedName::parse(names, offset)?.0;
                     }
                 }
+                kind if kind.is_supported() => misplaced = misplaced.or(Some(kind)),
                 _ => {}
             }
             extensions = remaining;
@@ -69,12 +74,24 @@ impl CertificateRequest {
             Self {
                 body: base_offset..base_offset + original.len(),
                 context,
+                schemes,
+                misplaced,
             },
         ))
     }
 
     pub fn context<'a>(&self, buffer: &'a [u8]) -> &'a [u8] {
         &buffer[self.context.clone()]
+    }
+
+    /// The first extension that this message must not have (RFC 8446, section 4.2).
+    pub fn misplaced(&self) -> Option<ExtensionType> {
+        self.misplaced
+    }
+
+    /// The signatures that the server takes, if it says so.
+    pub fn schemes<'a>(&self, buffer: &'a [u8]) -> Option<&'a [[u8; 2]]> {
+        Some(buffer[self.schemes.clone()?].as_chunks().0)
     }
 
     #[cfg(test)]

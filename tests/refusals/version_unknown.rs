@@ -308,6 +308,62 @@ fn another_message_in_place_of_the_first_ends_the_handshake() {
     }
 }
 
+/// RFC 8446, sections 4.1.2 and 4.2.2: the second one has the cookie of the server beside all of the first.
+#[test]
+fn a_client_hello_is_as_long_as_its_length_can_say() {
+    // Behind the random are two empty fields, and the lists of suites and of compression methods.
+    let len_at =
+        |hello: &[u8], at: usize| usize::from(u16::from_be_bytes([hello[at], hello[at + 1]]));
+    let config = || config().max_queue_rx_bytes(1 << 20).max_queue_tx(1000);
+    let new: [fn(_, _, _) -> _; 2] = [Dtls::new_13, Dtls::new_auto];
+    for new in new {
+        let now = Instant::now();
+        let client = || {
+            let config = Arc::new(config().build().expect("config"));
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            Subject::new(new(config, certificate, now), true, now)
+        };
+        let first = client().take().remove(0);
+        let hello = &first[RECORD_HEADER + MESSAGE_HEADER..];
+        let suites = len_at(hello, 36);
+        let extensions = len_at(hello, 38 + suites + 2);
+        assert_eq!(hello.len(), 38 + suites + 4 + extensions);
+        // The header of the extension and the length of the cookie are 6 bytes.
+        let room = usize::from(u16::MAX) - extensions - 6;
+        for (cookie, fits) in [(room, true), (room + 1, false)] {
+            let cookie = with_len::<2>(&with_len::<2>(&vec![7; cookie]));
+            let version = [0, 43, 0, 2, 0xfe, 0xfc, 0, 44];
+            let mut retry = server_hello(dtls13::AES_128_GCM_SHA256);
+            retry[2..34].copy_from_slice(&dtls13::RETRY);
+            retry.extend(with_len::<2>(&[&version[..], &cookie].concat()));
+            let retry = message(SERVER_HELLO, 0, &retry);
+            let (header, body) = retry.split_at(MESSAGE_HEADER);
+            let mut client = client();
+            client.take();
+            for (seq, part) in body.chunks(1 << 13).enumerate() {
+                let number = |number: usize| (number as u32).to_be_bytes();
+                let (from, len) = (number(seq << 13), number(part.len()));
+                let part = [&header[..6], &from[1..], &len[1..], part].concat();
+                client.give(&record(HANDSHAKE, 0, seq as u64, &part));
+            }
+            let sent = client.take();
+            if fits {
+                assert_eq!(client.error, None);
+                let parts = sent
+                    .iter()
+                    .map(|part| part.len() - RECORD_HEADER - MESSAGE_HEADER);
+                assert_eq!(parts.sum::<usize>(), hello.len() + 6 + room);
+            } else {
+                let error = Error::SecurityError(SecurityError::ClientHelloTooLong);
+                assert_eq!(client.error, Some(error));
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0][RECORD_HEADER..], [2, 47], "illegal_parameter");
+                assert!(client.dtls.is_closed());
+            }
+        }
+    }
+}
+
 /// No group of it can go in a ClientHello for both versions.
 fn client_without_a_hello(now: Instant) -> Dtls {
     let config = Config::builder()

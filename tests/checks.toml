@@ -3007,6 +3007,17 @@ code = '!server_hello.legacy_session_id.is_empty()'
 broken = '!is_retry && !server_hello.legacy_session_id.is_empty()'
 
 [[check]]
+name = "13-client-hello-length"
+what = "A ClientHello can be longer than its length says"
+rfc = "RFC 8446, section 4.1.2"
+tests = ["refusals::version_unknown::a_client_hello_is_as_long_as_its_length_can_say"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'extensions_len > usize::from(u16::MAX)'
+broken = 'false'
+
+[[check]]
 name = "13-client-retry-same-group"
 what = "The client refuses a HelloRetryRequest for a key share that it has sent"
 rfc = "RFC 8446, section 4.2.8"
@@ -3420,6 +3431,61 @@ tests = ["refusals::dtls13::a_client_refuses_a_certificate_with_a_context"]
 file = "src/dtls13/client.rs"
 code = '!certificate.context_range.is_empty()'
 broken = 'false'
+
+[[check]]
+name = "13-certificate-request"
+what = "A client takes a CertificateRequest with an extension of another message"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_certificate_request"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'request.misplaced()'
+broken = 'None::<ExtensionType>'
+
+[[check]]
+name = "13-client-empty-certificate"
+what = "A client signs with an algorithm that the server does not take"
+rfc = "RFC 8446, section 4.4.3"
+tests = ["refusals::dtls13::a_client_without_a_suitable_certificate_sends_an_empty_list"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'schemes.contains(&ours.as_u16().to_be_bytes())'
+broken = '{ let _ = ours; true }'
+
+[[check]]
+name = "13-client-certificate-extension"
+what = "A client takes an extension at a certificate that it did not ask for"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'certificate.check_extensions(&client.defragment_buffer)?;'
+broken = '{}'
+
+[[check]]
+name = "13-server-certificate-context"
+what = "A server takes a certificate with the context of another request"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!certificate.context_range.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-server-certificate-extension"
+what = "A server takes an extension at a certificate that it did not ask for"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::dtls13::alerts::either_side_is_told_what_is_wrong_with_its_proof"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'certificate.check_extensions(&server.defragment_buffer)?;'
+broken = '{}'
 
 [[check]]
 name = "13-client-no-certificate"
@@ -4200,6 +4266,17 @@ code = 'self.end_session(ILLEGAL_PARAMETER, error.into())'
 broken = 'error.into()'
 
 [[check]]
+name = "13-alert/no-signature-algorithms"
+what = "A CertificateRequest without signature_algorithms gets another alert"
+rfc = "RFC 8446, section 4.3.2"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_certificate_request"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'SecurityError::CertificateRequestMissingSignatureAlgorithms'
+broken = 'SecurityError::HrrChangesNothing'
+
+[[check]]
 name = "13-alert/no-key-share"
 what = "A ServerHello without a key share gets another alert"
 rfc = "RFC 8446, section 9.2"
@@ -4207,7 +4284,7 @@ tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hell
 
 [[check.places]]
 file = "src/failure.rs"
-after = 'ServerMissingKeyShare | ClientHelloMissingExtension(_) =>'
+after = '| CertificateRequestMissingSignatureAlgorithms =>'
 code = 'MISSING_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
 

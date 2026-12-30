@@ -30,7 +30,7 @@ use crate::records::{self, Aead13, LAST_EPOCH, Next, Records, RecvEpoch, SendEpo
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
-use crate::types::{HashAlgorithm, Random, SignatureScheme};
+use crate::types::{HashAlgorithm, Random, SignatureAlgorithm, SignatureScheme};
 use crate::{
     Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SecurityError,
     SeededRng, TimeoutError, UnexpectedMessageError,
@@ -418,6 +418,25 @@ impl Engine {
 
     pub fn certificate_der(&self) -> &[u8] {
         &self.certificate.certificate
+    }
+
+    /// The scheme of our signatures (RFC 8446, section 4.2.3). `None` if there is none for our key.
+    pub fn signing_scheme(&mut self) -> Option<SignatureScheme> {
+        match (
+            self.signing_key.algorithm(),
+            self.signing_key.hash_algorithm(),
+        ) {
+            (SignatureAlgorithm::ECDSA, HashAlgorithm::SHA256) => {
+                Some(SignatureScheme::ECDSA_SECP256R1_SHA256)
+            }
+            (SignatureAlgorithm::ECDSA, HashAlgorithm::SHA384) => {
+                Some(SignatureScheme::ECDSA_SECP384R1_SHA384)
+            }
+            (SignatureAlgorithm::RSA, HashAlgorithm::SHA256) => {
+                Some(SignatureScheme::RSA_PSS_RSAE_SHA256)
+            }
+            _ => None,
+        }
     }
 
     pub fn signing_key(&mut self) -> &mut dyn SigningKey {

@@ -1,4 +1,4 @@
-use super::Asn1Cert;
+use super::{Asn1Cert, Extension};
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
 use core::ops::Range;
@@ -72,6 +72,24 @@ impl Certificate {
                 certificate_list,
             },
         ))
+    }
+
+    /// Refuse extensions at the certificates: they answer ours, and we ask for none (RFC 8446, section
+    /// 4.4.2).
+    pub fn check_extensions(&self, buf: &[u8]) -> Result<(), crate::Error> {
+        for entry in &self.certificate_list {
+            let extensions = &buf[entry.extensions_range.clone()];
+            if extensions.is_empty() {
+                continue;
+            }
+            return Err(match Extension::parse(extensions, 0) {
+                Ok((_, extension)) => extension.extension_type.refuse().into(),
+                Err(_) => crate::Error::UnexpectedMessage(
+                    crate::UnexpectedMessageError::MalformedHandshake,
+                ),
+            });
+        }
+        Ok(())
     }
 
     pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
