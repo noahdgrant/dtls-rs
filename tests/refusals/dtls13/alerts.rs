@@ -489,6 +489,40 @@ fn a_server_is_told_about_an_extension_that_a_message_must_not_have() {
     }
 }
 
+/// RFC 6066, section 3, and RFC 8446, sections 4.2 and 4.3.1.
+#[test]
+fn a_server_may_only_say_that_it_used_the_name_it_was_given() {
+    let answer = |data: &'static [u8]| {
+        let extension = [&SERVER_NAME.to_be_bytes()[..], &with_len::<2>(data)].concat();
+        let extensions = with_len::<2>(&extension);
+        honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), move |body| {
+            body.clone_from(&extensions);
+        })
+    };
+    let named = || config().with_server_name("server.example");
+    for retries in [false, true] {
+        let mut peer = answer(&[]);
+        peer.retries = retries;
+        let session = client_with(named(), peer);
+        assert!(session.subject.connected, "{:?}", session.subject.error);
+    }
+
+    let session = client(answer(&[]));
+    assert_eq!(
+        session.subject.error,
+        Some(SecurityError::UnaskedExtension(SERVER_NAME).into())
+    );
+    assert_told(session, HANDSHAKE_EPOCH, UNSUPPORTED_EXTENSION, "no name");
+    let session = client_with(named(), answer(b"\0\x04\0\0\x01a"));
+    assert_told(session, HANDSHAKE_EPOCH, DECODE_ERROR, "a name back");
+
+    // In another message
+    let mut peer = honest();
+    peer.more_extensions = vec![(SERVER_NAME, Vec::new())];
+    let session = client_with(named(), peer);
+    assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "in ServerHello");
+}
+
 /// RFC 8446, sections 4.2 and 4.3.1, and RFC 5764, section 4.1.1.
 #[test]
 fn a_server_is_told_about_an_srtp_profile_that_was_not_offered() {

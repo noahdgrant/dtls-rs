@@ -6,7 +6,6 @@ use super::*;
 const UNEXPECTED_MESSAGE: u8 = 10;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 
-const SERVER_NAME: u16 = 0;
 const APPLICATION_LAYER_PROTOCOL_NEGOTIATION: u16 = 16;
 const SERVER_CERTIFICATE_TYPE: u16 = 20;
 const SESSION_TICKET: u16 = 35;
@@ -70,7 +69,7 @@ fn it_depends_on_what_this_client_has_sent() {
             let subject = with_psk(config.dtls12_cipher_suites(&suites), true);
             Session::accept(peer, subject)
         };
-        let named = config().with_psk_server_name("server.example");
+        let named = config().with_server_name("server.example");
         assert_connected(&mut start(named, SERVER_NAME, &[]));
         assert_unasked(start(config(), SERVER_NAME, &[]), SERVER_NAME);
 

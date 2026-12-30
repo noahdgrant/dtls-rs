@@ -122,7 +122,7 @@ pub struct Config {
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
     srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
-    psk_server_name: Option<String>,
+    server_name: Option<String>,
 }
 
 impl Config {
@@ -151,7 +151,7 @@ impl Config {
             kx_groups: None,
             srtp_profiles: None,
             psk: None,
-            psk_server_name: None,
+            server_name: None,
         }
     }
 
@@ -310,11 +310,11 @@ impl Config {
         }
     }
 
-    /// The name of the server that a client with only pre-shared keys asks for, if it has one.
+    /// The name of the server that a client asks for, if it has one.
     ///
-    /// See [`ConfigBuilder::with_psk_server_name`].
-    pub fn psk_server_name(&self) -> Option<&str> {
-        self.psk_server_name.as_deref()
+    /// See [`ConfigBuilder::with_server_name`].
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     /// PSK identity hint for the server to send during handshake.
@@ -466,7 +466,7 @@ pub struct ConfigBuilder {
     kx_groups: Option<Vec<NamedGroup>>,
     srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
-    psk_server_name: Option<String>,
+    server_name: Option<String>,
 }
 
 impl ConfigBuilder {
@@ -901,20 +901,22 @@ impl ConfigBuilder {
         self
     }
 
-    /// The DNS name of the server that a client with only pre-shared keys wants, which it tells the
-    /// server at the start of the handshake (RFC 6066, section 3).
+    /// The DNS name of the server that a client wants, which it tells the server at the start of the
+    /// handshake (RFC 6066, section 3).
     ///
-    /// It goes with [`with_psk_client`](Self::with_psk_client), for
-    /// [`Dtls::new_12_psk`](crate::Dtls::new_12_psk) and [`PskClient`](crate::PskClient). A client
-    /// with [`Credentials`](crate::Credentials) has its name in those, and a server ignores this.
+    /// It is for a client of any version, with a certificate or with a pre-shared key. If its
+    /// [`Credentials`](crate::Credentials) have a name too, it asks for that one. A server ignores this.
+    ///
+    /// The name is only sent. Nothing checks that the server has it: that is up to the
+    /// [`PeerVerifier`](crate::PeerVerifier), or to the application that looks at the certificate.
     ///
     /// It is a full name, without a dot at its end. An IP address is not allowed, and one with
     /// characters outside ASCII is written in its form that starts with `xn--`. With any other
     /// name, [`build`](Self::build) fails.
     ///
     /// Anybody on the way can read it.
-    pub fn with_psk_server_name(mut self, name: impl Into<String>) -> Self {
-        self.psk_server_name = Some(name.into());
+    pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
+        self.server_name = Some(name.into());
         self
     }
 
@@ -960,7 +962,7 @@ impl ConfigBuilder {
             }
         }
 
-        if let Some(name) = &self.psk_server_name
+        if let Some(name) = &self.server_name
             && !is_host_name(name)
         {
             return Err(ConfigError::InvalidServerName.into());
@@ -1099,7 +1101,7 @@ impl ConfigBuilder {
             kx_groups,
             srtp_profiles: self.srtp_profiles,
             psk: self.psk,
-            psk_server_name: self.psk_server_name,
+            server_name: self.server_name,
         })
     }
 }
@@ -1162,7 +1164,7 @@ impl fmt::Debug for Config {
             .field("kx_groups", &self.kx_groups)
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
-            .field("psk_server_name", &self.psk_server_name)
+            .field("server_name", &self.server_name)
             .finish()
     }
 }
@@ -1200,7 +1202,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("kx_groups", &self.kx_groups)
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
-            .field("psk_server_name", &self.psk_server_name)
+            .field("server_name", &self.server_name)
             .finish()
     }
 }

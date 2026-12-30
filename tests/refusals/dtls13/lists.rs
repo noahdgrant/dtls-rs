@@ -2,13 +2,15 @@
 
 use dtls::CertificateError::ChainTooLong;
 use dtls::SecurityError::{
-    NoCommonSignatureAlgorithm, RepeatedKeyShare, ServerMustSelectOneSrtpProfile,
+    MalformedServerName, NoCommonSignatureAlgorithm, RepeatedKeyShare,
+    ServerMustSelectOneSrtpProfile,
 };
 
 use super::*;
 use crate::srtp::{ERROR, provider_without_srtp_keys};
 
 const BAD_CERTIFICATE: u8 = 42;
+const DECODE_ERROR: u8 = 50;
 const HANDSHAKE_FAILURE: u8 = 40;
 const ILLEGAL_PARAMETER: u8 = 47;
 const INTERNAL_ERROR: u8 = 80;
@@ -69,6 +71,51 @@ fn assert_told(mut session: Session, error: impl Into<Error>, alert: u8, why: &s
     let alerts: Vec<_> = session.alerts.iter().map(|(_, alert)| &alert[..]).collect();
     assert_eq!(alerts, [[2, alert]], "{why}");
     assert!(!session.subject.connected, "{why}");
+}
+
+/// The names of a ClientHello, each with its type.
+fn names(names: &[(u8, &[u8])]) -> Vec<u8> {
+    let names = names.iter();
+    let names = names.flat_map(|(kind, name)| [&[*kind][..], &with_len::<2>(name)].concat());
+    with_len::<2>(&names.collect::<Vec<_>>())
+}
+
+/// RFC 6066, section 3
+#[test]
+fn a_client_that_names_the_server_wrongly_is_refused() {
+    for (data, why) in [
+        (Vec::new(), "no list"),
+        (names(&[]), "no name"),
+        (names(&[(0, b"")]), "an empty name"),
+        (names(&[(0, b"a.example"), (0, b"b.example")]), "two names"),
+        (names(&[(0, b"a.example."), (9, b"x")]), "a dot at the end"),
+        (names(&[(0, "bücher.example".as_bytes())]), "not in ASCII"),
+        ([&names(&[(0, b"a.example")])[..], &[0]].concat(), "more"),
+    ] {
+        for (start, asks_for_cookie) in SERVERS.iter().zip(ASKS) {
+            let session = start(with_extension(SERVER_NAME, data.clone()));
+            let told = (session, asks_for_cookie);
+            assert_hello_is_refused(told, MalformedServerName, DECODE_ERROR, why);
+        }
+    }
+}
+
+/// RFC 6066, section 3: an IP address is no name, and nobody knows the other types.
+#[test]
+fn a_server_goes_on_without_a_name_that_it_does_not_know() {
+    for (data, expected) in [
+        (names(&[(0, b"a.example")]), Some("a.example")),
+        (names(&[(9, b"x"), (0, b"a.example")]), Some("a.example")),
+        (names(&[(9, b"x")]), None),
+        (names(&[(0, b"192.0.2.1")]), None),
+        (names(&[(0, b"2001:db8::1")]), None),
+    ] {
+        for start in SERVERS {
+            let session = start(with_extension(SERVER_NAME, data.clone()));
+            assert!(session.subject.connected, "{:?}", session.subject.error);
+            assert_eq!(session.subject.dtls.server_name(), expected);
+        }
+    }
 }
 
 #[test]

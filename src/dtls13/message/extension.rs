@@ -134,7 +134,7 @@ impl ExtensionType {
     }
 
     /// Supported extension types that this DTLS 1.3 implementation handles.
-    pub const fn supported() -> &'static [ExtensionType; 6] {
+    pub const fn supported() -> &'static [ExtensionType; 7] {
         &[
             ExtensionType::SupportedVersions,
             ExtensionType::SupportedGroups,
@@ -142,6 +142,7 @@ impl ExtensionType {
             ExtensionType::KeyShare,
             ExtensionType::UseSrtp,
             ExtensionType::Cookie,
+            ExtensionType::ServerName,
         ]
     }
 }

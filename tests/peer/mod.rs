@@ -40,6 +40,8 @@ pub const SERVER_HELLO: u8 = 2;
 pub const HELLO_VERIFY_REQUEST: u8 = 3;
 pub const NEW_SESSION_TICKET: u8 = 4;
 pub const ENCRYPTED_EXTENSIONS: u8 = 8;
+/// The extension of RFC 6066, section 3
+pub const SERVER_NAME: u16 = 0;
 pub const CERTIFICATE: u8 = 11;
 pub const SERVER_KEY_EXCHANGE: u8 = 12;
 pub const CERTIFICATE_REQUEST: u8 = 13;

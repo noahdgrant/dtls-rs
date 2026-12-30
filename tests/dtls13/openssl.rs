@@ -78,6 +78,13 @@ impl Peer for OsslDtlsImpl {
         openssl
     }
 
+    fn named(name: &'static str) -> Self {
+        let cert = OsslDtlsCert::new(DtlsCertOptions::default());
+        let mut openssl = OsslDtlsImpl::new_named(cert, name).expect("OpenSSL server");
+        openssl.set_active(false);
+        openssl
+    }
+
     fn handle_receive(
         &mut self,
         packet: &[u8],

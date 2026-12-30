@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use dtls::SrtpProfile;
 use openssl::dh::Dh;
 use openssl::ssl::{
-    Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslVerifyMode, SslVersion,
+    NameType, SniError, Ssl, SslContext, SslContextBuilder, SslMethod, SslOptions, SslVerifyMode,
+    SslVersion,
 };
 
 use super::cert::OsslDtlsCert;
@@ -52,6 +53,23 @@ impl OsslDtlsImpl {
         groups_list: Option<&str>,
     ) -> Result<Self, CryptoError> {
         let context = dtls_create_ctx_with_groups(&cert, groups_list)?;
+        let ssl = dtls_ssl_create(&context)?;
+        Ok(OsslDtlsImpl {
+            _cert: Some(cert),
+            psk_hint: Arc::default(),
+            _context: context,
+            tls: TlsStream::new(ssl, IoBuffer::default()),
+        })
+    }
+
+    /// A server that takes only a client that asks for this name, and tells it that it used the name.
+    pub fn new_named(cert: OsslDtlsCert, name: &'static str) -> Result<Self, CryptoError> {
+        let mut ctx = dtls_ctx_builder(&cert, None)?;
+        ctx.set_servername_callback(move |ssl, _| {
+            let is_ours = ssl.servername(NameType::HOST_NAME) == Some(name);
+            is_ours.then_some(()).ok_or(SniError::ALERT_FATAL)
+        });
+        let context = ctx.build();
         let ssl = dtls_ssl_create(&context)?;
         Ok(OsslDtlsImpl {
             _cert: Some(cert),
@@ -228,6 +246,13 @@ pub fn dtls_create_ctx_with_groups(
     cert: &OsslDtlsCert,
     groups_list: Option<&str>,
 ) -> Result<SslContext, CryptoError> {
+    Ok(dtls_ctx_builder(cert, groups_list)?.build())
+}
+
+fn dtls_ctx_builder(
+    cert: &OsslDtlsCert,
+    groups_list: Option<&str>,
+) -> Result<SslContextBuilder, CryptoError> {
     // TODO: Technically we want to disallow DTLS < 1.2, but that requires
     // us to use this commented out unsafe. We depend on browsers disallowing
     // it instead.
@@ -266,8 +291,6 @@ pub fn dtls_create_ctx_with_groups(
     if let Ok(dh) = Dh::get_2048_256() {
         ctx.set_tmp_dh(dh.as_ref())?;
     }
-
-    let ctx = ctx.build();
 
     Ok(ctx)
 }

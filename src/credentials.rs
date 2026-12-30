@@ -188,13 +188,15 @@ impl Credentials {
     }
 
     /// The DNS name of the server that a client wants, which it tells the server at the start of
-    /// the handshake (RFC 6066, section 3). A server ignores its own.
+    /// the handshake (RFC 6066, section 3). It is sent in place of that of
+    /// [`ConfigBuilder::with_server_name`](crate::ConfigBuilder::with_server_name), if there are both. A
+    /// server ignores its own.
     ///
     /// It is a full name, without a dot at its end. An IP address is not allowed, and one with
     /// characters outside ASCII is written in its form that starts with `xn--`.
     ///
-    /// Anybody on the way can read it. It is up to the [`PeerVerifier`] to check that the
-    /// certificate it gets is for this name.
+    /// Anybody on the way can read it. It is only sent: that the server has this name is up to the
+    /// [`PeerVerifier`] to check, with the certificate that it gets.
     pub fn with_server_name(mut self, name: impl Into<String>) -> Self {
         self.server_name = Some(name.into());
         self

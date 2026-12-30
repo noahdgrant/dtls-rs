@@ -7,6 +7,7 @@ mod handshake;
 mod send;
 #[cfg(feature = "rcgen")]
 mod server_fallback;
+mod server_name;
 #[cfg(feature = "rcgen")]
 #[path = "../common/mod.rs"]
 mod shared;

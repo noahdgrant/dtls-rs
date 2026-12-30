@@ -17,6 +17,7 @@ use super::OfferedTypes;
 use super::extension::{ExtensionVec, has_renegotiation_info};
 use super::extensions::certificate_type::parse_offered;
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
+use super::extensions::server_name::serialize_host_name;
 use crate::buffer::Buf;
 use crate::util::many0;
 use crate::{Config, SecurityError};
@@ -156,6 +157,16 @@ impl ClientHello {
             let start_pos = buf.len();
             buf.extend_from_slice(data);
             ranges.push((*extension_type, start_pos, buf.len()));
+        }
+
+        // One name at most (RFC 6066, section 3). That of the credentials comes first.
+        let is_named = ranges
+            .iter()
+            .any(|(kind, ..)| *kind == ExtensionType::ServerName);
+        if let Some(name) = config.server_name().filter(|_| !is_named) {
+            let start_pos = buf.len();
+            buf.extend_from_slice(&serialize_host_name(name));
+            ranges.push((ExtensionType::ServerName, start_pos, buf.len()));
         }
 
         // Now create all extensions using ranges

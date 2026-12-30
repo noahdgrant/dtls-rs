@@ -1106,21 +1106,21 @@ fn the_server_learns_the_name_that_the_client_asks_for() {
     }
 }
 
-/// The name for a client with only pre-shared keys is not that of one with credentials.
+/// Never both, as there is one name at most (RFC 6066, section 3).
 #[test]
-fn a_client_with_credentials_asks_for_the_name_in_those() {
+fn the_name_in_the_credentials_goes_before_that_in_the_config() {
     let (us, peer) = (Identity::new(), Identity::new());
     for name in [None, Some("leshan.example.org")] {
         let (mut credentials, _) = us.credentials(&[RawPublicKey], &peer);
         if let Some(name) = name {
             credentials = credentials.with_server_name(name);
         }
-        let builder = one_suite().with_psk_server_name("not.sent");
+        let builder = one_suite().with_server_name("config.example");
         let mut client = endpoint_with(builder, credentials, true);
         let (credentials, _) = peer.credentials(&[RawPublicKey], &us);
         let mut server = endpoint_with(one_suite(), credentials, false);
         assert!(handshake(&mut client, &mut server).is_connected());
-        assert_eq!(server.server_name(), name);
+        assert_eq!(server.server_name(), name.or(Some("config.example")));
     }
 }
 

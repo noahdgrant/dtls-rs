@@ -52,7 +52,7 @@ fn dtls12_psk_server_learns_the_name_that_the_client_asks_for() {
         let client = Config::builder()
             .with_crypto_provider(psk_provider(&[suite]))
             .with_psk_client(PSK_IDENTITY.to_vec(), resolver)
-            .with_psk_server_name("leshan.example.org")
+            .with_server_name("leshan.example.org")
             .build()
             .expect("build PSK client config");
         let (_, server) = psk_configs_for_suite(suite);

@@ -31,6 +31,7 @@ use crate::dtls12::context::{AuthMode, PreSharedKey};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::ClientCertificateType;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
+use crate::dtls12::message::has_renegotiation_info;
 use crate::dtls12::message::{
     Certificate, CertificateRequest, CipherSuiteVec, ClientHello, ClientKeyExchange,
 };
@@ -41,7 +42,6 @@ use crate::dtls12::message::{
     Finished, HashAlgorithm, SelectedTypes, ServerHello, ServerHelloDone, ServerKeyExchange,
 };
 use crate::dtls12::message::{NamedGroup, Random, SessionId, SignatureAndHashAlgorithm};
-use crate::dtls12::message::{has_renegotiation_info, serialize_host_name};
 use crate::records::MAX_CONTENT;
 use crate::{Arc, Config, Error, InternalError, KeyingMaterial, Output, SeededRng};
 
@@ -1346,14 +1346,7 @@ fn handshake_create_client_hello(
     compression_methods.push(CompressionMethod::Null);
 
     let auth = engine.crypto_context().certificate_auth();
-    let psk_server_name = engine
-        .config()
-        .psk_server_name()
-        .map(|name| (ExtensionType::ServerName, serialize_host_name(name)));
-    let extra = match auth {
-        Some(auth) => auth.client_hello_extensions(),
-        None => psk_server_name.as_slice(),
-    };
+    let extra = auth.map_or(&[][..], |auth| auth.client_hello_extensions());
 
     // Create ClientHello with all required extensions
     let client_hello = ClientHello::new(
