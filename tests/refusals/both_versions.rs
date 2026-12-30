@@ -416,6 +416,86 @@ fn a_server_without_dtls_13_does_not_say_that_it_has_it() {
     }
 }
 
+/// The data of an extension of a ClientHello without session ID and cookie
+fn extension_of(hello: &[u8], wanted: u16) -> Option<Vec<u8>> {
+    let u16_at = |at: usize| u16::from_be_bytes([hello[at], hello[at + 1]]);
+    let suites = MESSAGE_HEADER + 36;
+    let methods = suites + 2 + usize::from(u16_at(suites));
+    let mut at = methods + 1 + usize::from(hello[methods]) + 2;
+    while at < hello.len() {
+        let end = at + 4 + usize::from(u16_at(at + 2));
+        if u16_at(at) == wanted {
+            return Some(hello[at + 4..end].to_vec());
+        }
+        at = end;
+    }
+    None
+}
+
+/// RFC 8446, section 4.2.1: `supported_versions` lists the versions that a client is ready for, and there is
+/// none without a cipher suite of it.
+#[test]
+fn a_client_offers_a_version_with_its_cipher_suites() {
+    let hello = |config: ConfigBuilder| {
+        subject(Dtls::new_auto, config.mtu(2000), true)
+            .take()
+            .concat()[RECORD_HEADER..]
+            .to_vec()
+    };
+    let of_both = hello(config());
+    let versions = extension_of(&of_both, SUPPORTED_VERSIONS);
+    assert_eq!(versions, Some(vec![4, 0xfe, 0xfc, 0xfe, 0xfd]));
+    let of_13 = hello(config().dtls12_cipher_suites(&[]));
+    let versions = extension_of(&of_13, SUPPORTED_VERSIONS);
+    assert_eq!(versions, Some(vec![2, 0xfe, 0xfc]));
+    let of_12 = hello(config().dtls13_cipher_suites(&[]));
+    assert_eq!(extension_of(&of_12, SUPPORTED_VERSIONS), None);
+    assert_eq!(extension_of(&of_12, KEY_SHARE), None);
+}
+
+/// RFC 8446, section 4.2.1: a side without a cipher suite of DTLS 1.3 has only 1.2.
+#[test]
+fn both_sides_take_the_version_that_both_have_suites_for() {
+    const DTLS1_2: ProtocolVersion = ProtocolVersion::DTLS1_2;
+    const DTLS1_3: ProtocolVersion = ProtocolVersion::DTLS1_3;
+    let all = config;
+    let without_13 = || config().dtls13_cipher_suites(&[]);
+    let without_12 = || config().dtls12_cipher_suites(&[]);
+    for uses_cookie in [false, true] {
+        for (client, server, version) in [
+            (all(), all(), DTLS1_3),
+            (all(), without_13(), DTLS1_2),
+            (without_13(), all(), DTLS1_2),
+            (without_13(), without_13(), DTLS1_2),
+            (all(), without_12(), DTLS1_3),
+            (without_12(), all(), DTLS1_3),
+        ] {
+            let server = server.use_server_cookie(uses_cookie);
+            let client = subject(Dtls::new_auto, client, true);
+            assert_connects(client, subject(Dtls::new_auto, server, false), version);
+        }
+    }
+}
+
+/// For a server without DTLS 1.3, a hello that offers both versions is one of 1.2, whatever its number (RFC
+/// 6347, section 4.2.2), and one with only 1.3 has no version for it (RFC 8446, section 4.2.1).
+#[test]
+fn a_server_without_dtls_13_takes_each_hello_as_one_of_12() {
+    let server = || {
+        let config = config().dtls13_cipher_suites(&[]);
+        subject(Dtls::new_auto, config.use_server_cookie(true), false)
+    };
+    for number in [0, 1, 2, 9] {
+        let hello = numbered(&hello_of(Dtls::new_auto), number);
+        let sent = answers(&mut server(), 0, &hello);
+        assert_eq!(sent.len(), 1, "{number}");
+        assert_eq!(sent[0][RECORD_HEADER], HELLO_VERIFY_REQUEST);
+    }
+    let sent = answers(&mut server(), 0, &hello_of(Dtls::new_13));
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0][RECORD_HEADER..], [2, 70], "protocol_version");
+}
+
 fn with_random(end: &[u8; 8]) -> Peer {
     let mut peer = honest();
     peer.random[24..].copy_from_slice(end);

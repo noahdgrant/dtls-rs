@@ -89,6 +89,7 @@ pub(crate) struct HybridClientHello {
 impl HybridClientHello {
     /// Build a hybrid ClientHello from the given configuration.
     ///
+    /// The configuration has to have a suite of DTLS 1.3.
     /// Serializes the ClientHello body with both DTLS 1.2 and 1.3 cipher
     /// suites, `supported_versions` offering both versions, and 1.2-compat
     /// extensions (`ec_point_formats`, `extended_master_secret`,
@@ -116,7 +117,6 @@ impl HybridClientHello {
         for cs in config.dtls13_cipher_suites() {
             suites.push(cs.suite().as_u16());
         }
-        let offers_dtls13 = !suites.is_empty();
         let first_of_dtls12 = suites.len();
         for cs in config
             .dtls12_cipher_suites()
@@ -130,20 +130,19 @@ impl HybridClientHello {
         let mut ext_buf = Buf::new();
         let mut ext_entries: Vec<(u16, usize, usize)> = Vec::new();
 
-        // 1. supported_versions: [DTLS 1.3, DTLS 1.2]
+        // 1. supported_versions: DTLS 1.3, and 1.2 if there is a suite for it (RFC 8446, section 4.2.1)
+        let offers_dtls12 = suites.len() > first_of_dtls12;
+        let versions: &[u8] = match offers_dtls12 {
+            true => &[4, 0xfe, 0xfc, 0xfe, 0xfd],
+            false => &[2, 0xfe, 0xfc],
+        };
         let start = ext_buf.len();
-        ext_buf.push(4); // list_len = 2 versions * 2 bytes
-        ext_buf.extend_from_slice(&0xFEFCu16.to_be_bytes()); // DTLS 1.3
-        ext_buf.extend_from_slice(&0xFEFDu16.to_be_bytes()); // DTLS 1.2
+        ext_buf.extend_from_slice(versions);
         ext_entries.push((EXT_SUPPORTED_VERSIONS, start, ext_buf.len()));
 
         // 2. supported_groups (filtered by config)
         let start = ext_buf.len();
-        let groups: ArrayVec<NamedGroup, 5> = config
-            .kx_groups()
-            .map(|g| g.name())
-            .filter(|name| offers_dtls13 || name.is_supported())
-            .collect();
+        let groups: ArrayVec<NamedGroup, 5> = config.kx_groups().map(|g| g.name()).collect();
         let sg = SupportedGroupsExtension { groups };
         sg.serialize(&mut ext_buf);
         ext_entries.push((EXT_SUPPORTED_GROUPS, start, ext_buf.len()));
@@ -181,7 +180,7 @@ impl HybridClientHello {
         }
 
         // 6. ec_point_formats, only with a suite of DTLS 1.2, which all have a curve here (RFC 8422, section 4)
-        if suites.len() > first_of_dtls12 {
+        if offers_dtls12 {
             let start = ext_buf.len();
             ext_buf.extend_from_slice(&UNCOMPRESSED_ONLY);
             ext_entries.push((EXT_EC_POINT_FORMATS, start, ext_buf.len()));

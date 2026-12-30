@@ -1724,6 +1724,52 @@ code = 'random.bytes[24..].copy_from_slice(&DOWNGRADE_TO_12);'
 broken = 'random.bytes[24..].copy_from_slice(&DOWNGRADE_TO_12); random.bytes[..4].fill(7);'
 
 [[check]]
+name = "auto-versions"
+what = "A server without a cipher suite of DTLS 1.3 takes 1.3"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::both_versions::both_sides_take_the_version_that_both_have_suites_for"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = '!self.auto_mode || crate::has_dtls13(self.engine.config())'
+broken = 'true'
+
+[[check]]
+name = "auto-versions/number"
+what = "The number of a hello counts for a server without DTLS 1.3 as if it had 1.3"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::both_versions::a_server_without_dtls_13_takes_each_hello_as_one_of_12"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'seq > 1 && server.takes_dtls13(client_hello)'
+broken = 'seq > 1 && client_hello.offers_dtls13()'
+
+[[check]]
+name = "auto-versions/client-12"
+what = "A client without a cipher suite of DTLS 1.2 offers 1.2"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::both_versions::a_client_offers_a_version_with_its_cipher_suites"]
+
+[[check.places]]
+file = "src/auto.rs"
+after = 'let versions: &[u8] ='
+code = 'offers_dtls12'
+broken = 'true'
+
+[[check]]
+name = "auto-versions/client-13"
+what = "A client without a cipher suite of DTLS 1.3 offers 1.3"
+rfc = "RFC 8446, section 4.2.1"
+tests = ["refusals::both_versions::a_client_offers_a_version_with_its_cipher_suites"]
+
+[[check.places]]
+file = "src/lib.rs"
+after = 'let (config, certificate, now, _, _) = server.into_parts();'
+code = '!has_dtls13(&config)'
+broken = 'false'
+
+[[check]]
 name = "auto-plaintext-alert"
 what = "An alert in plaintext does not end a client that does not know the version yet"
 rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
@@ -3246,8 +3292,8 @@ tests = ["refusals::dtls13::a_server_ignores_the_legacy_version"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = '!client_hello.offers_dtls13()'
-broken = '!client_hello.offers_dtls13() || client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+code = '!server.takes_dtls13(client_hello)'
+broken = '!server.takes_dtls13(client_hello) || client_hello.legacy_version != ProtocolVersion::DTLS1_2'
 
 [[check]]
 name = "13-server-other-compression"
@@ -3444,7 +3490,7 @@ tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = '!client_hello.offers_dtls13()'
+code = '!server.takes_dtls13(client_hello)'
 broken = 'false'
 
 [[check]]
@@ -3477,8 +3523,8 @@ tests = ["refusals::dtls13::alerts::a_client_is_told_what_is_wrong_with_its_hell
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = '!client_hello.offers_dtls13()'
-broken = '!client_hello.offers_dtls13() && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
+code = '!server.takes_dtls13(client_hello)'
+broken = '!server.takes_dtls13(client_hello) && client_hello.legacy_compression_methods[..] == [CompressionMethod::Null]'
 
 [[check]]
 name = "13-server-legacy-cookie"
@@ -3703,7 +3749,7 @@ tests = ["refusals::both_versions::a_server_looks_at_the_number_of_a_hello"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'seq > 1 && client_hello.offers_dtls13()'
+code = 'seq > 1 && server.takes_dtls13(client_hello)'
 broken = 'false'
 
 [[check]]
@@ -3839,7 +3885,7 @@ broken = 'false'
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'seq > 1 && client_hello.offers_dtls13()'
+code = 'seq > 1 && server.takes_dtls13(client_hello)'
 broken = 'false'
 
 [[check]]

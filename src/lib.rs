@@ -447,8 +447,13 @@ enum Inner {
     ClientPending(ClientPending),
 }
 
+/// A version only counts with a cipher suite of it (RFC 8446, section 4.2.1).
+fn has_dtls13(config: &Config) -> bool {
+    config.dtls13_cipher_suites().next().is_some()
+}
+
 fn is_dtls12_psk_only(config: &Config) -> bool {
-    if config.dtls13_cipher_suites().next().is_some() {
+    if has_dtls13(config) {
         return false;
     }
 
@@ -727,6 +732,10 @@ impl Dtls {
     /// error, and the session is over.
     /// If the configuration only enables PSK DTLS 1.2
     /// suites, `new_auto` delegates to the DTLS 1.2 PSK state machine.
+    ///
+    /// A version only counts with a cipher suite of it (RFC 8446, section 4.2.1). Without one of DTLS 1.3
+    /// ([`ConfigBuilder::dtls13_cipher_suites`]), a client is one of DTLS 1.2, as [`new_12`](Self::new_12)
+    /// makes it, and a server takes 1.2 from a client that offers both.
     ///
     /// Two sides that both have DTLS 1.3 do not connect with 1.2. A server that takes 1.2 says in its
     /// random that it has 1.3, and a client then ends the handshake with [`SecurityError::Downgrade`]
@@ -1034,7 +1043,7 @@ impl Dtls {
                     .iter()
                     .any(|p| client_hello_wants_psk(p, &config));
 
-            let has_dtls13 = config.dtls13_cipher_suites().next().is_some();
+            let has_dtls13 = has_dtls13(&config);
             let mut server12 = if use_psk {
                 Server12::new_psk(config, now)
             } else {
@@ -1189,6 +1198,10 @@ impl Inner {
             Inner::Server12(server) => Inner::Client12(server.into_client()),
             Inner::Server13(server) if server.is_auto_mode() => {
                 let (config, certificate, now, _, _) = server.into_parts();
+                if !has_dtls13(&config) {
+                    let server = Server12::new(config, certificate, now);
+                    return Inner::Client12(server.into_client());
+                }
                 Inner::ClientPending(ClientPending::new(config, certificate, now))
             }
             // Not auto mode, or already consumed — just convert
