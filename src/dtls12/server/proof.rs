@@ -1,5 +1,5 @@
-//! What a client has proved so far. Each type here is only made by the step that proves it, as the fields are
-//! private to this module.
+//! What a client has proved so far. All types here but [`Claim`] are only made by the step that proves them, as
+//! their fields are private to this module. A claim is no proof: it counts for nothing until it is settled.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -9,7 +9,7 @@ use subtle::ConstantTimeEq;
 
 use super::{Failure, Hs, Server};
 use crate::buffer::Buf;
-use crate::dtls12::auth::{CertificateAuth, proof_alert};
+use crate::dtls12::auth::proof_alert;
 use crate::dtls12::message::{Body, MessageType, SignatureAndHashAlgorithmVec};
 use crate::{CryptoError, Error};
 
@@ -23,13 +23,14 @@ pub struct Accepted {
 }
 
 impl Accepted {
-    /// Ask whether to trust what the client has shown.
+    /// Ask whether to trust what the client has shown, which is what [`Self::check`] then takes the key from.
     pub fn verify(
-        auth: &CertificateAuth,
-        shown: &[Buf],
         requested: SignatureAndHashAlgorithmVec,
+        server: &Server,
     ) -> Result<Self, Failure> {
-        match auth.verify_peer(shown) {
+        let auth = server.engine.crypto_context().certificate_auth();
+        let auth = auth.ok_or(CryptoError::NoPrivateKeyConfigured)?;
+        match auth.verify_peer(&server.client_certificates) {
             Ok(name) => Ok(Accepted { name, requested }),
             Err(refusal) => Err(Failure::with_alert(refusal.alert, refusal.error)),
         }

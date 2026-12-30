@@ -699,7 +699,7 @@ tests = ["dtls12::credentials::a_chain_is_only_as_good_as_the_key_of_its_first_c
 
 [[check.places]]
 file = "src/dtls12/server/proof.rs"
-code = 'auth.verify_peer(shown)'
+code = 'auth.verify_peer(&server.client_certificates)'
 broken = 'Ok::<_, crate::dtls12::auth::Refusal>(None)'
 
 [[check]]

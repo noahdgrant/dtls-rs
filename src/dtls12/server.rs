@@ -514,8 +514,8 @@ impl Server {
             // its state.
             let step = match self.take_state() {
                 State::AwaitHello(state) => state.next(self),
-                State::AwaitKeyExchange(state) => state.next(self),
                 State::AwaitCertificate(state) => state.next(self),
+                State::AwaitKeyExchange(state) => state.next(self),
                 State::AwaitCertificateVerify(state) => state.next(self),
                 State::AwaitFinished(state) => state.next(self),
                 // These two stay as they are if there is no room to send.
@@ -579,8 +579,8 @@ impl State {
     fn name(&self) -> &'static str {
         match self {
             State::AwaitHello(_) => "AwaitClientHello",
-            State::AwaitKeyExchange(_) => "AwaitClientKeyExchange",
             State::AwaitCertificate(_) => "AwaitCertificate",
+            State::AwaitKeyExchange(_) => "AwaitClientKeyExchange",
             State::AwaitCertificateVerify(_) => "AwaitCertificateVerify",
             State::AwaitFinished(state) if !state.reads_protected => "AwaitChangeCipherSpec",
             State::AwaitFinished(_) => "AwaitFinished",
@@ -1025,12 +1025,11 @@ impl AwaitCertificate {
         }
 
         // CertificateVerify then has to prove that it has the private key.
-        let auth = server.engine.crypto_context().certificate_auth();
-        let auth = auth.ok_or(CryptoError::NoPrivateKeyConfigured)?;
-        let client = Accepted::verify(auth, &server.client_certificates, self.requested)?;
+        let client = Accepted::verify(self.requested, server)?;
 
         // Without a verifier, the application gets the certificate at once.
-        if !auth.has_verifier() {
+        let auth = server.engine.crypto_context().certificate_auth();
+        if !auth.is_some_and(|auth| auth.has_verifier()) {
             let count = server.client_certificates.len();
             let events = LocalEvent::of_peer(count, false);
             server.local_events.extend(events);
@@ -1141,6 +1140,30 @@ impl NeedsPsk {
     }
 }
 
+impl AwaitCertificateVerify {
+    #[inline(never)]
+    fn next(self, server: &mut Server) -> Result<Step, Failure> {
+        let Some(has_key) = self.client.check(server)? else {
+            return Ok(Step::Waiting(State::AwaitCertificateVerify(self)));
+        };
+        debug!("Client CertificateVerify verified successfully");
+        server.engine.keep_transcript(None);
+
+        let crypto = server.engine.crypto_context();
+        let auth = crypto.certificate_auth();
+        if auth.is_some_and(|auth| auth.has_verifier()) {
+            let is_raw = crypto.peer_has_raw_public_key();
+            let count = server.client_certificates.len();
+            let events = LocalEvent::of_peer(count, is_raw);
+            server.local_events.extend(events);
+        }
+
+        let claim = Claim::Certificate(self.client.trust(has_key));
+        let state = AwaitFinished::new(self.hs, self.master, claim);
+        Ok(Step::Ready(State::AwaitFinished(state)))
+    }
+}
+
 impl AwaitFinished {
     fn new(hs: Hs, master: Master, claim: Claim) -> Self {
         AwaitFinished {
@@ -1229,30 +1252,6 @@ impl Finishing {
 
         server.engine.release_application_data();
         self.client
-    }
-}
-
-impl AwaitCertificateVerify {
-    #[inline(never)]
-    fn next(self, server: &mut Server) -> Result<Step, Failure> {
-        let Some(has_key) = self.client.check(server)? else {
-            return Ok(Step::Waiting(State::AwaitCertificateVerify(self)));
-        };
-        debug!("Client CertificateVerify verified successfully");
-        server.engine.keep_transcript(None);
-
-        let crypto = server.engine.crypto_context();
-        let auth = crypto.certificate_auth();
-        if auth.is_some_and(|auth| auth.has_verifier()) {
-            let is_raw = crypto.peer_has_raw_public_key();
-            let count = server.client_certificates.len();
-            let events = LocalEvent::of_peer(count, is_raw);
-            server.local_events.extend(events);
-        }
-
-        let claim = Claim::Certificate(self.client.trust(has_key));
-        let state = AwaitFinished::new(self.hs, self.master, claim);
-        Ok(Step::Ready(State::AwaitFinished(state)))
     }
 }
 
