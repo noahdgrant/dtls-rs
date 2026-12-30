@@ -95,6 +95,9 @@ pub struct Server {
     /// Whether our ServerHello has `renegotiation_info`
     renegotiation_info: bool,
 
+    /// Whether our ServerHello has `ec_point_formats`
+    point_formats: bool,
+
     /// Client certificates, or its raw public key
     client_certificates: Vec<Buf>,
 
@@ -196,6 +199,7 @@ impl Server {
             server_name: None,
             certificate_types: SelectedTypes::default(),
             renegotiation_info: false,
+            point_formats: false,
             client_certificates: Vec::with_capacity(3),
             peer_name: None,
             psk_identity: None,
@@ -545,6 +549,11 @@ impl State {
         let hello_bytes = server.defragment_buffer.len();
         server.engine.stop_awaiting_cookie(hello_bytes);
 
+        if ch.lacks_uncompressed_points() {
+            let error = crate::SecurityError::UncompressedPointFormatMissing;
+            return Err(Error::SecurityError(error).into());
+        }
+
         // Suites that do an ECDHE exchange are only usable with a group in common
         // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
         let has_common_group =
@@ -599,6 +608,7 @@ impl State {
         }
 
         server.engine.set_cipher_suite(cs);
+        server.point_formats = cs.has_ecc() && ch.has_point_formats();
         server.client_random = Some(client_random);
 
         #[cfg(feature = "cbc")]
@@ -693,6 +703,7 @@ impl State {
         let negotiated_srtp_profile = server.negotiated_srtp_profile;
         let certificate_types = server.certificate_types;
         let renegotiation_info = server.renegotiation_info;
+        let point_formats = server.point_formats;
         let extension_data = &mut server.extension_data;
 
         // Send ServerHello
@@ -707,6 +718,7 @@ impl State {
                     negotiated_srtp_profile,
                     certificate_types,
                     renegotiation_info,
+                    point_formats,
                     extension_data,
                 )
             })?;
@@ -1461,6 +1473,7 @@ fn handshake_create_server_hello(
     negotiated_srtp_profile: Option<SrtpProfile>,
     certificate_types: SelectedTypes,
     renegotiation_info: bool,
+    point_formats: bool,
     extension_data: &mut Buf,
 ) -> Result<(), Error> {
     let server_version = ProtocolVersion::DTLS1_2;
@@ -1494,6 +1507,7 @@ fn handshake_create_server_hello(
         certificate_types,
         encrypt_then_mac,
         renegotiation_info,
+        point_formats,
     );
 
     sh.serialize(extension_data, body);

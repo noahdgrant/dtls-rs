@@ -484,6 +484,9 @@ pub enum SecurityError {
     /// The `renegotiation_info` of the peer was not empty in the first handshake (RFC 5746, sections 3.4
     /// and 3.6).
     RenegotiationInfoNotEmpty,
+    /// The `ec_point_formats` of the peer does not have the uncompressed format, which it has to have (RFC
+    /// 8422, sections 5.1.2 and 5.2).
+    UncompressedPointFormatMissing,
     /// No mutually acceptable cipher suite was found.
     NoMutuallyAcceptableCipherSuite,
     /// A DTLS 1.3 ClientHello did not use the required DTLS 1.2 legacy version.
@@ -1216,6 +1219,9 @@ impl fmt::Display for SecurityError {
             }
             Self::RenegotiationInfoNotEmpty => {
                 write!(f, "renegotiation_info is not empty in a first handshake")
+            }
+            Self::UncompressedPointFormatMissing => {
+                write!(f, "the peer does not take uncompressed points")
             }
             Self::NoMutuallyAcceptableCipherSuite => {
                 write!(f, "no mutually acceptable cipher suite")

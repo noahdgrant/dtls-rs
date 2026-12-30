@@ -648,6 +648,11 @@ impl State {
             return Err(Error::SecurityError(error).into());
         }
 
+        if server_hello.lacks_uncompressed_points() {
+            let error = crate::SecurityError::UncompressedPointFormatMissing;
+            return Err(Error::SecurityError(error).into());
+        }
+
         if let Some(profile) = client.negotiated_srtp_profile {
             debug!("Negotiated SRTP profile: {:?}", profile);
         }

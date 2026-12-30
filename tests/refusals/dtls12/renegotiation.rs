@@ -55,9 +55,7 @@ fn with_info(mut peer: Peer, info: Option<&[u8]>) -> Peer {
 
 #[track_caller]
 fn assert_told_and_refused(session: &mut Session, error: &SecurityError) {
-    assert_refused_for(session, error.clone());
-    assert_eq!(session.alerts(), [(0, vec![2, HANDSHAKE_FAILURE])]);
-    assert!(session.subject.dtls.is_closed());
+    assert_refused_with(session, error.clone(), HANDSHAKE_FAILURE);
 }
 
 /// RFC 5746, section 3.4.

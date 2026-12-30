@@ -1810,6 +1810,117 @@ code = 'self.has_closed || self.has_ended'
 broken = 'self.has_closed'
 
 [[check]]
+name = "12-point-formats"
+what = "A client has the uncompressed point format"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::point_formats::a_server_refuses_a_client_that_takes_no_uncompressed_points"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'ch.lacks_uncompressed_points()'
+broken = 'false'
+
+[[check]]
+name = "12-point-formats/other-curve"
+what = "The rule is only for the curves that we have"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::point_formats::a_server_refuses_a_client_that_takes_no_uncompressed_points"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'matches!(u16::from_be_bytes(*group), 23..=25 | 29 | 30)'
+broken = 'matches!(u16::from_be_bytes(*group), 23 | 24 | 29)'
+
+[[check]]
+name = "12-point-formats/no-curve"
+what = "The rule is also for a client without a curve"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::point_formats::a_client_without_a_curve_may_say_anything_about_points"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'parsed.has_curve && parsed.has_uncompressed == Some(false)'
+broken = 'parsed.has_uncompressed == Some(false)'
+
+[[check]]
+name = "12-point-formats/alert"
+what = "The alert is another one"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::point_formats::a_server_refuses_a_client_that_takes_no_uncompressed_points"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'UncompressedPointFormatMissing =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'HANDSHAKE_FAILURE'
+
+[[check]]
+name = "12-point-formats/server"
+what = "A server has the uncompressed point format"
+rfc = "RFC 8422, section 5.2"
+tests = ["refusals::dtls12::point_formats::a_client_refuses_a_server_that_takes_no_uncompressed_points"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'server_hello.lacks_uncompressed_points()'
+broken = 'false'
+
+[[check]]
+name = "12-point-formats/answer"
+what = "The server does not answer with its formats"
+rfc = "RFC 8422, section 5.2"
+tests = ["refusals::dtls12::point_formats::a_server_answers_with_its_point_formats"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'cs.has_ecc() && ch.has_point_formats()'
+broken = 'false'
+
+[[check]]
+name = "12-point-formats/answer-without-curve"
+what = "It answers for a suite without a curve"
+rfc = "RFC 8422, section 5.2"
+tests = ["refusals::dtls12::point_formats::a_server_answers_with_its_point_formats"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'cs.has_ecc() && ch.has_point_formats()'
+broken = 'ch.has_point_formats()'
+
+[[check]]
+name = "12-point-formats/answer-unasked"
+what = "It answers a client that did not send its own"
+rfc = "RFC 8422, section 5.2"
+tests = ["refusals::dtls12::point_formats::a_server_answers_with_its_point_formats"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'cs.has_ecc() && ch.has_point_formats()'
+broken = 'cs.has_ecc()'
+
+[[check]]
+name = "12-point-formats/client"
+what = "A client sends its groups and formats with any suite"
+rfc = "RFC 8422, section 4"
+tests = ["refusals::dtls12::point_formats::a_client_sends_its_groups_and_point_formats_only_with_a_curve"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'self.cipher_suites.iter().any(|suite| suite.has_ecc())'
+broken = 'true'
+
+[[check]]
+name = "12-point-formats/both-versions"
+what = "So does a client of both versions"
+rfc = "RFC 8422, section 4"
+tests = ["lib::auto::tests::point_formats_only_go_with_a_suite_of_dtls12"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'suites.len() > first_of_dtls12'
+broken = 'true'
+
+[[check]]
 name = "12-renegotiation-info"
 what = "A client does not say that it knows renegotiation_info"
 rfc = "RFC 5746, section 3.4"

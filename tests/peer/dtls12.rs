@@ -291,11 +291,14 @@ impl Session {
         let hello = Hello::parse(&body, true);
         let suite = Suite::of(self.peer.suite);
         let peer = &self.peer;
-        let extensions = peer.extensions(&[
+        let mut usual = vec![
             (EXTENDED_MASTER_SECRET, vec![]),
             (RENEGOTIATION_INFO, vec![0]),
-            (EC_POINT_FORMATS, with_len::<1>(&[0])),
-        ]);
+        ];
+        if hello.extension(EC_POINT_FORMATS).is_some() {
+            usual.push((EC_POINT_FORMATS, with_len::<1>(&[0])));
+        }
+        let extensions = peer.extensions(&usual);
         let mut body = peer.version.to_be_bytes().to_vec();
         body.extend(peer.random);
         body.push(0); // no session ID

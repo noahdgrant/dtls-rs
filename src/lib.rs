@@ -1897,7 +1897,7 @@ mod test {
     }
 
     #[test]
-    fn dtls12_server_discards_oversized_ec_point_formats_extension() {
+    fn dtls12_server_takes_an_ec_point_format_that_comes_again() {
         let mut extensions = Vec::new();
         extensions.extend_from_slice(&[0x00, 0x0B]); // ec_point_formats
         extensions.extend_from_slice(&[0x00, 0x05]); // extension body length
@@ -1917,8 +1917,9 @@ mod test {
         let pkt = make_record(0x16, &hs);
 
         let mut dtls = new_instance_12_no_cookie();
+        dtls.handle_timeout(Instant::now()).unwrap();
         dtls.handle_packet(&pkt)
-            .expect("malformed extension should be discarded");
+            .expect("the uncompressed format is in the list");
     }
 
     #[test]

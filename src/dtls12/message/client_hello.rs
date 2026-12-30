@@ -1,8 +1,8 @@
 use alloc::vec::Vec;
 
+use super::SignatureAlgorithmsExtension;
 use super::{CipherSuiteVec, CompressionMethod, CompressionMethodVec, Dtls12CipherSuite};
 use super::{Cookie, Extension, ExtensionType, ProtocolVersion, Random, SessionId};
-use super::{ECPointFormatsExtension, SignatureAlgorithmsExtension};
 use super::{
     NamedGroupVec, SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec, SrtpProfileVec,
 };
@@ -16,6 +16,7 @@ use nom::{Err, IResult};
 use super::OfferedTypes;
 use super::extension::{ExtensionVec, has_renegotiation_info};
 use super::extensions::certificate_type::parse_offered;
+use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use crate::Config;
 use crate::buffer::Buf;
 use crate::util::{many0, many1};
@@ -41,6 +42,10 @@ pub struct ClientHello {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ParsedExtensions {
     supported_groups: Option<NamedGroupVec>,
+    /// Whether one of the groups is a curve of RFC 8422, also one that we do not have
+    has_curve: bool,
+    /// Whether the uncompressed point format is in ec_point_formats, if the client sends that
+    has_uncompressed: Option<bool>,
     signature_algorithms: Option<SignatureAndHashAlgorithmVec>,
     srtp_profiles: Option<SrtpProfileVec>,
     certificate_types: OfferedTypes,
@@ -84,11 +89,8 @@ impl ClientHello {
         let mut ranges =
             ArrayVec::<(ExtensionType, usize, usize), { ExtensionType::supported().len() }>::new();
 
-        // Check if provider has ECDH support
-        let has_ecdh = config.crypto_provider().has_ecdh();
-
-        // Add supported groups and EC point formats if using ECDH
-        if has_ecdh {
+        // The groups and the point formats only go with a suite that has a use for them (RFC 8422, section 4)
+        if self.cipher_suites.iter().any(|suite| suite.has_ecc()) {
             // Add supported groups extension from config
             let mut groups = super::NamedGroupVec::new();
             for kx_group in config.kx_groups().filter(|g| g.name().is_supported()) {
@@ -99,10 +101,8 @@ impl ClientHello {
             supported_groups.serialize(buf);
             ranges.push((ExtensionType::SupportedGroups, start_pos, buf.len()));
 
-            // Add EC point formats extension
-            let ec_point_formats = ECPointFormatsExtension::default();
             let start_pos = buf.len();
-            ec_point_formats.serialize(buf);
+            buf.extend_from_slice(&UNCOMPRESSED_ONLY);
             ranges.push((ExtensionType::EcPointFormats, start_pos, buf.len()));
         }
 
@@ -284,6 +284,7 @@ impl ClientHello {
                     ExtensionType::SupportedGroups => {
                         parsed.supported_groups =
                             Some(SupportedGroupsExtension::parse(data)?.1.groups);
+                        parsed.has_curve = data[2..].as_chunks().0.iter().any(is_curve);
                     }
                     ExtensionType::SignatureAlgorithms => {
                         parsed.signature_algorithms = Some(
@@ -296,7 +297,7 @@ impl ClientHello {
                         parsed.srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
                     }
                     ExtensionType::EcPointFormats => {
-                        ECPointFormatsExtension::parse(data)?;
+                        parsed.has_uncompressed = Some(parse_has_uncompressed(data)?.1);
                     }
                     ExtensionType::ClientCertificateType => {
                         parsed.certificate_types.client = Some(parse_offered(data)?.1);
@@ -329,6 +330,18 @@ impl ClientHello {
 
     pub fn supported_groups(&self) -> Option<&NamedGroupVec> {
         self.parsed_extensions.supported_groups.as_ref()
+    }
+
+    /// Whether the client has sent ec_point_formats.
+    pub fn has_point_formats(&self) -> bool {
+        self.parsed_extensions.has_uncompressed.is_some()
+    }
+
+    /// Whether the client names a curve and leaves out the point format that every curve has. The handshake
+    /// then has to end, whatever the cipher suite (RFC 8422, section 5.1.2).
+    pub fn lacks_uncompressed_points(&self) -> bool {
+        let parsed = &self.parsed_extensions;
+        parsed.has_curve && parsed.has_uncompressed == Some(false)
     }
 
     pub fn signature_algorithms(&self) -> Option<&SignatureAndHashAlgorithmVec> {
@@ -390,6 +403,11 @@ impl ClientHello {
             }
         }
     }
+}
+
+/// Whether this group is one of the curves of RFC 8422, section 5.1.1.
+fn is_curve(group: &[u8; 2]) -> bool {
+    matches!(u16::from_be_bytes(*group), 23..=25 | 29 | 30)
 }
 
 /// The version that this supported_versions extension has (RFC 8446, section 4.2.1) if DTLS 1.2 is not
