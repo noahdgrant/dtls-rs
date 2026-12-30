@@ -83,6 +83,9 @@ pub struct Server {
     /// The name of the server that the client wants, if it said so
     server_name: Option<String>,
 
+    /// Whether this server has DTLS 1.3 too, which its random then says
+    has_dtls13: bool,
+
     /// Client random. Set by ClientHello.
     client_random: Option<Random>,
 
@@ -185,6 +188,7 @@ impl Server {
             negotiated_srtp_profile: None,
             client_supported_groups: None,
             client_signature_algorithms: None,
+            has_dtls13: false,
             client_random: None,
             server_name: None,
             certificate_types: SelectedTypes::default(),
@@ -210,6 +214,11 @@ impl Server {
 
     pub fn into_client(self) -> Client {
         Client::new_with_engine(self.engine, self.last_now)
+    }
+
+    /// Whether this server, which takes DTLS 1.2, has 1.3 too. To be said before anything else happens.
+    pub fn set_has_dtls13(&mut self, has_dtls13: bool) {
+        self.has_dtls13 = has_dtls13;
     }
 
     pub fn set_handshake_deadline(&mut self, deadline: Timeout) {
@@ -348,7 +357,11 @@ impl Server {
 
     fn ensure_random(&mut self) -> Result<(), Error> {
         if self.random.is_none() {
-            self.random = Some(Random::new_with_time(self.last_now, &mut self.engine.rng)?);
+            let rng = &mut self.engine.rng;
+            self.random = Some(match self.has_dtls13 {
+                true => Random::with_downgrade(rng)?,
+                false => Random::new_with_time(self.last_now, rng)?,
+            });
         }
         Ok(())
     }

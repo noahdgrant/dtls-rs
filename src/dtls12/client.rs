@@ -556,6 +556,11 @@ impl State {
             );
         }
 
+        // RFC 8446, section 4.1.3: a hybrid ClientHello offers DTLS 1.3, so a server that has it takes it.
+        if client.hybrid.is_some() && server_hello.random.is_downgrade() {
+            return Err(Error::SecurityError(crate::SecurityError::Downgrade).into());
+        }
+
         // Enforce Null compression only
         if server_hello.compression_method != CompressionMethod::Null {
             return Err(

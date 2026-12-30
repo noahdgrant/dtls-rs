@@ -29,6 +29,7 @@ pub type NamedGroupVec = ArrayVec<NamedGroup, { NamedGroup::supported().len() }>
 /// Used by both DTLS 1.2 and DTLS 1.3. Construction differs:
 /// - DTLS 1.2: first 4 bytes are `gmt_unix_time` ([`Random::new_with_time`]).
 /// - DTLS 1.3: all 32 bytes are random ([`Random::new`]).
+/// - DTLS 1.2, from a server that also has 1.3: the last 8 bytes say so ([`Random::with_downgrade`]).
 ///
 /// After construction neither version accesses sub-fields — all consumers
 /// use [`bytes`](Self::bytes) or [`serialize`](Self::serialize).
@@ -37,6 +38,12 @@ pub struct Random {
     /// The 32 raw bytes of the random value.
     pub bytes: [u8; 32],
 }
+
+/// The end of the random of a server that has DTLS 1.3 and takes 1.2 (RFC 8446, section 4.1.3).
+const DOWNGRADE_TO_12: [u8; 8] = *b"DOWNGRD\x01";
+
+/// The same for DTLS 1.0.
+const DOWNGRADE_TO_10: [u8; 8] = *b"DOWNGRD\x00";
 
 impl Random {
     /// All-random (DTLS 1.3 / hybrid style).
@@ -70,6 +77,19 @@ impl Random {
         bytes[4..].copy_from_slice(&random_bytes);
 
         Ok(Self { bytes })
+    }
+
+    /// For the ServerHello of DTLS 1.2 from a server that has 1.3. All but the last 8 bytes are random
+    /// (RFC 8446, section 4.1.3).
+    pub fn with_downgrade(rng: &mut SeededRng) -> Result<Self, CryptoError> {
+        let mut random = Self::new(rng)?;
+        random.bytes[24..].copy_from_slice(&DOWNGRADE_TO_12);
+        Ok(random)
+    }
+
+    /// Whether this is of a server that has a newer version than the one it takes.
+    pub fn is_downgrade(&self) -> bool {
+        self.bytes.ends_with(&DOWNGRADE_TO_12) || self.bytes.ends_with(&DOWNGRADE_TO_10)
     }
 
     /// Parse a 32-byte `Random` from wire format.

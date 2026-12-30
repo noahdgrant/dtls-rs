@@ -1,0 +1,163 @@
+//! DTLS 1.2 between two sides of which one or both have DTLS 1.3 too (RFC 8446, section 4.1.3, and RFC
+//! 9147, section 5.3).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Instant;
+
+use dtls::certificate::generate_self_signed_certificate;
+use dtls::{Config, ConfigBuilder, Dtls, Error, ProtocolVersion, PskResolver, SecurityError};
+
+use crate::peer::dtls12::*;
+use crate::peer::*;
+
+const DTLS_12_IS_TAKEN: &[u8; 8] = b"DOWNGRD\x01";
+const DTLS_10_IS_TAKEN: &[u8; 8] = b"DOWNGRD\x00";
+
+const IDENTITY: &[u8] = b"device-01";
+const KEY: &[u8] = b"a key that both have";
+
+struct Keys;
+
+impl PskResolver for Keys {
+    fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>> {
+        (identity == IDENTITY).then(|| KEY.to_vec())
+    }
+}
+
+fn config() -> ConfigBuilder {
+    Config::builder().use_server_cookie(false)
+}
+
+type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Dtls;
+
+fn subject(new: New, config: ConfigBuilder, is_client: bool) -> Subject {
+    let now = Instant::now();
+    let config = Arc::new(config.build().expect("config"));
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    Subject::new(new(config, certificate, now), is_client, now)
+}
+
+fn honest() -> Peer {
+    peer(ECDHE_ECDSA_AES128_GCM_SHA256, None)
+}
+
+/// The random in the ServerHello of dtls-rs, from the handshake messages that both sides sent.
+fn random_of_server(session: &Session) -> [u8; 32] {
+    let mut rest = &session.transcript[..];
+    loop {
+        let len = usize::from(u16::from_be_bytes([rest[2], rest[3]]));
+        let (message, after) = rest.split_at(MESSAGE_HEADER + len);
+        if message[0] == SERVER_HELLO {
+            return *message[MESSAGE_HEADER + 2..].first_chunk().expect("random");
+        }
+        rest = after;
+    }
+}
+
+/// The peer signs, hashes and derives with what it got, so all of the handshake has the same random.
+#[track_caller]
+fn assert_works(mut session: Session) -> [u8; 32] {
+    assert_eq!(session.subject.error, None);
+    assert!(session.subject.connected);
+    let version = session.subject.dtls.protocol_version();
+    assert_eq!(version, Some(ProtocolVersion::DTLS1_2));
+    session.give(APPLICATION_DATA, 1, b"from the peer");
+    assert_eq!(session.subject.data, [b"from the peer"]);
+    session.subject.send(b"to the peer");
+    assert_eq!(session.opened().last().expect("a record"), b"to the peer");
+    random_of_server(&session)
+}
+
+#[test]
+fn a_server_with_dtls_13_says_so_when_it_takes_12() {
+    let mut beginnings = BTreeSet::new();
+    for uses_cookie in [true, false] {
+        let config = || config().use_server_cookie(uses_cookie);
+        let with_psk = config().with_psk_server(None, Arc::new(Keys));
+        let of_psk = peer(ECDHE_PSK_CHACHA20_POLY1305_SHA256, Some((IDENTITY, KEY)));
+        for (peer, config) in [
+            (honest(), config()),
+            (honest(), config()),
+            (of_psk, with_psk),
+        ] {
+            let server = subject(Dtls::new_auto, config, false);
+            let random = assert_works(Session::connect(peer, server));
+            assert_eq!(random[24..], *DTLS_12_IS_TAKEN);
+            beginnings.insert(random[..4].to_vec());
+        }
+    }
+    // All else is random, so it does not begin with the time as a random of DTLS 1.2 may.
+    assert!(beginnings.len() > 4, "{beginnings:?}");
+}
+
+#[test]
+fn a_server_without_dtls_13_does_not_say_that_it_has_it() {
+    for (new, config) in [
+        (Dtls::new_auto as New, config().dtls13_cipher_suites(&[])),
+        (Dtls::new_12, config()),
+    ] {
+        let server = subject(new, config, false);
+        let random = assert_works(Session::connect(honest(), server));
+        assert_ne!(random[24..], *DTLS_12_IS_TAKEN);
+        assert_ne!(random[24..], *DTLS_10_IS_TAKEN);
+    }
+}
+
+fn with_random(end: &[u8; 8]) -> Peer {
+    let mut peer = honest();
+    peer.random[24..].copy_from_slice(end);
+    peer
+}
+
+#[test]
+fn a_client_with_dtls_13_does_not_take_12_from_a_server_that_has_it() {
+    for end in [DTLS_12_IS_TAKEN, DTLS_10_IS_TAKEN] {
+        let client = subject(Dtls::new_auto, config(), true);
+        let mut session = Session::accept(with_random(end), client);
+        assert!(!session.subject.connected);
+        let error = Error::SecurityError(SecurityError::Downgrade);
+        assert_eq!(session.subject.error, Some(error));
+        assert_eq!(session.alerts(), [(0, vec![2, 47])], "illegal_parameter");
+        assert!(session.subject.dtls.is_closed());
+    }
+    // Anything else is random, also if it looks alike.
+    for end in [b"DOWNGRD\x02", b"DOWNGRC\x01", b"\x01DOWNGRD"] {
+        let client = subject(Dtls::new_auto, config(), true);
+        assert_works(Session::accept(with_random(end), client));
+    }
+}
+
+/// Its second ClientHello offers only DTLS 1.2, but the first one had 1.3.
+#[test]
+fn a_client_with_dtls_13_looks_at_the_random_after_a_verify_request_too() {
+    let mut client = subject(Dtls::new_auto, config(), true);
+    client.take();
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 1, 7]);
+    client.give(&record(HANDSHAKE, 0, 0, &request));
+    assert_eq!(client.error, None);
+    assert_eq!(client.take().len(), 1, "the ClientHello with the cookie");
+
+    let mut hello = DTLS_1_2.to_be_bytes().to_vec();
+    hello.extend([7; 24]);
+    hello.extend(DTLS_12_IS_TAKEN);
+    hello.push(0); // no session ID
+    hello.extend(ECDHE_ECDSA_AES128_GCM_SHA256.to_be_bytes());
+    hello.extend([0, 0, 4, 0, 23, 0, 0]); // no compression, and the extended master secret
+    client.give(&record(HANDSHAKE, 0, 1, &message(SERVER_HELLO, 1, &hello)));
+    let error = Error::SecurityError(SecurityError::Downgrade);
+    assert_eq!(client.error, Some(error));
+    let sent = client.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0][0], &sent[0][RECORD_HEADER..]),
+        (ALERT, &[2, 47][..])
+    );
+}
+
+/// It offered no other, so it is right to take 1.2 from any server.
+#[test]
+fn a_client_with_only_dtls_12_takes_it_from_a_server_that_has_13() {
+    let client = subject(Dtls::new_12, config(), true);
+    assert_works(Session::accept(with_random(DTLS_12_IS_TAKEN), client));
+}
