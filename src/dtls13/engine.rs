@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::vec::Vec;
 use core::mem;
 use core::time::Duration;
 
@@ -34,6 +35,14 @@ use crate::{
     Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SecurityError,
     SeededRng, TimeoutError, UnexpectedMessageError,
 };
+
+/// A full queue is no error for what can go later.
+pub fn done_if_full(result: Result<(), Error>) -> Result<(), Error> {
+    match result {
+        Err(Error::TransmitQueueFull) => Ok(()),
+        result => result,
+    }
+}
 
 /// The epoch of the keys that protect the handshake.
 const HANDSHAKE_EPOCH: u16 = 2;
@@ -329,10 +338,6 @@ impl Engine {
         self.cipher_suite = Some(cipher_suite);
     }
 
-    pub fn app_send_epoch(&self) -> u16 {
-        self.app_send_epoch
-    }
-
     /// Whether it is time for a KeyUpdate that asks for one of the peer, before a limit is reached (RFC
     /// 9147, section 4.5.3).
     ///
@@ -573,7 +578,6 @@ impl Engine {
             _ if !counts => Ok(()),
             CLOSE_NOTIFY => {
                 self.close_notify_sequence.get_or_insert(sequence);
-                self.stop_timer_after_close();
                 Ok(())
             }
             USER_CANCELED => Ok(()),
@@ -689,7 +693,7 @@ impl Engine {
             Ok(true) => self.flight_resend("flight timeout")?,
             Ok(false) => {}
             // It may have our last flight, and only send no ACK any more.
-            Err(TimeoutError::Handshake) if self.is_closed_by_peer() => self.timers.stop_flight(),
+            Err(TimeoutError::Handshake) if self.is_closing() => self.timers.stop_flight(),
             Err(error) => return Err(Error::Timeout(error)),
         }
         if let Timeout::Armed(end) = self.handshake_epoch_ends
@@ -824,32 +828,37 @@ impl Engine {
         // What had no room goes first. If it did not, a short queue would only ever have the same beginning.
         if !self.flight.is_due() {
             self.flight.send_again();
-            if self.is_closed_by_peer() {
+            if self.is_closing() {
                 self.flight.mark_lost(self.app_send_epoch);
             }
         }
-        self.send_flight()
+        self.send_flight()?;
+        if self.has_closed {
+            // Without our Finished the peer could not read the first one.
+            return done_if_full(self.send_close_notify());
+        }
+        Ok(())
     }
 
-    /// Whether the peer has sent close_notify after the handshake. It sends no ACK for what comes to it from
-    /// now on (RFC 8446, section 6.1). One from before can still arrive.
-    fn is_closed_by_peer(&self) -> bool {
-        self.release_app_data && self.close_notify_received()
+    /// Whether an end has sent close_notify after the handshake. Once the peer has, it sends no ACK for what
+    /// comes to it from now on (RFC 8446, section 6.1). One from before can still arrive.
+    fn is_closing(&self) -> bool {
+        self.release_app_data && (self.has_closed || self.close_notify_received())
     }
 
-    /// A KeyUpdate goes only once to a peer that has closed. What it lacks of the handshake goes again as
+    /// A KeyUpdate goes only once when an end has closed. What the peer lacks of the handshake goes again as
     /// before: without that it cannot read our data (RFC 9147, section 5.8.1).
     fn stop_timer_after_close(&mut self) {
         let has_more = self.flight.is_due() || self.flight.lacks(HANDSHAKE_EPOCH);
-        if self.is_closed_by_peer() && !has_more {
+        if self.is_closing() && !has_more {
             self.timers.stop_flight();
         }
     }
 
     /// Make the datagrams with what is due of our flight. After an error the rest is still due.
     ///
-    /// The states call this once they wait for the peer. It is not left to [`Self::poll_output`], as that
-    /// cannot return an error.
+    /// The states call this once they wait for the peer, so also after each record from it. It is not left to
+    /// [`Self::poll_output`], as that cannot return an error.
     pub fn send_flight(&mut self) -> Result<(), Error> {
         while self.flight.is_due() {
             // The last datagram may have room for more.
@@ -1146,14 +1155,51 @@ impl Engine {
         !self.queue_tx.is_empty() || self.close_notify_pending()
     }
 
-    /// Cancel in-flight retransmissions without clearing the transmit queue.
-    /// Used by close() to stop retransmitting control records while still
-    /// allowing the queued close_notify alert to be sent.
-    pub fn cancel_flights(&mut self) {
+    /// Send close_notify, after which we send no data and no KeyUpdate (RFC 9147, section 5.10).
+    ///
+    /// Our last flight of the handshake still goes again until the peer has it (section 5.8.1).
+    pub fn close(&mut self) -> Result<(), Error> {
+        self.send_close_notify()?;
         self.has_closed = true;
-        self.flight_clear_resends();
-        self.timers.stop();
+        self.stop_timer_after_close();
         self.handshake_ack_deadline = None;
+        Ok(())
+    }
+
+    fn send_close_notify(&mut self) -> Result<(), Error> {
+        let sent = self.create_record(ContentType::Alert, self.app_send_epoch, |body| {
+            body.push(1); // legacy level (ignored in DTLS 1.3)
+            body.push(CLOSE_NOTIFY);
+        });
+        sent.map(drop)
+    }
+
+    /// Whether both ends have closed, and nothing of ours goes again.
+    pub fn is_over(&self) -> bool {
+        self.has_closed && self.close_notify_received() && !self.timers.has_flight()
+    }
+
+    /// Send what the application gave us before the end of the handshake, in its order. What has no room
+    /// stays, which is the error [`Error::TransmitQueueFull`].
+    pub fn send_queued_data(&mut self, queued: &mut Vec<Buf>) -> Result<(), Error> {
+        let mut count = 0;
+        let mut result = Ok(());
+        for data in queued.iter() {
+            result = self.send_data(data);
+            if result.is_err() {
+                break;
+            }
+            count += 1;
+        }
+        queued.drain(..count);
+        result
+    }
+
+    pub fn send_data(&mut self, data: &[u8]) -> Result<(), Error> {
+        let sent = self.create_record(ContentType::ApplicationData, self.app_send_epoch, |body| {
+            body.extend_from_slice(data);
+        });
+        sent.map(drop)
     }
 
     /// Abort the connection: flush all queued output, retransmission state, and
@@ -1168,20 +1214,20 @@ impl Engine {
 
     /// Acknowledge what has come since the last time.
     ///
-    /// If the queue is full, that comes with the next ACK. The peer sends its records again until then.
+    /// A server also does so after its close_notify: a client sends its last flight again until it has the
+    /// ACK (RFC 9147, section 5.8.1).
     pub fn send_ack(&mut self) -> Result<(), Error> {
-        match self.create_ack() {
-            Err(Error::TransmitQueueFull) => Ok(()),
-            sent => {
-                self.received_record_numbers.clear();
-                sent
-            }
+        if self.create_ack()? {
+            self.received_record_numbers.clear();
         }
+        Ok(())
     }
 
-    fn create_ack(&mut self) -> Result<(), Error> {
+    /// Whether there is an ACK now. If the queue is full, its numbers come with the next one. The peer sends
+    /// its records again until then.
+    fn create_ack(&mut self) -> Result<bool, Error> {
         if self.received_record_numbers.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let content = ack_of(&mut self.received_record_numbers);
         // RFC 9147, section 7: the highest that we have.
@@ -1189,7 +1235,10 @@ impl Engine {
         let sent = self.create_record(ContentType::Ack, epoch, |body| {
             body.extend_from_slice(&content);
         });
-        sent.map(drop)
+        match sent {
+            Err(Error::TransmitQueueFull) => Ok(false),
+            sent => sent.map(|_| true),
+        }
     }
 
     /// How many numbers an ACK has at most. It cannot be cut, so it has to fit in a datagram.
@@ -1252,7 +1301,6 @@ impl Engine {
         }
 
         if self.flight.is_empty() || !self.flight.is_acknowledged() {
-            self.stop_timer_after_close();
             return Ok(());
         }
         debug!("The peer has our flight");
@@ -1330,7 +1378,7 @@ impl Engine {
             return Ok(());
         }
         // The next one has these numbers too, as this one can be lost.
-        self.create_ack()
+        self.create_ack().map(drop)
     }
 
     /// Pop a buffer from the buffer pool for temporary use
@@ -2132,6 +2180,17 @@ mod tests {
         assert_eq!(engine_packets(&mut engine, now).len(), 1);
         engine.handle_timeout(now).expect("no other ACK yet");
         assert!(engine_packets(&mut engine, now).is_empty());
+
+        // One that finds no room is no error, and the next one has its numbers.
+        let roomy = engine.config.clone();
+        engine.config = Arc::new(Config::builder().max_queue_tx(0).build().expect("a config"));
+        let next = engine.handshake_ack_deadline.expect("another ACK");
+        assert_eq!(engine.handle_timeout(next), Ok(()));
+        assert!(engine_packets(&mut engine, next).is_empty());
+        engine.config = roomy;
+        let next = engine.handshake_ack_deadline.expect("another ACK");
+        engine.handle_timeout(next).expect("an ACK");
+        assert_eq!(engine_packets(&mut engine, next).len(), 1);
     }
 
     fn whole(msg_type: MessageType, seq: u16, body: &[u8]) -> Fragment<'_> {
@@ -2146,7 +2205,7 @@ mod tests {
 
     /// A record of these messages after the handshake, each with a body of one byte.
     fn send_messages(sender: &mut Engine, messages: &[(MessageType, u16)]) {
-        let epoch = sender.app_send_epoch();
+        let epoch = sender.app_send_epoch;
         sender
             .create_record(ContentType::Handshake, epoch, |fragment| {
                 for (msg_type, seq) in messages {
@@ -2380,7 +2439,7 @@ mod tests {
         let mut engine = protected_test_engine();
         engine.app_send_epoch = LAST_EPOCH - 1;
         engine.update_send_keys().expect("the last keys");
-        assert_eq!(engine.app_send_epoch(), LAST_EPOCH);
+        assert_eq!(engine.app_send_epoch, LAST_EPOCH);
 
         // It has sent enough for one, and does not ask to be called for it.
         engine.leave_records(LAST_EPOCH, 10);
@@ -2397,7 +2456,7 @@ mod tests {
 
         let updated = engine.update_send_keys();
         assert_eq!(updated, Err(CryptoError::NoEpochLeft.into()));
-        assert_eq!(engine.app_send_epoch(), LAST_EPOCH);
+        assert_eq!(engine.app_send_epoch, LAST_EPOCH);
         let sent = engine.create_record(ContentType::ApplicationData, LAST_EPOCH, |body| {
             body.extend_from_slice(b"some data");
         });
@@ -2563,7 +2622,7 @@ mod tests {
         assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
         engine.answer_key_update().expect("no other one");
         engine.process_ack(3, &ack_for(&[(3, 0)])).expect("an ACK");
-        assert_eq!(engine.app_send_epoch(), 4);
+        assert_eq!(engine.app_send_epoch, 4);
         assert!(!engine.key_update_in_flight);
         assert!(engine_packets(&mut engine, Instant::now()).is_empty());
     }
@@ -2695,7 +2754,7 @@ mod tests {
             sender.take_datagram(&packet).expect("receive first ACK");
             engine_packets(&mut sender, now);
         }
-        assert_eq!(sender.app_send_epoch(), 4);
+        assert_eq!(sender.app_send_epoch, 4);
         sender
             .create_key_update(KeyUpdateRequest::UpdateNotRequested)
             .expect("send second update");
@@ -2831,8 +2890,7 @@ mod tests {
             "earlier transmission must be ACKed"
         );
         assert_eq!(
-            sender.app_send_epoch(),
-            4,
+            sender.app_send_epoch, 4,
             "ACK must rotate send keys exactly once"
         );
         assert!(sender.flight.is_empty());
@@ -2944,6 +3002,24 @@ mod tests {
         // Behind the header of the record, a fragment has its offset at 6 and its length at 9.
         assert_eq!(first[13 + 6..][..3], [0; 3]);
         assert_eq!(second[13 + 6..][..3], first[13 + 9..][..3]);
+    }
+
+    /// RFC 9147, section 7.1: the peer sends its records again until then.
+    #[test]
+    fn an_ack_that_finds_no_room_goes_with_the_next() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
+        engine.flight_begin(5);
+        send_message(&mut engine, 2, 0);
+        engine.seal_current_datagram();
+        engine.received_record_numbers.push((2, 7));
+        assert_eq!(engine.send_ack(), Ok(()));
+        assert_eq!(engine_packets(&mut engine, now).len(), 1);
+        for count in [1, 0] {
+            engine.send_ack().expect("room for an ACK");
+            assert_eq!(engine_packets(&mut engine, now).len(), count);
+        }
     }
 
     /// An ACK under keys is only possible with the ServerHello. It says nothing of the rest.

@@ -3064,14 +3064,14 @@ name = "13-alert/queue-full-ack"
 what = "An ACK that finds no room holds up the end of the handshake"
 rfc = "RFC 9147, section 7.1"
 tests = [
-  "lib::dtls13::engine::tests::an_ack_that_finds_no_room_goes_with_the_next_resend",
+  "lib::dtls13::engine::tests::an_ack_that_finds_no_room_goes_with_the_next",
   "refusals::dtls13::alerts::a_server_with_a_full_queue_is_connected_by_the_last_flight",
 ]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'it goes when the client repeats its flight.'
-code = 'Ok(())'
+after = 'body.extend_from_slice(&content);'
+code = 'Ok(false)'
 broken = 'Err(Error::TransmitQueueFull)'
 
 [[check]]
@@ -5376,37 +5376,17 @@ broken = 'false'
 
 [[check]]
 name = "13-key-update-closed"
-what = "A KeyUpdate goes again to a peer that has closed"
+what = "The timer of a KeyUpdate runs for a peer that has closed"
 rfc = "RFC 8446, section 6.1"
-tests = ["refusals::dtls13::nobody_waits_for_an_ack_of_a_peer_that_has_closed"]
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-after = 'self.close_notify_sequence.get_or_insert(sequence);'
-code = 'self.stop_timer_after_close();'
-broken = '{}'
-
-[[check]]
-name = "13-key-update-closed/answer"
-what = "The answer to a KeyUpdate goes again to a peer that has closed"
-rfc = "RFC 8446, section 6.1"
-tests = ["refusals::dtls13::what_a_peer_sent_before_it_closed_counts"]
+tests = [
+  "refusals::dtls13::nobody_waits_for_an_ack_of_a_peer_that_has_closed",
+  "refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_closed",
+  "refusals::dtls13::what_a_peer_sent_before_it_closed_counts",
+]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'filled => filled?,'
-code = 'self.stop_timer_after_close();'
-broken = '{}'
-
-[[check]]
-name = "13-key-update-closed/flight-acknowledged"
-what = "A KeyUpdate goes again once a peer that has closed has our last flight"
-rfc = "RFC 8446, section 6.1"
-tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_closed"]
-
-[[check.places]]
-file = "src/dtls13/engine.rs"
-after = '!self.flight.is_acknowledged()'
 code = 'self.stop_timer_after_close();'
 broken = '{}'
 
@@ -5441,7 +5421,127 @@ tests = ["refusals::dtls13::the_last_flight_goes_again_to_a_server_that_has_clos
 [[check.places]]
 file = "src/dtls13/engine.rs"
 after = 'Err(TimeoutError::Handshake)'
-code = 'self.is_closed_by_peer()'
+code = 'self.is_closing()'
+broken = 'false'
+
+[[check]]
+name = "13-last-flight-closed/by-us"
+what = "The last flight does not go again after our close_notify"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_after_our_close"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.has_closed = true;'
+code = 'self.stop_timer_after_close();'
+broken = 'self.timers.stop_flight();'
+
+[[check]]
+name = "13-last-flight-closed/alert"
+what = "close_notify does not follow the last flight that goes again"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_after_our_close"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '// Without our Finished the peer could not read the first one.'
+code = 'self.send_close_notify()'
+broken = 'Ok(())'
+
+[[check]]
+name = "13-last-flight-closed/key-update"
+what = "A KeyUpdate and close_notify go again after our close_notify"
+rfc = "RFC 9147, section 5.10"
+tests = ["refusals::dtls13::nothing_goes_again_after_our_close"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'self.has_closed = true;'
+code = 'self.stop_timer_after_close();'
+broken = '{}'
+
+[[check]]
+name = "13-last-flight-closed/over"
+what = "A session is over before the last flight has gone for the last time"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::the_last_flight_goes_again_after_our_close"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn is_over('
+code = '!self.timers.has_flight()'
+broken = 'true'
+
+[[check]]
+name = "13-key-update-retries"
+what = "A KeyUpdate that joins the last flight has only the retries that are left"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_key_update_beside_the_last_flight_has_all_retries"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn create_key_update('
+code = 'self.timers.begin_flight(&mut self.rng);'
+broken = '{ if self.flight.is_empty() { self.timers.begin_flight(&mut self.rng); } }'
+
+[[check]]
+name = "13-handshake-epoch-wakes"
+what = "A server is called when the epoch of the handshake ends"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_server_reads_the_epoch_of_the_handshake_for_four_minutes"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn poll_timeout(&self, now: Instant)'
+code = 'self.timers.poll_timeout(now)'
+broken = 'match self.handshake_epoch_ends { Timeout::Armed(end) => end, _ => self.timers.poll_timeout(now) }'
+
+[[check]]
+name = "13-ack-after-close"
+what = "A server that has closed does not acknowledge a Finished that comes again"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::dtls13::a_server_that_has_closed_acknowledges_a_finished_that_comes_again"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'owed.needs_ack |='
+code = 'self.release_app_data'
+broken = 'self.release_app_data && !self.has_closed'
+
+[[check]]
+name = "13-early-data"
+what = "What the application sends before the end of the handshake is lost without room"
+rfc = "RFC 9147, section 5.8"
+tests = ["dtls13::rcgen::data::dtls13_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'result = self.send_data(data);'
+code = 'break;'
+broken = '{}'
+
+[[check]]
+name = "13-early-data/order"
+what = "New data goes before what still waits"
+rfc = "RFC 9147, section 5.8"
+tests = ["dtls13::rcgen::data::dtls13_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'let queued ='
+code = 'self.engine.send_queued_data(&mut self.queued_data)'
+broken = 'Ok(())'
+
+[[check]]
+name = "13-early-data/timer"
+what = "Nobody is called for what still waits"
+rfc = "RFC 9147, section 5.8"
+tests = ["dtls13::rcgen::data::dtls13_data_from_before_the_handshake_waits_for_room"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = '// There is room now for what is left.'
+code = '!self.queued_data.is_empty()'
 broken = 'false'
 
 [[check]]

@@ -1188,7 +1188,9 @@ impl Dtls {
     /// **Pending** (version not yet resolved): aborts immediately without
     /// sending an alert. Repeated calls to `close()` succeed.
     ///
-    /// The alert is not retransmitted (per RFC 6347 §4.2.7 / RFC 9147 §5.10).
+    /// The alert is not retransmitted (per RFC 6347 §4.2.7 / RFC 9147 §5.10). Only in DTLS 1.3, if the
+    /// peer has not acknowledged the last flight of the handshake, the two go again together: call
+    /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
     pub fn close(&mut self) -> Result<(), Error> {
         let inner = self.inner.as_mut().unwrap();
 

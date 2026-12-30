@@ -1091,6 +1091,9 @@ fn a_key_update_that_is_asked_for_goes_before_the_next_data() {
     }
 }
 
+/// One that wants to be called only after more than this waits for nothing.
+const IDLE: Duration = Duration::from_secs(1_000_000);
+
 /// The epoch, the type and the first byte of each protected record since the first `count`.
 fn since(session: &mut Session, count: usize) -> Vec<(u16, u8, u8)> {
     let records = session.opened()[count..].iter();
@@ -1181,13 +1184,26 @@ fn a_finished_that_comes_again_is_acknowledged_each_time() {
     }
 }
 
+/// RFC 9147, section 5.8.1: it does so after its own close_notify too, as the client can still send.
+#[test]
+fn a_server_that_has_closed_acknowledges_a_finished_that_comes_again() {
+    let mut session = server(honest());
+    let finished = message(FINISHED, session.message_seq - 1, &[0; 32]);
+    session.subject.dtls.close().expect("close");
+    session.subject.pass(Duration::ZERO);
+    let count = session.opened().len();
+    session.give(HANDSHAKE, HANDSHAKE_EPOCH, &finished);
+    assert_eq!(since(&mut session, count), [(DATA_EPOCH, ACK, 0)]);
+}
+
 /// RFC 9147, section 5.8.1: it does so for twice the maximum segment lifetime, 4 minutes. After that it
-/// reads nothing of the epoch of the handshake.
+/// reads nothing of the epoch of the handshake. Nobody has to call it for that.
 #[test]
 fn a_server_reads_the_epoch_of_the_handshake_for_four_minutes() {
     const TIME: Duration = Duration::from_secs(240);
     for is_late in [false, true] {
         let mut session = server(honest());
+        assert!(session.subject.rests_for() > IDLE);
         let finished = message(FINISHED, session.message_seq - 1, &[0; 32]);
         let before = acknowledged(&mut session).len();
         let early = if is_late { 0 } else { 1 };
@@ -1217,6 +1233,7 @@ fn nobody_waits_for_an_ack_of_a_peer_that_has_closed() {
             }
             session.give(ALERT, DATA_EPOCH, &[1, 0]);
             assert!(session.subject.close_notify);
+            assert!(session.subject.rests_for() > IDLE);
             let count = session.opened().len();
             for _ in 0..10 {
                 session.subject.pass(Duration::from_secs(60));
@@ -1265,6 +1282,7 @@ fn the_last_flight_goes_again_to_a_server_that_has_closed() {
             assert_eq!(since(&mut session, count), [LAST_FLIGHT]);
             if has_ack {
                 session.subject.give(&late_ack);
+                assert!(session.subject.rests_for() > IDLE);
             }
             for _ in 0..10 {
                 session.subject.pass(Duration::from_secs(60));
@@ -1274,6 +1292,88 @@ fn the_last_flight_goes_again_to_a_server_that_has_closed() {
             assert_eq!(session.subject.error, None);
         }
     }
+}
+
+/// RFC 9147, section 5.8.1: a client that closes before its last flight is acknowledged sends that again,
+/// and close_notify behind it, as a server without the flight can read neither. It is closed once both ends
+/// have said so, and nothing goes again.
+#[test]
+fn the_last_flight_goes_again_after_our_close() {
+    const AGAIN: [(u16, u8, u8); 2] = [
+        (HANDSHAKE_EPOCH, HANDSHAKE, FINISHED),
+        (DATA_EPOCH, ALERT, 1),
+    ];
+    for is_asked in [false, true] {
+        for has_ack in [false, true] {
+            for closes_first in [false, true] {
+                let config = config().flight_retries(3);
+                let mut session = Session::accept(honest_without_ack(), subject(config, true));
+                if is_asked {
+                    let request = message(KEY_UPDATE, session.message_seq, &[1]);
+                    session.give(HANDSHAKE, DATA_EPOCH, &request);
+                    assert_eq!(key_updates(&mut session).len(), 1);
+                }
+                if closes_first {
+                    session.give(ALERT, DATA_EPOCH, &[1, 0]);
+                }
+                session.subject.dtls.close().expect("close");
+                let count = session.opened().len();
+                session.subject.wait();
+                let first = since(&mut session, count);
+                assert_eq!(first[first.len() - 2..], AGAIN);
+                let count = session.opened().len();
+                assert!(!session.subject.dtls.is_closed());
+
+                if has_ack && !closes_first {
+                    session.acknowledge_flight();
+                }
+                for _ in 0..10 {
+                    session.subject.pass(Duration::from_secs(60));
+                }
+                let times = if has_ack && !closes_first { 0 } else { 2 };
+                assert_eq!(since(&mut session, count), AGAIN.repeat(times));
+                if !closes_first {
+                    assert!(!session.subject.dtls.is_closed());
+                    session.give(ALERT, DATA_EPOCH, &[1, 0]);
+                }
+                assert!(session.subject.dtls.is_closed());
+                assert_eq!(session.subject.error, None);
+            }
+        }
+    }
+}
+
+/// RFC 9147, section 5.10: close_notify goes once, and nothing after it. So a KeyUpdate that was on its way
+/// does not go again.
+#[test]
+fn nothing_goes_again_after_our_close() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        session.give(HANDSHAKE, DATA_EPOCH, &request);
+        assert_eq!(key_updates(&mut session).len(), 1);
+        let count = session.opened().len();
+        session.subject.dtls.close().expect("close");
+        for _ in 0..10 {
+            session.subject.pass(Duration::from_secs(60));
+        }
+        assert_eq!(since(&mut session, count), [(DATA_EPOCH, ALERT, 1)]);
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// The two go together, so a KeyUpdate has all of its retries, also if the last flight has none left.
+#[test]
+fn a_key_update_beside_the_last_flight_has_all_retries() {
+    const RETRIES: usize = 2;
+    let config = config().flight_retries(RETRIES);
+    let mut session = Session::accept(honest_without_ack(), subject(config, true));
+    (0..RETRIES).for_each(|_| session.subject.wait());
+    let request = message(KEY_UPDATE, session.message_seq, &[1]);
+    session.give(HANDSHAKE, DATA_EPOCH, &request);
+    (0..RETRIES).for_each(|_| session.subject.wait());
+    assert_eq!(key_updates(&mut session).len(), 1 + RETRIES);
+    assert_eq!(session.subject.error, None);
 }
 
 /// RFC 9147, section 5.10: what has a lower number than a close_notify counts, also if it comes after it.
@@ -1302,6 +1402,7 @@ fn what_a_peer_sent_before_it_closed_counts() {
         let count = session.opened().len();
         session.subject.give(&late);
         session.subject.send(b"data");
+        assert!(session.subject.rests_for() > IDLE);
         for _ in 0..10 {
             session.subject.pass(Duration::from_secs(60));
         }
