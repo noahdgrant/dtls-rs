@@ -216,6 +216,7 @@ impl Config {
     ///
     /// When false, the server skips the cookie exchange. A DTLS 1.3 server
     /// can still send a HelloRetryRequest to request a different key share.
+    /// [`ConfigBuilder::use_server_cookie`] says when that is right.
     #[inline(always)]
     pub fn use_server_cookie(&self) -> bool {
         self.use_server_cookie
@@ -590,6 +591,14 @@ impl ConfigBuilder {
     /// A server of both versions ([`Dtls::new_auto`](crate::Dtls::new_auto))
     /// then takes the version of the first hello that comes. With the cookie, it
     /// takes that of the first hello that has its cookie.
+    ///
+    /// False is for a server that knows in another way that a client is where its
+    /// address says, as with ICE, or where nobody can send with the address of
+    /// another (RFC 6347, section 4.2.1, and RFC 9147, sections 5.1 and 11).
+    /// The server then answers the first hello with its whole flight, which can be
+    /// several times as long as the hello, and sends it again until the client
+    /// answers. With the cookie, a server of DTLS 1.3 or of both versions sends at
+    /// most three times what has come, until the client has shown it.
     ///
     /// Until a client has shown its cookie, the server keeps nothing of it (RFC
     /// 6347, section 4.2.1, and RFC 9147, section 5.1), but for the parts of a

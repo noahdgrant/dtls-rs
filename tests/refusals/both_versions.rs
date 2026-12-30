@@ -360,6 +360,71 @@ fn a_wrong_hello_of_dtls_12_leaves_room_for_the_one_with_the_cookie() {
     assert_connects(client, server, ProtocolVersion::DTLS1_2);
 }
 
+/// A ClientHello of DTLS 1.3 with no more than the server needs. Without a share it needs a group.
+fn small_hello(has_share: bool) -> Vec<u8> {
+    let point = hello_of(Dtls::new_13);
+    let share = extension_of(&point, 51).expect("key_share");
+    let shares = if has_share { &share[..] } else { &[0, 0] };
+    let mut extensions = Vec::new();
+    for (kind, data) in [
+        (43u16, &[2, 0xfe, 0xfc][..]), // supported_versions
+        (10, &[0, 2, 0, 23]),          // supported_groups: P-256
+        (13, &[0, 2, 4, 3]),           // signature_algorithms
+        (51, shares),
+    ] {
+        extensions.extend(kind.to_be_bytes());
+        extensions.extend(with_len::<2>(data));
+    }
+    let start = [&[0xfe, 0xfd][..], &[7; 32], &[0, 0, 0, 2, 0x13, 1, 1, 0]].concat();
+    let body = [start, with_len::<2>(&extensions)].concat();
+    message(CLIENT_HELLO, 0, &body)
+}
+
+/// RFC 9147, section 5.1, with the settings that a server has by itself.
+#[test]
+fn a_server_sends_at_most_three_times_what_came_before_the_cookie() {
+    let of_12 = hello_of(Dtls::new_12);
+    let mut of_dtls_10 = of_12.clone();
+    of_dtls_10[MESSAGE_HEADER + 1] = 0xff;
+    let mut unknown_suite = small_hello(true);
+    unknown_suite[MESSAGE_HEADER + 2 + 32 + 2 + 3] = 0xee;
+    let hellos = [
+        (small_hello(true), "a small one"),
+        (small_hello(false), "one that needs another group"),
+        (unknown_suite, "one that is refused"),
+        (hello_of(Dtls::new_13), "one of DTLS 1.3"),
+        (hello_of(Dtls::new_auto), "one of both versions"),
+        (of_12, "one of DTLS 1.2"),
+        (of_dtls_10, "one of DTLS 1.0"),
+    ];
+    for new in [Dtls::new_13 as New, Dtls::new_auto] {
+        let mut of_all = subject(new, Config::builder(), false);
+        let (mut all_came, mut all_sent) = (0, 0);
+        for (hello, what) in &hellos {
+            let mut server = subject(new, Config::builder(), false);
+            let (mut came, mut sent) = (0, 0);
+            for number in 0..5 {
+                came += RECORD_HEADER + hello.len();
+                sent += answers(&mut server, number, hello).concat().len();
+                assert!(sent > 0, "{what}");
+                assert!(sent <= 3 * came, "{what}: {sent} for {came}");
+                all_came += RECORD_HEADER + hello.len();
+                all_sent += answers(&mut of_all, number, hello).concat().len();
+                assert!(
+                    all_sent <= 3 * all_came,
+                    "{what}: {all_sent} for {all_came}"
+                );
+            }
+            // Nothing goes by itself, up to the end of the session.
+            for _ in 0..10 {
+                server.wait();
+                sent += server.take().concat().len();
+                assert!(sent <= 3 * came, "{what}: {sent} for {came}, later");
+            }
+        }
+    }
+}
+
 /// Only an answer does.
 #[test]
 fn a_hello_that_cannot_be_read_does_not_start_the_time_again() {
