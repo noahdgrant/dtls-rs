@@ -325,7 +325,6 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -432,7 +431,7 @@ impl fmt::Debug for DtlsCertificate {
 /// [`handle_timeout`](Self::handle_timeout).
 pub struct Dtls {
     inner: Option<Inner>,
-    /// What came before a client of [`Dtls::new_auto`] knew the version.
+    /// What came before a session of [`Dtls::new_auto`] knew the version.
     early_alerts: AlertQueue,
 }
 
@@ -968,6 +967,9 @@ impl Dtls {
                     Err(Error::Dtls12Fallback) => {
                         // The 1.3 engine cleanly rejected a ClientHello
                         // that did not offer DTLS 1.3 in supported_versions.
+                        while let Some(alert) = server.poll_alert() {
+                            self.early_alerts.push(alert);
+                        }
                         for datagram in self.become_server_12()? {
                             self.handle_packet(&datagram)?;
                         }
@@ -1001,13 +1003,14 @@ impl Dtls {
     }
 
     /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, which
-    /// has to be given the datagrams that this returns: all that the Server13 has buffered.
+    /// has to be given the datagrams that this returns: the ClientHello that is not of DTLS 1.3, and what
+    /// came behind it.
     ///
     /// Not inlined: the parts of a session take kilobytes of stack while they are moved, and
     /// [`Self::handle_packet`] would need them for every datagram.
     #[inline(never)]
-    fn become_server_12(&mut self) -> Result<VecDeque<Buf>, Error> {
-        let mut result = Ok(VecDeque::new());
+    fn become_server_12(&mut self) -> Result<Vec<Buf>, Error> {
+        let mut result = Ok(Vec::new());
         self.turn(|inner| {
             let Inner::Server13(server) = inner else {
                 return inner;
@@ -1063,8 +1066,7 @@ impl Dtls {
     /// Anyone can send alerts that are not protected, so only the last 8 alerts are kept. Protected
     /// ones do not make way for others. [`ReceivedAlert::is_protected`] tells them apart.
     ///
-    /// With [`Dtls::new_auto`], those that a client gets before it knows the version count on their own,
-    /// and a server that falls back to DTLS 1.2 can give one from before that twice.
+    /// With [`Dtls::new_auto`], those that come before the version is known count on their own.
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
         if let Some(alert) = self.early_alerts.pop() {
             return Some(alert);

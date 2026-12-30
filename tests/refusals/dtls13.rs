@@ -744,6 +744,13 @@ fn a_server_without_cookies_refuses_any() {
     assert_eq!(session.subject.error, error);
 }
 
+/// A part of the ClientHello with this body.
+fn hello_part(seq: u16, body: &[u8], from: usize, to: usize) -> Vec<u8> {
+    let whole = message(CLIENT_HELLO, seq, body);
+    let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
+    [&whole[..6], &place[0][1..], &place[1][1..], &body[from..to]].concat()
+}
+
 /// What an honest client sends in its first ClientHello.
 fn first_hello() -> Vec<u8> {
     let hello = Rc::new(RefCell::new(Vec::new()));
@@ -859,11 +866,6 @@ fn a_client_with_a_cookie_cannot_go_on_with_dtls_12() {
 #[test]
 fn parts_of_both_hellos_can_come_in_any_order() {
     let first = first_hello();
-    let part = |seq: u16, body: &[u8], from: usize, to: usize| {
-        let whole = message(CLIENT_HELLO, seq, body);
-        let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
-        [&whole[..6], &place[0][1..], &place[1][1..], &body[from..to]].concat()
-    };
     for order in [[0, 1, 2, 3], [3, 0, 1, 2], [2, 0, 1, 3], [0, 2, 3, 1]] {
         // The peer sends something else in place of its second hello.
         let second = Rc::new(RefCell::new(Vec::new()));
@@ -879,10 +881,10 @@ fn parts_of_both_hellos_can_come_in_any_order() {
         server.take();
         let second = second.borrow();
         let parts = [
-            part(1, &second, 0, 50),
-            part(0, &first, 0, 50),
-            part(1, &second, 50, second.len()),
-            part(0, &first, 50, first.len()),
+            hello_part(1, &second, 0, 50),
+            hello_part(0, &first, 0, 50),
+            hello_part(1, &second, 50, second.len()),
+            hello_part(0, &first, 50, first.len()),
         ];
         for (seq, at) in order.into_iter().enumerate() {
             server.give(&record(HANDSHAKE, 0, seq as u64, &parts[at]));
@@ -890,6 +892,110 @@ fn parts_of_both_hellos_can_come_in_any_order() {
         assert_eq!(server.error, None);
         let sent = records(&server.take());
         assert!(sent.len() > 1, "a flight after {order:?}: {}", sent.len());
+    }
+}
+
+/// RFC 9147, sections 3.1 and 5.1: a ClientHello is answered when it comes. None waits for a later time, also
+/// if two come at once.
+#[test]
+fn a_server_answers_a_hello_at_once_or_not_at_all() {
+    let first = first_hello();
+    let mut of_dtls12 = first.clone();
+    hide_extension(&mut of_dtls12, SUPPORTED_VERSIONS);
+    let second = message(CLIENT_HELLO, 1, &first);
+    let second_of_dtls12 = message(CLIENT_HELLO, 1, &of_dtls12);
+    let whole = message(CLIENT_HELLO, 0, &first);
+    let parts = [
+        hello_part(0, &first, 0, 50),
+        hello_part(0, &first, 50, first.len()),
+    ];
+    for contents in [
+        vec![[&second[..], &whole].concat()],
+        vec![[&whole[..], &second].concat()],
+        vec![[&second_of_dtls12[..], &whole].concat()],
+        vec![[&second[..], &parts[0]].concat(), parts[1].clone()],
+        vec![
+            [&second_of_dtls12[..], &parts[0]].concat(),
+            parts[1].clone(),
+        ],
+    ] {
+        for new in [Dtls::new_13, Dtls::new_auto] {
+            let mut server = asks_for_cookie(new);
+            for content in &contents {
+                server.give(&record(HANDSHAKE, 0, 3, content));
+            }
+            assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+            server.pass(Duration::from_secs(1));
+            assert_eq!(server.take(), [[0; 0]; 0], "nothing by itself");
+            server.give(&record(ALERT, 0, 4, &[1, 90]));
+            assert_eq!(server.take(), [[0; 0]; 0], "nothing with another record");
+            assert_eq!(server.error, None);
+            let session = Session::connect(honest(), server);
+            assert!(session.subject.connected, "{:?}", session.subject.error);
+        }
+    }
+}
+
+/// RFC 9147, section 5.1: what is left of another ClientHello takes nothing from the one with the cookie.
+#[test]
+fn a_part_of_a_first_hello_makes_way_for_the_second() {
+    let part = hello_part(0, &first_hello(), 0, 50);
+    for new in [Dtls::new_13, Dtls::new_auto] {
+        let mut peer = honest();
+        peer.forged = vec![(Part::Cookie, record(HANDSHAKE, 0, 5, &part))];
+        let session = Session::connect(peer, asks_for_cookie(new));
+        assert!(session.subject.connected, "{:?}", session.subject.error);
+    }
+}
+
+/// RFC 9147, section 5.5: a fragment that is outside of its message is none.
+#[test]
+fn a_fragment_that_cannot_be_right_is_not_the_begin_of_a_hello() {
+    let first = first_hello();
+    // They end behind the message, or have nothing of it.
+    let mut too_long = hello_part(1, &first, 0, 50);
+    too_long[3] = 49;
+    too_long[2] = 0;
+    let empty = hello_part(1, &first, 50, 50);
+    for wrong in [too_long, empty] {
+        let mut server = asks_for_cookie(Dtls::new_13);
+        let parts = [
+            hello_part(0, &first, 0, 50),
+            wrong,
+            hello_part(0, &first, 50, first.len()),
+        ];
+        for (seq, part) in parts.iter().enumerate() {
+            server.give(&record(HANDSHAKE, 0, seq as u64, part));
+        }
+        assert_eq!(server.take().len(), 1, "a HelloRetryRequest");
+        assert_eq!(server.error, None);
+    }
+}
+
+/// An answer without room is like one that is lost: the client sends its hello again.
+#[test]
+fn a_server_without_room_for_an_answer_waits_on() {
+    let first = first_hello();
+    let mut with_wrong_cookie = first.clone();
+    let cookie = [
+        &COOKIE.to_be_bytes()[..],
+        &with_len::<2>(&with_len::<2>(&[7; 84])),
+    ]
+    .concat();
+    with_wrong_cookie.extend(cookie);
+    let len = (with_wrong_cookie.len() - EXTENSIONS) as u16;
+    with_wrong_cookie[EXTENSIONS - 2..EXTENSIONS].copy_from_slice(&len.to_be_bytes());
+    for hello in [first, with_wrong_cookie] {
+        let config = config().use_server_cookie(true).max_queue_tx(1);
+        let mut server = subject(config, false);
+        for seq in 0..100 {
+            let hello = record(HANDSHAKE, 0, seq, &message(CLIENT_HELLO, 0, &hello));
+            // The application takes no output in between.
+            assert_eq!(server.dtls.handle_packet(&hello), Ok(()));
+        }
+        server.take_output();
+        assert_eq!(server.take().len(), 1);
+        assert_eq!(server.error, None);
     }
 }
 

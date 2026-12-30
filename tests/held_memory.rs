@@ -370,11 +370,9 @@ fn most_held_and_error(
 }
 
 /// The queue has the limit, and so have the buffers that wait to be used
-/// again. The auto server also keeps the datagrams for a DTLS 1.2 server. All that the auto client keeps has
-/// one limit.
+/// again. All that the auto client keeps has one limit.
 fn quarters(endpoint: Endpoint) -> (usize, usize) {
     match endpoint {
-        Endpoint::AutoServer => (12, 16),
         Endpoint::AutoClient => (4, 8),
         _ => (8, 12),
     }
@@ -445,7 +443,7 @@ fn one_forged_datagram_holds_little_more_than_its_size() {
             let datagram = pieces(0, records, messages, body);
             let copies = match endpoint {
                 // The records too, for the version that is found out.
-                Endpoint::AutoServer | Endpoint::AutoClient => 2,
+                Endpoint::AutoClient => 2,
                 _ => 1,
             };
             let records = records as usize;
@@ -475,10 +473,8 @@ fn ciphertext_that_waits_holds_no_more_than_the_limit() {
             [piece, endpoint.early_record(i, &ciphertext)].concat()
         });
         let most = most_held(&mut dtls, datagrams);
-        // The buffers to be used again have the same limit, and so has what an auto server keeps for a
-        // DTLS 1.2 server.
-        let limits = 2 + usize::from(endpoint == Endpoint::AutoServer);
-        let bound = limits * SMALL_LIMIT + 1024;
+        // The buffers to be used again have the same limit.
+        let bound = 2 * SMALL_LIMIT + 1024;
         assert!(most.kept <= bound, "{endpoint:?}: {most:?}, not {bound}");
         assert!(most.kept > SMALL_LIMIT / 4, "{endpoint:?}: {most:?}");
     }

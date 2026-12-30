@@ -103,6 +103,72 @@ fn a_server_takes_a_client_of_dtls_12_after_the_hello_of_one_of_13() {
     assert_works(Session::connect(honest(), server));
 }
 
+/// The server takes DTLS 1.2 with the hello of a client that has no other, and with nothing that came before
+/// it (RFC 9147, section 5.1).
+#[test]
+fn a_server_goes_on_with_dtls_12_from_the_hello_that_asks_for_it() {
+    let mut client = subject(Dtls::new_13, config(), true);
+    // The message in the only record of the client
+    let hello = client.take().concat()[RECORD_HEADER..].to_vec();
+    let with_number = |number: u8| {
+        let mut hello = hello.clone();
+        hello[5] = number;
+        hello
+    };
+    let part = |number: u8| {
+        let mut part = with_number(number)[..MESSAGE_HEADER + 50].to_vec();
+        part[9..12].copy_from_slice(&[0, 0, 50]);
+        part
+    };
+    for before in [
+        vec![],
+        with_number(0),
+        with_number(1),
+        with_number(2),
+        with_number(9),
+        part(0),
+        part(1),
+        part(2),
+        [part(0), with_number(2)].concat(),
+        [with_number(1), part(0)].concat(),
+        [with_number(1), with_number(0)].concat(),
+    ] {
+        for in_parts in [false, true] {
+            for uses_cookie in [false, true] {
+                if !uses_cookie && before.get(5).is_some_and(|number| *number < 2) {
+                    // Without a cookie the first hello counts.
+                    continue;
+                }
+                let config = config().use_server_cookie(uses_cookie);
+                let mut server = subject(Dtls::new_auto, config, false);
+                if !before.is_empty() {
+                    server.give(&record(HANDSHAKE, 0, 0, &before));
+                    server.take();
+                }
+                let mut peer = honest();
+                peer.in_parts = in_parts;
+                if in_parts {
+                    // Longer than a record
+                    peer.more_extensions = vec![(0xfafa, vec![7; 20_000])];
+                }
+                assert_works(Session::connect(peer, server));
+            }
+        }
+    }
+}
+
+/// RFC 6347, section 4.2.1: the HelloVerifyRequest has the record number of the ClientHello.
+#[test]
+fn a_server_of_both_versions_answers_with_the_number_of_the_record() {
+    let hello = subject(Dtls::new_12, config(), true).take().concat();
+    let mut server = subject(Dtls::new_auto, config().use_server_cookie(true), false);
+    server.give(&record(HANDSHAKE, 0, 9, &hello[RECORD_HEADER..]));
+    let sent = server.take();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0][RECORD_HEADER], HELLO_VERIFY_REQUEST);
+    assert_eq!(sent[0][5..11], [0, 0, 0, 0, 0, 9]);
+}
+
 #[test]
 fn a_server_without_dtls_13_does_not_say_that_it_has_it() {
     for (new, config) in [

@@ -3376,14 +3376,87 @@ broken = 'true'
 
 [[check]]
 name = "13-server-late-hello/dtls12"
-what = "A hello that had its answer is kept for DTLS 1.2"
+what = "What comes behind the hello of DTLS 1.2 is lost"
 rfc = "RFC 9147, section 5.1"
-tests = ["refusals::both_versions::a_server_takes_a_client_of_dtls_12_after_the_hello_of_one_of_13"]
+tests = ["alerts::unprotected_alerts_end_no_handshake_of_either_version"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'next.is_ok()'
+code = '!datagram.rest().is_empty()'
 broken = 'false'
+
+[[check]]
+name = "13-server-late-hello/dtls12-number"
+what = "The answer to a hello of DTLS 1.2 has another record number"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::both_versions::a_server_of_both_versions_answers_with_the_number_of_the_record"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.hello_number.to_be_bytes()'
+broken = '0_u64.to_be_bytes()'
+
+[[check]]
+name = "13-server-late-hello/whole"
+what = "A hello that nobody has read waits for its turn"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_answers_a_hello_at_once_or_not_at_all"]
+
+[[check.places]]
+file = "src/reassembly.rs"
+code = 'part.message.seq >= seq && part.missing > 0'
+broken = 'part.message.seq >= seq'
+
+[[check]]
+name = "13-server-late-hello/timer"
+what = "A hello is read when the time has passed"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_answers_a_hello_at_once_or_not_at_all"]
+
+[[check.places]]
+file = "src/reassembly.rs"
+code = 'part.message.seq >= seq && part.missing > 0'
+broken = 'part.message.seq >= seq'
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'self.engine.handle_timeout(now)?;'
+code = 'self.state == State::AwaitClientHello'
+broken = 'false'
+
+[[check]]
+name = "13-server-late-hello/left-over"
+what = "What is left of the first hello takes the place of the second one"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_part_of_a_first_hello_makes_way_for_the_second"]
+
+[[check.places]]
+file = "src/reassembly.rs"
+code = 'part.message.seq >= seq && part.missing > 0'
+broken = 'part.missing > 0'
+
+[[check]]
+name = "13-server-late-hello/unsound"
+what = "A fragment outside of its message is the begin of a hello"
+rfc = "RFC 9147, section 5.5"
+tests = ["refusals::dtls13::a_fragment_that_cannot_be_right_is_not_the_begin_of_a_hello"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'let is_hello = fragment.kind == MessageType::ClientHello.as_u8();'
+code = '!fragment.is_sound()'
+broken = 'false'
+
+[[check]]
+name = "13-server-late-hello/no-room"
+what = "A server without room for its answer gives an error"
+rfc = "RFC 9147, section 5.1"
+tests = ["refusals::dtls13::a_server_without_room_for_an_answer_waits_on"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'done_if_full(self.create_record(content_type, 0, write).map(drop))'
+broken = 'self.create_record(content_type, 0, write).map(drop)'
 
 [[check]]
 name = "13-server-late-hello/parts"

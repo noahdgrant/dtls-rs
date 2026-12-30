@@ -26,7 +26,9 @@ use crate::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
 use crate::flight::{Flight, Sent};
 use crate::queue::QueueTx;
 use crate::reassembly::{FRAGMENT_HEADER_LEN, Fragment, Reassembly, Seen};
-use crate::records::{self, Aead13, HEADER_LEN, LAST_EPOCH, Next, Records, RecvEpoch, SendEpoch};
+use crate::records::{
+    self, Aead13, HEADER_LEN, LAST_EPOCH, MAX_CONTENT, Next, Records, RecvEpoch, SendEpoch,
+};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
@@ -152,6 +154,9 @@ pub struct Engine {
     /// Whether this is a server that no ClientHello with its cookie has come to yet.
     awaits_cookie: bool,
 
+    /// The record number of the last fragment of the ClientHello that is awaited, or was.
+    hello_number: u64,
+
     /// Whether an ACK has sent the rest of our flight since its timer ran out last.
     has_sent_rest: bool,
 
@@ -236,6 +241,13 @@ struct Owed {
     has_ack_for_part: bool,
 }
 
+impl Datagram {
+    /// The records behind those that were read.
+    pub fn rest(&self) -> &[u8] {
+        self.records.rest()
+    }
+}
+
 enum PollOutput<'a> {
     Data(&'a [u8]),
     BufferTooSmall { needed: usize },
@@ -277,6 +289,7 @@ impl Engine {
             peer_encryption_enabled: false,
             has_acknowledged: false,
             awaits_cookie: false,
+            hello_number: 0,
             has_sent_rest: false,
             signing_key,
             is_client: false,
@@ -645,7 +658,7 @@ impl Engine {
                 break;
             };
             content = rest;
-            match self.take_fragment(epoch, &fragment, now)? {
+            match self.take_fragment(sequence, &fragment, now)? {
                 Seen::Old => {
                     has_old = true;
                     // After the handshake it asks for an ACK.
@@ -700,10 +713,11 @@ impl Engine {
 
     fn take_fragment(
         &mut self,
-        epoch: u16,
+        number: Sequence,
         fragment: &Fragment<'_>,
         now: Instant,
     ) -> Result<Seen, Error> {
+        let epoch = number.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
         if self.awaits_cookie && !self.begin_with_hello(fragment) {
             return Ok(Seen::Dropped);
@@ -725,6 +739,7 @@ impl Engine {
             return Err(Error::RenegotiationAttempt);
         }
         if !self.is_client && is_awaited && msg_type == MessageType::ClientHello {
+            self.hello_number = number.sequence_number;
             self.timers.start_handshake(now);
         }
         Ok(seen)
@@ -1057,6 +1072,34 @@ impl Engine {
     /// Whether this is a server that no ClientHello with its cookie has come to yet.
     pub fn awaits_cookie(&self) -> bool {
         self.awaits_cookie
+    }
+
+    /// The last ClientHello in records for a server of DTLS 1.2, each in a datagram. They have the number of
+    /// the one that it came in, as the answer is to have it too (RFC 6347, section 4.2.1).
+    pub fn hello_for_dtls12(&self, seq: u16, body: &[u8]) -> Vec<Buf> {
+        const MOST: usize = MAX_CONTENT - FRAGMENT_HEADER_LEN;
+        let number = self.hello_number.to_be_bytes();
+        let pieces = body.chunks(MOST).enumerate();
+        let datagrams = pieces.map(|(at, bytes)| {
+            let fragment = Fragment {
+                kind: MessageType::ClientHello.as_u8(),
+                seq,
+                total: body.len(),
+                offset: at * MOST,
+                bytes,
+            };
+            let len = (FRAGMENT_HEADER_LEN + bytes.len()) as u16;
+            let mut datagram = Buf::new();
+            datagram.push(ContentType::Handshake.as_u8());
+            datagram.extend_from_slice(&ProtocolVersion::DTLS1_2.as_u16().to_be_bytes());
+            datagram.extend_from_slice(&[0, 0]); // epoch
+            datagram.extend_from_slice(&number[2..]);
+            datagram.extend_from_slice(&len.to_be_bytes());
+            datagram.extend_from_slice(&fragment.header());
+            datagram.extend_from_slice(bytes);
+            datagram
+        });
+        datagrams.collect()
     }
 
     /// Answer a first ClientHello with this HelloRetryRequest, and forget both. Nothing sends the answer

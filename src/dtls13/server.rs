@@ -69,8 +69,6 @@ use crate::sync::Arc;
 use crate::timer::Timeout;
 use crate::{Config, DtlsCertificate, Error, InternalError, Output, SecurityError};
 
-const MAX_RETAINED_CLIENT_HELLO: usize = 64;
-
 /// DTLS 1.3 server
 pub struct Server {
     /// Current server state.
@@ -141,9 +139,9 @@ pub struct Server {
     /// Used by the auto-sense server path.
     auto_mode: bool,
 
-    /// Raw packets buffered during auto-sense so they can be replayed
-    /// to a DTLS 1.2 server on fallback.
-    retained_hello: VecDeque<Buf>,
+    /// The ClientHello that led to [`Error::Dtls12Fallback`], in datagrams for a server of DTLS 1.2,
+    /// and what came behind it.
+    hello_of_12: Vec<Buf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +209,7 @@ impl Server {
             has_sent_cookie: false,
             cookie_secret,
             auto_mode,
-            retained_hello: VecDeque::with_capacity(10),
+            hello_of_12: Vec::new(),
         }
     }
 
@@ -230,17 +228,9 @@ impl Server {
     ///
     /// 1. Switching a server pending (auto-mode) to dtls12 server
     /// 2. set_active(true), turning a server pending (auto-mode) to a ClientPending
-    pub fn into_parts(
-        self,
-    ) -> (
-        Arc<Config>,
-        DtlsCertificate,
-        Instant,
-        VecDeque<Buf>,
-        Timeout,
-    ) {
+    pub fn into_parts(self) -> (Arc<Config>, DtlsCertificate, Instant, Vec<Buf>, Timeout) {
         let (config, cert, deadline) = self.engine.into_fallback();
-        (config, cert, self.last_now, self.retained_hello, deadline)
+        (config, cert, self.last_now, self.hello_of_12, deadline)
     }
 
     pub(crate) fn state_name(&self) -> &'static str {
@@ -271,12 +261,6 @@ impl Server {
         }
 
         self.ensure_random()?;
-        // In auto-sense mode, buffer raw packets while still waiting for
-        // the ClientHello so they can be replayed to Server12 on fallback.
-        if self.auto_mode && !self.hello_retry && self.state == State::AwaitClientHello {
-            self.retain_hello(packet);
-        }
-
         let mut datagram = self.engine.datagram(packet);
         loop {
             while self.engine.take_record(&mut datagram, self.last_now)? {
@@ -285,6 +269,9 @@ impl Server {
                     .err()
                     .and_then(InternalError::into_public_error)
                 {
+                    if matches!(error, Error::Dtls12Fallback) && !datagram.rest().is_empty() {
+                        self.hello_of_12.push(datagram.rest().to_buf());
+                    }
                     return Err(error);
                 }
             }
@@ -298,32 +285,10 @@ impl Server {
         // even though the state machine waits for another ClientHello.
         let selected_dtls13 = self.hello_retry || self.state != State::AwaitClientHello;
         if self.auto_mode && selected_dtls13 {
-            self.retained_hello.clear();
             self.auto_mode = self.state == State::AwaitClientHello;
         }
 
         Ok(())
-    }
-
-    /// Keep a packet for a fallback to DTLS 1.2, within the limits on them.
-    ///
-    /// Anyone can send these, so the oldest make way: the ClientHello that leads
-    /// to the fallback is among the last ones.
-    fn retain_hello(&mut self, packet: &[u8]) {
-        let max_bytes = self.engine.config().max_queue_rx_bytes();
-        let packet = packet.to_buf();
-        if packet.memory() > max_bytes {
-            debug!("Not keeping a packet of {} bytes", packet.len());
-            return;
-        }
-        self.retained_hello.push_back(packet);
-
-        let retained_bytes = |hello: &VecDeque<Buf>| hello.iter().map(Buf::memory).sum::<usize>();
-        while self.retained_hello.len() > MAX_RETAINED_CLIENT_HELLO
-            || retained_bytes(&self.retained_hello) > max_bytes
-        {
-            self.retained_hello.pop_front();
-        }
     }
 
     /// Nothing counts any more once the engine has ended the session.
@@ -370,6 +335,10 @@ impl Server {
         self.last_now = now;
         self.ensure_random()?;
         self.engine.handle_timeout(now)?;
+        if self.state == State::AwaitClientHello {
+            // A hello is read when it comes, as only then it can go to a server of DTLS 1.2.
+            return self.engine.send_flight();
+        }
         match self.make_progress() {
             Ok(()) => Ok(()),
             Err(e) => e.into_public_error().map_or(Ok(()), Err),
@@ -490,17 +459,11 @@ impl State {
     }
 
     fn await_client_hello(self, server: &mut Server) -> Result<Self, InternalError> {
-        let was_whole = server.engine.has_awaited_handshake();
-
         let maybe = server
             .engine
             .next_hello(MessageType::ClientHello, &mut server.defragment_buffer)?;
 
         let Some(handshake) = maybe else {
-            if was_whole {
-                // It cannot be read, so it is no use for DTLS 1.2 either.
-                server.retained_hello.clear();
-            }
             return Ok(self);
         };
 
@@ -509,23 +472,23 @@ impl State {
         };
 
         let next = self.take_client_hello(server, client_hello);
+        if let Err(InternalError::Fatal(Error::Dtls12Fallback)) = next {
+            let seq = handshake.header.message_seq;
+            let body = &server.defragment_buffer;
+            server.hello_of_12 = server.engine.hello_for_dtls12(seq, body);
+        }
         if !server.engine.awaits_cookie() {
             return next;
         }
         // Nothing is kept of this hello.
-        let next = match next {
+        match next {
             // Once a client may have its cookie, a first hello that is wrong may be of somebody else.
             Err(InternalError::Fatal(Error::SecurityError(error))) if server.has_sent_cookie => {
                 debug!("Discarding a ClientHello without the cookie: {}", error);
                 Ok(self)
             }
             next => next,
-        };
-        if next.is_ok() {
-            // DTLS 1.2 would begin with another hello.
-            server.retained_hello.clear();
         }
-        next
     }
 
     fn take_client_hello(
@@ -1434,33 +1397,6 @@ fn handshake_create_certificate_request(
 mod tests {
     use super::*;
 
-    /// The packets of a hello are kept until it is known which version it is for. One that nobody can
-    /// read is for none.
-    #[test]
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn auto_retains_a_hello_until_it_is_read() {
-        use crate::certificate::generate_self_signed_certificate;
-
-        let now = Instant::now();
-        let certificate = generate_self_signed_certificate().expect("certificate");
-        let mut server = Server::new_auto(Arc::new(Config::default()), certificate, now);
-        server.handle_timeout(now).expect("server clock");
-        // A body of zeros is no hello. It comes in parts of one byte.
-        let parts: Vec<_> = (0..60).map(|at| client_hello_part(60, at)).collect();
-        let (last, first) = parts.split_last().expect("parts");
-        for (count, part) in first.iter().enumerate() {
-            server.handle_packet(part).expect("keep a part");
-            assert_eq!(server.retained_hello.len(), count + 1);
-            assert_eq!(&server.retained_hello[count][..], part.as_slice());
-        }
-        server.handle_packet(last).expect("drop what is no hello");
-        assert!(server.retained_hello.is_empty());
-        assert!(server.is_auto_mode());
-
-        server.handle_packet(&parts[0]).expect("keep a part");
-        assert_eq!(server.retained_hello.len(), 1);
-    }
-
     /// RFC 8446, section 6.2: at the limit of its keys the server tells the peer that the session is over,
     /// also if the peer asks for new keys just then.
     #[test]
@@ -1512,19 +1448,6 @@ mod tests {
             };
             assert!(timeout > now + core::time::Duration::from_secs(60));
         }
-    }
-
-    /// One byte of a ClientHello of this length.
-    #[cfg(all(feature = "rcgen", any(feature = "aws-lc-rs", feature = "rust-crypto")))]
-    fn client_hello_part(length: u8, at: u8) -> Vec<u8> {
-        use crate::dtls13::message::ContentType;
-
-        let mut packet = vec![ContentType::Handshake.as_u8(), 0xfe, 0xfd, 0, 0];
-        packet.extend_from_slice(&[0, 0, 0, 0, 0, at]);
-        packet.extend_from_slice(&[0, 13]);
-        packet.extend_from_slice(&[MessageType::ClientHello.as_u8(), 0, 0, length, 0, 0]);
-        packet.extend_from_slice(&[0, 0, at, 0, 0, 1, 0]);
-        packet
     }
 
     #[test]
