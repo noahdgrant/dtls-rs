@@ -26,7 +26,7 @@ This crate comes from **dimpl, by Martin Algesten and contributors**. It started
 
 Your application decides whether to trust a certificate or a raw public key. This crate only checks that the peer has its private key.
 
-**DTLS 1.3 is experimental.** It has certificates, AES-GCM and ChaCha20-Poly1305, and the post-quantum key exchange X25519MLKEM768.
+**DTLS 1.3 is experimental.** It has certificates, AES-GCM and ChaCha20-Poly1305, Server Name Indication, and the post-quantum key exchange X25519MLKEM768.
 
 The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 against mbedTLS too. They do so over a link that loses, repeats, delays and reorders datagrams as well.
 

@@ -26,6 +26,7 @@
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use arrayvec::ArrayVec;
@@ -38,7 +39,7 @@ use crate::buffer::ToBuf;
 use crate::client_hello::{compute_cookie, verify_cookie, verify_request};
 use crate::crypto::CryptoProvider;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
-use crate::dtls12::message::ClientHello as ClientHello12;
+use crate::dtls12::message::{ClientHello as ClientHello12, parse_host_name};
 use crate::dtls13::Client;
 use crate::dtls13::client::LocalEvent;
 use crate::dtls13::client::handshake_create_certificate;
@@ -123,6 +124,9 @@ pub struct Server {
 
     /// Server handshake traffic secret (for server Finished).
     server_hs_traffic_secret: Option<Buf>,
+
+    /// The name of the server that the client wants, if it said so.
+    server_name: Option<String>,
 
     /// Whether we requested client authentication.
     client_auth_requested: bool,
@@ -218,6 +222,7 @@ impl Server {
             handshake_secret: None,
             client_hs_traffic_secret: None,
             server_hs_traffic_secret: None,
+            server_name: None,
             client_auth_requested: false,
             hello_retry: false,
             asked_group: None,
@@ -319,6 +324,11 @@ impl Server {
         if self.engine.has_ended() {
             self.state = State::Closed;
         }
+    }
+
+    /// The name of the server that the client wants, if it said so.
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     pub fn poll_alert(&mut self) -> Option<ReceivedAlert> {
@@ -644,6 +654,19 @@ impl State {
         }
         let client_srtp_profiles = client_hello.srtp_profiles();
 
+        // RFC 6066, section 3: we do not answer, as the name has no part in what we do. Only the
+        // application gets to know it.
+        let server_name = client_hello
+            .extensions
+            .iter()
+            .find(|ext| ext.extension_type == ExtensionType::ServerName)
+            .map(|ext| parse_host_name(ext.extension_data(&server.defragment_buffer)));
+        let server_name = match server_name {
+            Some(Ok(name)) => name.map(String::from),
+            Some(Err(error)) => return Err(Error::SecurityError(error).into()),
+            None => None,
+        };
+
         // Select cipher suite: first from client's list that is in our provider
         let selected_cipher_suite = client_hello
             .cipher_suites
@@ -767,6 +790,8 @@ impl State {
         // Store selected group and public key range for ServerHello
         // already completed
         server.active_key_exchange = None;
+
+        server.server_name = server_name;
 
         // Save the session ID, the selected cipher suite and key data for SendServerHello
         server.client_session_id = Some(client_hello.legacy_session_id);

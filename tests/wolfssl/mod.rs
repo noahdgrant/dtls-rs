@@ -115,7 +115,7 @@ impl WolfDtlsCert {
 
     /// Create a DTLS 1.3 implementation from this certificate.
     pub fn new_dtls13_impl(&self, is_server: bool) -> Result<WolfDtlsImpl, WolfError> {
-        WolfDtlsImpl::new(self, is_server)
+        WolfDtlsImpl::new(self, is_server, None)
     }
 }
 
@@ -126,8 +126,13 @@ pub struct WolfDtlsImpl {
 }
 
 impl WolfDtlsImpl {
-    /// Create a new WolfSSL DTLS 1.3 session.
-    pub fn new(cert: &WolfDtlsCert, is_server: bool) -> Result<Self, WolfError> {
+    /// Create a new WolfSSL DTLS 1.3 session. A server with a name refuses a client that asks for another,
+    /// and tells one that asks for its own that it used the name.
+    pub fn new(
+        cert: &WolfDtlsCert,
+        is_server: bool,
+        name: Option<&str>,
+    ) -> Result<Self, WolfError> {
         let method = if is_server {
             Method::DtlsServerV1_3
         } else {
@@ -140,9 +145,13 @@ impl WolfDtlsImpl {
             .build();
 
         let io = IoBuffer::new();
-        let session_config = SessionConfig::new(io)
+        let mut session_config = SessionConfig::new(io)
             .with_dtls_nonblocking(true)
             .with_ssl_verify_mode(SslVerifyMode::SslVerifyNone);
+
+        if let Some(name) = name {
+            session_config = session_config.with_sni(name);
+        }
 
         let session = ctx.new_session(session_config)?;
 

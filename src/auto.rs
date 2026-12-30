@@ -27,7 +27,7 @@ use crate::crypto::ActiveKeyExchange;
 use crate::dtls12::message::ServerHello as Dtls12ServerHello;
 use crate::dtls12::message::SupportedGroupsExtension as Dtls12SupportedGroups;
 use crate::dtls12::message::UNCOMPRESSED_ONLY;
-use crate::dtls12::message::{Cookie, HelloVerifyRequest, MessageType};
+use crate::dtls12::message::{Cookie, HelloVerifyRequest, MessageType, serialize_host_name};
 use crate::dtls13::message::KeyShareClientHello;
 use crate::dtls13::message::KeyShareEntry;
 use crate::dtls13::message::Random;
@@ -45,6 +45,7 @@ use crate::{Config, CryptoError, DtlsCertificate, Error, Output, SeededRng, Time
 use crate::{SecurityError, UnexpectedMessageError};
 
 // Extension type constants
+const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
 const EXT_EC_POINT_FORMATS: u16 = 0x000B;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
@@ -190,6 +191,13 @@ impl HybridClientHello {
         let start = ext_buf.len();
         ext_buf.push(0); // renegotiated_connection length = 0
         ext_entries.push((EXT_RENEGOTIATION_INFO, start, ext_buf.len()));
+
+        // 9. server_name (RFC 6066, section 3)
+        if let Some(name) = config.server_name() {
+            let start = ext_buf.len();
+            ext_buf.extend_from_slice(&serialize_host_name(name));
+            ext_entries.push((EXT_SERVER_NAME, start, ext_buf.len()));
+        }
 
         let mut hello = HybridClientHello {
             random,

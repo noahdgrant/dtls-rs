@@ -39,7 +39,7 @@ impl EncryptedExtensions {
 
             if !matches!(
                 ext.extension_type,
-                ExtensionType::SupportedGroups | ExtensionType::UseSrtp
+                ExtensionType::SupportedGroups | ExtensionType::UseSrtp | ExtensionType::ServerName
             ) {
                 misplaced.get_or_insert(ext.extension_type);
             }
@@ -56,6 +56,12 @@ impl EncryptedExtensions {
                     let (_, listed) = UseSrtpExtension::parse(data)?;
                     let is_one = data.starts_with(&[0, 2]);
                     srtp_profile = Some(listed.profiles.first().copied().filter(|_| is_one));
+                }
+                // RFC 6066, section 3: it says that the server has used the name, and no more.
+                if ext.extension_type == ExtensionType::ServerName
+                    && !ext.extension_data_range.is_empty()
+                {
+                    return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
                 }
                 extensions
                     .try_push(ext)
@@ -87,6 +93,12 @@ impl EncryptedExtensions {
     /// profile, or has one that we do not know (RFC 5764, section 4.1.1).
     pub fn srtp_profile(&self) -> Option<Option<SrtpProfileId>> {
         self.srtp_profile
+    }
+
+    /// Whether the server says that it has used the name that the client gave it.
+    pub fn has_server_name(&self) -> bool {
+        let mut extensions = self.extensions.iter();
+        extensions.any(|ext| ext.extension_type == ExtensionType::ServerName)
     }
 
     /// The first extension that this message must not have (RFC 8446, sections 4.2 and 4.3.1).
@@ -165,6 +177,7 @@ mod tests {
                 ExtensionType::SignatureAlgorithms => &[0, 2, 4, 3],
                 ExtensionType::UseSrtp => &[0, 2, 0, 1, 0],
                 ExtensionType::Cookie => &[0, 1, 7],
+                ExtensionType::ServerName => &[],
                 _ => unreachable!(),
             };
             extensions.extend_from_slice(&extension_type.as_u16().to_be_bytes());

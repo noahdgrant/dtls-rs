@@ -32,6 +32,7 @@ use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
+use crate::dtls12::message::serialize_host_name;
 use crate::dtls13::Server;
 use crate::dtls13::engine::{Engine, done_if_full};
 use crate::dtls13::message::Asn1Cert;
@@ -775,6 +776,11 @@ impl State {
         if let Some(kind) = ee.misplaced() {
             return Err(Error::SecurityError(kind.refuse()).into());
         }
+        // RFC 8446, section 4.2
+        if ee.has_server_name() && client.engine.config().server_name().is_none() {
+            let error = SecurityError::UnaskedExtension(ExtensionType::ServerName.as_u16());
+            return Err(Error::SecurityError(error).into());
+        }
         let selected = ee.srtp_profile();
         let config = client.engine.config();
         config.validate_use_srtp(selected.is_some())?;
@@ -1305,7 +1311,17 @@ fn handshake_create_client_hello(
         });
     }
 
-    // 6. cookie extension (echo from HRR if present)
+    // 6. server_name extension (RFC 6066, section 3)
+    if let Some(name) = engine.config().server_name() {
+        let start = ext_buf.len();
+        ext_buf.extend_from_slice(&serialize_host_name(name));
+        extensions.push(Extension {
+            extension_type: ExtensionType::ServerName,
+            extension_data_range: start..ext_buf.len(),
+        });
+    }
+
+    // 7. cookie extension (echo from HRR if present)
     if let Some(cookie_range) = cookie_range {
         let cookie_start = ext_buf.len();
         // Cookie data already includes the u16 length prefix from the HRR

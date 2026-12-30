@@ -208,7 +208,7 @@ fn the_server_learns_the_name_that_the_client_asks_for() {
     for name in [None, Some("lwm2m.example.org"), Some(&longest)] {
         let now = Instant::now();
         let config = || match name {
-            Some(name) => config().with_psk_server_name(name),
+            Some(name) => config().with_server_name(name),
             None => config(),
         };
         let (mut client, mut server) = endpoints(config, now);
@@ -237,7 +237,7 @@ fn a_name_that_cannot_be_sent_is_refused_at_once() {
     for name in ["", "192.0.2.1", "2001:db8::1", "example.org.", "two words"] {
         let config = config()
             .with_psk_client(IDENTITY.to_vec(), Arc::new(OneKey))
-            .with_psk_server_name(name)
+            .with_server_name(name)
             .build();
         let expected = ConfigError::InvalidServerName.into();
         assert_eq!(config.err(), Some(expected), "{name}");

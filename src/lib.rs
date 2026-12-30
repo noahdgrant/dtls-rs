@@ -90,7 +90,7 @@
 //! private key. The default verifier methods trust nobody.
 //!
 //! A client can say which server it wants, by its DNS name (Server Name Indication, [RFC 6066]):
-//! `Credentials::with_server_name`, or `ConfigBuilder::with_psk_server_name` with only pre-shared keys.
+//! `ConfigBuilder::with_server_name`, or `Credentials::with_server_name` for one of these endpoints.
 //! The server gets it from `Dtls::server_name`.
 //!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
@@ -783,20 +783,21 @@ impl Dtls {
         }
     }
 
-    /// The DNS name of the server that the client asked for, for a DTLS 1.2 server.
+    /// The DNS name of the server that the client asked for, for a server.
     ///
     /// It is there once the client's hello was taken, if the client sent a name (RFC 6066,
     /// section 3). Nothing is known of the client then, so it can be any name.
-    /// [`Credentials::with_server_name`] is how a client sends it, and
-    /// [`ConfigBuilder::with_psk_server_name`] with only pre-shared keys.
+    /// [`ConfigBuilder::with_server_name`] is how a client sends it, or
+    /// [`Credentials::with_server_name`].
     ///
     /// A name that is malformed ends the handshake. An IP address is not allowed as a name, but
     /// some clients send one: it counts as no name.
     ///
-    /// Always `None` with DTLS 1.3, and for a client.
+    /// Always `None` for a client.
     pub fn server_name(&self) -> Option<&str> {
         match self.inner.as_ref()? {
             Inner::Server12(server) => server.server_name(),
+            Inner::Server13(server) => server.server_name(),
             _ => None,
         }
     }

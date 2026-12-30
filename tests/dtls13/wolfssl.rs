@@ -55,6 +55,12 @@ impl Peer for WolfDtlsImpl {
         wolf
     }
 
+    fn named(name: &'static str) -> Self {
+        let cert = generate_self_signed_certificate().expect("WolfSSL certificate");
+        let cert = WolfDtlsCert::new(cert.certificate, cert.private_key);
+        WolfDtlsImpl::new(&cert, true, Some(name)).expect("WolfSSL server")
+    }
+
     fn handle_receive(
         &mut self,
         packet: &[u8],

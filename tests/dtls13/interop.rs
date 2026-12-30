@@ -38,6 +38,7 @@ macro_rules! interop_tests {
         $crate::interop::interop_tests! { @each $peer;
             client_handshake,
             client_handshake_auto,
+            client_names_the_server,
             client_data_exchange,
             client_bidirectional_data,
             client_multiple_messages,
@@ -86,6 +87,9 @@ pub trait Peer: Sized {
     /// Create the endpoint with its own certificate. A client must have its first
     /// flight ready to poll.
     fn new(is_server: bool) -> Self;
+
+    /// Create a server that acknowledges this name (RFC 6066, section 3), and takes no other.
+    fn named(name: &'static str) -> Self;
 
     fn handle_receive(
         &mut self,
@@ -305,6 +309,14 @@ pub fn client_handshake<P: Peer>() {
 pub fn client_handshake_auto<P: Peer>() {
     let config = Arc::new(Config::default());
     Link::new(config, Dtls::new_auto, P::new(true), true).connect();
+}
+
+pub fn client_names_the_server<P: Peer>() {
+    let name = "server.example";
+    for new in [Dtls::new_13, Dtls::new_auto] {
+        let config = build(config().with_server_name(name));
+        Link::new(config, new, P::named(name), true).connect();
+    }
 }
 
 pub fn client_data_exchange<P: Peer>() {

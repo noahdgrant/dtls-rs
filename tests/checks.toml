@@ -3309,6 +3309,154 @@ code = 'key_exchange.group() != server_group'
 broken = 'false'
 
 [[check]]
+name = "13-client-server-name"
+what = "The client takes the answer to a name that it did not send"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_may_only_say_that_it_used_the_name_it_was_given"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'ee.has_server_name() && client.engine.config().server_name().is_none()'
+broken = 'false'
+
+[[check]]
+name = "13-client-server-name/any"
+what = "The client refuses the answer to its name"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls13::alerts::a_server_may_only_say_that_it_used_the_name_it_was_given"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'ee.has_server_name() && client.engine.config().server_name().is_none()'
+broken = 'ee.has_server_name()'
+
+[[check]]
+name = "13-client-server-name/content"
+what = "The answer to a name can have something in it"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls13::alerts::a_server_may_only_say_that_it_used_the_name_it_was_given"]
+
+[[check.places]]
+file = "src/dtls13/message/encrypted_extensions.rs"
+code = '!ext.extension_data_range.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-client-server-name/content-of-12"
+what = "The answer of a server of DTLS 1.2 to a name can have something in it"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls12::unasked::it_depends_on_what_this_client_has_sent"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'it says that the server has used the name, and no more.'
+code = '!ext.extension_data_range.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "13-client-server-name/unsent"
+what = "A client of DTLS 1.3 does not say which server it wants"
+rfc = "RFC 8446, section 9.2"
+tests = ["auto::server_name::the_server_learns_the_name_that_the_client_asks_for"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = '6. server_name extension'
+code = 'engine.config().server_name()'
+broken = 'engine.config().server_name().filter(|_| false)'
+
+[[check]]
+name = "13-client-server-name/unsent-of-both"
+what = "A client of both versions does not say which server it wants"
+rfc = "RFC 8446, section 9.2"
+tests = ["auto::server_name::the_server_learns_the_name_that_the_client_asks_for"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'config.server_name()'
+broken = 'config.server_name().filter(|_| false)'
+
+[[check]]
+name = "13-client-server-name/unsent-of-12"
+what = "A client of DTLS 1.2 does not say which server it wants"
+rfc = "RFC 6066, section 3"
+tests = [
+  "auto::server_name::the_server_learns_the_name_that_the_client_asks_for",
+  "dtls12::credentials::the_name_in_the_credentials_goes_before_that_in_the_config",
+]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'config.server_name()'
+broken = 'config.server_name().filter(|_| false)'
+
+[[check]]
+name = "13-client-server-name/twice"
+what = "A client with a name in its credentials and in its config sends both"
+rfc = "RFC 6066, section 3"
+tests = ["dtls12::credentials::the_name_in_the_credentials_goes_before_that_in_the_config"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = '!is_named'
+broken = 'true'
+
+[[check]]
+name = "13-server-server-name"
+what = "The server takes a name that is malformed"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls13::lists::a_client_that_names_the_server_wrongly_is_refused"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'parse_host_name(ext.extension_data(&server.defragment_buffer))'
+broken = 'Ok::<_, SecurityError>(parse_host_name(ext.extension_data(&server.defragment_buffer)).unwrap_or(None))'
+
+[[check]]
+name = "13-server-server-name/alert"
+what = "A name that is not permitted gets the alert for one that cannot be read"
+rfc = "RFC 8446, section 6"
+tests = [
+  "refusals::dtls13::lists::a_client_that_names_the_server_wrongly_is_refused",
+  "dtls12::credentials::a_malformed_server_name_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'ServerNameNotPermitted =>'
+code = 'ILLEGAL_PARAMETER'
+broken = 'DECODE_ERROR'
+
+[[check]]
+name = "13-server-server-name/two"
+what = "A client can ask for two names"
+rfc = "RFC 6066, section 3"
+tests = [
+  "refusals::dtls13::lists::a_client_that_names_the_server_wrongly_is_refused",
+  "dtls12::credentials::a_malformed_server_name_ends_the_handshake",
+]
+
+[[check.places]]
+file = "src/dtls12/message/extensions/server_name.rs"
+after = '// One name of a type at most.'
+code = 'has_more'
+broken = '(has_more && false)'
+
+[[check]]
+name = "13-server-server-name/unknown"
+what = "The application does not learn the name"
+rfc = "RFC 8446, section 9.2"
+tests = [
+  "auto::server_name::the_server_learns_the_name_that_the_client_asks_for",
+  "refusals::dtls13::lists::a_server_goes_on_without_a_name_that_it_does_not_know",
+]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'server.server_name = server_name;'
+broken = 'let _ = server_name;'
+
+[[check]]
 name = "13-client-extension-twice"
 what = "The client refuses an extension in ServerHello that is there twice"
 rfc = "RFC 8446, section 4.2"

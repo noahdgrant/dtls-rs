@@ -806,10 +806,7 @@ impl AwaitHello {
             .map(|ext| parse_host_name(ext.extension_data(&server.defragment_buffer)));
         server.server_name = match server_name {
             Some(Ok(name)) => name.map(String::from),
-            Some(Err(alert)) => {
-                let error = crate::SecurityError::MalformedServerName;
-                return Err(Failure::with_alert(alert, error));
-            }
+            Some(Err(error)) => return Err(error.into()),
             None => None,
         };
 

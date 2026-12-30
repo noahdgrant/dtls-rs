@@ -1,12 +1,14 @@
 //! Extensions of a ServerHello that the ClientHello did not have (RFC 5246, section 7.4.1.4), and a
 //! NewSessionTicket.
 
+use dtls::UnexpectedMessageError::MalformedHandshake;
+
 use super::*;
 
 const UNEXPECTED_MESSAGE: u8 = 10;
+const DECODE_ERROR: u8 = 50;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 
-const SERVER_NAME: u16 = 0;
 const APPLICATION_LAYER_PROTOCOL_NEGOTIATION: u16 = 16;
 const SERVER_CERTIFICATE_TYPE: u16 = 20;
 const SESSION_TICKET: u16 = 35;
@@ -70,8 +72,12 @@ fn it_depends_on_what_this_client_has_sent() {
             let subject = with_psk(config.dtls12_cipher_suites(&suites), true);
             Session::accept(peer, subject)
         };
-        let named = config().with_psk_server_name("server.example");
-        assert_connected(&mut start(named, SERVER_NAME, &[]));
+        let named = || config().with_server_name("server.example");
+        assert_connected(&mut start(named(), SERVER_NAME, &[]));
+        // RFC 6066, section 3: the answer is empty.
+        let session = &mut start(named(), SERVER_NAME, &[0]);
+        let error = Error::UnexpectedMessage(MalformedHandshake);
+        assert_refused_with(session, error, DECODE_ERROR);
         assert_unasked(start(config(), SERVER_NAME, &[]), SERVER_NAME);
 
         let mut session = start(config(), EC_POINT_FORMATS, &[1, 0]);
