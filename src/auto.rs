@@ -588,6 +588,7 @@ impl ClientPending {
     pub fn close(&mut self) {
         if !self.has_ended {
             self.has_ended = true;
+            self.failure = None;
             self.packet = None;
             self.timers.stop();
         }

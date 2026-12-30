@@ -109,11 +109,25 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
     let suite_of_12 =
         |body: &mut Vec<u8>| body[RANDOM_END + 1..][..2].copy_from_slice(&[0xc0, 0x2b]);
     let without_extensions = |body: &mut Vec<u8>| body.truncate(RANDOM_END + 4);
+    let mut all_of_12 = without(SUPPORTED_VERSIONS);
+    all_of_12.more_extensions = vec![
+        (EXTENDED_MASTER_SECRET, vec![]),
+        (RENEGOTIATION_INFO, vec![0]),
+    ];
+    let all_of_12 = all_of_12.alter(hello, move |body| {
+        suite_of_12(body);
+        with_session_id(body);
+    });
     for (peer, alert, why) in [
         (
             without(SUPPORTED_VERSIONS).alter(hello, suite_of_12),
             PROTOCOL_VERSION,
             "no version, and a suite of DTLS 1.2",
+        ),
+        (
+            all_of_12,
+            PROTOCOL_VERSION,
+            "no version, and a session ID and extensions of DTLS 1.2",
         ),
         (
             honest().alter(hello, without_extensions),

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::{Config, ConfigBuilder, Dtls, Error, NamedGroup, ProtocolVersion, SecurityError};
-use dtls::{ReceivedAlert, UnexpectedMessageError};
+use dtls::{CryptoError, Output, ReceivedAlert, TimeoutError, UnexpectedMessageError};
 
 use crate::peer::*;
 
@@ -306,6 +306,69 @@ fn another_message_in_place_of_the_first_ends_the_handshake() {
         let error = Error::UnexpectedMessage(UnexpectedMessageError::HandshakeOutOfOrder);
         assert_ended(&mut client, error, &[2, 10]);
     }
+}
+
+/// No group of it can go in a ClientHello for both versions.
+fn client_without_a_hello(now: Instant) -> Dtls {
+    let config = Config::builder()
+        .dtls12_cipher_suites(&[])
+        .kx_groups(&[NamedGroup::X25519MLKEM768]);
+    let config = Arc::new(config.build().expect("config"));
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let mut client = Dtls::new_auto(config, certificate, now);
+    client.set_active(true);
+    client
+}
+
+/// RFC 8446, section 4: another message ends a handshake, but here none has begun.
+#[test]
+fn without_a_client_hello_nothing_is_an_answer() {
+    let now = Instant::now();
+    let mut client = client_without_a_hello(now);
+    let other = record(HANDSHAKE, 0, 0, &message(CERTIFICATE, 0, &[0; 40]));
+    assert_eq!(client.handle_packet(&other), Ok(()));
+    let mut buffer = [0; 2048];
+    let output = client.poll_output(&mut buffer);
+    assert!(matches!(output, Output::Timeout(at) if at == now.into()));
+    let why = CryptoError::NoSupportedKeyExchangeGroups;
+    assert_eq!(client.handle_timeout(now), Err(why.into()));
+}
+
+#[test]
+fn a_client_without_a_client_hello_rests_once_it_is_closed() {
+    let now = Instant::now();
+    let mut client = client_without_a_hello(now);
+    client.close().expect("close");
+    assert!(client.is_closed());
+    let mut buffer = [0; 2048];
+    let output = client.poll_output(&mut buffer);
+    assert!(matches!(output, Output::Timeout(at) if at > now.into()));
+    assert_eq!(client.handle_timeout(now), Ok(()));
+}
+
+/// Also if the server tells its version before the first ClientHello was taken from the client.
+#[test]
+fn the_time_for_the_handshake_runs_from_the_version_on() {
+    const TIME: Duration = Duration::from_secs(5);
+    let now = Instant::now();
+    let config = config().handshake_timeout(TIME);
+    let config = config.flight_start_rto(Duration::from_secs(100));
+    let config = Arc::new(config.build().expect("config"));
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let mut client = Dtls::new_auto(config, certificate, now);
+    client.set_active(true);
+    client.handle_timeout(now).expect("a ClientHello");
+    let mut hello = server_hello(dtls12::ECDHE_ECDSA_AES128_GCM_SHA256);
+    hello.extend([0, 9, 0, 23, 0, 0, 0xff, 1, 0, 1, 0]);
+    let hello = record(HANDSHAKE, 0, 0, &message(SERVER_HELLO, 0, &hello));
+    client.handle_packet(&hello).expect("a ServerHello");
+    let version = client.protocol_version();
+    assert_eq!(version, Some(ProtocolVersion::DTLS1_2));
+    let mut buffer = [0; 2048];
+    let output = client.poll_output(&mut buffer);
+    assert!(matches!(output, Output::Timeout(at) if at == (now + TIME).into()));
+    let error = client.handle_timeout(now + TIME);
+    assert_eq!(error, Err(Error::Timeout(TimeoutError::Connect)));
 }
 
 /// RFC 8446, section 6.2: the session is over once the alert has gone.

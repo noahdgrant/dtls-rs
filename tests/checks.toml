@@ -1907,6 +1907,39 @@ code = 'hello.is_hello_retry_request()'
 broken = 'false'
 
 [[check]]
+name = "auto-without-hello"
+what = "A client without a ClientHello reads what comes"
+rfc = "RFC 8446, section 4"
+tests = ["refusals::version_unknown::without_a_client_hello_nothing_is_an_answer"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.hybrid.is_some()'
+broken = 'true'
+
+[[check]]
+name = "auto-close-without-hello"
+what = "A closed client goes on to ask for a call at once"
+rfc = "RFC 8446, section 6.1"
+tests = ["refusals::version_unknown::a_client_without_a_client_hello_rests_once_it_is_closed"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.failure = None'
+broken = '{}'
+
+[[check]]
+name = "auto-handshake-time"
+what = "The client of the version does not count the time of the handshake"
+rfc = "RFC 9147, section 5.8.1"
+tests = ["refusals::version_unknown::the_time_for_the_handshake_runs_from_the_version_on"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'timers.start_handshake(last_now)'
+broken = '{}'
+
+[[check]]
 name = "auto-hello-number"
 what = "Each repeat of the ClientHello has the same number"
 rfc = "RFC 9147, sections 4.2 and 5.2"
@@ -2816,6 +2849,28 @@ tests = ["refusals::dtls13::neither_side_takes_another_version_or_compression"]
 file = "src/dtls13/client.rs"
 code = 'check_version(client, server_hello, error)?'
 broken = '{ if is_retry { check_version(client, server_hello, error)? } }'
+
+[[check]]
+name = "13-client-version/after-session-id"
+what = "The session ID comes before the version"
+rfc = "RFC 8446, appendix D.1"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'check_version(client, server_hello, error)?'
+broken = '{ if server_hello.legacy_session_id.is_empty() { check_version(client, server_hello, error)? } }'
+
+[[check]]
+name = "13-client-version/after-extensions"
+what = "Extensions of DTLS 1.2 come before the version"
+rfc = "RFC 8446, appendix D.1"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_hello"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'check_version(client, server_hello, error)?'
+broken = '{ if server_hello.misplaced().is_none() { check_version(client, server_hello, error)? } }'
 
 [[check]]
 name = "13-client-retry-version"
@@ -4127,7 +4182,7 @@ tests = ["refusals::dtls13::alerts::a_server_is_told_about_an_srtp_profile_that_
 
 [[check.places]]
 file = "src/failure.rs"
-after = 'UnexpectedUseSrtpExtension | ExtensionNotRequested(_) =>'
+after = 'UnexpectedUseSrtpExtension | UnaskedExtension(_) =>'
 code = 'UNSUPPORTED_EXTENSION'
 broken = 'ILLEGAL_PARAMETER'
 

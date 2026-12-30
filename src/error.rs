@@ -483,8 +483,8 @@ pub enum SecurityError {
     /// The `ec_point_formats` of the peer does not have the uncompressed format, which it has to have (RFC
     /// 8422, sections 5.1.2 and 5.2).
     UncompressedPointFormatMissing,
-    /// The ServerHello has an extension of this type, which the ClientHello did not have (RFC 5246, section
-    /// 7.4.1.4).
+    /// The peer answered with an extension of this type, which was not asked for (RFC 5246, section 7.4.1.4,
+    /// and RFC 8446, section 4.2).
     UnaskedExtension(u16),
     /// No mutually acceptable cipher suite was found.
     NoMutuallyAcceptableCipherSuite,
@@ -521,8 +521,6 @@ pub enum SecurityError {
     ServerHelloCompressionMustBeNull,
     /// The session ID in a ServerHello or a HelloRetryRequest is not the empty one of the ClientHello.
     ServerHelloSessionIdNotEchoed,
-    /// The peer answered with an extension that was not asked for. This is its type.
-    ExtensionNotRequested(u16),
     /// The peer sent an extension in a message that it does not belong in. This is its type.
     ExtensionInWrongMessage(u16),
     /// A server did not negotiate DTLS 1.3.
@@ -1230,7 +1228,7 @@ impl fmt::Display for SecurityError {
             Self::UnaskedExtension(extension) => {
                 write!(
                     f,
-                    "server sent an extension that was not asked for: {extension}"
+                    "the peer sent an extension that was not asked for: {extension}"
                 )
             }
             Self::NoMutuallyAcceptableCipherSuite => {
@@ -1273,9 +1271,6 @@ impl fmt::Display for SecurityError {
             }
             Self::ServerHelloSessionIdNotEchoed => {
                 write!(f, "ServerHello does not echo the session ID")
-            }
-            Self::ExtensionNotRequested(kind) => {
-                write!(f, "extension {kind} was not requested")
             }
             Self::ExtensionInWrongMessage(kind) => {
                 write!(

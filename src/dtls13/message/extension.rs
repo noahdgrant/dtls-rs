@@ -130,7 +130,7 @@ impl ExtensionType {
         if self.is_supported() || is_of_12 {
             return SecurityError::ExtensionInWrongMessage(self.0);
         }
-        SecurityError::ExtensionNotRequested(self.0)
+        SecurityError::UnaskedExtension(self.0)
     }
 
     /// Supported extension types that this DTLS 1.3 implementation handles.
