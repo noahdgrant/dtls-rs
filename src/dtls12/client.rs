@@ -249,6 +249,10 @@ impl Client {
     }
 
     fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        // The client starts the handshake (RFC 5246, section 7.4.1.2), so nothing before that is an answer.
+        if self.state == State::SendClientHello {
+            return Ok(());
+        }
         let Some(mut datagram) = self.engine.begin_datagram(packet) else {
             return Ok(());
         };

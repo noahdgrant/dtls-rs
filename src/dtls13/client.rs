@@ -245,7 +245,8 @@ impl Client {
     }
 
     fn take_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
-        if self.state == State::Closed {
+        // The client starts the handshake (RFC 8446, section 4.1.2), so nothing before that is an answer.
+        if self.state == State::Closed || self.state == State::SendClientHello {
             return Ok(());
         }
 

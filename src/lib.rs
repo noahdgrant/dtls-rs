@@ -941,6 +941,11 @@ impl Dtls {
     /// overall handshake deadline starts at that time when the first structurally
     /// valid ClientHello fragment is accepted. Later body validation failures do
     /// not reset this peer's deadline. Unrelated input does not start the deadline.
+    ///
+    /// A client of one version drops everything that comes before its first [`Self::handle_timeout`], as
+    /// that is what starts the handshake. One of [`Self::new_auto`] that offers both versions has its
+    /// ClientHello from the start.
+    ///
     /// Poll until [`Output::Timeout`] after each mutation.
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         // unwrap is ok. The inner is only Option to work around borrowing
