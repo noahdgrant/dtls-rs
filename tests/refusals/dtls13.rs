@@ -20,6 +20,8 @@ use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
+mod alerts;
+
 fn config() -> ConfigBuilder {
     Config::builder()
         .use_server_cookie(false)
@@ -424,7 +426,9 @@ fn a_client_refuses_a_wrong_retry() {
         client.take();
         give(&mut client, 0, &retry(AES_128_GCM_SHA256, extensions));
         assert!(client.error.is_some());
-        assert!(client.take().is_empty(), "it does not try again");
+        // It does not try again (RFC 8446, sections 4.1.4 and 6.2).
+        let sent = client.take();
+        assert!(sent.len() == 1 && sent[0][0] == ALERT, "only an alert");
     }
 }
 

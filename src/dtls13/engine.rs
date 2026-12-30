@@ -5,6 +5,7 @@ use core::time::Duration;
 
 use arrayvec::ArrayVec;
 
+use super::failure::{self, ILLEGAL_PARAMETER, INTERNAL_ERROR};
 use super::queue::QueueTx;
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
@@ -43,11 +44,6 @@ const FIRST_DATA_EPOCH: u16 = 3;
 // Alerts of RFC 8446, section 6, that do not end the connection at once.
 const CLOSE_NOTIFY: u8 = 0;
 const USER_CANCELED: u8 = 90;
-// And some that do.
-const UNEXPECTED_MESSAGE: u8 = 10;
-const BAD_RECORD_MAC: u8 = 20;
-const RECORD_OVERFLOW: u8 = 22;
-const INTERNAL_ERROR: u8 = 80;
 
 /// What the keys of an epoch may be used for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -453,13 +449,7 @@ impl Engine {
                 Ok(Next::Record(record)) => break record,
                 // It counts as one that was lost (RFC 9147, section 4.5.2), also if it has waited.
                 Ok(Next::Refused(_)) => {}
-                Err(error) => {
-                    let description = match error {
-                        Error::SecurityError(SecurityError::RecordOverflow) => RECORD_OVERFLOW,
-                        _ => BAD_RECORD_MAC,
-                    };
-                    return Err(self.end_session(description, error));
-                }
+                Err(error) => return Err(error),
                 Ok(Next::End) => {
                     if let Some(early) = records.take_early() {
                         self.keep_waiting(early);
@@ -484,8 +474,9 @@ impl Engine {
         match record.kind {
             _ if is_after_close => {}
             _ if is_empty && number.epoch > 0 => {
-                let error = Error::UnexpectedMessage(UnexpectedMessageError::EmptyRecord);
-                return Err(self.end_session(UNEXPECTED_MESSAGE, error));
+                return Err(Error::UnexpectedMessage(
+                    UnexpectedMessageError::EmptyRecord,
+                ));
             }
             ContentType::Alert => self.take_alert(number, content)?,
             ContentType::Ack => self.process_ack(number.epoch, content)?,
@@ -510,7 +501,7 @@ impl Engine {
 
     /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
     /// The first error does so, and nothing after it takes its alert away.
-    fn end_session(&mut self, description: u8, error: Error) -> Error {
+    pub fn end_session(&mut self, description: u8, error: Error) -> Error {
         if self.has_ended {
             return error;
         }
@@ -518,7 +509,7 @@ impl Engine {
         if self.has_closed {
             return error;
         }
-        let epoch = self.newest_send_epoch();
+        let epoch = self.alert_epoch();
         let told = self.create_record(ContentType::Alert, epoch, |body| {
             body.push(2); // legacy level (ignored in DTLS 1.3)
             body.push(description);
@@ -527,6 +518,32 @@ impl Engine {
             debug!("No alert for the end of the session: {}", error);
         }
         error
+    }
+
+    /// End the session for this error, with the alert that belongs to it. The peer that ended the session
+    /// itself gets none, and neither does one that is silent.
+    pub fn fail(&mut self, error: Error) -> Error {
+        // DTLS 1.2 has the hello then, or there will be room again for what is left of our flight.
+        let goes_on = matches!(error, Error::Dtls12Fallback | Error::TransmitQueueFull);
+        if goes_on {
+            return error;
+        }
+        match failure::alert(&error) {
+            Some(description) => self.end_session(description, error),
+            None => {
+                self.abort();
+                error
+            }
+        }
+    }
+
+    /// The key exchange cannot go on. A share that is no key is the fault of the peer (RFC 8446, sections
+    /// 4.2.8 and 6), and the same error is of its certificate elsewhere.
+    pub fn refuse_key_share(&mut self, error: CryptoError) -> Error {
+        match error {
+            CryptoError::InvalidPublicKey(_) => self.end_session(ILLEGAL_PARAMETER, error.into()),
+            _ => error.into(),
+        }
     }
 
     /// Keep these records of a datagram until their keys are there, in place of what waits already.
@@ -770,8 +787,8 @@ impl Engine {
             timeout = deadline;
         }
 
-        // One that only sends may have nothing else to wait for.
-        if self.wants_new_keys() {
+        // One that only sends may have nothing else to wait for. What is left of a flight has room now.
+        if self.wants_new_keys() || self.flight.is_due() {
             timeout = now;
         }
 
@@ -949,9 +966,12 @@ impl Engine {
         let handshake = match handshake {
             Ok(handshake) => handshake,
             Err(_) if self.peer_encryption_enabled => {
-                return Err(Error::UnexpectedMessage(
-                    UnexpectedMessageError::MalformedHandshake,
-                ));
+                let error = Error::UnexpectedMessage(UnexpectedMessageError::MalformedHandshake);
+                // RFC 8446, section 4.6.3: it can be read, and asks for something that there is not.
+                if wanted == MessageType::KeyUpdate && message.body.len() == 1 {
+                    return Err(self.end_session(ILLEGAL_PARAMETER, error));
+                }
+                return Err(error);
             }
             Err(error) => {
                 debug!("Discarding {msg_type:?}: {error:?}");
@@ -1125,7 +1145,11 @@ impl Engine {
 
     /// Acknowledge the last flight of a client, which is the answer to ours (RFC 9147, section 7.1).
     pub fn send_ack_retransmittable(&mut self) -> Result<(), Error> {
-        self.send_ack_inner(true)
+        match self.send_ack_inner(true) {
+            // Like one that is lost: it goes when the client repeats its flight.
+            Err(Error::TransmitQueueFull) => Ok(()),
+            result => result,
+        }
     }
 
     fn send_ack_inner(&mut self, is_saved: bool) -> Result<(), Error> {
@@ -1145,11 +1169,23 @@ impl Engine {
         sent.map(drop)
     }
 
-    /// Of those with keys.
+    /// The newest epoch that the peer can read (RFC 8446, section 2).
+    fn alert_epoch(&self) -> u16 {
+        match self.app_send_secret {
+            // The server reads this one until it has our Finished.
+            Some(_) if self.is_client && !self.release_app_data => HANDSHAKE_EPOCH,
+            // Our flight is not whole. None of it has gone, so the client has no keys.
+            None if !self.is_client => 0,
+            _ => self.newest_send_epoch(),
+        }
+    }
+
+    /// Of those with keys, or the one in plaintext if there are none yet.
     fn newest_send_epoch(&self) -> u16 {
         match self.app_send_secret {
             Some(_) => self.app_send_epoch,
-            None => HANDSHAKE_EPOCH,
+            None if self.records.is_sending(HANDSHAKE_EPOCH) => HANDSHAKE_EPOCH,
+            None => 0,
         }
     }
 
@@ -2805,6 +2841,44 @@ mod tests {
         send_message(&mut engine, 2, 0);
         engine.flight_resend("a timeout").expect("a resend");
         assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 2);
+    }
+
+    /// RFC 9147, section 5.8.1: a timer that runs out before all of a flight has gone sends the rest first.
+    #[test]
+    fn a_resend_begins_with_what_had_no_room() {
+        let now = Instant::now();
+        let mut engine = test_engine();
+        let config = Config::builder().mtu(200).max_queue_tx(1);
+        engine.config = Arc::new(config.build().expect("a config"));
+        engine.flight_begin(1);
+        let kind = MessageType::ClientHello.as_u8();
+        engine.flight.push(0, kind, 0, &[7; 400]);
+        assert_eq!(engine.send_flight(), Err(Error::TransmitQueueFull));
+        let first = engine_packets(&mut engine, now).remove(0);
+        let full = engine.flight_resend("a timeout");
+        assert_eq!(full, Err(Error::TransmitQueueFull));
+        let second = engine_packets(&mut engine, now).remove(0);
+        // Behind the header of the record, a fragment has its offset at 6 and its length at 9.
+        assert_eq!(first[13 + 6..][..3], [0; 3]);
+        assert_eq!(second[13 + 6..][..3], first[13 + 9..][..3]);
+    }
+
+    /// RFC 9147, section 7.1: the client repeats its flight until it has the ACK.
+    #[test]
+    fn an_ack_that_finds_no_room_goes_with_the_next_resend() {
+        let now = Instant::now();
+        let mut engine = protected_test_engine();
+        engine.config = Arc::new(Config::builder().max_queue_tx(1).build().expect("a config"));
+        engine.flight_begin(5);
+        send_message(&mut engine, 2, 0);
+        engine.seal_current_datagram();
+        engine.received_record_numbers.push((2, 7));
+        assert_eq!(engine.send_ack_retransmittable(), Ok(()));
+        let without_ack = engine_packets(&mut engine, now);
+        engine.flight_resend("the same again").expect("a resend");
+        let with_ack = engine_packets(&mut engine, now);
+        assert_eq!((without_ack.len(), with_ack.len()), (1, 1));
+        assert!(with_ack[0].len() > without_ack[0].len());
     }
 
     /// An ACK under keys is only possible with the ServerHello. It says nothing of the rest.

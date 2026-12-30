@@ -41,6 +41,9 @@ fn does_not_answer_default_fragmented_client_hello() {
 }
 
 impl Peer for WolfDtlsImpl {
+    // The crate does not say which alert it was.
+    const DECRYPT_ERROR: &str = "PeerFatalAlert";
+
     fn new(is_server: bool) -> Self {
         let cert = generate_self_signed_certificate().expect("WolfSSL certificate");
         let mut wolf = WolfDtlsCert::new(cert.certificate, cert.private_key)

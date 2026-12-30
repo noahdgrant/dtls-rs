@@ -277,6 +277,10 @@ impl Records {
         self.recv.iter().any(|e| e.epoch == epoch)
     }
 
+    pub fn is_sending(&self, epoch: u16) -> bool {
+        self.send.iter().any(|e| e.epoch == epoch)
+    }
+
     /// The most content for a record of at most `room` bytes. `None` if there is no room for one, or if
     /// we do not send in this epoch.
     pub fn max_content(&self, epoch: u16, room: usize) -> Option<usize> {

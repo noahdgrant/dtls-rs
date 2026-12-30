@@ -143,20 +143,21 @@
 //! until [`Output::Timeout`] and send what comes. Then drop the `Dtls` instance,
 //! and start a fresh handshake if you still need a connection.
 //!
-//! One exception is [`Error::RecordTooLarge`] of `send_application_data`.
-//! Nothing was sent then, and the session goes on.
+//! The session goes on after these:
 //!
-//! The other is [`Error::TransmitQueueFull`] in DTLS 1.2. Poll until
-//! [`Output::Timeout`], and there is room again. Then call
-//! [`handle_timeout`][handle_timeout] at the time it gives, which sends what is
-//! left of a handshake. Application data that did not fit was not sent.
+//! - [`Error::RecordTooLarge`] of `send_application_data`: nothing was sent.
+//! - [`Error::TransmitQueueFull`]: poll until [`Output::Timeout`], and there is
+//!   room again. Then call [`handle_timeout`][handle_timeout] at the time it
+//!   gives, which sends what is left of a handshake. Application data that did
+//!   not fit was not sent.
 //!
 //! Transient, non‑fatal conditions inherent to running over an unreliable
 //! transport — malformed datagrams, replayed or out‑of‑window records, and
 //! other parser noise — are handled internally and never surface as an
 //! `Error`. Such packets are discarded (logged at `debug!`) while the
 //! connection keeps running. You therefore never need to distinguish
-//! "retry" from "give up": any other `Error` means give up on this connection.
+//! "retry" from "give up": any `Error` but those two means give up on this
+//! connection.
 //!
 //! # Example (Sans‑IO loop)
 //!

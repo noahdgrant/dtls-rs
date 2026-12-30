@@ -34,6 +34,7 @@ use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls13::Server;
 use crate::dtls13::engine::Engine;
+use crate::dtls13::failure::ILLEGAL_PARAMETER;
 use crate::dtls13::message::Asn1Cert;
 use crate::dtls13::message::Body;
 use crate::dtls13::message::Certificate;
@@ -52,6 +53,7 @@ use crate::dtls13::message::MessageType;
 use crate::dtls13::message::NamedGroup;
 use crate::dtls13::message::ProtocolVersion;
 use crate::dtls13::message::Random;
+use crate::dtls13::message::ServerHello;
 use crate::dtls13::message::SessionId;
 use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SignatureScheme;
@@ -60,7 +62,7 @@ use crate::dtls13::message::SupportedVersionsClientHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::records::MAX_CONTENT;
 use crate::timer::HandshakeTimers;
-use crate::{Error, InternalError, KeyingMaterial, Output};
+use crate::{Error, InternalError, KeyingMaterial, Output, SecurityError};
 
 /// DTLS 1.3 client
 pub struct Client {
@@ -237,6 +239,7 @@ impl Client {
 
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
         let result = self.take_packet(packet);
+        let result = result.map_err(|error| self.engine.fail(error));
         self.close_if_ended();
         result
     }
@@ -295,6 +298,7 @@ impl Client {
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         let result = self.take_timeout(now);
+        let result = result.map_err(|error| self.engine.fail(error));
         self.close_if_ended();
         result
     }
@@ -581,7 +585,6 @@ impl State {
         // Check for HelloRetryRequest (magic random)
         if server_hello.is_hello_retry_request() {
             if client.hello_retry {
-                client.engine.await_again(&handshake);
                 return Err(Error::SecurityError(
                     crate::SecurityError::UnexpectedSecondHelloRetryRequest,
                 )
@@ -617,12 +620,7 @@ impl State {
             client.engine.set_cipher_suite(server_hello.cipher_suite);
 
             // Validate HRR supported_versions
-            let hrr_version_ok = server_hello.selected_version() == Some(ProtocolVersion::DTLS1_3);
-            if !hrr_version_ok {
-                return Err(
-                    (Error::SecurityError(crate::SecurityError::HrrDidNotSelectDtls13)).into(),
-                );
-            }
+            check_version(client, server_hello, SecurityError::HrrDidNotSelectDtls13)?;
 
             client
                 .engine
@@ -651,6 +649,12 @@ impl State {
             )
             .into());
         }
+        // Before anything that a server of DTLS 1.2 may choose (RFC 8446, appendix D.1).
+        if server_hello.extensions.is_none() {
+            return Err(Error::IncompleteServerHello.into());
+        }
+        let error = SecurityError::ServerDidNotNegotiateDtls13;
+        check_version(client, server_hello, error)?;
 
         // Validate legacy_compression_method (must be null)
         if server_hello.legacy_compression_method != CompressionMethod::Null {
@@ -695,14 +699,6 @@ impl State {
             .add_to_transcript(MessageType::ServerHello, &client.defragment_buffer);
         client.session_id = Some(server_hello.legacy_session_id);
 
-        if server_hello.extensions.is_none() {
-            return Err(Error::IncompleteServerHello.into());
-        }
-        if server_hello.selected_version() != Some(ProtocolVersion::DTLS1_3) {
-            return Err(
-                Error::SecurityError(crate::SecurityError::ServerDidNotNegotiateDtls13).into(),
-            );
-        }
         let key_share = server_hello.key_share().ok_or(Error::SecurityError(
             crate::SecurityError::ServerMissingKeyShare,
         ))?;
@@ -730,7 +726,7 @@ impl State {
         let mut shared_secret = client.engine.pop_buffer();
         key_exchange
             .complete(peer_pub_key, &mut shared_secret)
-            .map_err(Error::CryptoError)?;
+            .map_err(|error| client.engine.refuse_key_share(error))?;
 
         // Derive handshake secrets
         let (c_hs_traffic, s_hs_traffic, handshake_secret) =
@@ -1407,6 +1403,20 @@ pub(crate) fn handshake_create_certificate(
 
     certificate.serialize(&src, body);
     Ok(())
+}
+
+/// Give the error unless a server has selected DTLS 1.3. Another version in `supported_versions` is an
+/// illegal parameter (RFC 8446, section 4.2.1), and without the extension it has an older one.
+fn check_version(
+    client: &mut Client,
+    hello: &ServerHello,
+    error: SecurityError,
+) -> Result<(), Error> {
+    match hello.selected_version() {
+        Some(ProtocolVersion::DTLS1_3) => Ok(()),
+        Some(_) => Err(client.engine.end_session(ILLEGAL_PARAMETER, error.into())),
+        None => Err(error.into()),
+    }
 }
 
 pub(crate) fn handshake_create_certificate_verify(
