@@ -36,7 +36,7 @@ Peers made for the tests send wrong messages, which it has to refuse, and a scri
 
 - Connection ID (RFC 9146), session resumption and renegotiation.
 - In DTLS 1.3: pre-shared keys, raw public keys and CCM.
-- RSA signatures. All signatures are ECDSA, with P-256 or P-384, so a peer whose certificate has an RSA key cannot connect with it. RFC 8446, section 9.1, wants RSA from every implementation that has no profile of its own, so in this point DTLS 1.3 is not complete here. RFC 7925, the profile for small devices, uses ECDSA.
+- RSA signatures. All signatures in the handshake are ECDSA, with P-256 or P-384, so a peer whose certificate has an RSA key cannot connect with it. RFC 8446, section 9.1, wants RSA from every implementation that has no profile of its own, so in this point DTLS 1.3 is not complete here. RFC 7925, the profile of DTLS 1.2 for small devices, uses ECDSA.
 - DTLS 1.0, and `no_std` without `alloc`.
 - Keys that answer later, such as those in a hardware module or a database: signing and looking up a key happen at once.
 
