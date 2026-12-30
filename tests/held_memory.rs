@@ -531,37 +531,37 @@ fn public_key() -> Vec<u8> {
         .collect()
 }
 
-/// The end of a hello: extended master secret, and one that nobody knows.
-fn extensions(known: &[u8], unknown: usize) -> Vec<u8> {
-    let unknown = vector(2, &vec![0; unknown]);
+/// An extension that nobody knows.
+const UNKNOWN: [u8; 2] = [0xff, 0x77];
+/// signature_algorithms. A client has it in its hello, so it takes one back.
+const ASKED_FOR: [u8; 2] = [0, 13];
+
+/// The end of a hello: extended master secret, renegotiation_info, and a large one of this type.
+fn extensions(known: &[u8], large: [u8; 2], size: usize) -> Vec<u8> {
+    let content = vector(2, &vec![0; size]);
     vector(
         2,
-        &[
-            known,
-            &[0, 23, 0, 0, 0xff, 1, 0, 1, 0, 0xff, 0x77],
-            &unknown,
-        ]
-        .concat(),
+        &[known, &[0, 23, 0, 0, 0xff, 1, 0, 1, 0], &large, &content].concat(),
     )
 }
 
-fn client_hello(suite: [u8; 2], known: &[u8], unknown: usize) -> Vec<u8> {
+fn client_hello(suite: [u8; 2], known: &[u8], size: usize) -> Vec<u8> {
     let mut out = vec![0xfe, 0xfd];
     out.extend([1; 32]);
     out.extend([0, 0]);
     out.extend(vector(2, &suite));
     out.extend([1, 0]);
-    out.extend(extensions(known, unknown));
+    out.extend(extensions(known, UNKNOWN, size));
     out
 }
 
-fn server_hello(suite: [u8; 2], known: &[u8], unknown: usize) -> Vec<u8> {
+fn server_hello(suite: [u8; 2], known: &[u8], size: usize) -> Vec<u8> {
     let mut out = vec![0xfe, 0xfd];
     out.extend([2; 32]);
     out.push(0);
     out.extend(suite);
     out.push(0);
-    out.extend(extensions(known, unknown));
+    out.extend(extensions(known, ASKED_FOR, size));
     out
 }
 

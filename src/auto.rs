@@ -288,6 +288,12 @@ impl HybridClientHello {
         }
     }
 
+    /// The types of the extensions that the hello has.
+    pub fn extension_types(&self) -> impl Iterator<Item = u16> {
+        let extensions = self.extensions.iter();
+        extensions.map(|ext| ext.extension_type.as_u16())
+    }
+
     /// Serialize the retained offer.
     pub fn serialize(&self, body: &mut Buf) {
         body.extend_from_slice(&0xFEFDu16.to_be_bytes());

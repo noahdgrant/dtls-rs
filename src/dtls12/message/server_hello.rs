@@ -7,6 +7,7 @@ use super::{CompressionMethod, Dtls12CipherSuite, Extension, ExtensionType};
 use super::{ProtocolVersion, Random, SessionId};
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
+use core::ops::Range;
 use nom::Err;
 use nom::error::{Error, ErrorKind};
 use nom::{IResult, bytes::complete::take, number::complete::be_u16};
@@ -24,6 +25,8 @@ pub struct ServerHello {
     certificate_types: SelectedTypes,
     /// Whether the uncompressed point format is in ec_point_formats, if the server sends that
     has_uncompressed: Option<bool>,
+    /// Where all the extensions are, with those that we do not know
+    extension_block: Range<usize>,
 }
 
 impl ServerHello {
@@ -45,6 +48,7 @@ impl ServerHello {
             srtp_profiles: None,
             certificate_types: SelectedTypes::default(),
             has_uncompressed: None,
+            extension_block: 0..0,
         }
     }
 
@@ -140,6 +144,7 @@ impl ServerHello {
         let mut srtp_profiles = None;
         let mut certificate_types = SelectedTypes::default();
         let mut has_uncompressed = None;
+        let mut extension_block = 0..0;
         let (input, server_version) = ProtocolVersion::parse(input)?;
         let (input, random) = Random::parse(input)?;
         let (input, session_id) = SessionId::parse(input)?;
@@ -167,6 +172,7 @@ impl ServerHello {
                 let consumed_to_ext_data =
                     input_ext.as_ptr() as usize - original_input.as_ptr() as usize;
                 let ext_base_offset = base_offset + consumed_to_ext_data;
+                extension_block = ext_base_offset..ext_base_offset + input_ext.len();
 
                 // Parse extensions manually to pass base_offset, filtering unknown types
                 let mut extensions_vec = ExtensionVec::new();
@@ -238,6 +244,7 @@ impl ServerHello {
                 srtp_profiles,
                 certificate_types,
                 has_uncompressed,
+                extension_block,
             },
         ))
     }
@@ -250,6 +257,19 @@ impl ServerHello {
     /// 8422, section 5.2).
     pub fn lacks_uncompressed_points(&self) -> bool {
         self.has_uncompressed == Some(false)
+    }
+
+    /// The first extension that is not in `asked`, the types that the ClientHello had. `body` is what this
+    /// hello was read from.
+    pub fn unasked_extension(&self, body: &[u8], asked: &[ExtensionType]) -> Option<ExtensionType> {
+        let mut rest = &body[self.extension_block.clone()];
+        while let Ok((next, extension)) = Extension::parse(rest, 0) {
+            if !asked.contains(&extension.extension_type) {
+                return Some(extension.extension_type);
+            }
+            rest = next;
+        }
+        None
     }
 
     /// The certificate types of RFC 7250 that the server selected.

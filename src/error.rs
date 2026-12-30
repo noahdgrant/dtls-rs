@@ -483,6 +483,9 @@ pub enum SecurityError {
     /// The `ec_point_formats` of the peer does not have the uncompressed format, which it has to have (RFC
     /// 8422, sections 5.1.2 and 5.2).
     UncompressedPointFormatMissing,
+    /// The ServerHello has an extension of this type, which the ClientHello did not have (RFC 5246, section
+    /// 7.4.1.4).
+    UnaskedExtension(u16),
     /// No mutually acceptable cipher suite was found.
     NoMutuallyAcceptableCipherSuite,
     /// A DTLS 1.3 ClientHello did not use the required DTLS 1.2 legacy version.
@@ -1214,6 +1217,12 @@ impl fmt::Display for SecurityError {
             }
             Self::UncompressedPointFormatMissing => {
                 write!(f, "the peer does not take uncompressed points")
+            }
+            Self::UnaskedExtension(extension) => {
+                write!(
+                    f,
+                    "server sent an extension that was not asked for: {extension}"
+                )
             }
             Self::NoMutuallyAcceptableCipherSuite => {
                 write!(f, "no mutually acceptable cipher suite")

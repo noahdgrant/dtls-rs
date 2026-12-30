@@ -2312,6 +2312,50 @@ code = 'renegotiation_info'
 broken = 'true'
 
 [[check]]
+name = "12-unasked-extension"
+what = "A client only gets extensions that it asked for"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::unasked::a_client_refuses_an_extension_that_it_did_not_ask_for"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = '!asked.contains(&extension.extension_type)'
+broken = 'false'
+
+[[check]]
+name = "12-unasked-extension/unknown"
+what = "One that we do not know is passed over"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::unasked::a_client_refuses_an_extension_that_it_did_not_ask_for"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = '!asked.contains(&extension.extension_type)'
+broken = 'extension.extension_type.is_supported() && !asked.contains(&extension.extension_type)'
+
+[[check]]
+name = "12-unasked-extension/any-of-ours"
+what = "Each that we know is taken, also if this client did not send it"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::unasked::it_depends_on_what_this_client_has_sent"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = '!asked.contains(&extension.extension_type)'
+broken = '!extension.extension_type.is_supported()'
+
+[[check]]
+name = "12-unasked-extension/after-cookie"
+what = "For a client of both versions the first hello counts, and not the one with the cookie"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::unasked::the_newest_hello_of_a_client_of_both_versions_counts"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.asked_extensions = types_of(hybrid);'
+broken = '{}'
+
+[[check]]
 name = "12-data-after-close"
 what = "Nothing is taken after close_notify"
 rfc = "RFC 5246, section 7.2.1"

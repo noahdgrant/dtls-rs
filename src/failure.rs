@@ -214,6 +214,7 @@ fn of_security(error: &SecurityError) -> Option<u8> {
         | ServerDidNotNegotiateDtls13 => PROTOCOL_VERSION,
         ServerMissingKeyShare => MISSING_EXTENSION, // RFC 8446, section 9.2
         UnexpectedUseSrtpExtension => UNSUPPORTED_EXTENSION, // RFC 8446, section 4.2
+        UnaskedExtension(_) => UNSUPPORTED_EXTENSION,        // RFC 5246, section 7.4.1.4
         EncryptionLimit => INTERNAL_ERROR,
     };
     Some(alert)
