@@ -638,6 +638,8 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
                         .handshake_timeout(Duration::from_secs(3600))
                         .flight_start_rto(initial_rto)
                         .flight_retries(retries)
+                        // Later repeats go in datagrams of this size, so each has as many as the first.
+                        .mtu(508)
                         .build()
                         .expect("valid retry configuration"),
                 );

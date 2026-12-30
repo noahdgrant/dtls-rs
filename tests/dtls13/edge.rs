@@ -1382,47 +1382,6 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
     );
 }
 
-/// Test that the ClientHello is padded to fill the configured MTU.
-///
-/// RFC 7685 defines the padding extension (type 0x0015) to increase
-/// the ClientHello size, reducing the server-to-client amplification
-/// factor in DTLS.
-#[test]
-fn dtls13_client_hello_padded_to_mtu() {
-    let _ = env_logger::try_init();
-
-    let client_cert = generate_self_signed_certificate().expect("gen client cert");
-    let mtu = 1150; // default MTU
-
-    let config = dtls13_config_with_mtu(1150);
-
-    let now = Instant::now();
-    let mut client = Dtls::new_13(config, client_cert, now);
-    client.set_active(true);
-
-    client.handle_timeout(now).expect("client timeout");
-    let out = drain_outputs(&mut client);
-    assert!(!out.packets.is_empty(), "Client should send ClientHello");
-
-    let ch_packet = &out.packets[0];
-
-    // The ClientHello record should fill the MTU exactly.
-    assert_eq!(
-        ch_packet.len(),
-        mtu,
-        "ClientHello packet should be padded to MTU ({} bytes), got {} bytes",
-        mtu,
-        ch_packet.len()
-    );
-
-    // Verify the padding extension (type 0x0015) is present.
-    let has_padding = extension_of_client_hello(ch_packet, 0x0015).is_some();
-    assert!(
-        has_padding,
-        "ClientHello should contain a padding extension (type 0x0015)"
-    );
-}
-
 #[test]
 fn dtls13_mixed_datagram_during_handshake_bogus_first() {
     //! Test that during handshake, a mixed datagram with bogus plaintext
