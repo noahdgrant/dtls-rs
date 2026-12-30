@@ -13,7 +13,7 @@ use dtls::SecurityError::{
 use dtls::UnexpectedMessageError::{EmptyRecord, MalformedHandshake};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls13CipherSuite, NamedGroup, SignatureScheme};
-use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile};
+use dtls::{Config, ConfigBuilder, Dtls, Error, SrtpProfile, TimeoutError};
 
 use crate::hashes::{CountingHashes, provider_without_sha384};
 use crate::peer::dtls13::*;
@@ -1370,6 +1370,25 @@ fn nothing_goes_again_after_our_close() {
     }
 }
 
+/// RFC 8446, section 6.1: once both ends have closed, the session is over, also if a KeyUpdate got no ACK.
+#[test]
+fn a_session_that_both_ends_close_is_over() {
+    for start in SIDES {
+        let mut session = start(honest());
+        let request = message(KEY_UPDATE, session.message_seq, &[1]);
+        session.give(HANDSHAKE, DATA_EPOCH, &request);
+        assert_eq!(key_updates(&mut session).len(), 1);
+        let close_notify = session.record(ALERT, DATA_EPOCH, &[1, 0]);
+        session.subject.dtls.close().expect("close");
+        // Nothing but this happens between the two, so no timer has run out.
+        session.subject.take_output();
+        let taken = session.subject.dtls.handle_packet(&close_notify);
+        taken.expect("a close_notify");
+        session.subject.take_output();
+        assert!(session.subject.dtls.is_closed());
+    }
+}
+
 /// The two go together, so a KeyUpdate has all of its retries, also if the last flight has none left.
 #[test]
 fn a_key_update_beside_the_last_flight_has_all_retries() {
@@ -1479,6 +1498,158 @@ fn a_server_repeats_its_flight_until_the_client_answers() {
         let is_repeated = !session.subject.take().is_empty();
         assert_eq!(is_repeated, answer < 4, "{answer}");
         assert_eq!(session.subject.error, None, "{answer}");
+    }
+}
+
+/// RFC 9147, section 7.2: an ACK that has only a part of a flight sends the rest at once. That goes once
+/// until the timer runs out, which sends it as before, and it is no retry.
+#[test]
+fn an_ack_for_a_part_of_a_flight_sends_the_rest() {
+    let mut peer = honest();
+    peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+    let subject = subject(config().flight_retries(2), false);
+    let mut session = Session::connect(peer, subject);
+    let flight = since(&mut session, 0);
+    assert!(flight.len() == 5 && flight.iter().all(|one| one.0 == HANDSHAKE_EPOCH));
+
+    let mut left = &flight[..];
+    for round in 0..2 {
+        // Nothing new, and then one more message each time.
+        if round > 0 {
+            let count = session.opened().len();
+            session.give(ACK, HANDSHAKE_EPOCH, &ack(&[(2, 0), (2, 1), (2, 90)]));
+            assert_eq!(since(&mut session, count), []);
+        }
+        for goes in [true, false] {
+            let next = (flight.len() - left.len()) as u64;
+            left = &left[1..];
+            let count = session.opened().len();
+            session.give(ACK, HANDSHAKE_EPOCH, &ack(&[(2, next)]));
+            let expected = if goes { left } else { &[] };
+            assert_eq!(since(&mut session, count), expected);
+        }
+        let count = session.opened().len();
+        session.subject.wait();
+        assert_eq!(since(&mut session, count), left);
+        assert_eq!(session.subject.error, None);
+    }
+    session.subject.wait();
+    let error = Error::Timeout(TimeoutError::Handshake);
+    assert_eq!(session.subject.error, Some(error));
+}
+
+/// RFC 9147, section 7.2: a client with keys has the ServerHello, whatever its ACK names.
+#[test]
+fn an_ack_for_only_the_server_hello_sends_the_rest() {
+    for numbers in [&[(0, 0)][..], &[]] {
+        let mut peer = honest();
+        peer.without_messages = vec![CERTIFICATE, CERTIFICATE_VERIFY, FINISHED];
+        let mut session = server(peer);
+        let flight = since(&mut session, 0);
+        assert_eq!(flight.len(), 5);
+        for expected in [&flight[..], &[]] {
+            let count = session.opened().len();
+            session.subject.take();
+            session.give(ACK, HANDSHAKE_EPOCH, &ack(numbers));
+            assert_eq!(since(&mut session, count), expected);
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// RFC 9147, section 7.2: that the rest goes at once is no reason to lose what comes with the ACK. What has
+/// no room goes when there is some.
+#[test]
+fn an_ack_for_a_part_takes_no_room_from_what_is_behind_it() {
+    let mut peer = honest_without_ack();
+    peer.requested = vec![ECDSA_SECP256R1_SHA256];
+    let mut session = Session::accept(peer, subject(config().max_queue_tx(3), true));
+    let flight = since(&mut session, 0);
+    assert_eq!(flight.len(), 3);
+    for _ in 0..3 {
+        let sent = session.subject.dtls.send_application_data(&[7; 1100]);
+        sent.expect("room for data");
+    }
+    let count = session.opened().len();
+    let first = session.record(ACK, DATA_EPOCH, &ack(&[(2, 0)]));
+    let data = session.record(APPLICATION_DATA, DATA_EPOCH, b"data");
+    let taken = session.subject.dtls.handle_packet(&[first, data].concat());
+    assert_eq!(taken, Ok(()));
+    session.subject.take_output();
+    assert_eq!(session.subject.data, [b"data"]);
+    session.subject.pass(Duration::ZERO);
+    assert_eq!(session.subject.error, None);
+    let mut expected = vec![(DATA_EPOCH, APPLICATION_DATA, 7); 3];
+    expected.extend(&flight[1..]);
+    assert_eq!(since(&mut session, count), expected);
+}
+
+/// RFC 9147, sections 5.8 and 7.1: while the rest of the flight of the server does not come, a client has
+/// something to send each time that it wakes, until its retries end the handshake. An ACK names no record of
+/// which something was dropped (section 7).
+#[test]
+fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
+    for has_gap in [false, true] {
+        let mut sent = Vec::new();
+        for is_followed in [false, true] {
+            let mut peer = honest();
+            peer.is_followed = is_followed;
+            peer.without_messages = vec![CERTIFICATE_VERIFY, FINISHED];
+            if has_gap {
+                peer.gap_before = Some(ENCRYPTED_EXTENSIONS);
+            } else {
+                peer.without_messages
+                    .extend([ENCRYPTED_EXTENSIONS, CERTIFICATE]);
+            }
+            let mut session = client(peer);
+            let mut wakes = 0;
+            while session.subject.error.is_none() {
+                assert!(session.subject.rests_for() > Duration::ZERO, "{wakes}");
+                session.subject.wait();
+                wakes += 1;
+                assert!(wakes < 100);
+            }
+            let error = Error::Timeout(TimeoutError::Handshake);
+            assert_eq!(session.subject.error, Some(error));
+            assert_eq!(acknowledged(&mut session).is_empty(), is_followed);
+            sent.push(session.opened().len());
+        }
+        assert!(sent[0] > 4 && sent[0] == sent[1], "{sent:?}");
+    }
+}
+
+/// RFC 9147, section 7.2: the ServerHello is the answer to the ClientHello, which does not go again. The
+/// client sends an ACK in its place while the rest does not come: after a quarter of the timeout (section
+/// 7.1), and each time that the timer runs out. That is protected, as anyone could send one that is not.
+#[test]
+fn a_client_acknowledges_a_server_hello_with_nothing_behind_it() {
+    for retries in [false, true] {
+        let mut peer = honest();
+        peer.retries = retries;
+        peer.without_messages = vec![
+            ENCRYPTED_EXTENSIONS,
+            CERTIFICATE,
+            CERTIFICATE_VERIFY,
+            FINISHED,
+        ];
+        let start = Duration::from_secs(1);
+        let config = config().flight_start_rto(start).flight_retries(2);
+        let mut session = Session::accept(peer, subject(config, true));
+        assert!(session.opened().is_empty());
+        let rest = session.subject.rests_for();
+        assert!(rest > start / 6 && rest < start / 3, "{rest:?}");
+
+        // A HelloRetryRequest had number 0. No ACK is for that.
+        let hello = (0, u64::from(retries));
+        let forged = message(SERVER_HELLO, u16::from(retries), &[0; 40]);
+        session.subject.give(&record(HANDSHAKE, 0, 77, &forged));
+        for count in 1..=3 {
+            session.subject.wait();
+            let sent = since(&mut session, 0);
+            assert_eq!(sent, vec![(HANDSHAKE_EPOCH, ACK, 0); count]);
+            assert_eq!(acknowledged(&mut session), vec![hello; count]);
+        }
+        assert_eq!(session.subject.error, None);
     }
 }
 
