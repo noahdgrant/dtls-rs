@@ -17,6 +17,7 @@ use crate::dtls12::client::{CertificateStates, certificate_states};
 use crate::dtls12::message::{Asn1Cert, Certificate, Dtls12CipherSuite, ExtensionType};
 use crate::dtls12::message::{OfferedTypes, SelectedTypes, is_host_name, serialize_host_name};
 use crate::failure::HANDSHAKE_FAILURE;
+use crate::own_chain::{self, Listed, Rule};
 use crate::sync::Arc;
 use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate, Error};
 
@@ -231,12 +232,29 @@ impl CertificateAuth {
         Ok(())
     }
 
+    /// Whether the peer can get our certificate and its intermediates, by what it has listed. A raw public key
+    /// has no chain.
+    pub fn check_chain(&self, listed: Listed<'_>, config: &Config) -> Result<(), CertificateError> {
+        match self.identity(CertificateType::X509) {
+            Some(own) => {
+                own_chain::check(Rule::Dtls12, &self.identities[own].shown, config, listed)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the certificate is what the two ends agreed on for us.
+    pub fn shows_certificate(&self) -> bool {
+        self.selected.is_some() && self.selected == self.identity(CertificateType::X509)
+    }
+
     /// For a server: choose the types, in the client's order. The answer has the types that
-    /// belong in the ServerHello, by RFC 7250, section 4.2.
+    /// belong in the ServerHello, by RFC 7250, section 4.2. `chain` is what [`Self::check_chain`] says.
     pub fn choose_types(
         &mut self,
         offered: &OfferedTypes,
         ask_client: bool,
+        chain: Result<(), CertificateError>,
     ) -> Result<SelectedTypes, Refusal> {
         const DEFAULT: &[CertificateType] = &[CertificateType::X509];
 
@@ -246,8 +264,17 @@ impl CertificateAuth {
         };
         let own = own_types(&self.identities);
         let ours = offered.server.as_deref().unwrap_or(DEFAULT);
-        let Some(ours) = ours.iter().find(|t| own.contains(t)) else {
-            return Err(nothing_in_common);
+        let mut common = ours.iter().filter(|t| own.contains(t)).peekable();
+        let has_common = common.peek().is_some();
+        let Some(ours) = common.find(|t| **t != CertificateType::X509 || chain.is_ok()) else {
+            // RFC 5246, section 7.4.2
+            return Err(match chain {
+                Err(error) if has_common => Refusal {
+                    alert: HANDSHAKE_FAILURE,
+                    error,
+                },
+                _ => nothing_in_common,
+            });
         };
         self.selected = self.identity(*ours);
         let mut answer = SelectedTypes {

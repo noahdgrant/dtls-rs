@@ -650,11 +650,23 @@ impl AwaitHello {
         // Suites with a certificate or key are only usable with a type of it in common with the
         // client (RFC 7250, section 4.2). Otherwise one with a pre-shared key may still work.
         let ask_client = server.engine.config().require_client_certificate();
+        // The certificate has to be signed in a way that the client has listed (RFC 5246, section 7.4.2).
+        // Without a signature that we have too, there is no suite for one anyway.
+        let listed = ch.listed_for_chain(&server.defragment_buffer);
+        let listed = listed.filter(|_| {
+            ch.signature_algorithms()
+                .is_some_and(|ours| !ours.is_empty())
+        });
+        let auth = server.engine.crypto_context().certificate_auth();
+        let chain = match (listed, auth) {
+            (Some(listed), Some(auth)) => auth.check_chain(listed, server.engine.config()),
+            _ => Ok(()),
+        };
         let certificate_types = server
             .engine
             .crypto_context_mut()
             .certificate_auth_mut()
-            .map(|auth| auth.choose_types(ch.certificate_types(), ask_client));
+            .map(|auth| auth.choose_types(ch.certificate_types(), ask_client, chain));
         let has_common_type = !matches!(certificate_types, Some(Err(_)));
 
         // We also have to sign in a way that the client can check (RFC 5246, section 7.4.3). One that

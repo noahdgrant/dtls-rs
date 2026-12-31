@@ -1069,7 +1069,10 @@ fn openssl_and_we_sign_with_each_hash_and_curve() {
                     })
                     .expect("OpenSSL endpoint");
                     let (credentials, _) = us.credentials(&[X509], &peer);
-                    let config = Config::builder().dtls12_cipher_suites(&[suite]);
+                    // Our certificate is signed with the hash of its own key.
+                    let config = Config::builder()
+                        .dtls12_cipher_suites(&[suite])
+                        .send_chain_not_listed(true);
                     let mut dtls_rs = endpoint_with(config, credentials, active);
                     let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
                     assert!(passed, "{what}: {outputs:?}");
@@ -1259,7 +1262,8 @@ fn intermediates(count: usize, size: usize) -> Vec<Vec<u8>> {
     (0..count).map(|i| vec![i as u8; size]).collect()
 }
 
-/// An endpoint that sends these after its certificate, or after `shown` in place of it.
+/// An endpoint that sends these after its certificate, or after `shown` in place of it. It does so whatever
+/// they are.
 fn endpoint_with_chain(
     own: &Identity,
     shown: &DtlsCertificate,
@@ -1269,7 +1273,9 @@ fn endpoint_with_chain(
 ) -> (Dtls, Arc<Known>) {
     let (credentials, known) = own.credentials(&[], peer);
     let credentials = credentials.with_certificate(shown.clone());
-    let config = Config::builder().intermediates(intermediates.to_vec());
+    let config = Config::builder()
+        .intermediates(intermediates.to_vec())
+        .send_chain_not_listed(true);
     (endpoint_with(config, credentials, active), known)
 }
 
@@ -1468,6 +1474,89 @@ fn chains_work_with_openssl_in_both_roles() {
             if with_chain {
                 assert_eq!(*known.asked.lock().unwrap(), [(X509, chain)]);
             }
+        }
+    }
+}
+
+/// RFC 5246, section 7.4.2: the client lists nothing of an authority with an RSA key. A raw public key has no
+/// chain (RFC 7250, section 3).
+#[test]
+fn a_client_that_cannot_check_a_chain_gets_a_raw_public_key() {
+    let (client, mut server) = (Identity::new(), Identity::new());
+    let signed = OsslDtlsCert::signed("server", &OsslDtlsCert::rsa_authority("root"));
+    server.certificate = DtlsCertificate {
+        certificate: signed.x509.to_der().expect("DER"),
+        private_key: signed.pkey.private_key_to_pkcs8().expect("private key"),
+    };
+    let rsa = SignatureScheme::RSA_PKCS1_SHA256;
+    let ecdsa = SignatureScheme::ECDSA_SECP256R1_SHA256;
+    let shown_as = |types: &[CertificateType], listed: &[SignatureScheme]| {
+        let (credentials, _) = client.credentials(&[X509, RawPublicKey], &server);
+        // The server takes the first type of the client that it has: a certificate.
+        let config = Config::builder().with_chain_signature_algorithms(listed);
+        let mut client_end = endpoint_with(config, credentials, true);
+        let (credentials, _) = server.credentials(types, &client);
+        let mut server_end = endpoint(credentials, false);
+        handshake(&mut client_end, &mut server_end)
+    };
+    let outcome = shown_as(&[X509, RawPublicKey], &[ecdsa, rsa]);
+    assert!(outcome.is_connected(), "{outcome:?}");
+    let certificate = Some(server.certificate.certificate.clone());
+    assert_eq!(outcome.client.peer_cert, certificate);
+
+    let outcome = shown_as(&[X509, RawPublicKey], &[ecdsa]);
+    assert!(outcome.is_connected(), "{outcome:?}");
+    assert_eq!(outcome.client.peer_cert, None);
+    let public_key = Some(server.public_key.clone());
+    assert_eq!(outcome.client.peer_raw_public_key, public_key);
+
+    let outcome = shown_as(&[X509], &[ecdsa]);
+    assert!(outcome.nobody_connected());
+    let error = CertificateError::ChainNotListedByPeer(0);
+    assert_eq!(outcome.server_error, Some(error.into()));
+
+    // As a client it has both too, and this server takes only a raw public key.
+    let (credentials, _) = server.credentials(&[X509, RawPublicKey], &client);
+    let mut client_end = endpoint(credentials, true);
+    let (credentials, _) = client.credentials(&[X509], &server);
+    let mut server_end = endpoint(credentials.accept(&[RawPublicKey]), false);
+    let outcome = handshake(&mut client_end, &mut server_end);
+    assert!(outcome.is_connected(), "{outcome:?}");
+    assert_eq!(outcome.server.peer_raw_public_key, Some(server.public_key));
+}
+
+/// The other way round, OpenSSL says what it takes in its ClientHello and in its CertificateRequest.
+#[test]
+fn openssl_gets_a_certificate_of_an_authority_with_an_rsa_key_if_it_lists_it() {
+    let authority = OsslDtlsCert::rsa_authority("root");
+    let der = |cert: &OsslDtlsCert| cert.x509.to_der().expect("DER");
+    for active in [true, false] {
+        for (takes, is_shown) in [("ECDSA+SHA256:RSA+SHA256", true), ("ECDSA+SHA256", false)] {
+            // Our server ends the handshake then. The test before this one has that.
+            if !active && !is_shown {
+                continue;
+            }
+            let ours = OsslDtlsCert::signed("dtls-rs", &authority);
+            let (peer, cert) = ossl_identity();
+            let mut ossl = OsslDtlsImpl::new_configured(cert, OSSL_SUITE, |ctx| {
+                ctx.set_sigalgs_list(takes).expect("signature algorithms");
+                let mode = openssl::ssl::SslVerifyMode::PEER
+                    | openssl::ssl::SslVerifyMode::FAIL_IF_NO_PEER_CERT;
+                ctx.set_verify_callback(mode, |_, _| true);
+            })
+            .expect("OpenSSL endpoint");
+            let known = Arc::new(Known {
+                certificates: vec![peer.certificate.certificate.clone()],
+                ..Known::default()
+            });
+            let credentials = Credentials::new(known).with_certificate(DtlsCertificate {
+                certificate: der(&ours),
+                private_key: ours.pkey.private_key_to_pkcs8().expect("private key"),
+            });
+            let mut dtls_rs = endpoint_with(one_suite(), credentials, active);
+            let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
+            assert_eq!(passed, is_shown, "client {active}: {outputs:?}");
+            assert_eq!(ossl.is_connected(), is_shown);
         }
     }
 }

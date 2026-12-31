@@ -66,6 +66,7 @@ use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
+use crate::own_chain::{self, Rule};
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
@@ -696,6 +697,14 @@ impl State {
         };
         if server.engine.awaits_cookie() {
             return send_retry_with_cookie(server, &retry, &client_random).map(|()| self);
+        }
+
+        // RFC 8446, section 4.4.2.2. The certificates are read only for a client that has shown its address, if
+        // it has to (RFC 9147, section 5.1).
+        if let Some(listed) = client_hello.listed_for_chain(&server.defragment_buffer) {
+            let own = server.engine.certificate_der();
+            own_chain::check(Rule::Server13, own, server.engine.config(), listed)
+                .map_err(Error::CertificateError)?;
         }
 
         // RFC 8446, section 4.1.4

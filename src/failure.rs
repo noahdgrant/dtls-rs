@@ -143,6 +143,8 @@ fn of_certificate(error: &CertificateError) -> u8 {
         UnsupportedEcCurve | NoCommonCertificateType => UNSUPPORTED_CERTIFICATE,
         CertificateTypeNotOffered => ILLEGAL_PARAMETER,
         PeerRejected(rejected) => rejected.alert(),
+        // RFC 5246, section 7.4.1.3, and RFC 8446, section 4.4.2.2
+        ChainNotListedByPeer(_) | OwnCertificateNotRead(_) => HANDSHAKE_FAILURE,
         NoClientCertificateForVerification
         | NoServerCertificateForVerification
         | NoCredentials

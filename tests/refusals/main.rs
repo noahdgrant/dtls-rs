@@ -8,6 +8,7 @@ mod chain_algorithms;
 mod dtls12;
 mod dtls13;
 mod hashes;
+mod own_chain;
 #[path = "../peer/mod.rs"]
 mod peer;
 mod provider;

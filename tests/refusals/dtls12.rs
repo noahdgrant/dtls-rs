@@ -59,6 +59,12 @@ fn config() -> ConfigBuilder {
         .kx_groups(&[NamedGroup::Secp256r1])
 }
 
+/// For the signatures of messages: our end shows its certificate also if the peer does not list how that is
+/// signed.
+fn any_chain() -> ConfigBuilder {
+    config().send_chain_not_listed(true)
+}
+
 fn with_certificate(config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
@@ -358,11 +364,11 @@ fn the_hash_of_a_signature_is_not_that_of_the_suite_or_the_curve() {
                     Some(ours()).filter(|o| !cfg!(feature = "aws-lc-rs") || o.scheme() == scheme)
                 };
                 if let Some(ours) = ours() {
-                    let client = with_identity(config(), ours, true);
+                    let client = with_identity(any_chain(), ours, true);
                     assert_connected(&mut Session::accept(peer(), client));
                 }
                 if let Some(ours) = ours() {
-                    let server = with_identity(config(), ours, false);
+                    let server = with_identity(any_chain(), ours, false);
                     assert_connected(&mut Session::connect(peer(), server));
                 }
             }
@@ -408,7 +414,7 @@ fn a_server_refuses_a_signature_algorithm_that_it_did_not_list() {
                 ECDSA_SECP256R1_SHA256 => Identity::new(),
                 _ => Identity::with_p384(),
             };
-            let session = Session::connect(peer, with_identity(config(), ours, false));
+            let session = Session::connect(peer, with_identity(any_chain(), ours, false));
             assert_refused_for(&session, CryptoError::SignatureAlgorithmNotRequested);
             let refused = session.received.last().expect("an alert");
             assert_eq!(refused[..], record(ALERT, 0, seq(refused), &[2, 47]));
@@ -452,7 +458,7 @@ fn the_messages_are_hashed_only_for_as_long_as_somebody_needs_it() {
 fn the_hash_for_a_signature_stops_when_nobody_needs_it() {
     let start = |is_client, requested| {
         let counting = CountingHashes::new();
-        let config = config().with_crypto_provider(counting.provider());
+        let config = any_chain().with_crypto_provider(counting.provider());
         let subject = with_identity(config, Identity::with_p384(), is_client);
         let peer = Peer {
             requested,
@@ -706,7 +712,7 @@ fn a_client_without_a_suitable_certificate_sends_an_empty_list() {
             let peer = peer.alter(request, |body| {
                 body.splice(..2, with_len::<1>(types));
             });
-            let mut session = client(peer);
+            let mut session = Session::accept(peer, with_certificate(any_chain(), true));
             assert_connected(&mut session);
             // The numbers of its messages show what it sent. ClientHello has 0.
             let sent = |kind, number| {
@@ -737,7 +743,7 @@ fn neither_side_takes_an_extension_twice() {
         assert!(!start(peer).subject.connected);
     }
 
-    let listed = (SIGNATURE_ALGORITHMS_CERT, vec![0, 2, 4, 1]);
+    let listed = (SIGNATURE_ALGORITHMS_CERT, vec![0, 2, 4, 3]);
     for count in [1, 2] {
         let mut peer = honest();
         peer.more_extensions = vec![listed.clone(); count];
