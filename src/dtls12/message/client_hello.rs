@@ -124,7 +124,7 @@ impl ClientHello {
         }
 
         // Add use_srtp extension for DTLS-SRTP support
-        let srtp_profiles = config.effective_srtp_profiles();
+        let srtp_profiles = config.srtp_profiles();
         if !srtp_profiles.is_empty() {
             let use_srtp = UseSrtpExtension::new(srtp_profiles.iter().copied(), []);
             let start_pos = buf.len();

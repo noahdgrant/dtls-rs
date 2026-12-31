@@ -20,6 +20,7 @@ use dtls::crypto::{
 };
 use dtls::{
     Config, ConfigBuilder, CryptoError, Dtls, DtlsCertificate, NamedGroup, ProtocolVersion,
+    SrtpProfile,
 };
 
 use crate::common::{DrainedOutputs, drain_outputs};
@@ -308,7 +309,7 @@ pub fn client_handshake<P: Peer>() {
 }
 
 pub fn client_handshake_auto<P: Peer>() {
-    let config = Arc::new(Config::default());
+    let config = build(Config::builder().srtp_profiles(SrtpProfile::ALL));
     Link::new(config, Dtls::new_auto, P::new(true), true).connect();
 }
 
@@ -496,7 +497,11 @@ pub fn server_handshake_after_packet_loss<P: Peer>() {
 }
 
 pub fn server_handshake_with_early_packet_loss<P: Peer>() {
-    let mut link = Link::<P>::server(build(Config::builder().flight_retries(8)));
+    let mut link = Link::<P>::server(build(
+        Config::builder()
+            .srtp_profiles(SrtpProfile::ALL)
+            .flight_retries(8),
+    ));
     link.to_peer = drop_first(3);
     link.connect_with_retransmits();
 }
@@ -523,7 +528,11 @@ pub fn server_handles_out_of_order<P: Peer>() {
 }
 
 pub fn server_recovers_from_corruption<P: Peer>() {
-    let mut link = Link::<P>::server(build(Config::builder().flight_retries(8)));
+    let mut link = Link::<P>::server(build(
+        Config::builder()
+            .srtp_profiles(SrtpProfile::ALL)
+            .flight_retries(8),
+    ));
     link.to_peer = corrupt_first();
     link.connect_with_retransmits();
 }
@@ -545,7 +554,9 @@ pub fn server_small_mtu<P: Peer>() {
 /// A single classical key share, which keeps the ClientHello in one datagram.
 /// WolfSSL doesn't answer a fragmented one.
 fn config() -> ConfigBuilder {
-    Config::builder().kx_groups(&[NamedGroup::X25519])
+    Config::builder()
+        .srtp_profiles(SrtpProfile::ALL)
+        .kx_groups(&[NamedGroup::X25519])
 }
 
 // =============================================================================

@@ -1310,7 +1310,7 @@ fn handshake_create_client_hello(
     });
 
     // 5. use_srtp extension
-    let srtp_profiles = engine.config().effective_srtp_profiles();
+    let srtp_profiles = engine.config().srtp_profiles();
     if !srtp_profiles.is_empty() {
         let srtp_start = ext_buf.len();
         let use_srtp = UseSrtpExtension::new(srtp_profiles.iter().copied(), []);

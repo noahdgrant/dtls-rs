@@ -35,7 +35,7 @@ fn dtls12_configured_srtp_order_and_allowlist() {
 
 #[test]
 #[cfg(feature = "rcgen")]
-fn dtls12_configured_srtp_default_server_behavior() {
+fn dtls12_configured_srtp_server_with_all_profiles() {
     let (client, _) = handshake_with_srtp(
         Dtls::new_12,
         Dtls::new_12,
@@ -43,7 +43,7 @@ fn dtls12_configured_srtp_default_server_behavior() {
             SrtpProfile::AEAD_AES_128_GCM,
             SrtpProfile::AES128_CM_SHA1_80,
         ]),
-        None,
+        Some(SrtpProfile::ALL),
         true,
     );
     assert_eq!(

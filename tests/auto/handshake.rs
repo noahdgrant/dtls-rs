@@ -49,7 +49,7 @@ fn auto_configured_srtp_server_order_and_allowlist() {
 }
 
 #[test]
-fn auto_configured_srtp_client_order_and_default_server_behavior() {
+fn auto_configured_srtp_client_order_and_server_with_all_profiles() {
     use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
 
     for client_profiles in [
@@ -64,7 +64,7 @@ fn auto_configured_srtp_client_order_and_default_server_behavior() {
             Dtls::new_auto,
             Dtls::new_13,
             Some(&client_profiles),
-            None,
+            Some(SrtpProfile::ALL),
             true,
         );
         assert_eq!(
@@ -78,7 +78,7 @@ fn auto_configured_srtp_client_order_and_default_server_behavior() {
             client_new,
             server_new,
             Some(&[AEAD_AES_128_GCM, AES128_CM_SHA1_80]),
-            None,
+            Some(SrtpProfile::ALL),
             true,
         );
         assert_eq!(
@@ -104,14 +104,18 @@ fn auto_disjoint_srtp_profiles_complete_without_srtp_keys() {
     }
 }
 
+/// RFC 5764, section 4.1. An empty list is as if nobody asked.
 #[test]
-fn empty_srtp_profiles_complete_without_srtp_keys() {
-    let disabled = Some(&[][..]);
+fn a_side_that_does_not_ask_for_srtp_has_no_keys_for_it() {
+    let all = Some(SrtpProfile::ALL);
     for (name, client_new, server_new) in SRTP_MODES {
-        for (offer, accept) in [(disabled, None), (None, disabled)] {
-            let (client, server) = handshake_with_srtp(client_new, server_new, offer, accept, true);
-            assert!(client.keying_material.is_none(), "{name}");
-            assert!(server.keying_material.is_none(), "{name}");
+        for nothing in [None, Some(&[][..])] {
+            for (offer, accept) in [(nothing, all), (all, nothing), (nothing, nothing)] {
+                let (client, server) =
+                    handshake_with_srtp(client_new, server_new, offer, accept, true);
+                assert!(client.keying_material.is_none(), "{name}");
+                assert!(server.keying_material.is_none(), "{name}");
+            }
         }
     }
 }

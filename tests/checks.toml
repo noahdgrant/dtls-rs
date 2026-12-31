@@ -638,7 +638,7 @@ tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
 
 [[check.places]]
 file = "src/config.rs"
-code = '!self.effective_srtp_profiles().contains(&profile)'
+code = '!self.srtp_profiles().contains(&profile)'
 broken = 'false'
 
 [[check]]
@@ -652,7 +652,7 @@ tests = [
 
 [[check.places]]
 file = "src/config.rs"
-code = 'present && self.effective_srtp_profiles().is_empty()'
+code = 'present && self.srtp_profiles().is_empty()'
 broken = 'false'
 
 [[check]]
@@ -10430,4 +10430,30 @@ tests = ["refusals::provider::a_public_key_that_is_not_one_is_refused"]
 [[check.places]]
 file = "src/crypto/aws_lc_rs/kx_group.rs"
 code = '!is_uncompressed(peer_pub)'
+broken = 'false'
+
+[[check]]
+name = "srtp-only-on-request"
+what = "There is SRTP without a request for it"
+rfc = "RFC 5764, section 4.1"
+tests = [
+  "refusals::dtls12::srtp::nobody_has_srtp_who_does_not_ask_for_it",
+  "auto::handshake::a_side_that_does_not_ask_for_srtp_has_no_keys_for_it",
+]
+
+[[check.places]]
+file = "src/config.rs"
+after = 'pub fn srtp_profiles(&self) -> &[SrtpProfile] {'
+code = '&self.srtp_profiles'
+broken = 'if self.srtp_profiles.is_empty() { SrtpProfile::ALL } else { &self.srtp_profiles }'
+
+[[check]]
+name = "12-srtp-one-record-of-data"
+what = "A datagram has several records of application data though a profile for SRTP was agreed on"
+rfc = "RFC 5764, section 4.1"
+tests = ["dtls12::data::with_srtp_each_record_of_data_has_its_own_datagram"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.has_srtp && content_type == ContentType::ApplicationData'
 broken = 'false'

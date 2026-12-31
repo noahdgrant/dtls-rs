@@ -120,7 +120,7 @@ pub struct Config {
     dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
     dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
     kx_groups: Vec<&'static dyn SupportedKxGroup>,
-    srtp_profiles: Option<Vec<SrtpProfile>>,
+    srtp_profiles: Vec<SrtpProfile>,
     psk: Option<Psk>,
     server_name: Option<String>,
     chain_algorithms: ChainAlgorithms,
@@ -151,7 +151,7 @@ impl Config {
             dtls12_cipher_suites: None,
             dtls13_cipher_suites: None,
             kx_groups: None,
-            srtp_profiles: None,
+            srtp_profiles: Vec::new(),
             psk: None,
             server_name: None,
             chain_algorithms: Ok(ChainAlgorithms::default()),
@@ -416,27 +416,21 @@ impl Config {
             })
     }
 
-    /// Explicitly configured SRTP profiles, in the supplied order.
-    ///
-    /// Returns `None` when the default list is used, or `Some(&[])` when
-    /// DTLS-SRTP is disabled.
-    pub fn srtp_profiles(&self) -> Option<&[SrtpProfile]> {
-        self.srtp_profiles.as_deref()
-    }
-
-    pub(crate) fn effective_srtp_profiles(&self) -> &[SrtpProfile] {
-        self.srtp_profiles().unwrap_or(SrtpProfile::ALL)
+    /// The SRTP profiles that the application asked for, in the supplied order. Without any there is no
+    /// DTLS-SRTP.
+    pub fn srtp_profiles(&self) -> &[SrtpProfile] {
+        &self.srtp_profiles
     }
 
     pub(crate) fn validate_use_srtp(&self, present: bool) -> Result<(), Error> {
-        if present && self.effective_srtp_profiles().is_empty() {
+        if present && self.srtp_profiles().is_empty() {
             return Err(SecurityError::UnexpectedUseSrtpExtension.into());
         }
         Ok(())
     }
 
     pub(crate) fn validate_srtp_profile(&self, profile: SrtpProfile) -> Result<(), Error> {
-        if !self.effective_srtp_profiles().contains(&profile) {
+        if !self.srtp_profiles().contains(&profile) {
             return Err(SecurityError::ServerSelectedDisallowedSrtpProfile(profile).into());
         }
         Ok(())
@@ -486,7 +480,7 @@ pub struct ConfigBuilder {
     dtls12_cipher_suites: Option<Vec<Dtls12CipherSuite>>,
     dtls13_cipher_suites: Option<Vec<Dtls13CipherSuite>>,
     kx_groups: Option<Vec<NamedGroup>>,
-    srtp_profiles: Option<Vec<SrtpProfile>>,
+    srtp_profiles: Vec<SrtpProfile>,
     psk: Option<Psk>,
     server_name: Option<String>,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
@@ -505,8 +499,8 @@ impl ConfigBuilder {
     /// do, nor does the first one of a client of both versions.
     ///
     /// A ClientHello that does not fit goes in fragments, and some servers take none of those. So there
-    /// should be room for it. The first one of a client of both versions takes a datagram of up to 184
-    /// bytes by default, 211 with a [server name](Self::with_server_name) of 18 bytes, and 436 with one of
+    /// should be room for it. The first one of a client of both versions takes a datagram of up to 171
+    /// bytes by default, 198 with a [server name](Self::with_server_name) of 18 bytes, and 423 with one of
     /// 243.
     pub fn mtu(mut self, mtu: usize) -> Self {
         self.mtu = mtu;
@@ -890,15 +884,20 @@ impl ConfigBuilder {
         self
     }
 
-    /// Replace the default SRTP profile list with the supplied list and order.
+    /// Ask for DTLS-SRTP, with these profiles in this order. [`SrtpProfile::ALL`] has all of them.
+    ///
+    /// Only for an application that sends RTP or RTCP (RFC 5764, section 4.1). Unless it calls this, neither
+    /// side sends `use_srtp`, and there is no [`Output::KeyingMaterial`](crate::Output::KeyingMaterial).
     ///
     /// Clients advertise this order; servers select their first shared profile
     /// in this order for both DTLS 1.2 and 1.3.
-    /// An empty list disables DTLS-SRTP.
+    /// An empty list is as if this was not called.
+    ///
+    /// Once a profile is agreed on, DTLS 1.2 sends each record of application data in a datagram of its own
+    /// (RFC 5764, section 4.1), of which [`max_queue_tx`](Self::max_queue_tx) can wait.
+    ///
     /// The list must contain no duplicates; otherwise
     /// [`Self::build`] returns [`ConfigError::InvalidSrtpProfiles`].
-    ///
-    /// When unset, [`SrtpProfile::ALL`] is used.
     ///
     /// ```
     /// use dtls::{Config, SrtpProfile};
@@ -915,7 +914,7 @@ impl ConfigBuilder {
     /// # Ok::<(), dtls::Error>(())
     /// ```
     pub fn srtp_profiles(mut self, profiles: &[SrtpProfile]) -> Self {
-        self.srtp_profiles = Some(profiles.to_vec());
+        self.srtp_profiles = profiles.to_vec();
         self
     }
 
@@ -1091,11 +1090,9 @@ impl ConfigBuilder {
         if self.flight_start_rto.is_zero() || self.flight_start_rto > MAX_TIMING_DURATION {
             return Err(ConfigError::InvalidFlightStartRto.into());
         }
-        if let Some(profiles) = &self.srtp_profiles {
-            let has_duplicates = (0..profiles.len()).any(|i| profiles[..i].contains(&profiles[i]));
-            if has_duplicates {
-                return Err(ConfigError::InvalidSrtpProfiles.into());
-            }
+        let profiles = &self.srtp_profiles;
+        if (0..profiles.len()).any(|i| profiles[..i].contains(&profiles[i])) {
+            return Err(ConfigError::InvalidSrtpProfiles.into());
         }
 
         // Before anything is moved out of the builder, as each way out after that has code of its own.

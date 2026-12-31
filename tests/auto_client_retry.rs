@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls::{Config, Dtls, DtlsCertificate, Output, certificate};
+use dtls::{Config, Dtls, DtlsCertificate, Output, SrtpProfile, certificate};
 
 const COOKIE: [u8; 20] = [0xC0; 20];
 const HRR_RANDOM: [u8; 32] = [
@@ -118,8 +118,8 @@ fn check_retry(
 ) {
     let builder = || Config::builder().mtu(1800);
     check_offer(new, dtls13, group, builder().build().expect("config"));
-    let disabled = builder().srtp_profiles(&[]).build().expect("config");
-    check_offer(new, dtls13, group, disabled);
+    let with_srtp = builder().srtp_profiles(SrtpProfile::ALL).build();
+    check_offer(new, dtls13, group, with_srtp.expect("config"));
 }
 
 fn check_offer(
@@ -129,7 +129,7 @@ fn check_offer(
     config: Config,
 ) {
     let now = Instant::now();
-    let expect_srtp = config.srtp_profiles() != Some(&[]);
+    let expect_srtp = !config.srtp_profiles().is_empty();
     let config = Arc::new(config);
     let cert = certificate::generate_self_signed_certificate().expect("certificate");
     let mut client = new(config, cert, now);

@@ -173,6 +173,7 @@ fn a_hello_has_room_for_every_extension() {
     ] {
         let ours = Config::builder()
             .kx_groups(&GROUPS)
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .with_server_name("server.example");
         let theirs = Config::builder()
             .use_server_cookie(true)

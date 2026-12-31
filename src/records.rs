@@ -585,6 +585,17 @@ pub fn split_first(datagram: &[u8]) -> Option<(&[u8], &[u8])> {
     Some(datagram.split_at(head.len))
 }
 
+/// Whether a datagram of DTLS 1.2 has a record of this type.
+pub fn has_record(mut datagram: &[u8], kind: ContentType) -> bool {
+    while let Some(head) = Head::read(datagram) {
+        if datagram[0] == kind.as_u8() {
+            return true;
+        }
+        datagram = &datagram[head.len..];
+    }
+    false
+}
+
 /// Add a header to `out`, of a record with `len` bytes behind it.
 pub fn push_header(
     kind: ContentType,

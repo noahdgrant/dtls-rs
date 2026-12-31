@@ -37,6 +37,7 @@ fn run_client_server_with_mtu(mtu: usize) -> (usize, usize) {
     // Initialize client
     let config = Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .mtu(mtu)
             .build()
             .expect("Failed to build config"),

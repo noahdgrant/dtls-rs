@@ -178,7 +178,9 @@ fn a_client_takes_exactly_one_srtp_profile() {
         let data = [with_len::<2>(&numbers(profiles)), vec![0]].concat();
         let extension = [&USE_SRTP.to_be_bytes()[..], &with_len::<2>(&data)].concat();
         let change = move |body: &mut Vec<u8>| *body = with_len::<2>(&extension);
-        client(honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), change))
+        let peer = honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), change);
+        let config = config().srtp_profiles(SrtpProfile::ALL);
+        Session::accept(peer, subject(config, true))
     };
     let session = select(&[7]);
     assert_eq!(session.subject.error, None);
@@ -198,7 +200,10 @@ fn neither_side_connects_without_the_keys_for_srtp() {
         *body = with_len::<2>(&[&USE_SRTP.to_be_bytes()[..], &data].concat());
     };
     for has_srtp in [true, false] {
-        let config = || config().with_crypto_provider(provider_without_srtp_keys());
+        let config = || {
+            let config = config().srtp_profiles(SrtpProfile::ALL);
+            config.with_crypto_provider(provider_without_srtp_keys())
+        };
         let peers = match has_srtp {
             true => [
                 honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), selected),
