@@ -10482,6 +10482,18 @@ code = 'shared_secret.raw_secret_bytes().as_slice()'
 broken = '{ let bytes = shared_secret.raw_secret_bytes().as_slice(); let zeros = bytes.iter().take_while(|byte| **byte == 0).count(); &bytes[zeros..] }'
 
 [[check]]
+name = "provider-shared-secret/p384"
+what = "A shared secret of P-384 loses the zeros at its start"
+rfc = "RFC 8422, section 5.10"
+tests = ["refusals::provider::the_shared_secret_is_that_of_openssl_with_all_its_bytes"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+after = 'EcdhKeyExchange::P384 { secret, .. } => {'
+code = 'shared_secret.raw_secret_bytes().as_slice()'
+broken = '{ let bytes = shared_secret.raw_secret_bytes().as_slice(); let zeros = bytes.iter().take_while(|byte| **byte == 0).count(); &bytes[zeros..] }'
+
+[[check]]
 name = "client-groups-order"
 what = "A client of DTLS 1.2 lists its groups in another order"
 rfc = "RFC 8422, section 5.1.1"
@@ -10503,3 +10515,15 @@ file = "src/auto.rs"
 after = '// 2. supported_groups (filtered by config)'
 code = 'config.kx_groups().map(|g| g.name()).collect()'
 broken = '{ let mut all: ArrayVec<NamedGroup, 5> = config.kx_groups().map(|g| g.name()).collect(); all.reverse(); all }'
+
+[[check]]
+name = "client-groups-order/after-verify-request"
+what = "So does a client of both versions that has got a HelloVerifyRequest"
+rfc = "RFC 8422, section 5.1.1"
+tests = ["refusals::dtls12::point_formats::a_client_lists_its_groups_in_the_order_of_its_config"]
+
+[[check.places]]
+file = "src/auto.rs"
+after = 'if advertised_hybrid {'
+code = 'Dtls12SupportedGroups { groups }'
+broken = '{ let mut groups: crate::types::NamedGroupVec = groups; groups.reverse(); Dtls12SupportedGroups { groups } }'

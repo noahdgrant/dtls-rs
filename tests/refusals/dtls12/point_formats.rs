@@ -136,6 +136,25 @@ fn a_client_lists_its_groups_in_the_order_of_its_config() {
             assert_connected(&mut session);
         }
     }
+
+    // After a HelloVerifyRequest a client of both versions leaves out what only DTLS 1.3 has.
+    const HYBRID: NamedGroup = NamedGroup::X25519MLKEM768;
+    let numbers = [P384, X25519, P256].map(|group| group.as_u16().to_be_bytes());
+    let expected = with_len::<2>(&numbers.concat());
+    for new in [Dtls::new_12, Dtls::new_auto] {
+        let now = Instant::now();
+        let groups = [P384, HYBRID, X25519, P256];
+        let config = Arc::new(config().kx_groups(&groups).build().expect("config"));
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let mut client = Subject::new(new(config, certificate, now), true, now);
+        client.take();
+        let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xff, 1, 7]);
+        client.give(&record(HANDSHAKE, 0, 0, &request));
+        let hello = client.take().concat();
+        let hello = Hello::parse(&hello[RECORD_HEADER + MESSAGE_HEADER..], true);
+        let listed = hello.extension(SUPPORTED_GROUPS).map(<[u8]>::to_vec);
+        assert_eq!(listed.as_ref(), Some(&expected));
+    }
 }
 
 /// RFC 8422, section 5.2: the server's list has the uncompressed format.
