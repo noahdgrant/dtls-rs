@@ -1003,7 +1003,7 @@ impl ConfigBuilder {
     ///
     /// In DTLS 1.3 self-signed certificates do not count, for either end. One is taken for self-signed if it has
     /// the same name for issuer and subject, a signature that its own type of key makes, and no
-    /// authorityKeyIdentifier of another key.
+    /// authorityKeyIdentifier of another key or certificate. One with extensions that cannot be read is not.
     ///
     /// The Brainpool curves are not known here. So a client of DTLS 1.3 holds back a chain with a certificate that
     /// one of its other certificates has signed with such a key, also if the server lists that signature.

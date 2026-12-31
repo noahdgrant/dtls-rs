@@ -56,13 +56,14 @@ pub fn check(
             let mut schemes = shown.signature.schemes(rule, issuer).into_iter();
             schemes.any(|one| listed.contains(&one.to_be_bytes()))
         };
-        // The issuer can be anywhere above, and an authority can have more than one key. Without any, the peer may
-        // know the issuer already.
+        // The issuer can be anywhere above, and an authority can have more than one key. Without any that makes such
+        // a signature, the peer may know the issuer already.
         let mut keys = (1..)
             .zip(above())
             .filter(|(other, _)| *other != position)
             .filter_map(|(_, other)| other.ok())
             .filter(|other| other.subject == shown.issuer)
+            .filter(|other| shown.signature.fits(other.key))
             .map(|other| other.key)
             .peekable();
         let is_listed = match keys.peek() {
@@ -279,13 +280,38 @@ impl<'a> Shown<'a> {
         let Some(mut authority) = authority else {
             return Some(true);
         };
-        // It has the identifier of the key, or the name and the number of the certificate, or both.
+        // It has the identifier of the key, or the issuer and the number of its certificate, or both.
         let key = authority.take_if(implicit(0));
-        authority.take_if(context(1));
+        let issuer = authority.take_if(context(1));
         let serial = authority.take_if(implicit(2));
-        let is_ours = key.is_none_or(|key| own == Some(key))
-            && serial.is_none_or(|serial| serial == self.serial);
-        authority.0.is_empty().then_some(is_ours)
+        if !authority.0.is_empty() {
+            return None;
+        }
+        let is_our_certificate = match (issuer, serial) {
+            (Some(names), Some(serial)) => self.is_issued_by(names)? && serial == self.serial,
+            (None, None) => true,
+            // One of them alone must not be there.
+            _ => return None,
+        };
+        Some(is_our_certificate && key.is_none_or(|key| own == Some(key)))
+    }
+
+    /// Whether these GeneralNames have the name of our issuer (RFC 5280, section 4.2.1.6). Two names are the same
+    /// here if all their bytes are.
+    fn is_issued_by(&self, names: &[u8]) -> Option<bool> {
+        let mut names = Der(names);
+        while !names.0.is_empty() {
+            // directoryName, and another kind of name
+            if let Some(name) = names.take_if(context(4)) {
+                if Der(name).take_if(SEQUENCE)? == self.issuer {
+                    return Some(true);
+                }
+            } else {
+                let tag = *names.0.first()?;
+                names.take_if(tag)?;
+            }
+        }
+        Some(false)
     }
 }
 
@@ -308,9 +334,9 @@ fn signature(algorithm: &[u8]) -> Result<Signature, Unreadable> {
         },
         [0x2B, 0x65, 0x70] => Signature::Ed25519,
         [0x2B, 0x65, 0x71] => Signature::Ed448,
-        // With SHA-1, and with SHA-2
+        // With SHA-1, and with SHA-2 or SHA-3
         [0x2A, 0x86, 0x48, 0xCE, 0x38, 4, 3] => Signature::Dsa,
-        [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, 1..=4] => Signature::Dsa,
+        [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, 1..=8] => Signature::Dsa,
         _ => Signature::Unknown,
     })
 }
@@ -451,11 +477,12 @@ mod tests {
         name(&[&RSA[..], &[last]].concat())
     }
 
-    fn ecdsa_sha2(last: u8) -> Vec<u8> {
+    fn ecdsa_with(last: u8) -> Vec<u8> {
         name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, last])
     }
 
-    fn dsa_sha2(last: u8) -> Vec<u8> {
+    /// With SHA-2 up to 4, and with SHA-3 up to 8
+    fn dsa_with(last: u8) -> Vec<u8> {
         name(&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, last])
     }
 
@@ -528,9 +555,9 @@ mod tests {
         let own = |hash: u8, len| pss(Some(&sha2(hash)), Some(&sha2(hash)), Some(len));
         for (algorithm, expected) in [
             (name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 1]), &[0x0203][..]),
-            (ecdsa_sha2(2), &[0x0403]),
-            (ecdsa_sha2(3), &[0x0503]),
-            (ecdsa_sha2(4), &[0x0603]),
+            (ecdsa_with(2), &[0x0403]),
+            (ecdsa_with(3), &[0x0503]),
+            (ecdsa_with(4), &[0x0603]),
             (rsa(5), &[0x0201]),
             (rsa(11), &[0x0401]),
             (rsa(12), &[0x0501]),
@@ -550,12 +577,13 @@ mod tests {
             // Those that must not be negotiated: MD5, SHA-224 and DSA
             (rsa(4), &[]),
             (rsa(14), &[]),
-            (ecdsa_sha2(1), &[]),
+            (ecdsa_with(1), &[]),
             (pss(Some(&sha2(4)), Some(&sha2(4)), Some(28)), &[]),
             (name(DSA_WITH_SHA1), &[]),
-            (dsa_sha2(2), &[]),
+            (dsa_with(2), &[]),
+            (dsa_with(8), &[]),
             // Names that nobody has
-            (ecdsa_sha2(5), &[]),
+            (ecdsa_with(5), &[]),
             (rsa(15), &[]),
             (name(&[1]), &[]),
         ] {
@@ -569,7 +597,7 @@ mod tests {
     fn in_dtls_13_the_value_goes_with_the_key_of_the_issuer() {
         let keys = [ec_key(P256), ec_key(P384), ec_key(P521), rsa(1), rsa(10)];
         let read = |key: &Vec<u8>| {
-            let der = certificate(b"root", b"issuer", &ecdsa_sha2(2), key);
+            let der = certificate(b"root", b"issuer", &ecdsa_with(2), key);
             Shown::read(&der).expect("a certificate").key
         };
         let keys = keys.each_ref().map(read);
@@ -579,7 +607,7 @@ mod tests {
             let value = 0x0303 + ((i as u16 + 1) << 8);
             for (j, key) in keys.into_iter().enumerate() {
                 let expected = if i == j { vec![value] } else { vec![] };
-                let algorithm = ecdsa_sha2(hash);
+                let algorithm = ecdsa_with(hash);
                 assert_eq!(wanted(Rule::Client13, &algorithm, Some(key)), expected);
                 // It has only the hash there.
                 assert_eq!(wanted(Rule::Dtls12, &algorithm, Some(key)), [value]);
@@ -612,17 +640,19 @@ mod tests {
             (pss(Some(&sha1), None, None), true, &rsa(1)),
             (rsa(4), true, &rsa(1)),
             (rsa(14), true, &rsa(1)),
-            (ecdsa_sha2(1), true, &ec_key(P384)),
+            (ecdsa_with(1), true, &ec_key(P384)),
             (pss(Some(&md5), Some(&md5), Some(16)), true, &rsa(1)),
             (pss(Some(&sha2(4)), Some(&sha2(4)), Some(28)), true, &rsa(1)),
             (name(DSA_WITH_SHA1), true, &dsa),
-            (dsa_sha2(2), true, &dsa),
+            (dsa_with(1), true, &dsa),
+            (dsa_with(5), true, &dsa),
+            (dsa_with(8), true, &dsa),
             (
                 pss(Some(&sha2(1)), Some(&sha2(1)), Some(32)),
                 false,
                 &rsa(1),
             ),
-            (ecdsa_sha2(2), false, &ec_key(P256)),
+            (ecdsa_with(2), false, &ec_key(P256)),
             (name(&[1]), false, &ec_key(P256)),
         ] {
             let der = certificate(b"issuer", b"subject", &algorithm, key);
@@ -644,9 +674,10 @@ mod tests {
         for algorithm in [
             rsa(4),
             rsa(14),
-            ecdsa_sha2(1),
+            ecdsa_with(1),
             name(DSA_WITH_SHA1),
-            dsa_sha2(2),
+            dsa_with(2),
+            dsa_with(8),
         ] {
             let der = certificate(b"issuer", b"subject", &algorithm, &ec_key(P256));
             for rule in [Rule::Dtls12, Rule::Client13, Rule::Server13] {
@@ -683,12 +714,12 @@ mod tests {
             (name(&[1]), &[]),
         ];
         let signatures = [
-            ecdsa_sha2(2),
+            ecdsa_with(2),
             rsa(11),
             pss(Some(&sha2(1)), Some(&sha2(1)), Some(32)),
             name(&[0x2B, 0x65, 0x70]),
             name(&[0x2B, 0x65, 0x71]),
-            dsa_sha2(2),
+            dsa_with(2),
             name(&[1]),
         ];
         for (key, fitting) in &keys {
@@ -708,14 +739,13 @@ mod tests {
         let own = extension(14, &element(OCTET_STRING, b"own key"));
         let authority = |parts: &[Vec<u8>]| extension(35, &element(SEQUENCE, &parts.concat()));
         let by_key = |id: &[u8]| element(implicit(0), id);
-        let by_number = |number| {
-            [
-                element(context(1), b"root"),
-                element(implicit(2), &[number]),
-            ]
-        };
-        let [issuer, first] = by_number(1);
-        let [_, second] = by_number(2);
+        let directory = |name: &[u8]| element(context(4), &element(SEQUENCE, name));
+        let names = |all: &[Vec<u8>]| element(context(1), &all.concat());
+        let issuer = names(&[directory(b"root")]);
+        let [first, second] = [1, 2].map(|number| element(implicit(2), &[number]));
+        let by_number = |issuer: &[u8]| extensions(&[authority(&[issuer.to_vec(), first.clone()])]);
+        // rfc822Name, which has no parts
+        let mail = element(implicit(1), b"root");
         let critical = [
             name(&[0x55, 0x1D, 19]),
             element(BOOLEAN, &[0xFF]),
@@ -766,8 +796,22 @@ mod tests {
             (
                 extensions(&[
                     own.clone(),
-                    authority(&[by_key(b"own key"), issuer, second]),
+                    authority(&[by_key(b"own key"), issuer.clone(), second]),
                 ]),
+                false,
+            ),
+            // The same number is another certificate if that has another issuer.
+            (by_number(&names(&[directory(b"other")])), false),
+            (by_number(&names(std::slice::from_ref(&mail))), false),
+            (by_number(&names(&[])), false),
+            (
+                by_number(&names(&[mail, directory(b"other"), directory(b"root")])),
+                true,
+            ),
+            // The two are there together or not at all.
+            (extensions(&[authority(&[issuer])]), false),
+            (
+                extensions(&[authority(std::slice::from_ref(&first))]),
                 false,
             ),
             // Those that cannot be read say nothing.
@@ -776,8 +820,10 @@ mod tests {
             (extensions(&[vec![7]]), false),
             (extensions(&[own.clone(), extension(35, &[])]), false),
             (extensions(&[own, authority(&[vec![7]])]), false),
+            (by_number(&names(&[vec![7]])), false),
+            (by_number(&names(&[element(context(4), &[7])])), false),
         ] {
-            let der = certificate_with(&rest, b"root", b"root", &ecdsa_sha2(2), &ec_key(P256));
+            let der = certificate_with(&rest, b"root", b"root", &ecdsa_with(2), &ec_key(P256));
             let shown = Shown::read(&der).expect("readable");
             assert_eq!(shown.is_self_signed(), expected, "{rest:x?}");
         }
@@ -786,7 +832,7 @@ mod tests {
     /// The certificate behind another is only that of its issuer if it has the name.
     #[test]
     fn a_certificate_of_somebody_else_says_nothing_of_the_issuer() {
-        let own = certificate(b"issuer", b"subject", &ecdsa_sha2(2), &ec_key(P256));
+        let own = certificate(b"issuer", b"subject", &ecdsa_with(2), &ec_key(P256));
         for (subject, expected) in [
             (
                 &b"issuer"[..],
@@ -794,7 +840,7 @@ mod tests {
             ),
             (b"another", Ok(())),
         ] {
-            let next = certificate(subject, subject, &ecdsa_sha2(3), &ec_key(P384));
+            let next = certificate(subject, subject, &ecdsa_with(3), &ec_key(P384));
             let config = Config::builder().intermediates([next]).build();
             let result = check(Rule::Client13, &own, &config.expect("config"), &[[4, 3]]);
             assert_eq!(result, expected);
@@ -840,8 +886,8 @@ mod tests {
 
     #[test]
     fn a_certificate_with_two_algorithms_is_not_read() {
-        let der = certificate(b"issuer", b"subject", &ecdsa_sha2(2), &ec_key(P256));
-        let algorithm = element(SEQUENCE, &ecdsa_sha2(2));
+        let der = certificate(b"issuer", b"subject", &ecdsa_with(2), &ec_key(P256));
+        let algorithm = element(SEQUENCE, &ecdsa_with(2));
         let is_here = |at: &usize| der[*at..].starts_with(&algorithm);
         let places: Vec<_> = (0..der.len()).filter(is_here).collect();
         assert_eq!(places.len(), 2);

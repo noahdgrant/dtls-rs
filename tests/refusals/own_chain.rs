@@ -253,6 +253,12 @@ fn cases() -> Vec<Case> {
         let chain = chain("two keys of an authority", certificates);
         case(chain, (&[P256, P384], None), Ok(()), Ok(()), Ok(()));
     }
+    // The root shown is not the one that has signed: its key makes no such signature.
+    let other_root = chain(
+        "the old root alone",
+        &[us.by(&next, sha256), rsa.by(&rsa, sha256)],
+    );
+    case(other_root, (&[P256], None), not_listed(1), Ok(()), Ok(()));
     let namesake = Party::with_rsa("us");
     let one = chain("an authority with our name", &[us.by(&namesake, sha1)]);
     case(one, (&[P256], None), refused(), refused(), refused());
@@ -480,6 +486,15 @@ fn a_chain_with_a_certificate_that_cannot_be_read_is_held_back() {
             client_of_13: unread,
             server_of_13: Ok(()),
         };
+        assert_client(&case);
+        assert_server(&case);
+
+        // What comes above it still counts.
+        let above = Party::with_curve("above", Nid::X9_62_PRIME256V1);
+        let mut case = case;
+        let with_sha1 = above.by(&us, MessageDigest::sha1());
+        case.chain.certificates.push(with_sha1);
+        case.server_of_13 = Err(CertificateError::ChainNotListedByPeer(2));
         assert_client(&case);
         assert_server(&case);
     }
