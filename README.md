@@ -32,6 +32,8 @@ The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 agai
 
 Peers made for the tests send wrong messages, which it has to refuse, and a script breaks each security check in turn to see that a test fails.
 
+[Conformance](CONFORMANCE.md) goes through the RFCs rule by rule, and says which we follow and which tests show it. RFC 6347 (DTLS 1.2) is there so far.
+
 ## What does not
 
 - Connection ID (RFC 9146), session resumption and renegotiation.

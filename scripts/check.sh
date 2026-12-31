@@ -21,6 +21,8 @@ aws_lc_rs_without_rustcrypto() {
 run cargo fmt --all --check
 # Breaking them takes longer: .github/workflows/break-checks.yml does that.
 run scripts/break-checks.py --applies
+# The tests that the pages of CONFORMANCE.md name are there, and the totals are right.
+run scripts/conformance.sh --check
 run cargo clippy --locked --all-targets -- -D warnings
 run cargo clippy --locked --all-targets --features cbc -- -D warnings
 # Without rcgen, and without a provider but the application's own.

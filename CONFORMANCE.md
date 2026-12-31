@@ -1,0 +1,34 @@
+# Conformance
+
+What this crate has of the rules of DTLS, one by one, and which tests show it. `scripts/conformance.sh` runs these tests, and only these, and prints a result for each rule.
+
+**This is our own claim.** Nobody else has checked it. It is about what is on `main`.
+
+Each text gets a page with a row for each of its rules, in the order of its sections. There is one so far, RFC 6347 (DTLS 1.2). The others for DTLS 1.2 follow: what it takes from RFC 5246 (TLS 1.2), the extensions of RFC 5746, 5764, 7627 and 8422, the profiles of RFC 7925 and 9325, and what updates these. DTLS 1.3 is experimental, and its pages come after those (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
+
+| Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
+|---|---|---|---|---|---|---|
+| [RFC 6347](conformance/rfc6347.md) | 67 | 44 | 14 | 4 | 5 | 1 |
+
+`scripts/check.sh` counts the rows, and fails with the right table when this one differs.
+
+## How to read the pages
+
+- A rule is what the text says with MUST, SHALL or REQUIRED, or in other words that plainly mean it. A SHOULD has a row only when we do not follow it, or not in full, and the row says "should". What is only allowed has none.
+- A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 6347, section 4.2"` runs the tests of a section with those below it, and `scripts/conformance.sh "RFC 6347, section 4.2.1-3"` those of one rule.
+- "For" is who has to follow it, a client, a server or both. "Both" with a yes means that both do.
+- **Yes**: the code follows it. **Partly**: it does so but for what the last column names. **No**: it does not. **Does not apply**: it is about something that we do not do, and need not. The last column says what.
+- The last column has the names of tests, and not all that there are. "No test" is what we have and no test shows. `grep -rn "fn <name>" src tests` finds one. When several tests have the same name, modules are in front of it, as in `dtls12::a_record_is_taken_once` in `tests/refusals/dtls12.rs`. `scripts/check.sh` fails when one of them is not there.
+- Most tests run against our own client or server, or a peer in `tests/peer` that is made for them. Those in files with the name of another library, such as `tests/interop_openssl.rs`, run against that. `scripts/conformance.sh` leaves them out, and says so, unless it has `--interop`.
+
+## Which build this is about
+
+The pages are about the crate with the features `std`, `rust-crypto` and `cbc`. The last two are off by default. Without `cbc` there is no cipher suite with CBC, and a rule about these has nothing to apply to.
+
+They are also about what the configuration has by default. Where a setting changes the answer, the row names it.
+
+DTLS is between two programs, and this crate is a part of one: it has no socket and no clock. What only the program that uses it can do does not apply, and the row says what is left to that program.
+
+## Where a text contradicts itself
+
+- **The version of a HelloVerifyRequest** (RFC 6347, section 4.2.1). A server should give it as DTLS 1.0, whatever version it will choose. A client uses it only to know how the message is written, and must not take it for the version of the server. But the same section also says that the server must give the version that its ServerHello will have, and that the client must check that the two are the same. Nobody can do both with DTLS 1.2. We go by the first, as it gives its reason: it is there so that nobody has to choose a version before the cookie. So rules 4.2.1-7 and 4.2.1-8 are a no.

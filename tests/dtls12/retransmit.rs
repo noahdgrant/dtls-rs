@@ -205,6 +205,47 @@ fn dtls12_client_hello_retransmits_using_advertised_deadlines() {
     );
 }
 
+/// RFC 6347, section 4.2.4: only the whole flight of the peer stops the timer of ours. A part of it, and a
+/// part of a message, leave it as it is.
+#[test]
+#[cfg(feature = "rcgen")]
+fn dtls12_a_part_of_a_flight_does_not_change_the_timer() {
+    let mut now = Instant::now();
+    let mut ends = [(); 2].map(|_| {
+        let certificate = dtls::certificate::generate_self_signed_certificate();
+        Dtls::new_12(
+            dtls12_config_with_mtu(200),
+            certificate.expect("certificate"),
+            now,
+        )
+    });
+    ends[0].set_active(true);
+    let mut timeouts = [None; 2];
+    let mut flights_in_parts = [0; 2];
+    for _ in 0..8 {
+        for from in [0, 1] {
+            ends[from].handle_timeout(now).expect("go on");
+            let sent = drain_outputs(&mut ends[from]);
+            timeouts[from] = sent.timeout;
+            let Some((last, parts)) = sent.packets.split_last() else {
+                continue;
+            };
+            let to = 1 - from;
+            for part in parts {
+                now += Duration::from_millis(5);
+                ends[to].handle_timeout(now).expect("time passes");
+                ends[to].handle_packet(part).expect("take a part");
+                let after = drain_outputs(&mut ends[to]);
+                assert!(after.packets.is_empty());
+                assert_eq!(after.timeout, timeouts[to]);
+            }
+            flights_in_parts[to] += usize::from(!parts.is_empty());
+            ends[to].handle_packet(last).expect("take the rest");
+        }
+    }
+    assert_eq!(flights_in_parts, [1, 1]);
+}
+
 #[test]
 #[cfg(feature = "rcgen")]
 fn dtls12_resends_each_flight_epoch_and_sequence_increase() {

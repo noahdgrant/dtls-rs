@@ -452,6 +452,37 @@ fn data_that_waited_goes_after_our_finished() {
     assert_eq!(protected, [(22, 0), (23, 1)]);
 }
 
+/// RFC 6347, section 4.1: each side has the Finished of the other before it sends data.
+#[test]
+fn no_data_goes_before_the_handshake_is_complete() {
+    const DATA: u8 = 23;
+    let now = Instant::now();
+    let mut ends = [(); 2].map(|_| {
+        let certificate = dtls::certificate::generate_self_signed_certificate();
+        Dtls::new_12(dtls12_config(), certificate.expect("certificate"), now)
+    });
+    ends[0].set_active(true);
+
+    let mut is_connected = [false; 2];
+    let mut came = [0; 2];
+    for _ in 0..8 {
+        for from in [0, 1] {
+            ends[from].handle_timeout(now).expect("go on");
+            ends[from].send_application_data(b"data").expect("wait");
+            let sent = drain_outputs(&mut ends[from]);
+            is_connected[from] |= sent.connected;
+            came[from] += sent.app_data.len();
+            let has_data = collect_headers(&sent.packets)
+                .iter()
+                .any(|r| r.ctype == DATA);
+            assert_eq!(has_data, is_connected[from], "end {from}");
+            deliver_packets(&sent.packets, &mut ends[1 - from]);
+        }
+    }
+    assert_eq!(is_connected, [true; 2]);
+    assert!(came.iter().all(|came| *came > 0));
+}
+
 /// What an application sends before the end of the handshake goes in its order, also if the queue has no
 /// room for all of it at once. So does what it sends after that, and the end.
 #[test]

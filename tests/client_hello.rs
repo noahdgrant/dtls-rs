@@ -809,6 +809,16 @@ fn number_and_cookie(hello: &[u8]) -> (u16, &[u8]) {
     (number, &hello[at..at + usize::from(hello[at - 1])])
 }
 
+/// RFC 6347, section 4.2.1
+#[test]
+fn the_cookie_of_the_first_hello_is_empty() {
+    let mut client = new_client(Instant::now());
+    let (first, _) = drain(&mut client);
+    assert_eq!(number_and_cookie(&first[0]), (0, &[][..]));
+    let (again, _) = after_timeout(&mut client);
+    assert_eq!(number_and_cookie(&again[0]), (0, &[][..]));
+}
+
 /// The datagrams that a client sends once its timer has run out, and when that is.
 fn after_timeout(client: &mut Dtls) -> (Vec<Vec<u8>>, dtls::Instant) {
     let when = match client.poll_output(&mut [0; 2048]) {
