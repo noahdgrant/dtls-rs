@@ -756,7 +756,7 @@ fn take_certificate(hs: Hs, types: SelectedTypes, client: &mut Client) -> Result
         && auth.peer_type().is_none()
         && let Err(refusal) = auth.take_server_choice(types)
     {
-        return Err(Failure::with_alert(refusal.alert, refusal.error));
+        return Err(refusal.error.into());
     }
     // Only now it is known which key signs for us.
     let crypto = client.engine.crypto_context();

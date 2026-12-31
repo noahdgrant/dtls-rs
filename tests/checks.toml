@@ -837,6 +837,18 @@ code = 'auth.verify_peer(certificates)'
 broken = 'match engine.is_client() { true => Ok::<_, crate::dtls12::auth::Refusal>(None), false => auth.verify_peer(certificates) }'
 
 [[check]]
+name = "12-client-verifier/closed"
+what = "The client forgets what the application called the server once the session is over"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["dtls12::credentials::a_client_knows_its_server_after_the_session"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'fn end(&mut self) {'
+code = 'State::Closed(Some(server))'
+broken = 'State::Closed(Some(server).filter(|_| false))'
+
+[[check]]
 name = "12-server-verifier"
 what = "The server goes by what the application says of the client"
 rfc = "RFC 5246, section 7.4.6"
