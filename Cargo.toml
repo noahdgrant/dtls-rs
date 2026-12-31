@@ -36,7 +36,7 @@ aws-lc-rs = ["dep:aws-lc-rs", "_crypto-common", "std"]
 # Pure Rust crypto provider
 rust-crypto = [
             "dep:aes-gcm", "dep:chacha20poly1305", "dep:p256",
-            "dep:p384", "dep:x25519-dalek", "dep:sha2", "dep:hmac", "dep:hkdf",
+            "dep:p384", "dep:x25519-dalek", "dep:sha2", "dep:hmac",
             "dep:ecdsa", "dep:ml-kem",
             "dep:ccm", "dep:aes",
             "_crypto-common"
@@ -84,7 +84,6 @@ p256 = { version = "0.14", default-features = false, features = ["arithmetic", "
 p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pkcs8", "alloc", "getrandom"], optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
 hmac = { version = "0.13", default-features = false, optional = true }
-hkdf = { version = "0.13", default-features = false, optional = true }
 ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "pkcs8", "alloc"], optional = true }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"], optional = true }
 ccm = { version = "0.6", default-features = false, optional = true }

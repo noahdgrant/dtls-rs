@@ -15,14 +15,13 @@ mod extensions;
 mod finished;
 mod handshake;
 mod hello_verify;
-mod id;
 mod named_group;
 mod server_hello;
 mod server_key_exchange;
-mod wrapped;
 
 use core::fmt;
 
+pub use crate::id::{Cookie, SessionId};
 use arrayvec::ArrayVec;
 pub use certificate::Certificate;
 pub use certificate_request::CertificateRequest;
@@ -41,7 +40,6 @@ pub use extensions::use_srtp::{SrtpProfileId, SrtpProfileVec};
 pub use finished::Finished;
 pub use handshake::{Form, Header, Message, MessageType, ServerHelloDone};
 pub use hello_verify::HelloVerifyRequest;
-pub use id::{Cookie, SessionId};
 pub use named_group::CurveType;
 
 // Re-export shared types for backwards compatibility
@@ -49,9 +47,9 @@ pub use crate::types::{
     CompressionMethod, ContentType, HashAlgorithm, NamedGroup, NamedGroupVec, ProtocolVersion,
     Random, SignatureAlgorithm,
 };
+pub use crate::wrapped::{Asn1Cert, DistinguishedName};
 pub use server_hello::ServerHello;
 pub use server_key_exchange::{EcdhParams, PskParams, ServerKeyExchange, ServerKeyExchangeParams};
-pub use wrapped::{Asn1Cert, DistinguishedName};
 
 use crate::crypto::CryptoProvider;
 use nom::IResult;
@@ -199,23 +197,6 @@ impl Dtls12CipherSuite {
             Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256,
             Dtls12CipherSuite::PSK_AES128_CCM_8,
         ]
-    }
-
-    /// Cipher suites compatible with a given certificate's signature algorithm.
-    pub fn compatible_with_certificate(
-        cert_type: SignatureAlgorithm,
-    ) -> &'static [Dtls12CipherSuite] {
-        match cert_type {
-            SignatureAlgorithm::ECDSA => &[
-                Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
-                Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
-                Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256,
-                Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8,
-                #[cfg(feature = "cbc")]
-                Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
-            ],
-            _ => panic!("Need either RSA or ECDSA certificate"),
-        }
     }
 
     fn need_encrypt_then_mac(&self) -> bool {

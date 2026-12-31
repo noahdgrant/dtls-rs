@@ -344,12 +344,6 @@ impl HashAlgorithm {
         self.0 > Self::SHA512.0
     }
 
-    /// Parse a `HashAlgorithm` from wire format.
-    pub fn parse(input: &[u8]) -> IResult<&[u8], HashAlgorithm> {
-        let (input, value) = be_u8(input)?;
-        Ok((input, HashAlgorithm::from_u8(value)))
-    }
-
     /// Returns the output length in bytes for this hash algorithm.
     pub const fn output_len(&self) -> usize {
         match *self {
@@ -425,12 +419,6 @@ impl SignatureAlgorithm {
     pub const fn is_unknown(&self) -> bool {
         self.0 > Self::ECDSA.0
     }
-
-    /// Parse a `SignatureAlgorithm` from network bytes.
-    pub fn parse(input: &[u8]) -> IResult<&[u8], SignatureAlgorithm> {
-        let (input, value) = be_u8(input)?;
-        Ok((input, SignatureAlgorithm::from_u8(value)))
-    }
 }
 
 impl fmt::Debug for SignatureAlgorithm {
@@ -483,12 +471,6 @@ impl ContentType {
     /// Returns true if this is not a known DTLS record content type.
     pub const fn is_unknown(&self) -> bool {
         !matches!(*self, Self(20..=23 | 26))
-    }
-
-    /// Parse a `ContentType` from wire format.
-    pub fn parse(input: &[u8]) -> IResult<&[u8], ContentType> {
-        let (input, byte) = be_u8(input)?;
-        Ok((input, Self::from_u8(byte)))
     }
 }
 
@@ -918,11 +900,6 @@ impl CompressionMethod {
     /// Returns true if this compression method is supported by this implementation.
     pub fn is_supported(&self) -> bool {
         Self::supported().contains(self)
-    }
-
-    /// All recognized compression methods (every non-`Unknown` variant).
-    pub const fn all() -> &'static [CompressionMethod; 2] {
-        &[CompressionMethod::Null, CompressionMethod::Deflate]
     }
 
     /// Supported compression methods.

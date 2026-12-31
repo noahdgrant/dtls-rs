@@ -53,16 +53,6 @@ impl CryptoProvider {
         })
     }
 
-    ///
-    /// Combines provider filtering with signature algorithm compatibility.
-    pub fn supported_cipher_suites_for_signature_algorithm(
-        &self,
-        sig_alg: SignatureAlgorithm,
-    ) -> impl Iterator<Item = &'static dyn SupportedDtls12CipherSuite> {
-        self.supported_cipher_suites()
-            .filter(move |cs| cs.suite().signature_algorithm() == Some(sig_alg))
-    }
-
     /// Check if provider supports ECDH-based cipher suites.
     ///
     /// Returns true if any supported cipher suite uses ECDH key exchange.
@@ -734,9 +724,7 @@ const SN_TEST_VECTORS: &[SnTestVector] = &[
 #[cfg(test)]
 #[cfg(feature = "aws-lc-rs")]
 mod tests_aws_lc_rs {
-    use super::*;
     use crate::crypto::aws_lc_rs;
-    use crate::dtls12::message::Dtls12CipherSuite;
 
     #[test]
     fn test_default_provider_validates() {
@@ -765,20 +753,6 @@ mod tests_aws_lc_rs {
         let provider = aws_lc_rs::default_provider();
         assert!(provider.has_ecdh());
     }
-
-    #[test]
-    fn test_supported_cipher_suites_for_signature_algorithm() {
-        let provider = aws_lc_rs::default_provider();
-        let ecdsa_suites: Vec<_> = provider
-            .supported_cipher_suites_for_signature_algorithm(SignatureAlgorithm::ECDSA)
-            .map(|cs| cs.suite())
-            .collect();
-
-        assert_eq!(ecdsa_suites.len(), 3);
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256));
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384));
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256));
-    }
 }
 
 #[cfg(test)]
@@ -786,7 +760,6 @@ mod tests_aws_lc_rs {
 mod tests_rust_crypto {
     use super::*;
     use crate::crypto::rust_crypto;
-    use crate::dtls12::message::Dtls12CipherSuite;
 
     #[test]
     fn test_default_provider_validates() {
@@ -833,20 +806,5 @@ mod tests_rust_crypto {
     fn test_default_provider_has_ecdh() {
         let provider = rust_crypto::default_provider();
         assert!(provider.has_ecdh());
-    }
-
-    #[test]
-    fn test_supported_cipher_suites_for_signature_algorithm() {
-        let provider = rust_crypto::default_provider();
-        let ecdsa_suites: Vec<_> = provider
-            .supported_cipher_suites_for_signature_algorithm(SignatureAlgorithm::ECDSA)
-            .map(|cs| cs.suite())
-            .collect();
-
-        assert_eq!(ecdsa_suites.len(), 4);
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256));
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384));
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_CHACHA20_POLY1305_SHA256));
-        assert!(ecdsa_suites.contains(&Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8));
     }
 }

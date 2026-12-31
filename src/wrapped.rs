@@ -1,3 +1,5 @@
+//! Certificates and names in a message, as ranges of it. Both versions have them.
+
 use core::ops::Range;
 use nom::Err;
 use nom::IResult;
@@ -28,15 +30,13 @@ macro_rules! wrapped_slice {
 
                 Ok((input, $name(start..end)))
             }
+
+            pub fn as_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+                &buf[self.0.clone()]
+            }
         }
     };
 }
 
 wrapped_slice!(Asn1Cert, be_u24, 0);
 wrapped_slice!(DistinguishedName, be_u16, 1);
-
-impl Asn1Cert {
-    pub fn as_slice<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
-        &buf[self.0.clone()]
-    }
-}

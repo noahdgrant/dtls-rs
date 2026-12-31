@@ -13,10 +13,10 @@ mod extension;
 mod extensions;
 mod finished;
 mod handshake;
-mod id;
 mod server_hello;
-mod wrapped;
 
+pub use crate::id::{Cookie, SessionId};
+pub use crate::wrapped::{Asn1Cert, DistinguishedName};
 pub use certificate::{Certificate, CertificateEntry};
 pub use certificate_request::CertificateRequest;
 pub use certificate_verify::CertificateVerify;
@@ -36,9 +36,7 @@ pub use extensions::supported_versions::{
 pub use extensions::use_srtp::{SrtpProfileId, UseSrtpExtension};
 pub use finished::Finished;
 pub use handshake::{Body, Handshake, KeyUpdateRequest, MessageType};
-pub use id::{Cookie, SessionId};
 pub use server_hello::{HRR_RANDOM, ServerHello};
-pub use wrapped::{Asn1Cert, DistinguishedName};
 
 // Re-export shared types
 pub use crate::types::{
