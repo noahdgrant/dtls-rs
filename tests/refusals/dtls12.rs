@@ -27,6 +27,7 @@ mod repeated;
 mod shared_secret;
 mod signatures;
 mod srtp;
+mod suites;
 mod unasked;
 
 const IDENTITY: &[u8] = b"device-01";
