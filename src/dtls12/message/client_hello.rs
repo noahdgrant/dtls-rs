@@ -369,6 +369,12 @@ impl ClientHello {
         parsed.has_curve && parsed.has_uncompressed == Some(false)
     }
 
+    /// Whether the client can read the points of our curves. One without ec_point_formats says nothing of it, and
+    /// takes any (RFC 8422, sections 4 and 5.1).
+    pub fn takes_uncompressed_points(&self) -> bool {
+        self.parsed_extensions.has_uncompressed != Some(false)
+    }
+
     pub fn signature_algorithms(&self) -> Option<&SignatureAndHashAlgorithmVec> {
         self.parsed_extensions.signature_algorithms.as_ref()
     }

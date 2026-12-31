@@ -642,10 +642,10 @@ impl AwaitHello {
             return Err(error.into());
         }
 
-        // Suites that do an ECDHE exchange are only usable with a group in common
+        // Suites that do an ECDHE exchange are only usable with a group and a point format in common
         // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
-        let has_common_group =
-            negotiate_named_group(server.engine.config(), ch.supported_groups()).is_ok();
+        let has_common_group = ch.takes_uncompressed_points()
+            && negotiate_named_group(server.engine.config(), ch.supported_groups()).is_ok();
 
         // Suites with a certificate or key are only usable with a type of it in common with the
         // client (RFC 7250, section 4.2). Otherwise one with a pre-shared key may still work.
