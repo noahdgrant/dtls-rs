@@ -374,6 +374,10 @@ pub enum CertificateError {
     /// This certificate of ours cannot be read, so nobody knows whether the client can check it. The number is
     /// as in [`ChainNotListedByPeer`](Self::ChainNotListedByPeer).
     OwnCertificateNotRead(usize),
+    /// The key usage of our certificate does not have digitalSignature, so its key must not sign the handshake.
+    KeyUsageForbidsSigning,
+    /// The key of our certificate, or our raw public key, is on a curve that the client does not list.
+    CurveNotListedByPeer,
 }
 
 /// Fine-grained reason for an [`Error::SecurityError`].
@@ -1103,6 +1107,12 @@ impl fmt::Display for CertificateError {
             ),
             Self::OwnCertificateNotRead(position) => {
                 write!(f, "certificate {position} of our chain cannot be read")
+            }
+            Self::KeyUsageForbidsSigning => {
+                write!(f, "the key usage of our certificate does not allow to sign")
+            }
+            Self::CurveNotListedByPeer => {
+                write!(f, "our key is on a curve that the client does not list")
             }
         }
     }

@@ -933,6 +933,12 @@ impl ConfigBuilder {
     /// post-quantum group and request its share if needed. If none is shared,
     /// they accept the first usable classical share in client order, or request
     /// their first mutually supported classical group when no share is usable.
+    ///
+    /// In DTLS 1.2 a client also says with this list which keys of a server it takes: the key of the certificate,
+    /// or the raw public key, has to be on one of these curves (RFC 8422, section 5.3). So a client that prefers
+    /// X25519 lists the curve of the server's key behind it. A server of dtls-rs shows no other key, and ends the
+    /// handshake with [`CertificateError::CurveNotListedByPeer`](crate::CertificateError::CurveNotListedByPeer) if
+    /// it has nothing else.
     pub fn kx_groups(mut self, groups: &[NamedGroup]) -> Self {
         self.kx_groups = Some(groups.to_vec());
         self

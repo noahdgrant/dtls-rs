@@ -269,10 +269,12 @@ impl Session {
 
     fn send_client_hello(&mut self, cookie: &[u8]) {
         let peer = &self.peer;
+        // The second one is for the key of the server.
+        let groups = [SECP256R1, SECP384R1].map(u16::to_be_bytes).concat();
         let extensions = peer.extensions(&[
             (EXTENDED_MASTER_SECRET, vec![]),
             (RENEGOTIATION_INFO, vec![0]),
-            (SUPPORTED_GROUPS, with_len::<2>(&SECP256R1.to_be_bytes())),
+            (SUPPORTED_GROUPS, with_len::<2>(&groups)),
             (SIGNATURE_ALGORITHMS, list(&peer.listed)),
         ]);
         let mut hello = peer.version.to_be_bytes().to_vec();

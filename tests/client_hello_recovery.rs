@@ -27,7 +27,7 @@ fn assert_client_hello_recovery(use_cookie: bool) {
     let config = Arc::new(
         Config::builder()
             .use_server_cookie(use_cookie)
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .build()
             .expect("config"),
     );

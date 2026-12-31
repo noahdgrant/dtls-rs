@@ -2,7 +2,7 @@
 //! sections 7.4.2 and 7.4.6, and RFC 8446, section 4.4.2).
 
 use crate::chain::is_obsolete;
-use crate::crypto::SignatureScheme;
+use crate::crypto::{NamedGroup, SignatureScheme};
 use crate::{CertificateError, Config};
 
 /// What a peer lists of the signatures that it can check, as it came.
@@ -77,6 +77,29 @@ pub fn check(
     Ok(())
 }
 
+/// Our certificate has to allow its key to sign (RFC 5246, sections 7.4.2 and 7.4.6, and RFC 8446, section
+/// 4.4.2.2). One that cannot be read says nothing of it.
+pub fn check_key_usage(certificate: &[u8]) -> Result<(), CertificateError> {
+    match Shown::read(certificate)
+        .ok()
+        .and_then(|shown| shown.can_sign())
+    {
+        Some(false) => Err(CertificateError::KeyUsageForbidsSigning),
+        _ => Ok(()),
+    }
+}
+
+/// The curve of the key in this certificate, if it is one that a client can list.
+pub fn curve_of_certificate(certificate: &[u8]) -> Option<NamedGroup> {
+    Shown::read(certificate).ok()?.key.curve()
+}
+
+/// The same for a raw public key, which is a SubjectPublicKeyInfo (RFC 7250, section 3).
+pub fn curve_of_public_key(public_key: &[u8]) -> Option<NamedGroup> {
+    let mut key = Der(Der(public_key).take_if(SEQUENCE)?);
+    self::key(key.take_if(SEQUENCE)?).ok()?.curve()
+}
+
 /// What is wrong with the DER of a certificate.
 #[derive(Debug, PartialEq, Eq)]
 struct Unreadable(&'static str);
@@ -118,6 +141,17 @@ enum Key {
     Ed448,
     Dsa,
     Other,
+}
+
+impl Key {
+    fn curve(self) -> Option<NamedGroup> {
+        match self {
+            Key::P256 => Some(NamedGroup::Secp256r1),
+            Key::P384 => Some(NamedGroup::Secp384r1),
+            Key::P521 => Some(NamedGroup::Secp521r1),
+            _ => None,
+        }
+    }
 }
 
 const MD5: u8 = 1;
@@ -257,29 +291,14 @@ impl<'a> Shown<'a> {
     /// Whether the authorityKeyIdentifier, if there is one, is for this certificate itself (RFC 5280, sections
     /// 4.2.1.1 and 4.2.1.2). `None` if the extensions cannot be read.
     fn names_itself(&self) -> Option<bool> {
-        let mut rest = Der(self.rest);
-        // issuerUniqueID and subjectUniqueID
-        rest.take_if(implicit(1));
-        rest.take_if(implicit(2));
-        if rest.0.is_empty() {
-            return Some(true);
-        }
-        let mut extensions = Der(Der(rest.take_if(context(3))?).take_if(SEQUENCE)?);
-        let (mut own, mut authority) = (None, None);
-        while !extensions.0.is_empty() {
-            let mut extension = Der(extensions.take_if(SEQUENCE)?);
-            let name = extension.take_if(OBJECT_IDENTIFIER)?;
-            extension.take_if(BOOLEAN);
-            let mut value = Der(extension.take_if(OCTET_STRING)?);
-            match *name {
-                [0x55, 0x1D, 14] => own = Some(value.take_if(OCTET_STRING)?),
-                [0x55, 0x1D, 35] => authority = Some(Der(value.take_if(SEQUENCE)?)),
-                _ => {}
-            }
-        }
-        let Some(mut authority) = authority else {
+        let own = match self.extension(14)? {
+            Some(mut value) => Some(value.take_if(OCTET_STRING)?),
+            None => None,
+        };
+        let Some(mut authority) = self.extension(35)? else {
             return Some(true);
         };
+        let mut authority = Der(authority.take_if(SEQUENCE)?);
         // It has the identifier of the key, or the issuer and the number of its certificate, or both.
         let key = authority.take_if(implicit(0));
         let issuer = authority.take_if(context(1));
@@ -294,6 +313,41 @@ impl<'a> Shown<'a> {
             _ => return None,
         };
         Some(is_our_certificate && key.is_none_or(|key| own == Some(key)))
+    }
+
+    /// Whether the key usage, if it is there, has digitalSignature, which is its first bit (RFC 5280, section
+    /// 4.2.1.3). `None` if it cannot be read.
+    fn can_sign(&self) -> Option<bool> {
+        let Some(mut usage) = self.extension(15)? else {
+            return Some(true);
+        };
+        // The number of bits that do not count comes first.
+        let (_, bits) = usage.take_if(BIT_STRING)?.split_first()?;
+        Some(bits.first().is_some_and(|first| first & 0x80 != 0))
+    }
+
+    /// The value of the extension with this number behind id-ce (RFC 5280, section 4.2.1), if it is there. `None`
+    /// if the extensions cannot be read.
+    fn extension(&self, number: u8) -> Option<Option<Der<'a>>> {
+        let mut rest = Der(self.rest);
+        // issuerUniqueID and subjectUniqueID
+        rest.take_if(implicit(1));
+        rest.take_if(implicit(2));
+        if rest.0.is_empty() {
+            return Some(None);
+        }
+        let mut extensions = Der(Der(rest.take_if(context(3))?).take_if(SEQUENCE)?);
+        let mut found = None;
+        while !extensions.0.is_empty() {
+            let mut extension = Der(extensions.take_if(SEQUENCE)?);
+            let name = extension.take_if(OBJECT_IDENTIFIER)?;
+            extension.take_if(BOOLEAN);
+            let value = Der(extension.take_if(OCTET_STRING)?);
+            if *name == [0x55, 0x1D, number] {
+                found = Some(value);
+            }
+        }
+        Some(found)
     }
 
     /// Whether these GeneralNames have the name of our issuer (RFC 5280, section 4.2.1.6). Two names are the same

@@ -62,7 +62,7 @@ impl Version {
 fn config() -> Arc<Config> {
     Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .handshake_timeout(BUDGET)
             .flight_start_rto(LONG_RTO)
@@ -211,7 +211,7 @@ fn rejected_extensions_and_corrected_hello_share_original_deadline() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)
             .handshake_timeout(BUDGET)
@@ -324,7 +324,7 @@ fn handshake_completes_after_rejected_client_hello() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)
             .handshake_timeout(BUDGET)
@@ -373,7 +373,7 @@ fn rejected_later_fragments_keep_first_reception_deadline() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)
             .max_queue_rx(50)
@@ -430,7 +430,7 @@ fn later_message_rejection_does_not_undo_accepted_client_hello() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)
             .handshake_timeout(BUDGET)
@@ -546,7 +546,7 @@ fn too_small_retry_output_does_not_start_or_exhaust_flight_timers() {
                 .dangerously_set_rng_seed(42)
                 .use_server_cookie(false)
                 // Without a share of its group a server asks for another hello, which no timer repeats.
-                .kx_groups(&[NamedGroup::X25519])
+                .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
                 .handshake_timeout(Duration::from_secs(10))
                 .flight_start_rto(initial_rto)
                 .flight_retries(1)
@@ -632,7 +632,7 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
                         .dangerously_set_rng_seed(42)
                         .use_server_cookie(false)
                         // Without a share of its group a server asks for another hello, which no timer repeats.
-                        .kx_groups(&[NamedGroup::X25519])
+                        .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
                         .handshake_timeout(Duration::from_secs(3600))
                         .flight_start_rto(initial_rto)
                         .flight_retries(retries)
@@ -721,7 +721,7 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
         for (retries, timed_retries) in [(0, 0), (1, 0), (2, 0), (2, 1)] {
             let config = Arc::new(
                 Config::builder()
-                    .kx_groups(&[NamedGroup::X25519])
+                    .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
                     .dangerously_set_rng_seed(42)
                     .use_server_cookie(use_cookie)
                     .flight_start_rto(initial_rto)
@@ -969,7 +969,7 @@ fn delayed_auto_client_without_cookie_keeps_deadline_while_waiting_for_server_fl
                 .dangerously_set_rng_seed(42)
                 .use_server_cookie(false)
                 .mtu(128)
-                .kx_groups(&[NamedGroup::X25519])
+                .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
                 .max_queue_tx(30)
                 .build()
                 .expect("fragmented server flight"),
@@ -1036,7 +1036,7 @@ fn auto_handoff_preserves_outstanding_flight_retries() {
                 Config::builder()
                     .use_server_cookie(false)
                     .mtu(128)
-                    .kx_groups(&[NamedGroup::X25519])
+                    .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
                     .max_queue_tx(30)
                     .build()
                     .expect("fragmented server config"),
@@ -1097,7 +1097,7 @@ fn first_client_fragment_starts_deadline_and_later_emissions_do_not_refresh_it()
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .mtu(64)
             .handshake_timeout(BUDGET)
@@ -1143,7 +1143,7 @@ fn server_fragments_duplicates_and_auto_fallback_preserve_first_reception() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .mtu(64)
             .max_queue_tx(100)

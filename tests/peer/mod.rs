@@ -66,6 +66,7 @@ pub const SIGNATURE_ALGORITHMS_CERT: u16 = 50;
 pub const RENEGOTIATION_INFO: u16 = 0xff01;
 
 pub const SECP256R1: u16 = 23;
+pub const SECP384R1: u16 = 24;
 pub const ECDSA_SECP256R1_SHA256: u16 = 0x0403;
 pub const ECDSA_SECP384R1_SHA384: u16 = 0x0503;
 
