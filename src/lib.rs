@@ -416,6 +416,10 @@ mod reassembly;
 mod records;
 mod transcript;
 
+// Parts of messages that both versions have
+mod id;
+mod wrapped;
+
 mod rng;
 pub(crate) use rng::SeededRng;
 
@@ -483,8 +487,7 @@ fn is_dtls12_psk_only(config: &Config) -> bool {
 /// fragment_offset + fragment_length + body). Returns `None` for any
 /// other content type, message type, or malformed framing.
 ///
-/// Shared by [`looks_like_client_hello`] (structural check only) and
-/// [`client_hello_wants_psk`] (which inspects cipher suites further).
+/// [`client_hello_wants_psk`] inspects the cipher suites further.
 fn client_hello_handshake(packet: &[u8]) -> Option<&[u8]> {
     // DTLS record header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2) = 13
     if packet.len() < 13 || packet[0] != 0x16 {
@@ -499,64 +502,6 @@ fn client_hello_handshake(packet: &[u8]) -> Option<&[u8]> {
         return None;
     }
     Some(record_body)
-}
-
-/// Lightweight structural test helper: does this packet look like a ClientHello?
-///
-/// In addition to the record/handshake header check from
-/// [`client_hello_handshake`], this validates wire-format integrity of
-/// the handshake header (fragment fits inside the declared total length;
-/// fragment bytes actually present in the record) and, for an
-/// unfragmented CH, requires the declared length to be at least the
-/// minimum a real DTLS 1.2 ClientHello can carry. A header-only fake
-/// or a CH whose declared length cannot fit a valid 1.2 body fails the
-/// check.
-#[cfg(all(
-    test,
-    feature = "rcgen",
-    any(feature = "aws-lc-rs", feature = "rust-crypto")
-))]
-fn looks_like_client_hello(packet: &[u8]) -> bool {
-    let Some(record_body) = client_hello_handshake(packet) else {
-        return false;
-    };
-
-    // Handshake header (12 bytes already validated to be present):
-    //   msg_type(1) + length(3) + message_seq(2) + fragment_offset(3) + fragment_length(3)
-    let length = ((record_body[1] as usize) << 16)
-        | ((record_body[2] as usize) << 8)
-        | record_body[3] as usize;
-    let frag_off = ((record_body[6] as usize) << 16)
-        | ((record_body[7] as usize) << 8)
-        | record_body[8] as usize;
-    let frag_len = ((record_body[9] as usize) << 16)
-        | ((record_body[10] as usize) << 8)
-        | record_body[11] as usize;
-
-    // A non-first fragment alone is not enough to prove that the packet
-    // carries the start of a ClientHello body.
-    if frag_off != 0 {
-        return false;
-    }
-
-    // Fragment must lie within the declared total CH length, and the
-    // declared fragment bytes must actually be present in the record.
-    if frag_len > length {
-        return false;
-    }
-    if 12usize.saturating_add(frag_len) > record_body.len() {
-        return false;
-    }
-
-    // Minimum DTLS 1.2 ClientHello body:
-    //   version(2) + random(32) + sid_len(1) + cookie_len(1) +
-    //   cipher_suites_len(2) + compression_methods_len(1) +
-    //   compression_method(1) = 40 bytes (with empty sid/cookie/suites).
-    // Use 41 to also require a single byte for at least one cipher suite
-    // half — anything below this cannot be a real CH.
-    const MIN_CH_BODY: usize = 41;
-    let is_unfragmented = frag_len == length;
-    !(is_unfragmented && length < MIN_CH_BODY)
 }
 
 /// Peek at a buffered DTLS 1.2 ClientHello to decide whether the auto-sense
@@ -1666,24 +1611,6 @@ mod test {
         hs
     }
 
-    /// Minimum-shape DTLS 1.2 ClientHello body (41 bytes):
-    /// version(2) + random(32) + sid_len=0(1) + cookie_len=0(1) +
-    /// suites_len=2(2) + 2 bytes of suite + comp_len=1(1) + null comp(1)
-    /// = 42. We use 41 to match the gate's lower bound; an extra byte is
-    /// fine. Returns a fixed valid-shape body for use in unit tests.
-    fn min_ch_body() -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(&[0xFE, 0xFD]); // version
-        body.extend_from_slice(&[0u8; 32]); // random
-        body.push(0); // session_id_length = 0
-        body.push(0); // cookie_length = 0
-        body.extend_from_slice(&[0x00, 0x02]); // cipher_suites_length = 2
-        body.extend_from_slice(&[0xC0, 0x2B]); // one suite (ECDHE_ECDSA_AES128_GCM)
-        body.push(1); // compression_methods_length = 1
-        body.push(0); // null compression
-        body
-    }
-
     fn dtls13_ch_body_with_extensions(extensions: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0xFE, 0xFD]); // legacy_version
@@ -1715,125 +1642,9 @@ mod test {
         body
     }
 
-    #[test]
-    fn looks_like_client_hello_accepts_minimum_shape_ch() {
-        let body = min_ch_body();
-        let len = body.len() as u32;
-        let hs = make_handshake(0x01, len, 0, len, &body);
-        let pkt = make_record(0x16, &hs);
-        assert!(looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_non_handshake_record() {
-        let body = min_ch_body();
-        let len = body.len() as u32;
-        let hs = make_handshake(0x01, len, 0, len, &body);
-        let pkt = make_record(0x17, &hs); // ApplicationData
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_other_handshake_msg_types() {
-        // ServerHello, HelloVerifyRequest, Finished, etc.
-        let body = min_ch_body();
-        let len = body.len() as u32;
-        for msg_type in [0x02, 0x03, 0x04, 0x0B, 0x0E, 0x14] {
-            let hs = make_handshake(msg_type, len, 0, len, &body);
-            let pkt = make_record(0x16, &hs);
-            assert!(
-                !looks_like_client_hello(&pkt),
-                "msg_type {:#x} should not look like a CH",
-                msg_type
-            );
-        }
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_truncated_packets() {
-        assert!(!looks_like_client_hello(&[]));
-        assert!(!looks_like_client_hello(&[0x16; 12])); // too short for record header
-        // Record header claims body length 100 but no body bytes follow.
-        let mut pkt = vec![0x16, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0];
-        pkt.extend_from_slice(&100u16.to_be_bytes());
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_short_handshake_body() {
-        // Valid record header but handshake body too short (< 12 bytes).
-        let pkt = make_record(0x16, &[0x01, 0x00, 0x00]);
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_header_only_ch() {
-        // Handshake header with msg_type=ClientHello but length=0 and no body.
-        // Pre-tightening this passed; it must now be rejected.
-        let hs = make_handshake(0x01, 0, 0, 0, &[]);
-        let pkt = make_record(0x16, &hs);
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_undersized_unfragmented_ch() {
-        // Unfragmented CH (frag_off=0, frag_len=length) but length=20 — way
-        // below the 41-byte minimum a real DTLS 1.2 CH can have.
-        let body = vec![0xAA; 20];
-        let hs = make_handshake(0x01, 20, 0, 20, &body);
-        let pkt = make_record(0x16, &hs);
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_inconsistent_fragment_overflow() {
-        // fragment_offset + fragment_length > length — wire-format
-        // contradiction; the fragment claims to extend past the total CH.
-        let body = min_ch_body();
-        let hs = make_handshake(0x01, 50, 0, 100, &body);
-        let pkt = make_record(0x16, &hs);
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_missing_fragment_bytes() {
-        // fragment_length declares 200 bytes of body but only ~40 are
-        // present in the record. The fragment's bytes are not actually
-        // there.
-        let body = min_ch_body();
-        let hs = make_handshake(0x01, 200, 0, 200, &body);
-        let pkt = make_record(0x16, &hs);
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_accepts_first_fragment_of_fragmented_ch() {
-        // frag_off=0, frag_len=20, length=200 — first fragment of a
-        // larger CH. The minimum-body check only applies to unfragmented
-        // CHs, so this must pass even though length<41 wouldn't apply
-        // here either.
-        let body = vec![0xAA; 20];
-        let hs = make_handshake(0x01, 200, 0, 20, &body);
-        let pkt = make_record(0x16, &hs);
-        assert!(looks_like_client_hello(&pkt));
-    }
-
-    #[test]
-    fn looks_like_client_hello_rejects_non_first_fragment() {
-        // frag_off > 0: a non-first fragment arriving alone could be a
-        // spoofed packet aimed at forcing a downgrade. Real fragmented
-        // CHs always include a frag_off=0 fragment, and the clean
-        // Dtls12Fallback path (gated by supported_versions, not by this
-        // check) handles fully reassembled fragmented 1.2 CHs.
-        let body = vec![0xBB; 20];
-        let hs = make_handshake(0x01, 200, 20, 20, &body);
-        let pkt = make_record(0x16, &hs);
-        assert!(!looks_like_client_hello(&pkt));
-    }
-
     /// CH-shaped body whose `cipher_suites_length` exceeds the bytes that
-    /// follow it. The structural gate accepts this as ClientHello-shaped, but
-    /// the parser must reject it without forcing auto-sense fallback.
+    /// follow it. The parser must reject it
+    /// without forcing auto-sense fallback.
     fn ch_shaped_malformed_body() -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&[0xFE, 0xFD]); // version
@@ -1853,10 +1664,6 @@ mod test {
         let len = body.len() as u32;
         let hs = make_handshake(0x01, len, 0, len, &body);
         let pkt = make_record(0x16, &hs);
-        assert!(
-            looks_like_client_hello(&pkt),
-            "fixture must pass the structural gate"
-        );
 
         let mut dtls = new_instance_auto();
         dtls.handle_packet(&pkt)

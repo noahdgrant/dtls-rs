@@ -597,7 +597,6 @@ dependencies = [
  "ecdsa",
  "env_logger",
  "foreign-types",
- "hkdf",
  "hmac",
  "libc",
  "log",

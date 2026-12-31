@@ -1,5 +1,5 @@
+use super::Cookie;
 use super::ProtocolVersion;
-use super::id::Cookie;
 use crate::buffer::Buf;
 use nom::IResult;
 use nom::error::{Error, ErrorKind};

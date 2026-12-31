@@ -104,10 +104,6 @@ pub enum UnexpectedMessageError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvalidStateError {
-    /// A cipher suite was required but not available.
-    NoCipherSuite,
-    /// The client random was required but not available.
-    NoClientRandom,
     /// The handshake key schedule was used before a shared secret existed.
     NoSharedSecretForHandshakeKeyDerivation,
     /// The server handshake traffic secret was required but not available.
@@ -326,46 +322,8 @@ pub enum CryptoOperation {
     FillRandom,
     /// Compute an HMAC.
     ComputeHmac,
-    /// Run the TLS 1.2 PRF.
-    Prf,
-    /// Run HKDF-Extract.
-    HkdfExtract,
-    /// Run HKDF-Expand.
-    HkdfExpand,
-    /// Run TLS HKDF-Expand-Label.
-    HkdfExpandLabel,
-    /// Derive a DTLS 1.3 early secret.
-    DeriveEarlySecret,
-    /// Derive a DTLS 1.3 derived secret.
-    DeriveDerivedSecret,
-    /// Derive a DTLS 1.3 handshake secret.
-    DeriveHandshakeSecret,
-    /// Derive a DTLS 1.3 traffic secret.
-    DeriveTrafficSecret,
-    /// Derive a DTLS 1.3 master secret.
-    DeriveMasterSecret,
-    /// Derive a DTLS 1.3 exporter master secret.
-    DeriveExporterMasterSecret,
-    /// Derive a DTLS 1.3 next-generation traffic secret.
-    DeriveNextTrafficSecret,
-    /// Derive an AEAD key.
-    DeriveKey,
-    /// Derive an AEAD IV.
-    DeriveIv,
-    /// Derive a record sequence-number encryption key.
-    DeriveSequenceNumberKey,
-    /// Derive a Finished-message key.
-    DeriveFinishedKey,
-    /// Compute Finished verify data.
-    ComputeVerifyData,
-    /// Verify Finished verify data.
-    VerifyData,
-    /// Compute a PSK pre-master secret.
-    ComputePskPreMasterSecret,
     /// Compute a DTLS cookie.
     ComputeCookie,
-    /// Extract SRTP keying material.
-    ExtractSrtpKeyingMaterial,
     /// Encode a key.
     EncodeKey,
     /// Decode a key.
@@ -910,8 +868,6 @@ impl fmt::Display for UnexpectedMessageError {
 impl fmt::Display for InvalidStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoCipherSuite => write!(f, "no cipher suite"),
-            Self::NoClientRandom => write!(f, "no client random"),
             Self::NoSharedSecretForHandshakeKeyDerivation => {
                 write!(f, "no shared secret for handshake key derivation")
             }
@@ -1095,26 +1051,7 @@ impl fmt::Display for CryptoOperation {
             Self::ComputePublicKey => "public key computation",
             Self::FillRandom => "random generation",
             Self::ComputeHmac => "HMAC computation",
-            Self::Prf => "PRF",
-            Self::HkdfExtract => "HKDF extract",
-            Self::HkdfExpand => "HKDF expand",
-            Self::HkdfExpandLabel => "HKDF expand label",
-            Self::DeriveEarlySecret => "early secret derivation",
-            Self::DeriveDerivedSecret => "derived secret derivation",
-            Self::DeriveHandshakeSecret => "handshake secret derivation",
-            Self::DeriveTrafficSecret => "traffic secret derivation",
-            Self::DeriveMasterSecret => "master secret derivation",
-            Self::DeriveExporterMasterSecret => "exporter master secret derivation",
-            Self::DeriveNextTrafficSecret => "next traffic secret derivation",
-            Self::DeriveKey => "key derivation",
-            Self::DeriveIv => "IV derivation",
-            Self::DeriveSequenceNumberKey => "sequence number key derivation",
-            Self::DeriveFinishedKey => "Finished key derivation",
-            Self::ComputeVerifyData => "verify data computation",
-            Self::VerifyData => "verify data verification",
-            Self::ComputePskPreMasterSecret => "PSK pre-master secret computation",
             Self::ComputeCookie => "cookie computation",
-            Self::ExtractSrtpKeyingMaterial => "SRTP keying material extraction",
             Self::EncodeKey => "key encoding",
             Self::DecodeKey => "key decoding",
         };

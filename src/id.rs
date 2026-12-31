@@ -1,3 +1,5 @@
+//! Values of the hellos that begin with their length, in one byte. Both versions have them.
+
 use core::fmt;
 use core::ops::Deref;
 use nom::bytes::complete::take;
@@ -5,7 +7,8 @@ use nom::error::{Error, ErrorKind};
 use nom::number::complete::be_u8;
 use nom::{Err, IResult};
 
-pub struct InvalidLength(&'static str, IdType, usize);
+/// The name of the ID, the least and the most bytes that it can have, and how many there are.
+pub struct InvalidLength(&'static str, usize, usize, usize);
 
 impl fmt::Debug for InvalidLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -17,26 +20,12 @@ impl core::error::Error for InvalidLength {}
 
 impl fmt::Display for InvalidLength {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.1 {
-            IdType::Fixed(len) => write!(
-                f,
-                "Incorrect fixed ID ({}) length: {} should be {}",
-                self.0, self.2, len
-            ),
-            IdType::Variable(min, max) => write!(
-                f,
-                "Incorrect variable ID ({}) length: {} <= {} <= {}",
-                self.0, min, self.2, max,
-            ),
-        }
+        let Self(name, min, max, len) = self;
+        write!(
+            f,
+            "Incorrect variable ID ({name}) length: {min} <= {len} <= {max}"
+        )
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum IdType {
-    #[allow(unused)]
-    Fixed(usize),
-    Variable(usize, usize),
 }
 
 macro_rules! var_array {
@@ -48,11 +37,7 @@ macro_rules! var_array {
             pub fn try_new(data: &[u8]) -> Result<Self, InvalidLength> {
                 #[allow(unused_comparisons)]
                 if data.len() < $min || data.len() > $max {
-                    return Err(InvalidLength(
-                        stringify!($name),
-                        IdType::Variable($min, $max),
-                        data.len(),
-                    ));
+                    return Err(InvalidLength(stringify!($name), $min, $max, data.len()));
                 }
                 let mut array = [0; $max];
                 array[..data.len()].copy_from_slice(data);
