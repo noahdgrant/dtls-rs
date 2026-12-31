@@ -792,8 +792,8 @@ fn dtls12_handshake_client_certificate_auth() {
 #[test]
 #[cfg(all(feature = "rcgen", feature = "aws-lc-rs"))]
 fn dtls12_handshake_secp384r1_key_exchange() {
-    //! Configure to use only P-384 for key exchange, complete the handshake,
-    //! and verify both sides reach connected.
+    //! The server has only P-384 for the key exchange. The client also lists P-256, for the
+    //! certificate. Complete the handshake, and verify both sides reach connected.
 
     use dtls::certificate::generate_self_signed_certificate;
     use dtls::crypto::aws_lc_rs;
@@ -821,9 +821,17 @@ fn dtls12_handshake_secp384r1_key_exchange() {
             .expect("Failed to build config with P-384 only"),
     );
 
+    let client_config = Arc::new(
+        Config::builder()
+            .with_crypto_provider(aws_lc_rs::default_provider())
+            .kx_groups(&[dtls::NamedGroup::Secp384r1, dtls::NamedGroup::Secp256r1])
+            .build()
+            .expect("Failed to build config with P-384 and P-256"),
+    );
+
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(client_config, client_cert, now);
     client.set_active(true);
 
     let mut server = Dtls::new_12(config, server_cert, now);
