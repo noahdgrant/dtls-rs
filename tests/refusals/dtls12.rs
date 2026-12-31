@@ -969,6 +969,28 @@ fn a_client_refuses_what_it_did_not_offer() {
     assert_refused_for(&session, CryptoError::SignatureAlgorithmNotOfferedByClient);
 }
 
+/// RFC 5246, sections 7.4.1.2 and 7.4.1.3. The first 4 bytes are the time, so they can come again.
+#[test]
+fn each_random_is_a_new_one() {
+    let mut seen = Vec::new();
+    for (start, is_client) in [(client as fn(_) -> _, true), (server, false)] {
+        for _ in 0..2 {
+            let session: Session = start(honest());
+            assert!(session.subject.connected);
+            let first = &session.transcript[..];
+            let len = usize::from(u16::from_be_bytes([first[2], first[3]]));
+            let second = &first[MESSAGE_HEADER + len..];
+            assert_eq!((first[0], second[0]), (CLIENT_HELLO, SERVER_HELLO));
+            // It comes after the version.
+            let [first, second] = [first, second].map(|m| m[MESSAGE_HEADER + 6..][..28].to_vec());
+            assert_ne!(first, second);
+            let ours = if is_client { first } else { second };
+            assert!(!seen.contains(&ours));
+            seen.push(ours);
+        }
+    }
+}
+
 #[test]
 fn a_client_refuses_a_cipher_suite_for_what_it_does_not_have() {
     assert_refused(&Session::accept(honest(), with_psk(config(), true)));

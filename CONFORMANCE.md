@@ -4,11 +4,13 @@ What this crate has of the rules of DTLS, one by one, and which tests show it. `
 
 **This is our own claim.** Nobody else has checked it. It is about what is on `main`.
 
-Each text gets a page with a row for each of its rules, in the order of its sections. There is one so far, RFC 6347 (DTLS 1.2). The others for DTLS 1.2 follow: what it takes from RFC 5246 (TLS 1.2), the extensions of RFC 5746, 5764, 7627 and 8422, the profiles of RFC 7925 and 9325, and what updates these. DTLS 1.3 is experimental, and its pages come after those (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
+Each text gets a page with a row for each of its rules, in the order of its sections. There are two so far, for DTLS 1.2: RFC 6347, and RFC 5246 (TLS 1.2) for what DTLS takes from it. The others for this version follow: the extensions of RFC 5746, 5764, 7627 and 8422, the profiles of RFC 7925 and 9325, and what updates these. DTLS 1.3 is experimental, and its pages come after those (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
+| [RFC 5246](conformance/rfc5246.md) | 116 | 77 | 16 | 8 | 15 | 5 |
 | [RFC 6347](conformance/rfc6347.md) | 68 | 43 | 16 | 4 | 5 | 1 |
+| All | 184 | 120 | 32 | 12 | 20 | 6 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 

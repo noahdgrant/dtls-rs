@@ -460,6 +460,40 @@ broken = '!matches!(self.state, State::Open(_) | State::AwaitFinished(_))'
 after = "return Err(Error::RecordTooLarge);"
 
 [[check]]
+name = "12-random-of-client"
+what = "The random of a client is new in each handshake"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["refusals::dtls12::each_random_is_a_new_one"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'Random::new_with_time(now, &mut self.engine.rng)?'
+broken = 'Random { bytes: [7; 32] }'
+
+[[check]]
+name = "12-random-of-server"
+what = "The random of a server is new in each handshake"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["refusals::dtls12::each_random_is_a_new_one"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'Random::new_with_time(self.last_now, rng)?'
+broken = 'Random { bytes: [7; 32] }'
+
+[[check]]
+name = "12-random-of-server/copied"
+what = "The random of a server is that of the client"
+rfc = "RFC 5246, section 7.4.1.3"
+tests = ["refusals::dtls12::each_random_is_a_new_one"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'self.random.unwrap()'
+broken = 'client_random'
+after = "// unwrap: both packet and timeout handling initialize"
+
+[[check]]
 name = "12-client-suite"
 what = "The client refuses a cipher suite that it did not offer"
 rfc = "RFC 5246, section 7.4.1.3"
