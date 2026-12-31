@@ -383,40 +383,8 @@ fn neither_side_takes_another_version_or_compression() {
     }
 }
 
-/// RFC 8446, section 4.2.1: only `supported_versions` counts, in a HelloRetryRequest too.
-#[test]
-fn a_client_ignores_the_legacy_version() {
-    for start in [client, client_with_retry] {
-        for version in [0xfeff, 0xfefc, 0x0303, 0] {
-            let mut peer = honest();
-            peer.version = version;
-            let session = start(peer);
-            let error = &session.subject.error;
-            assert!(session.subject.connected, "{version:#x}: {error:?}");
-        }
-    }
-}
-
-/// RFC 8446, section 4.2.1. An automatic server does not take it for DTLS 1.2 either.
-#[test]
-fn a_server_ignores_the_legacy_version() {
-    let automatic = |peer| {
-        let now = Instant::now();
-        let config = Arc::new(config().build().expect("config"));
-        let certificate = generate_self_signed_certificate().expect("certificate");
-        let server = Dtls::new_auto(config, certificate, now);
-        Session::connect(peer, Subject::new(server, false, now))
-    };
-    for start in [server, server_with_cookie, automatic] {
-        for version in [0xfeff, 0xfefc, 0x0303, 0] {
-            let mut peer = honest();
-            peer.version = version;
-            let session = start(peer);
-            let error = &session.subject.error;
-            assert!(session.subject.connected, "{version:#x}: {error:?}");
-        }
-    }
-}
+/// Those that no hello of DTLS 1.3 may have in `legacy_version`.
+const WRONG_LEGACY_VERSIONS: [u16; 4] = [0xfeff, 0xfefc, 0x0303, 0];
 
 /// RFC 8446, sections 4.1.2 and 9.3.
 #[test]
@@ -2360,6 +2328,121 @@ fn only_one_key_update_waits_for_its_ack() {
             // What was asked for can still come then, with the next keys.
             session.give(ACK, DATA_EPOCH, &ack(&updates));
             session.subject.send(b"data");
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// Whether each KeyUpdate of dtls-rs so far asks for one of the peer.
+fn requests(session: &mut Session) -> Vec<bool> {
+    let sent = session.opened().iter();
+    sent.filter(|(_, _, kind, content)| *kind == HANDSHAKE && content[0] == KEY_UPDATE)
+        .map(|(.., content)| content[MESSAGE_HEADER] == 1)
+        .collect()
+}
+
+/// Sessions as a client and as a server, in which dtls-rs changes its keys after a few records.
+fn with_few_records() -> [Session; 2] {
+    let subject = |is_client| subject(config().aead_encryption_limit(8), is_client);
+    [
+        Session::accept(honest(), subject(true)),
+        Session::connect(honest(), subject(false)),
+    ]
+}
+
+/// Send data until dtls-rs begins a KeyUpdate at its limit.
+#[track_caller]
+fn reach_limit(session: &mut Session) {
+    let before = key_updates(session).len();
+    for _ in 0..20 {
+        session.subject.send(b"data");
+        if key_updates(session).len() > before {
+            return;
+        }
+    }
+    panic!("no KeyUpdate");
+}
+
+/// The peer acknowledges the last KeyUpdate of dtls-rs, in the epoch that it sends in.
+fn acknowledge_update(session: &mut Session, epoch: u16) {
+    let last = key_updates(session).pop().expect("a KeyUpdate");
+    session.give(ACK, epoch, &ack(&[last]));
+    session.has_acknowledged_keys();
+}
+
+/// RFC 9846, section 4.7.3: until a KeyUpdate of the peer has come, no second one of ours asks for it.
+#[test]
+fn a_peer_is_asked_once_until_its_key_update_has_come() {
+    for mut session in with_few_records() {
+        reach_limit(&mut session);
+        // The same message again is no other request.
+        session.subject.pass(session.subject.rests_for());
+        assert_eq!(requests(&mut session), [true, true]);
+        acknowledge_update(&mut session, DATA_EPOCH);
+        for _ in 0..2 {
+            reach_limit(&mut session);
+            acknowledge_update(&mut session, DATA_EPOCH);
+        }
+        assert_eq!(requests(&mut session), [true, true, false, false]);
+
+        session.update_keys();
+        reach_limit(&mut session);
+        assert_eq!(requests(&mut session), [true, true, false, false, true]);
+        // Our keys are of a later epoch by now than those of the peer.
+        acknowledge_update(&mut session, DATA_EPOCH + 1);
+        reach_limit(&mut session);
+        let last = requests(&mut session).pop();
+        assert_eq!(last, Some(false));
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 9846, section 4.7.3: a KeyUpdate of the peer that comes when dtls-rs is at its limit counts before
+/// the one that dtls-rs then sends.
+#[test]
+fn a_key_update_of_the_peer_counts_before_our_own_at_the_limit() {
+    for is_request in [false, true] {
+        for mut session in with_few_records() {
+            for _ in 0..8 {
+                let sent = session.subject.dtls.send_application_data(b"data");
+                sent.expect("send data");
+            }
+            let update = message(KEY_UPDATE, session.message_seq, &[u8::from(is_request)]);
+            session.give(HANDSHAKE, DATA_EPOCH, &update);
+            // The answer to a request, or a request of its own.
+            assert_eq!(requests(&mut session), [!is_request]);
+            acknowledge_update(&mut session, DATA_EPOCH);
+
+            reach_limit(&mut session);
+            assert_eq!(requests(&mut session), [!is_request, is_request]);
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// RFC 9846, section 4.7.3: the answer to a request asks for nothing. The KeyUpdate that has asked for it
+/// is one of the peer, so that the next one at the limit may ask.
+#[test]
+fn both_sides_ask_for_a_key_update_at_once() {
+    for is_acknowledged in [false, true] {
+        for mut session in with_few_records() {
+            reach_limit(&mut session);
+            if is_acknowledged {
+                acknowledge_update(&mut session, DATA_EPOCH);
+            }
+            let request = message(KEY_UPDATE, session.message_seq, &[1]);
+            session.give(HANDSHAKE, DATA_EPOCH, &request);
+            if !is_acknowledged {
+                // The answer waits for the ACK of the one that is on its way (RFC 9147, section 8).
+                assert_eq!(requests(&mut session), [true]);
+                acknowledge_update(&mut session, DATA_EPOCH);
+            }
+            assert_eq!(requests(&mut session), [true, false]);
+            acknowledge_update(&mut session, DATA_EPOCH);
+            assert_eq!(requests(&mut session), [true, false]);
+
+            reach_limit(&mut session);
+            assert_eq!(requests(&mut session), [true, false, true]);
             assert_eq!(session.subject.error, None);
         }
     }

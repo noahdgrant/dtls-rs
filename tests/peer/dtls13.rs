@@ -567,7 +567,8 @@ impl Session {
 
     /// What protects a record of dtls-rs.
     fn theirs(&self, record: &[u8]) -> Option<&Protection> {
-        let mut theirs = self.theirs.iter();
+        // The newest of those with the same bits (RFC 9147, section 4.2.2)
+        let mut theirs = self.theirs.iter().rev();
         theirs.find(|keys| keys.epoch as u8 & 3 == record[0] & 3)
     }
 

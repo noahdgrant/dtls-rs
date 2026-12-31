@@ -207,9 +207,10 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         ServerFinishedVerificationFailed | ClientFinishedVerificationFailed | SignatureTooLarge => {
             DECRYPT_ERROR
         }
-        // RFC 8446, appendix D
+        // RFC 8446, appendix D, and RFC 9846, sections 4.2.2 to 4.2.4
         UnsupportedServerVersion(_)
         | UnsupportedClientVersion(_)
+        | WrongLegacyVersion(_)
         | ClientHelloMissingDtls13SupportedVersions
         | HrrDidNotSelectDtls13
         | ServerDidNotNegotiateDtls13 => PROTOCOL_VERSION,

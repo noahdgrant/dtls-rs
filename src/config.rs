@@ -786,8 +786,8 @@ impl ConfigBuilder {
     ///
     /// # DTLS 1.3
     ///
-    /// The session sends a KeyUpdate at a random point in the last quarter before that, and asks the peer
-    /// for one.
+    /// The session sends a KeyUpdate at a random point in the last quarter before that. This also asks the
+    /// peer for one, unless the peer has yet to answer an earlier request (RFC 9846, section 4.7.3).
     /// Until the peer has acknowledged it, the session goes on with the old keys, but not for long: without
     /// an ACK, [`handle_timeout`](crate::Dtls::handle_timeout) returns
     /// [`Timeout`](crate::Error::Timeout) once [`flight_retries`](Self::flight_retries) are used up. That
@@ -811,7 +811,8 @@ impl ConfigBuilder {
     /// [`handle_packet`](crate::Dtls::handle_packet) the error
     /// [`AuthenticationFailureLimit`](crate::SecurityError::AuthenticationFailureLimit).
     ///
-    /// In DTLS 1.3 the peer is asked for new keys after more than half as many (RFC 9147, section 4.5.3).
+    /// In DTLS 1.3 the peer is asked for new keys after more than half as many (RFC 9147, section 4.5.3),
+    /// unless it has yet to answer an earlier request.
     /// Then the session can go on: at the limit, keys that are not the newest are dropped, and it does not
     /// end. The limit is 2^36, and a higher number does not count.
     ///

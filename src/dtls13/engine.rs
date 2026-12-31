@@ -211,6 +211,9 @@ pub struct Engine {
     /// after that ACK arrives, so application data continues on the old epoch.
     key_update_in_flight: bool,
 
+    /// The peer has asked for a KeyUpdate, and ours has not gone since.
+    owes_key_update: bool,
+
     /// Sequence number of the received close_notify alert, if any.
     /// Per RFC 9147 §5.10, any data with an epoch/sequence number pair
     /// after this must be discarded; earlier records are still valid.
@@ -311,6 +314,7 @@ impl Engine {
             aead_encryption_threshold: u64::MAX,
             asked_in_epoch: None,
             key_update_in_flight: false,
+            owes_key_update: false,
             close_notify_sequence: None,
             close_notify_reported: false,
             has_closed: false,
@@ -375,8 +379,7 @@ impl Engine {
         self.cipher_suite = Some(cipher_suite);
     }
 
-    /// Whether it is time for a KeyUpdate that asks for one of the peer, before a limit is reached (RFC
-    /// 9147, section 4.5.3).
+    /// Whether it is time for a KeyUpdate, before a limit is reached (RFC 9147, section 4.5.3).
     ///
     /// None begins once the peer has sent close_notify, as it sends nothing more, and so no ACK (RFC 8446,
     /// section 6.1). Data goes on until the keys are at their limit.
@@ -385,11 +388,32 @@ impl Engine {
             return false;
         }
         let has_sent = self.records.sent(self.app_send_epoch) >= self.aead_encryption_threshold;
-        // Only the peer changes the keys that it sends with. It is asked once for each.
-        let peer_epoch = self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch);
-        let refused = peer_epoch.map_or(0, |epoch| self.records.refused(epoch));
+        // Only the peer changes the keys that it sends with.
+        let refused = self
+            .peer_epoch()
+            .map_or(0, |epoch| self.records.refused(epoch));
         let has_refused = refused > self.key_limits().refused / 2;
-        has_sent || has_refused && self.asked_in_epoch != peer_epoch
+        has_sent || has_refused && !self.awaits_new_keys()
+    }
+
+    /// The epoch of the newest keys of the peer.
+    fn peer_epoch(&self) -> Option<u16> {
+        self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch)
+    }
+
+    /// Whether we have asked the peer for a KeyUpdate, and none has come since. Until then we must not ask
+    /// again (RFC 9846, section 4.7.3).
+    fn awaits_new_keys(&self) -> bool {
+        self.asked_in_epoch.is_some() && self.asked_in_epoch == self.peer_epoch()
+    }
+
+    /// Change our keys, and ask the peer to change its own if that is not asked already.
+    pub fn begin_key_update(&mut self) -> Result<(), Error> {
+        let request = match self.awaits_new_keys() {
+            true => KeyUpdateRequest::UpdateNotRequested,
+            false => KeyUpdateRequest::UpdateRequested,
+        };
+        self.create_key_update(request)
     }
 
     /// Whether a KeyUpdate can go now: not before the last one is acknowledged (RFC 9147, section 8), and
@@ -401,9 +425,22 @@ impl Engine {
         is_open && is_left && !self.key_update_in_flight
     }
 
-    /// Send the KeyUpdate that the peer has asked for (RFC 8446, section 4.6.3). One of our own that is on
-    /// its way is as good.
+    /// Send the KeyUpdate that the peer has asked for (RFC 9846, section 4.7.3).
+    ///
+    /// One of our own that waits for its ACK is no answer, as the peer may have had it before it asked. Until
+    /// that ACK no other may go, and data goes on with the old keys (RFC 9147, section 8). The answer is then
+    /// the first that goes.
     pub fn answer_key_update(&mut self) -> Result<(), Error> {
+        self.owes_key_update = true;
+        self.send_owed_key_update()
+    }
+
+    /// One answer is enough for all requests until then. None goes when [`Self::can_update_keys`] says no
+    /// for good.
+    fn send_owed_key_update(&mut self) -> Result<(), Error> {
+        if self.key_update_in_flight || !mem::take(&mut self.owes_key_update) {
+            return Ok(());
+        }
         self.create_key_update(KeyUpdateRequest::UpdateNotRequested)
     }
 
@@ -1490,6 +1527,8 @@ impl Engine {
         // Until now, data went on with the old keys (RFC 9147, section 8).
         if mem::take(&mut self.key_update_in_flight) {
             self.update_send_keys()?;
+            // Without room for it now, it goes as soon as there is some.
+            done_if_full(self.send_owed_key_update())?;
         }
         Ok(false)
     }
@@ -1923,7 +1962,7 @@ impl Engine {
         // Also if there is no room for it now: then the timer sends it.
         self.key_update_in_flight = true;
         if request == KeyUpdateRequest::UpdateRequested {
-            self.asked_in_epoch = self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch);
+            self.asked_in_epoch = self.peer_epoch();
         }
 
         let kind = MessageType::KeyUpdate.as_u8();
@@ -2262,6 +2301,7 @@ mod tests {
     use super::*;
 
     use crate::certificate::generate_self_signed_certificate;
+    use crate::dtls13::message::Body;
 
     impl Engine {
         /// Take all records of a datagram, without the states.
@@ -2846,19 +2886,84 @@ mod tests {
         assert_eq!(packets.len(), 1, "an alert");
     }
 
-    /// RFC 8446, section 4.6.3: what a peer asks for is a KeyUpdate before our next data, and one of our own
-    /// that waits for its ACK is that.
+    /// Take the KeyUpdate that has come, and acknowledge it.
+    fn take_key_update(engine: &mut Engine) -> KeyUpdateRequest {
+        let mut buffer = Buf::new();
+        let next = engine.next_handshake_no_transcript(MessageType::KeyUpdate, &mut buffer);
+        let Some(Body::KeyUpdate(request)) = next.expect("a message").map(|next| next.body) else {
+            panic!("a KeyUpdate");
+        };
+        engine.update_recv_keys().expect("the next keys");
+        engine.send_ack().expect("an ACK");
+        request
+    }
+
+    /// RFC 9846, section 4.7.3: the answer to a request is a KeyUpdate from after it. The peer has ours
+    /// already when it asks, and only the ACK of that one is lost.
     #[test]
-    fn a_key_update_on_its_way_is_also_the_answer() {
-        let mut engine = protected_test_engine();
-        let request = KeyUpdateRequest::UpdateRequested;
-        engine.create_key_update(request).expect("a KeyUpdate");
-        assert_eq!(engine_packets(&mut engine, Instant::now()).len(), 1);
-        engine.answer_key_update().expect("no other one");
-        engine.process_ack(3, &ack_for(&[(3, 0)])).expect("an ACK");
-        assert_eq!(engine.app_send_epoch, 4);
-        assert!(!engine.key_update_in_flight);
-        assert!(engine_packets(&mut engine, Instant::now()).is_empty());
+    fn a_request_is_answered_once_our_own_key_update_is_acknowledged() {
+        let now = Instant::now();
+        let (mut ours, mut peer) = (protected_test_engine(), protected_test_engine());
+        let give = |packets: Vec<Vec<u8>>, to: &mut Engine| {
+            for packet in packets {
+                to.take_datagram(&packet).expect("take a datagram");
+            }
+        };
+        ours.begin_key_update().expect("a KeyUpdate");
+        ours.handle_timeout(now).expect("start the timer");
+        give(engine_packets(&mut ours, now), &mut peer);
+        take_key_update(&mut peer);
+        assert_eq!(engine_packets(&mut peer, now).len(), 1, "the lost ACK");
+
+        peer.create_key_update(KeyUpdateRequest::UpdateRequested)
+            .expect("a request");
+        give(engine_packets(&mut peer, now), &mut ours);
+        let request = take_key_update(&mut ours);
+        assert_eq!(request, KeyUpdateRequest::UpdateRequested);
+        ours.answer_key_update().expect("not yet");
+        give(engine_packets(&mut ours, now), &mut peer);
+        assert!(!peer.has_complete_handshake(MessageType::KeyUpdate));
+
+        // Ours goes again, and now its ACK comes.
+        let later = now + Duration::from_secs(2);
+        ours.handle_timeout(later).expect("send it again");
+        give(engine_packets(&mut ours, later), &mut peer);
+        give(engine_packets(&mut peer, later), &mut ours);
+        assert_eq!(ours.app_send_epoch, 4);
+        give(engine_packets(&mut ours, later), &mut peer);
+        let answer = take_key_update(&mut peer);
+        assert_eq!(answer, KeyUpdateRequest::UpdateNotRequested);
+
+        // One is enough.
+        give(engine_packets(&mut peer, later), &mut ours);
+        assert_eq!(ours.app_send_epoch, 5);
+        assert!(!ours.key_update_in_flight);
+        assert!(engine_packets(&mut ours, later).is_empty());
+    }
+
+    /// RFC 9147, section 5.10: nothing goes after close_notify. RFC 9846, section 4.7.3: and nothing if no
+    /// epoch is left.
+    #[test]
+    fn no_answer_goes_after_the_end_or_the_last_epoch() {
+        for has_closed in [true, false] {
+            let mut engine = protected_test_engine();
+            if !has_closed {
+                engine.app_send_epoch = LAST_EPOCH - 2;
+                engine.update_send_keys().expect("the last keys but one");
+            }
+            let epoch = engine.app_send_epoch;
+            engine.begin_key_update().expect("a KeyUpdate");
+            engine.answer_key_update().expect("not yet");
+            if has_closed {
+                engine.close().expect("close_notify");
+            }
+            engine_packets(&mut engine, Instant::now());
+            let acked = engine.process_ack(epoch, &ack_for(&[(epoch.into(), 0)]));
+            acked.expect("an ACK");
+            assert_eq!(engine.app_send_epoch, epoch + 1);
+            assert!(!engine.key_update_in_flight);
+            assert!(engine_packets(&mut engine, Instant::now()).is_empty());
+        }
     }
 
     /// RFC 9147, section 5.2: each message has the next number.
