@@ -1061,11 +1061,10 @@ impl ConfigBuilder {
 
         // Validate kx_groups filter: each enabled version needs compatible groups
         // (plain-PSK-only DTLS 1.2 configs don't need key exchange groups)
-        let mut kx_groups: Vec<_> = crypto_provider.supported_kx_groups().collect();
-        if let Some(names) = &self.kx_groups {
-            kx_groups.retain(|group| names.contains(&group.name()));
-            kx_groups.sort_by_key(|group| names.iter().position(|name| *name == group.name()));
-        }
+        let kx_groups = match &self.kx_groups {
+            Some(names) => in_order_of(names, &crypto_provider),
+            None => crypto_provider.supported_kx_groups().collect(),
+        };
         let has_dtls12_group = kx_groups.iter().any(|group| group.name().is_supported());
         if dtls12_needs_kx && !has_dtls12_group {
             return Err(Error::ConfigError(
@@ -1112,6 +1111,25 @@ impl Default for Config {
             .build()
             .expect("Default config should always validate")
     }
+}
+
+/// The groups of the provider that have one of these names, in the order of the names. If it has several
+/// with one name, they stay in its own order.
+///
+/// Sorting them instead would add about 7 KB to the firmware of a small device.
+fn in_order_of(
+    names: &[NamedGroup],
+    provider: &CryptoProvider,
+) -> Vec<&'static dyn SupportedKxGroup> {
+    let mut groups = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        // A name counts where it is first.
+        if !names[..i].contains(name) {
+            let of_name = |group: &&dyn SupportedKxGroup| group.name() == *name;
+            groups.extend(provider.supported_kx_groups().filter(of_name));
+        }
+    }
+    groups
 }
 
 impl fmt::Debug for Psk {
@@ -1357,6 +1375,64 @@ mod tests {
             .expect("should accept single kx group");
         let groups: Vec<_> = config.kx_groups().map(|g| g.name()).collect();
         assert_eq!(groups, &[NamedGroup::Secp384r1, NamedGroup::X25519]);
+    }
+
+    /// A group whose `Debug` shows which one it is.
+    #[derive(Debug)]
+    struct Numbered(NamedGroup, #[allow(dead_code)] u8);
+
+    impl SupportedKxGroup for Numbered {
+        fn name(&self) -> NamedGroup {
+            self.0
+        }
+
+        fn start_exchange(
+            &self,
+            _: crate::crypto::Buf,
+        ) -> Result<Box<dyn crate::crypto::ActiveKeyExchange>, crate::CryptoError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn groups_are_in_the_order_of_every_list_of_names() {
+        // Two have one name.
+        static GROUPS: &[&dyn SupportedKxGroup] = &[
+            &Numbered(NamedGroup::X25519, 1),
+            &Numbered(NamedGroup::Secp256r1, 2),
+            &Numbered(NamedGroup::X25519, 3),
+            &Numbered(NamedGroup::Secp384r1, 4),
+        ];
+        // The provider does not have the last one.
+        let names = [
+            NamedGroup::X25519,
+            NamedGroup::Secp256r1,
+            NamedGroup::Secp384r1,
+            NamedGroup::Secp521r1,
+        ];
+        let provider = CryptoProvider {
+            kx_groups: GROUPS,
+            ..Config::default().crypto_provider().clone()
+        };
+
+        // Every list of up to five names, so also with a name twice, or with some left out.
+        let mut lists = vec![Vec::new()];
+        for from in 0.. {
+            let Some(list) = lists.get(from).cloned() else {
+                break;
+            };
+            if list.len() < 5 {
+                lists.extend(names.map(|name| [&list[..], &[name]].concat()));
+            }
+            // A stable sort by the place of the name gives the same.
+            let mut sorted: Vec<_> = provider.supported_kx_groups().collect();
+            sorted.retain(|group| list.contains(&group.name()));
+            sorted.sort_by_key(|group| list.iter().position(|name| *name == group.name()));
+
+            let groups = in_order_of(&list, &provider);
+            assert_eq!(format!("{groups:?}"), format!("{sorted:?}"), "{list:?}");
+        }
+        assert_eq!(lists.len(), 1 + 4 + 16 + 64 + 256 + 1024);
     }
 
     #[test]
