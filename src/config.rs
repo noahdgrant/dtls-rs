@@ -1005,6 +1005,9 @@ impl ConfigBuilder {
     /// the same name for issuer and subject, a signature that its own type of key makes, and no
     /// authorityKeyIdentifier of another key.
     ///
+    /// The Brainpool curves are not known here. So a client of DTLS 1.3 holds back a chain with a certificate that
+    /// one of its other certificates has signed with such a key, also if the server lists that signature.
+    ///
     /// Our own certificates have to be in DER for that. They are read in each handshake, and not when the config
     /// is built, so one that cannot be read shows only there: with a warning in the log, that says which one it
     /// is and why. It counts as one that is not listed. A server of DTLS 1.3 sends it all the same, as nobody

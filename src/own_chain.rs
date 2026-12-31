@@ -31,12 +31,9 @@ pub fn check(
     if config.sends_chain_not_listed() {
         return Ok(());
     }
-    let mut chain = core::iter::once(certificate)
-        .chain(config.intermediates().iter().map(|der| &der[..]))
-        .map(Shown::read)
-        .enumerate()
-        .peekable();
-    while let Some((position, shown)) = chain.next() {
+    let above = || config.intermediates().iter().map(|der| Shown::read(der));
+    let chain = core::iter::once(Shown::read(certificate)).chain(above());
+    for (position, shown) in chain.enumerate() {
         let shown = match shown {
             Ok(shown) => shown,
             Err(Unreadable(what)) => {
@@ -52,12 +49,27 @@ pub fn check(
             Rule::Client13 => shown.is_self_signed(),
             Rule::Server13 => shown.is_self_signed() || !shown.signature.is_deprecated(),
         };
-        // The next one is that of the issuer, if the chain is in order. The peer may know the issuer already.
-        let issuer = chain.peek().and_then(|(_, next)| next.as_ref().ok());
-        let issuer = issuer.filter(|next| next.subject == shown.issuer);
-        let schemes = shown.signature.schemes(rule, issuer.map(|next| next.key));
-        let is_listed = |one: &u16| listed.contains(&one.to_be_bytes());
-        if !is_exempt && !schemes.iter().any(is_listed) {
+        if is_exempt {
+            continue;
+        }
+        let is_listed = |issuer: Option<Key>| {
+            let mut schemes = shown.signature.schemes(rule, issuer).into_iter();
+            schemes.any(|one| listed.contains(&one.to_be_bytes()))
+        };
+        // The issuer can be anywhere above, and an authority can have more than one key. Without any, the peer may
+        // know the issuer already.
+        let mut keys = (1..)
+            .zip(above())
+            .filter(|(other, _)| *other != position)
+            .filter_map(|(_, other)| other.ok())
+            .filter(|other| other.subject == shown.issuer)
+            .map(|other| other.key)
+            .peekable();
+        let is_listed = match keys.peek() {
+            Some(_) => keys.any(|key| is_listed(Some(key))),
+            None => is_listed(None),
+        };
+        if !is_listed {
             return Err(CertificateError::ChainNotListedByPeer(position));
         }
     }

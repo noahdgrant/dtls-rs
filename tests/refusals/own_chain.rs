@@ -7,6 +7,7 @@ use std::time::Instant;
 use dtls::crypto::NamedGroup;
 use dtls::{CertificateError, Config, Dtls, DtlsCertificate, Error};
 use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time};
+use openssl::dsa::Dsa;
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
@@ -46,6 +47,13 @@ impl Party {
     fn with_rsa(name: &'static str) -> Self {
         let key = Rsa::generate(2048).expect("make a key");
         let key = PKey::from_rsa(key).expect("a private key");
+        let key_id = None;
+        Party { name, key, key_id }
+    }
+
+    fn with_dsa(name: &'static str) -> Self {
+        let key = Dsa::generate(1024).expect("make a key");
+        let key = PKey::from_dsa(key).expect("a private key");
         let key_id = None;
         Party { name, key, key_id }
     }
@@ -181,6 +189,12 @@ fn cases() -> Vec<Case> {
     let with_issuer = chain("P-384 and root", &[one, root]);
     let listed = (&[P256, P384][..], None);
     case(with_issuer, listed, Ok(()), not_listed(0), Ok(()));
+    // The same wherever its issuer is
+    let one = us.by(&with_p384, sha256);
+    let middle = with_p384.by(&with_p256, sha256);
+    let root = with_p256.by(&with_p256, sha256);
+    let out_of_order = chain("the root before its issuer", &[one, root, middle]);
+    case(out_of_order, listed, Ok(()), not_listed(0), Ok(()));
 
     // A server of DTLS 1.3 holds back what has SHA-1.
     let one = || chain("SHA-1", &[us.by(&with_p256, sha1)]);
@@ -216,6 +230,29 @@ fn cases() -> Vec<Case> {
     let two = [us.by(&next, sha256), next.by(&next, sha1)];
     let two = chain("the root of its next key", &two);
     case(two, (&[P256], None), not_listed(1), Ok(()), Ok(()));
+    let old_root = rsa.by(&rsa, sha1);
+    let three = [us.by(&next, sha256), next.by(&rsa, sha1), old_root];
+    let three = chain("the next key of an authority, and the old root", &three);
+    let refused = || not_listed(1);
+    case(three, (&[P256], None), refused(), refused(), refused());
+
+    // Each key of an authority can be the one that has signed, and none has signed itself here.
+    let mut before = Party::with_curve("authority", Nid::SECP384R1);
+    before.key_id = Some(3);
+    let [leaf, middle, root] = [
+        us.by(&next, sha256),
+        next.by(&before, sha384),
+        before.by(&before, sha384),
+    ];
+    let refused = || not_listed(0);
+    for certificates in [
+        &[leaf.clone(), middle.clone()][..],
+        &[leaf.clone(), middle.clone(), root.clone()],
+        &[leaf, root, middle],
+    ] {
+        let chain = chain("two keys of an authority", certificates);
+        case(chain, (&[P256, P384], None), Ok(()), Ok(()), Ok(()));
+    }
     let namesake = Party::with_rsa("us");
     let one = chain("an authority with our name", &[us.by(&namesake, sha1)]);
     case(one, (&[P256], None), refused(), refused(), refused());
@@ -228,6 +265,12 @@ fn cases() -> Vec<Case> {
     ] {
         let one = chain("MD5 or SHA-224", &[us.by(issuer, digest)]);
         case(one, (listed, None), refused(), refused(), refused());
+    }
+
+    let with_dsa = Party::with_dsa("DSA");
+    for (digest, value) in [(sha1, &[P256, 0x0202][..]), (sha256, &[P256, 0x0402])] {
+        let one = chain("DSA", &[us.by(&with_dsa, digest)]);
+        case(one, (value, None), refused(), refused(), refused());
     }
 
     let between = with_p256.by(&with_p384, sha1);
@@ -439,6 +482,86 @@ fn a_chain_with_a_certificate_that_cannot_be_read_is_held_back() {
         };
         assert_client(&case);
         assert_server(&case);
+    }
+}
+
+/// RFC 8446, section 4.2.3: a list has up to 32,767 values, and those that nobody knows count for nothing. What
+/// goes with the chain can be the last one.
+#[test]
+fn a_long_list_counts_to_its_end() {
+    let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);
+    let issuer = Party::with_rsa("RSA");
+    let unknown = [0x0a0a, 0xfafa, P384, 0xfe00];
+    let mut long: Vec<u16> = [P256].into_iter().chain(unknown.repeat(50)).collect();
+    for (last, is_listed) in [(RSA, true), (0x0501, false)] {
+        long.push(last);
+        let listed: &'static [u16] = long.clone().leak();
+        long.pop();
+        for listed in [(listed, None), (&[P256][..], Some(listed))] {
+            let not_listed = || match is_listed {
+                true => Ok(()),
+                false => Err(CertificateError::ChainNotListedByPeer(0)),
+            };
+            let case = Case {
+                chain: Chain {
+                    what: "a long list",
+                    certificates: vec![us.by(&issuer, MessageDigest::sha256())],
+                    private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
+                },
+                listed,
+                in_12: not_listed(),
+                client_of_13: not_listed(),
+                server_of_13: Ok(()),
+            };
+            assert_client(&case);
+            assert_server(&case);
+        }
+    }
+
+    // A server of DTLS 1.3 needs the last one only for SHA-1, which is to come after all others.
+    long.push(SHA1);
+    let listed: &'static [u16] = long.leak();
+    for listed in [(listed, None), (&[P256][..], Some(listed))] {
+        let issuer = Party::with_curve("P-256", Nid::X9_62_PRIME256V1);
+        assert_server(&Case {
+            chain: Chain {
+                what: "a long list with SHA-1",
+                certificates: vec![us.by(&issuer, MessageDigest::sha1())],
+                private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
+            },
+            listed,
+            in_12: Ok(()),
+            client_of_13: Ok(()),
+            server_of_13: Ok(()),
+        });
+    }
+}
+
+/// RFC 9147, section 5.1: a server keeps nothing of a client without its cookie, and does no work for it that the
+/// answer does not need. So the first ClientHello gets a HelloRetryRequest, whatever the chain of the server is.
+#[test]
+fn a_server_reads_its_chain_only_for_a_client_with_its_cookie() {
+    let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);
+    let issuer = Party::with_curve("P-256", Nid::X9_62_PRIME256V1);
+    let certificate = DtlsCertificate {
+        certificate: us.by(&issuer, MessageDigest::sha1()),
+        private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
+    };
+    let now = Instant::now();
+    for new in [Dtls::new_13 as New, Dtls::new_auto] {
+        let config = Config::builder().kx_groups(&[NamedGroup::Secp256r1]);
+        let config = Arc::new(config.use_server_cookie(true).build().expect("config"));
+        let server = Subject::new(new(config, certificate.clone(), now), false, now);
+        let client = client((&[P256], None), peer_of_13());
+        let session = dtls13::Session::connect(client, server);
+        // After a HelloRetryRequest, the hash of the first ClientHello begins the transcript (RFC 8446, section 4.4.1).
+        const MESSAGE_HASH: u8 = 254;
+        assert_eq!(session.transcript[0], MESSAGE_HASH);
+        assert_eq!(session.subject.refused, []);
+        let error = CertificateError::ChainNotListedByPeer(0);
+        assert_eq!(session.subject.error, Some(Error::from(error)));
+        assert_eq!(session.alerts, [(0, vec![2, HANDSHAKE_FAILURE])]);
+        assert!(session.subject.dtls.is_closed());
     }
 }
 

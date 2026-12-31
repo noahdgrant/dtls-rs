@@ -684,12 +684,6 @@ impl State {
             let error = crate::SecurityError::NoCommonSignatureAlgorithm;
             return Err(Error::SecurityError(error).into());
         }
-        // Section 4.4.2.2
-        if let Some(listed) = client_hello.listed_for_chain(&server.defragment_buffer) {
-            let own = server.engine.certificate_der();
-            own_chain::check(Rule::Server13, own, server.engine.config(), listed)
-                .map_err(Error::CertificateError)?;
-        }
 
         // After a retry it is the group that was asked for (RFC 8446, section 4.1.4).
         let group = server.asked_group.or_else(|| {
@@ -703,6 +697,14 @@ impl State {
         };
         if server.engine.awaits_cookie() {
             return send_retry_with_cookie(server, &retry, &client_random).map(|()| self);
+        }
+
+        // RFC 8446, section 4.4.2.2. The certificates are read only for a client that has shown its address, if
+        // it has to (RFC 9147, section 5.1).
+        if let Some(listed) = client_hello.listed_for_chain(&server.defragment_buffer) {
+            let own = server.engine.certificate_der();
+            own_chain::check(Rule::Server13, own, server.engine.config(), listed)
+                .map_err(Error::CertificateError)?;
         }
 
         // RFC 8446, section 4.1.4
