@@ -2,8 +2,8 @@
 //! sections 7.4.2 and 7.4.6, and RFC 8446, section 4.4.2).
 
 use crate::chain::is_obsolete;
-use crate::crypto::{NamedGroup, SignatureScheme};
-use crate::{CertificateError, Config};
+use crate::crypto::{NamedGroup, SignatureScheme, is_uncompressed};
+use crate::{CertificateError, Config, CryptoError};
 
 /// What a peer lists of the signatures that it can check, as it came.
 pub type Listed<'a> = &'a [[u8; 2]];
@@ -100,6 +100,56 @@ pub fn curve_of_public_key(public_key: &[u8]) -> Option<NamedGroup> {
     self::key(key.take_if(SEQUENCE)?).ok()?.curve()
 }
 
+/// For DTLS 1.2: the point in our certificate, or in our raw public key, has to be uncompressed (RFC 8422, sections
+/// 5.1.2 and 5.6). One that cannot be read says nothing of it.
+pub fn check_format(shown: &[u8], is_raw: bool) -> Result<(), CertificateError> {
+    match Point::read(shown, is_raw) {
+        Some(point) if !point.is_uncompressed => Err(CertificateError::CompressedPublicKey),
+        _ => Ok(()),
+    }
+}
+
+/// The same for the key of the peer, which has signed with it.
+pub fn check_format_of_peer(shown: &[u8], is_raw: bool) -> Result<(), CryptoError> {
+    match Point::read(shown, is_raw) {
+        Some(point) if point.is_uncompressed => Ok(()),
+        Some(Point {
+            curve: Some(curve), ..
+        }) => Err(CryptoError::InvalidPublicKey(curve)),
+        _ => Err(CryptoError::InvalidSubjectPublicKey),
+    }
+}
+
+/// How a public key is written.
+struct Point {
+    curve: Option<NamedGroup>,
+    /// Also for a key that is no point.
+    is_uncompressed: bool,
+}
+
+impl Point {
+    /// That of a certificate, or of a raw public key. It reads no more of a certificate than it has to.
+    fn read(shown: &[u8], is_raw: bool) -> Option<Self> {
+        let mut key = Der(shown);
+        if !is_raw {
+            key = Der(Der(key.take_if(SEQUENCE)?).take_if(SEQUENCE)?);
+            key.take_if(context(0));
+            // serialNumber, and from the signature to the subject
+            for tag in [INTEGER, SEQUENCE, SEQUENCE, SEQUENCE, SEQUENCE] {
+                key.take_if(tag)?;
+            }
+        }
+        let mut key = Der(key.take_if(SEQUENCE)?);
+        let kind = self::key(key.take_if(SEQUENCE)?).ok()?;
+        // The number of bits that do not count comes first (RFC 5480, section 2.2).
+        let (_, point) = key.take_if(BIT_STRING)?.split_first()?;
+        Some(Point {
+            curve: kind.curve(),
+            is_uncompressed: !kind.is_ecc() || is_uncompressed(point),
+        })
+    }
+}
+
 /// What is wrong with the DER of a certificate.
 #[derive(Debug, PartialEq, Eq)]
 struct Unreadable(&'static str);
@@ -144,6 +194,10 @@ enum Key {
 }
 
 impl Key {
+    fn is_ecc(self) -> bool {
+        matches!(self, Key::P256 | Key::P384 | Key::P521 | Key::OtherCurve)
+    }
+
     fn curve(self) -> Option<NamedGroup> {
         match self {
             Key::P256 => Some(NamedGroup::Secp256r1),
@@ -182,7 +236,7 @@ impl Signature {
     fn fits(self, key: Key) -> bool {
         use Key::*;
         match self {
-            Signature::Ecdsa(_) => matches!(key, P256 | P384 | P521 | OtherCurve),
+            Signature::Ecdsa(_) => key.is_ecc(),
             Signature::RsaPkcs1(_) => key == Rsa,
             Signature::RsaPss(_) => matches!(key, Rsa | RsaPss),
             Signature::Ed25519 => key == Ed25519,

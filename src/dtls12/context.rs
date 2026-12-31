@@ -13,6 +13,7 @@ use crate::crypto::{Digest, SupportedDtls12CipherSuite};
 use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::message::{Dtls12CipherSuite, HashAlgorithm, SignatureAlgorithm};
 use crate::dtls12::message::{SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec};
+use crate::own_chain;
 #[cfg(feature = "cbc")]
 use crate::records::Cbc12;
 use crate::records::{Aead12, Protection};
@@ -179,7 +180,8 @@ impl CryptoContext {
     }
 
     /// Verify the signature of a digest against the public key of the peer, which is in its
-    /// certificate, or is all that it sent (RFC 7250).
+    /// certificate, or is all that it sent (RFC 7250). Its point has to be uncompressed (RFC 8422, sections 5.1.2
+    /// and 5.6).
     pub fn verify_signature(
         &self,
         digest: &Digest,
@@ -188,11 +190,12 @@ impl CryptoContext {
         peer: &[u8],
     ) -> Result<(), CryptoError> {
         let verifier = self.provider().signature_verification;
-        if self.peer_has_raw_public_key() {
-            verifier.verify_signature_with_public_key(peer, digest, signature, algorithm)
-        } else {
-            verifier.verify_signature(peer, digest, signature, algorithm)
-        }
+        let is_raw = self.peer_has_raw_public_key();
+        match is_raw {
+            true => verifier.verify_signature_with_public_key(peer, digest, signature, algorithm),
+            false => verifier.verify_signature(peer, digest, signature, algorithm),
+        }?;
+        own_chain::check_format_of_peer(peer, is_raw)
     }
 }
 

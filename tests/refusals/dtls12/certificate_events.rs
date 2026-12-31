@@ -2,7 +2,10 @@
 //! it has the private key, with the signature of ServerKeyExchange (RFC 5246, section 7.4.3) or
 //! CertificateVerify (section 7.4.8).
 
-use dtls::{CertificateType, Credentials, PeerRejected, PeerVerifier};
+use std::panic::catch_unwind;
+
+use dtls::{CertificateType, Credentials, DtlsCertificate, PeerRejected, PeerVerifier};
+use openssl::nid::Nid;
 
 use super::*;
 
@@ -45,7 +48,16 @@ enum Kind {
 
 /// An honest peer that shows this, and what the application is to get of it. What the peer signs is `changed`.
 fn showing(kind: Kind, is_client: bool, changed: fn(&mut Vec<u8>)) -> (Peer, Vec<Shown>) {
-    let mut peer = honest();
+    showing_key_of(honest(), kind, is_client, changed)
+}
+
+/// The same with the identity of this peer.
+fn showing_key_of(
+    mut peer: Peer,
+    kind: Kind,
+    is_client: bool,
+    changed: fn(&mut Vec<u8>),
+) -> (Peer, Vec<Shown>) {
     let shown = match kind {
         Kind::Chain => vec![
             Shown::Intermediate(INTERMEDIATE.to_vec()),
@@ -148,6 +160,77 @@ fn neither_side_takes_a_chain_of_more_than_32_certificates() {
                 assert_refused_with(&mut session, error, BAD_CERTIFICATE);
             } else {
                 assert_connected(&mut session);
+            }
+        }
+    }
+}
+
+/// RFC 8422, sections 5.1.2 and 5.6: the point of the key that signs the handshake is uncompressed. What comes
+/// behind its certificate is for the application to look at.
+#[test]
+fn neither_side_takes_a_compressed_point_as_the_key_of_the_peer() {
+    const HANDSHAKE_FAILURE: u8 = 40;
+    const BAD_CERTIFICATE: u8 = 42;
+
+    for (curve, group) in [
+        (Nid::X9_62_PRIME256V1, NamedGroup::Secp256r1),
+        (Nid::SECP384R1, NamedGroup::Secp384r1),
+    ] {
+        for is_compressed in [false, true] {
+            for (ways, is_client) in [(CLIENTS, false), (SERVERS, true)] {
+                for (kind, start) in ways {
+                    let mut peer = honest();
+                    peer.identity = Identity::with_format(curve, is_compressed);
+                    let (peer, shown) = showing_key_of(peer, kind, is_client, |_| {});
+                    let mut session = start(peer);
+                    if !is_compressed {
+                        assert_connected(&mut session);
+                        assert_eq!(session.subject.shown, shown);
+                        continue;
+                    }
+                    // The one alert is only for certificates (RFC 7925, section 6).
+                    let alert = match kind {
+                        Kind::Chain => BAD_CERTIFICATE,
+                        Kind::RawPublicKey => HANDSHAKE_FAILURE,
+                    };
+                    assert_refused_with(&mut session, CryptoError::InvalidPublicKey(group), alert);
+                    assert_eq!(session.subject.shown, []);
+                }
+            }
+        }
+    }
+}
+
+/// The same for our own key, which is refused at once. DTLS 1.3 takes the certificate, as RFC 5480 does.
+#[test]
+fn a_compressed_point_of_our_own_is_refused_at_once() {
+    type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+
+    for curve in [Nid::X9_62_PRIME256V1, Nid::SECP384R1] {
+        for is_compressed in [false, true] {
+            let identity = Identity::with_format(curve, is_compressed);
+            let certificate = DtlsCertificate {
+                certificate: identity.certificate.clone(),
+                private_key: identity.private_key.clone(),
+            };
+            let expected = is_compressed.then(|| CertificateError::CompressedPublicKey.into());
+            let now = Instant::now();
+            let nobody = || Credentials::new(Arc::new(TrustAll));
+            for credentials in [
+                nobody().with_certificate(certificate.clone()),
+                nobody().with_raw_public_key(identity.public_key(), identity.private_key.clone()),
+            ] {
+                let made = Dtls::new_12_with_credentials(Arc::default(), credentials, now);
+                assert_eq!(made.err(), expected);
+            }
+            for (new, is_taken) in [
+                (Dtls::new_12 as New, !is_compressed),
+                (Dtls::new_auto, !is_compressed),
+                (Dtls::new_13, true),
+            ] {
+                let certificate = certificate.clone();
+                let made = catch_unwind(move || drop(new(Arc::default(), certificate, now)));
+                assert_eq!(made.is_ok(), is_taken);
             }
         }
     }

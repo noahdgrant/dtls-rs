@@ -151,6 +151,7 @@ fn of_certificate(error: &CertificateError) -> u8 {
         | NoServerCertificateForVerification
         | NoCredentials
         | KeyUsageForbidsSigning
+        | CompressedPublicKey
         | PrivateKeyMismatch => INTERNAL_ERROR,
     }
 }

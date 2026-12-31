@@ -376,6 +376,9 @@ pub enum CertificateError {
     OwnCertificateNotRead(usize),
     /// The key usage of our certificate does not have digitalSignature, so its key must not sign the handshake.
     KeyUsageForbidsSigning,
+    /// The point in our certificate, or in our raw public key, is compressed, which DTLS 1.2 does not have (RFC 8422,
+    /// sections 5.1.2 and 5.6).
+    CompressedPublicKey,
     /// The key of our certificate, or our raw public key, is on a curve that the client does not list.
     CurveNotListedByPeer,
 }
@@ -1112,6 +1115,9 @@ impl fmt::Display for CertificateError {
             }
             Self::KeyUsageForbidsSigning => {
                 write!(f, "the key usage of our certificate does not allow to sign")
+            }
+            Self::CompressedPublicKey => {
+                write!(f, "our public key is a compressed point")
             }
             Self::CurveNotListedByPeer => {
                 write!(f, "our key is on a curve that the client does not list")

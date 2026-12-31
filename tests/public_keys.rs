@@ -77,7 +77,7 @@ fn a_key_of_each_curve_is_taken() {
     }
 }
 
-/// RFC 5480, section 2.2.
+/// RFC 5480, section 2.2. That DTLS 1.2 does not have it is not for the provider to know.
 #[test]
 fn a_compressed_point_is_taken() {
     for (curve, _) in CURVES {

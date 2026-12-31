@@ -193,6 +193,9 @@ impl Server {
     /// to a DTLS 1.2 server. If the config asks for a cookie, the server
     /// first answers with a HelloVerifyRequest and keeps nothing.
     pub fn new_auto(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
+        // The session can become one of DTLS 1.2.
+        crate::own_chain::check_format(&certificate.certificate, false)
+            .unwrap_or_else(|e| panic!("certificate: {e}"));
         let engine = Engine::new(config, certificate);
         Self::new_with_engine(engine, now, true)
     }
