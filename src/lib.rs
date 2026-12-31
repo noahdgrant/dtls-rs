@@ -1192,7 +1192,7 @@ impl Dtls {
     /// peer has not acknowledged the last flight of the handshake, the two go again together: call
     /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
     ///
-    /// Once both sides have closed, a session forgets its keys. Only a server of DTLS 1.2 that got no data from
+    /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only a server that got no data from
     /// the client keeps them, as its last flight may have to go again. It forgets them at the first
     /// [`handle_timeout`](Self::handle_timeout) after 4 minutes, for which [`poll_output`](Self::poll_output)
     /// does not ask, or when it is dropped.
