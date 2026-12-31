@@ -41,15 +41,15 @@ use crate::dtls12::message::{HashAlgorithm, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
-use crate::failure::{HANDSHAKE_FAILURE, ILLEGAL_PARAMETER};
+use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master};
+use crate::dtls12::step::{self, Failure, Hs};
+use crate::failure::HANDSHAKE_FAILURE;
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
-use crate::{Config, Credentials, CryptoError, Error, Output, SecurityError, SeededRng};
+use crate::{Config, Credentials, Error, Output, SecurityError, SeededRng};
 
-mod proof;
-
-use proof::{Accepted, Authenticated, Claim, Master};
+type Step = step::Step<State>;
 
 /// Length of the random dummy PSK used when identity resolution fails.
 /// Fixed so handshake timing does not leak the failure, and long enough
@@ -107,21 +107,6 @@ enum State {
     Closed(Option<Authenticated>),
 }
 
-/// What comes of a step.
-enum Step {
-    /// The next state may have something to do at once.
-    Ready(State),
-    /// Nothing more happens before something else has come.
-    Waiting(State),
-}
-
-/// Why the handshake ends.
-struct Failure {
-    error: Error,
-    /// The alert for the client, where the place that fails knows it better than the table of errors
-    alert: Option<u8>,
-}
-
 /// Nothing of a client has been taken yet.
 struct AwaitHello {
     /// Ours. Drawn when it is needed first
@@ -130,14 +115,6 @@ struct AwaitHello {
     cookie_secret: Option<[u8; 32]>,
     /// Whether this server has DTLS 1.3 too, which its random then says
     has_dtls13: bool,
-}
-
-/// What the hellos have settled.
-struct Hs {
-    suite: Dtls12CipherSuite,
-    client_random: Random,
-    server_random: Random,
-    srtp_profile: Option<SrtpProfile>,
 }
 
 /// What only our ServerHello says.
@@ -209,33 +186,6 @@ struct AwaitFinished {
 struct Finishing {
     hs: Hs,
     client: Authenticated,
-}
-
-impl<E: Into<Error>> From<E> for Failure {
-    fn from(error: E) -> Self {
-        Failure {
-            error: error.into(),
-            alert: None,
-        }
-    }
-}
-
-impl Failure {
-    fn with_alert(alert: u8, error: impl Into<Error>) -> Self {
-        Failure {
-            error: error.into(),
-            alert: Some(alert),
-        }
-    }
-
-    /// The key exchange cannot go on. A share that is no key is the fault of the peer (RFC 8422, section
-    /// 5.11), and the same error is of its certificate elsewhere.
-    fn of_key_share(error: CryptoError) -> Self {
-        match error {
-            CryptoError::InvalidPublicKey(_) => Self::with_alert(ILLEGAL_PARAMETER, error),
-            _ => error.into(),
-        }
-    }
 }
 
 impl Server {
@@ -950,7 +900,7 @@ impl Hs {
         let shared = crypto.compute_shared_secret(client_pub, Buf::new());
         shared.map_err(Failure::of_key_share)?;
 
-        let master = Master::derive(&self, server)?;
+        let master = Master::derive(&self, &mut server.engine)?;
         Ok(match client {
             Some(client) => State::AwaitCertificateVerify(AwaitCertificateVerify {
                 hs: self,
@@ -1025,7 +975,7 @@ impl AwaitCertificate {
         }
 
         // CertificateVerify then has to prove that it has the private key.
-        let client = Accepted::verify(self.requested, server)?;
+        let client = Accepted::verify(self.requested, &server.client_certificates, &server.engine)?;
 
         Ok(Step::Ready(State::AwaitKeyExchange(AwaitKeyExchange {
             hs: self.hs,
@@ -1121,7 +1071,7 @@ impl NeedsPsk {
         }
         // The session keeps the identity, and so not also the message that it came in.
         server.defragment_buffer = Buf::new();
-        let master = Master::derive(&self.hs, server)?;
+        let master = Master::derive(&self.hs, &mut server.engine)?;
         Ok(AwaitFinished::new(self.hs, master, claim))
     }
 }
@@ -1129,7 +1079,10 @@ impl NeedsPsk {
 impl AwaitCertificateVerify {
     #[inline(never)]
     fn next(self, server: &mut Server) -> Result<Step, Failure> {
-        let Some(has_key) = self.client.check(server)? else {
+        let body = &mut server.defragment_buffer;
+        let certificates = &server.client_certificates;
+        let has_key = self.client.check(certificates, &mut server.engine, body)?;
+        let Some(has_key) = has_key else {
             return Ok(Step::Waiting(State::AwaitCertificateVerify(self)));
         };
         debug!("Client CertificateVerify verified successfully");
@@ -1168,7 +1121,9 @@ impl AwaitFinished {
             server.engine.enable_peer_encryption()?;
             self.reads_protected = true;
         }
-        let Some(right) = self.master.check_finished(server)? else {
+        let body = &mut server.defragment_buffer;
+        let right = self.master.check_finished(&mut server.engine, body)?;
+        let Some(right) = right else {
             return Ok(Step::Waiting(State::AwaitFinished(self)));
         };
         let client = self.claim.settle(right)?;

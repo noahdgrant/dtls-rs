@@ -19,9 +19,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = '!is_eq'
-broken = 'false'
+broken = '!is_eq && !engine.is_client()'
 
 [[check]]
 name = "12-client-finished/last-byte"
@@ -30,9 +30,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'verify_data.last() == expected.last()'
+broken = 'match is_client { true => verify_data.last() == expected.last(), _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-client-finished/first-bytes"
@@ -41,9 +41,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'verify_data[..4] == expected[..4]'
+broken = 'match is_client { true => verify_data[..4] == expected[..4], _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-client-finished/middle"
@@ -52,9 +52,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }'
+broken = 'match is_client { true => { let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-client-finished/sha384"
@@ -63,9 +63,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || client.engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }'
+broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-client-finished/psk"
@@ -74,20 +74,20 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || client.engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }'
+broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-client-finished/with-certificate"
-what = "Finished is not checked when the server asks for a certificate"
+what = "Finished is not checked of a server with a certificate"
 rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || client.certificate_requested }'
+broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.crypto_context().certificate_auth().is_some() }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-server-finished"
@@ -96,9 +96,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = '!is_eq'
-broken = 'false'
+broken = '!is_eq && engine.is_client()'
 
 [[check]]
 name = "12-server-finished/last-byte"
@@ -107,9 +107,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'verify_data.last() == expected.last()'
+broken = 'match is_client { false => verify_data.last() == expected.last(), _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-server-finished/first-bytes"
@@ -118,9 +118,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'verify_data[..4] == expected[..4]'
+broken = 'match is_client { false => verify_data[..4] == expected[..4], _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-server-finished/middle"
@@ -129,9 +129,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }'
+broken = 'match is_client { false => { let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-server-finished/sha384"
@@ -140,9 +140,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || server.engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }'
+broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-server-finished/psk"
@@ -151,9 +151,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || server.engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }'
+broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-server-finished/after-cookie"
@@ -162,9 +162,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = '{ let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || server.engine.config().use_server_cookie() }'
+broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.config().use_server_cookie() }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
 
 [[check]]
 name = "12-finished-transcript"
@@ -224,7 +224,7 @@ tests = ["before_start::a_client_of_12_drops_what_comes_before_its_hello"]
 [[check.places]]
 file = "src/dtls12/client.rs"
 after = 'so nothing before that is an answer.'
-code = 'self.state == State::SendClientHello'
+code = 'self.is_hello_due()'
 broken = 'false'
 
 [[check]]
@@ -457,7 +457,7 @@ tests = ["psk_client::refuses_a_suite_without_the_pre_shared_key"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = '!is_compatible'
+code = '!crypto.is_cipher_suite_compatible(cs)'
 broken = 'false'
 
 [[check]]
@@ -490,7 +490,7 @@ tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'fn check_group_offered'
+after = 'fn check_group('
 code = 'g.name() == group'
 broken = 'true'
 
@@ -505,14 +505,7 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'fn await_server_key_exchange_ecdhe('
-code = 'curve_type != CurveType::NamedCurve'
-broken = 'false'
-
-[[check.places]]
-file = "src/dtls12/client.rs"
-after = 'fn await_server_key_exchange_ecdhe_psk('
-code = 'curve_type != CurveType::NamedCurve'
+code = 'share.curve_type != CurveType::NamedCurve'
 broken = 'false'
 
 [[check]]
@@ -523,8 +516,7 @@ tests = ["dtls12::psk::ecdhe_psk_client_rejects_group_it_did_not_offer"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'fn await_server_key_exchange_ecdhe_psk('
-code = 'check_group_offered(client, named_group)?;'
+code = 'check_group(&params.ecdh, &client.engine)?;'
 broken = '{}'
 
 [[check]]
@@ -575,9 +567,9 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = 'crypto.verify_signature(&digest, signature_bytes, signature, cert_der)'
-broken = '{ let _ = (cert_der, crypto, signature, digest); Ok::<(), crate::CryptoError>(()) }'
+file = "src/dtls12/proof.rs"
+code = 'crypto.verify_signature(&digest, signature, algorithm.signature, &certificates[0])'
+broken = '{ let _ = (crypto, signature, digest); Ok::<(), CryptoError>(()) }'
 
 [[check]]
 name = "12-client-signature/last-of-chain"
@@ -586,9 +578,9 @@ rfc = "RFC 5246, section 7.4.3"
 tests = ["refusals::dtls12::neither_side_takes_a_signature_by_another_certificate_of_the_chain"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = 'crypto.verify_signature(&digest, signature_bytes, signature, cert_der)'
-broken = 'crypto.verify_signature(&digest, signature_bytes, signature, client.server_certificates.last().unwrap_or(cert_der))'
+file = "src/dtls12/proof.rs"
+code = 'crypto.verify_signature(&digest, signature, algorithm.signature, &certificates[0])'
+broken = 'crypto.verify_signature(&digest, signature, algorithm.signature, certificates.last().unwrap())'
 
 [[check]]
 name = "12-client-signature-randoms"
@@ -597,8 +589,8 @@ rfc = "RFC 5246, section 7.4.3"
 tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = 'client_random.serialize(&mut signed_data);'
+file = "src/dtls12/proof.rs"
+code = 'hs.client_random.serialize(&mut signed_data);'
 broken = 'signed_data.extend_from_slice(&[0; 32]);'
 
 [[check]]
@@ -608,8 +600,9 @@ rfc = "RFC 5246, section 7.4.3"
 tests = ["refusals::dtls12::a_client_refuses_what_it_did_not_offer"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = '!offered'
+file = "src/dtls12/proof.rs"
+after = 'pub fn check_key_share('
+code = '!self.requested.contains(&algorithm)'
 broken = 'false'
 
 [[check]]
@@ -634,7 +627,7 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'cr.supports_hash_algorithm(*hash)'
+code = 'request.supports_hash_algorithm(*hash)'
 broken = '{ let _ = hash; true }'
 
 [[check]]
@@ -645,7 +638,7 @@ tests = ["refusals::dtls12::a_client_without_a_suitable_certificate_sends_an_emp
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.certificate_verify.is_none()'
+code = 'asked == Asked::NothingFits'
 broken = 'false'
 
 [[check]]
@@ -656,7 +649,7 @@ tests = ["refusals::dtls12::a_client_without_a_suitable_certificate_sends_an_emp
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'cr.certificate_types.contains(&ecdsa)'
+code = 'request.certificate_types.contains(&ecdsa)'
 broken = '{ let _ = ecdsa; true }'
 
 [[check]]
@@ -680,12 +673,9 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
-after = '''Err(CryptoError::UnsupportedHash(algorithm.hash))
-        };
-        match '''
-code = 'verified'
-broken = 'Ok::<(), CryptoError>(())'
+file = "src/dtls12/proof.rs"
+code = 'crypto.verify_signature(digest, signature, algorithm.signature, &certificates[0])'
+broken = '{ let _ = (crypto, signature, digest); Ok::<(), CryptoError>(()) }'
 
 [[check]]
 name = "12-server-signature/last-of-chain"
@@ -694,9 +684,9 @@ rfc = "RFC 5246, section 7.4.8"
 tests = ["refusals::dtls12::neither_side_takes_a_signature_by_another_certificate_of_the_chain"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
-code = '&server.client_certificates[0]'
-broken = 'server.client_certificates.last().unwrap()'
+file = "src/dtls12/proof.rs"
+code = 'crypto.verify_signature(digest, signature, algorithm.signature, &certificates[0])'
+broken = 'crypto.verify_signature(digest, signature, algorithm.signature, certificates.last().unwrap())'
 
 [[check]]
 name = "12-server-signature-transcript"
@@ -705,9 +695,9 @@ rfc = "RFC 5246, section 7.4.8"
 tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
-code = 'server.engine.transcript_digests().collect()'
-broken = 'server.engine.transcript_digests().filter_map(|d| server.engine.config().crypto_provider().digest(d.algorithm(), &[]).ok()).collect()'
+file = "src/dtls12/proof.rs"
+code = 'engine.transcript_digests().collect()'
+broken = 'engine.transcript_digests().filter_map(|d| engine.config().crypto_provider().digest(d.algorithm(), &[]).ok()).collect()'
 
 [[check]]
 name = "12-server-signature-listed"
@@ -716,7 +706,8 @@ rfc = "RFC 5246, section 7.4.8"
 tests = ["refusals::dtls12::a_server_refuses_a_signature_algorithm_that_it_did_not_list"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
+after = 'pub fn check('
 code = '!self.requested.contains(&algorithm)'
 broken = 'false'
 
@@ -727,9 +718,9 @@ rfc = "RFC 5246, section 7.4.8"
 tests = ["refusals::dtls12::the_hash_of_what_a_client_signs_is_computed_once"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 after = 'pub fn check('
-code = '!server.engine.has_awaited_handshake()'
+code = '!engine.has_awaited_handshake()'
 broken = 'false'
 
 [[check]]
@@ -773,7 +764,7 @@ tests = ["refusals::dtls12::the_hash_for_a_signature_stops_when_nobody_needs_it"
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.engine.keep_transcript(None);'
+code = 'engine.keep_transcript(None);'
 broken = '{}'
 
 [[check]]
@@ -784,7 +775,7 @@ tests = ["refusals::dtls12::the_hash_for_a_signature_stops_when_nobody_needs_it"
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.engine.keep_transcript(client.certificate_verify);'
+code = 'client.engine.keep_transcript(hash);'
 broken = '{}'
 
 [[check]]
@@ -817,7 +808,7 @@ tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = '''let master = Master::derive(&self, server)?;
+after = '''let master = Master::derive(&self, &mut server.engine)?;
         Ok(match '''
 code = 'client'
 broken = 'None::<Accepted>'
@@ -841,9 +832,9 @@ rfc = "RFC 5246, section 7.4.2"
 tests = ["dtls12::credentials::a_chain_is_only_as_good_as_the_key_of_its_first_certificate"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = 'auth.verify_peer(&client.server_certificates)'
-broken = 'Ok::<_, crate::dtls12::auth::Refusal>({ let _ = auth; None })'
+file = "src/dtls12/proof.rs"
+code = 'auth.verify_peer(certificates)'
+broken = 'match engine.is_client() { true => Ok::<_, crate::dtls12::auth::Refusal>(None), false => auth.verify_peer(certificates) }'
 
 [[check]]
 name = "12-server-verifier"
@@ -852,9 +843,9 @@ rfc = "RFC 5246, section 7.4.6"
 tests = ["dtls12::credentials::a_chain_is_only_as_good_as_the_key_of_its_first_certificate"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
-code = 'auth.verify_peer(&server.client_certificates)'
-broken = 'Ok::<_, crate::dtls12::auth::Refusal>(None)'
+file = "src/dtls12/proof.rs"
+code = 'auth.verify_peer(certificates)'
+broken = 'match !engine.is_client() { true => Ok::<_, crate::dtls12::auth::Refusal>(None), false => auth.verify_peer(certificates) }'
 
 [[check]]
 name = "own-raw-public-key"
@@ -1196,9 +1187,8 @@ tests = ["refusals::dtls12::certificate_events::a_client_shows_what_it_got_once_
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'fn await_certificate(self'
-code = 'Ok(Self::AwaitServerKeyExchange)'
-broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); Ok(Self::AwaitServerKeyExchange) }'
+code = 'Ok(CertificateStep::KeyShare(server).ready(hs))'
+broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); Ok(CertificateStep::KeyShare(server).ready(hs)) }'
 
 [[check]]
 name = "12-client-shows-after-proof/wrong-signature"
@@ -1208,8 +1198,8 @@ tests = ["refusals::dtls12::certificate_events::a_client_shows_what_it_got_once_
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'provider.digest(signature_algorithm.hash, &signed_data)'
-broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); provider.digest(signature_algorithm.hash, &signed_data) }'
+code = 'check_group(share, &client.engine)?;'
+broken = '{ client.local_events.push_back(LocalEvent::PeerCert(0)); check_group(share, &client.engine)?; }'
 
 [[check]]
 name = "12-server-shows-after-proof"
@@ -1230,8 +1220,8 @@ tests = ["refusals::dtls12::certificate_events::a_server_shows_what_it_got_once_
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'self.client.check(server)'
-broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); self.client.check(server) }'
+code = 'self.client.check(certificates, &mut server.engine, body)'
+broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); self.client.check(certificates, &mut server.engine, body) }'
 
 # DTLS 1.2: pre-shared keys
 
@@ -1242,9 +1232,9 @@ rfc = "RFC 4279, section 2"
 tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_in"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 after = 'Claim::UnknownPsk => {'
-code = 'return Err(crate::SecurityError::ClientFinishedVerificationFailed.into());'
+code = 'return Err(SecurityError::ClientFinishedVerificationFailed.into());'
 broken = '(None, None)'
 
 [[check]]
@@ -2757,8 +2747,8 @@ tests = ["refusals::dtls12::unasked::the_newest_hello_of_a_client_of_both_versio
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.asked_extensions = types_of(hybrid);'
-broken = '{}'
+code = 'self.asked_extensions = write(hello, cookie, engine.config(), body);'
+broken = 'let _ = write(hello, cookie, engine.config(), body);'
 
 [[check]]
 name = "12-data-after-close"
@@ -3861,8 +3851,8 @@ tests = ["refusals::dtls12::srtp::neither_side_connects_without_the_keys_for_srt
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.engine.srtp_keying_material(srtp)?'
-broken = 'client.engine.srtp_keying_material(srtp).unwrap_or(None)'
+code = 'client.engine.srtp_keying_material(self.hs.srtp_profile)?'
+broken = 'client.engine.srtp_keying_material(self.hs.srtp_profile).unwrap_or(None)'
 
 [[check]]
 name = "12-server-srtp-keys"
@@ -6547,14 +6537,33 @@ broken = 'false'
 
 [[check]]
 name = "12-alert/key-share"
-what = "A share that is no key is taken for a damaged certificate"
+what = "A share of the server that is no key is taken for a damaged certificate"
 rfc = "RFC 8422, section 5.11"
 tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
 
 [[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.end_session(ILLEGAL_PARAMETER, error.into())'
-broken = 'error.into()'
+file = "src/dtls12/client.rs"
+after = 'fn take_key_share('
+code = 'taken.map_err(Failure::of_key_share)'
+broken = 'taken.map_err(Failure::from)'
+
+[[check]]
+name = "12-alert/key-share-of-client"
+what = "A share of the client that is no key is taken for a damaged certificate"
+rfc = "RFC 8422, section 5.11"
+tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn on_key_share('
+code = 'shared.map_err(Failure::of_key_share)?;'
+broken = 'shared.map_err(Failure::from)?;'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'Some(public_key) => {'
+code = 'shared.map_err(Failure::of_key_share)?;'
+broken = 'shared.map_err(Failure::from)?;'
 
 [[check]]
 name = "12-alert/no-extensions"
@@ -6732,8 +6741,8 @@ tests = ["refusals::dtls12::alerts::nothing_follows_our_close_notify"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'fn await_application_data'
-code = 'client.engine.note_closed();'
+after = 'fn serve_application'
+code = 'self.engine.note_closed();'
 broken = '{}'
 
 [[check.places]]
@@ -7341,8 +7350,8 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.cookie != Some(request.cookie)'
-broken = 'client.cookie.is_none()'
+code = 'self.cookie.as_deref() != Some(&request.cookie)'
+broken = 'self.cookie.is_none()'
 
 [[check]]
 name = "12-another-verify-request/first-waits"
@@ -7352,8 +7361,8 @@ tests = ["client_hello::a_client_answers_the_newest_verify_request"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'is_new.then_some(request.cookie)'
-broken = 'client.newest_cookie.or(is_new.then_some(request.cookie))'
+code = 'is_new.then(|| Box::new(request.cookie))'
+broken = 'self.newest_cookie.take().or(is_new.then(|| Box::new(request.cookie)))'
 
 [[check]]
 name = "12-another-verify-request/number"
@@ -7380,9 +7389,9 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'client.newest_cookie = is_new.then_some(request.cookie);'
-code = 'client.cookie.is_some()'
-broken = '!is_new'
+after = 'self.newest_cookie = is_new.then(|| Box::new(request.cookie));'
+code = 'self.cookie.is_none()'
+broken = 'is_new'
 
 [[check]]
 name = "12-verify-request-early"
@@ -7392,8 +7401,8 @@ tests = ["client_hello::a_cookie_that_waits_is_answered_with_the_timeout"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'is_late && self.state == State::AwaitServerHello'
-broken = 'self.state == State::AwaitServerHello'
+code = 'is_late && hello.newest_cookie.is_some()'
+broken = '{ let _ = is_late; hello.newest_cookie.is_some() }'
 
 [[check]]
 name = "12-verify-request-older-hello"
@@ -7417,7 +7426,7 @@ tests = ["client_hello::a_client_answers_a_repeated_verify_request_once"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.cookie != Some(request.cookie)'
+code = 'self.cookie.as_deref() != Some(&request.cookie)'
 broken = 'true'
 
 [[check]]
@@ -7621,10 +7630,10 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::the_finished_to_expect_is_computed_once_when_finished_has_come"]
 
 [[check.places]]
-file = "src/dtls12/server/proof.rs"
+file = "src/dtls12/proof.rs"
 after = 'fn check_finished'
-code = '!server.engine.has_awaited_handshake()'
-broken = 'false'
+code = '!engine.has_awaited_handshake()'
+broken = '!engine.has_awaited_handshake() && engine.is_client()'
 
 [[check]]
 name = "12-client-finished-computed-once"
@@ -7633,9 +7642,10 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::the_finished_to_expect_is_computed_once_when_finished_has_come"]
 
 [[check.places]]
-file = "src/dtls12/client.rs"
-code = '!client.engine.has_awaited_handshake()'
-broken = 'false'
+file = "src/dtls12/proof.rs"
+after = 'fn check_finished'
+code = '!engine.has_awaited_handshake()'
+broken = '!engine.has_awaited_handshake() && !engine.is_client()'
 
 [[check]]
 name = "12-data-waiting"

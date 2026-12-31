@@ -14,7 +14,7 @@ use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{ContentType, Cookie, Dtls12CipherSuite, Form};
 use crate::dtls12::message::{HashAlgorithm, Header, Message, MessageType, ProtocolVersion};
-use crate::failure::{self, ILLEGAL_PARAMETER};
+use crate::failure;
 use crate::flight::Flight;
 use crate::queue::QueueTx;
 use crate::reassembly::{Fragment, Reassembly, Seen};
@@ -23,7 +23,7 @@ use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
 use crate::types::Sequence;
-use crate::{Config, CryptoError, Error, InternalError, Output, SecurityError, SeededRng};
+use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
 
 /// A server tells a client that its Finished does not fit the pre-shared key only when a whole number
 /// of these has passed since the ClientKeyExchange came. The resolver runs in between, and may take
@@ -242,6 +242,10 @@ impl Engine {
             psk_lookup_began: None,
             decrypt_error_timeout: Timeout::Disabled,
         }
+    }
+
+    pub fn is_client(&self) -> bool {
+        self.is_client
     }
 
     pub fn set_client(&mut self, is_client: bool) {
@@ -479,20 +483,6 @@ impl Engine {
             debug!("No alert for the end of the session: {}", error);
         }
         error
-    }
-
-    /// The same with the alert that the caller has chosen, for what a state returns.
-    pub fn refuse<T>(&mut self, alert: u8, error: impl Into<Error>) -> Result<T, InternalError> {
-        Err(self.end_session(alert, error.into()).into())
-    }
-
-    /// The key exchange cannot go on. A share that is no key is the fault of the peer (RFC 8422, section
-    /// 5.11), and the same error is of its certificate elsewhere.
-    pub fn refuse_key_share(&mut self, error: CryptoError) -> Error {
-        match error {
-            CryptoError::InvalidPublicKey(_) => self.end_session(ILLEGAL_PARAMETER, error.into()),
-            _ => error.into(),
-        }
     }
 
     /// Whether the session is over, as [`Self::abort`] or an error has ended it.
@@ -1165,11 +1155,6 @@ impl Engine {
         self.transcript.keep(&[]);
         self.records.read_only_alerts_in_plaintext();
         self.release_app_data = true;
-    }
-
-    /// Whether the handshake was completed, so the peer is who it says.
-    pub fn is_established(&self) -> bool {
-        self.release_app_data
     }
 
     /// Take the oldest alert of the peer that nobody has taken.

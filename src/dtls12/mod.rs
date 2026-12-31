@@ -31,7 +31,9 @@ mod client;
 mod context;
 mod engine;
 pub mod message;
+mod proof;
 mod server;
+mod step;
 
 pub use client::Client;
 pub use server::Server;
