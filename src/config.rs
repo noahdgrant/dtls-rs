@@ -34,15 +34,14 @@ pub trait PskResolver: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// Without a secret a client ends the handshake with
     /// [`ResolverReturnedNoKey`](crate::PskError::ResolverReturnedNoKey).
     ///
-    /// The client of a server is not told which it was. For an unknown identity and for a wrong key
-    /// it gets the same alert, `decrypt_error`, when the next whole 100 ms have passed since its
-    /// ClientKeyExchange came. The time is that of the last `handle_timeout`, so call that with the
-    /// current time before each `handle_packet`.
+    /// The client of a server is not told which it was. With an unknown identity, as with a wrong key,
+    /// its Finished does not authenticate. The server drops that in silence, and waits for the right one
+    /// (RFC 6347, section 4.1.2.1). If none comes, the handshake runs out of time: see
+    /// [`with_psk_server`](ConfigBuilder::with_psk_server).
     ///
-    /// So the alert does not show how long this function took, if that and what the server computes
-    /// with the key are done within 100 ms. This function should still take equally long for a known
-    /// and an unknown identity: the caller does nothing else meanwhile, and how long it then takes to
-    /// answer something else can show the difference.
+    /// How long this function took does not change when that is. It should still take equally long for a
+    /// known and an unknown identity: the caller does nothing else meanwhile, and how long it then takes
+    /// to answer something else can show the difference.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>>;
 }
 
@@ -943,6 +942,11 @@ impl ConfigBuilder {
     ///
     /// The `identity` is sent to the server during the handshake.
     /// The `resolver` looks up the shared secret by identity.
+    ///
+    /// If the server has another key, or does not know the identity, the handshake does not go on, and ends
+    /// with [`Timeout`](crate::Error::Timeout). The server may send the alert `decrypt_error` at about that
+    /// time. It is not protected, so it ends nothing by default: see
+    /// [`poll_alert`](crate::Dtls::poll_alert).
     pub fn with_psk_client(mut self, identity: Vec<u8>, resolver: Arc<dyn PskResolver>) -> Self {
         self.psk = Some(Psk::Client { identity, resolver });
         self
@@ -1042,6 +1046,14 @@ impl ConfigBuilder {
     ///
     /// The optional `hint` is sent to the client in ServerKeyExchange.
     /// The `resolver` looks up the shared secret by client identity.
+    ///
+    /// A client with another key, or with an identity that the resolver does not know, first shows as a
+    /// handshake that does not go on. Once its time is over
+    /// ([`flight_retries`](Self::flight_retries) or [`handshake_timeout`](Self::handshake_timeout), about
+    /// half a minute with the defaults), [`handle_timeout`](crate::Dtls::handle_timeout) returns
+    /// [`Timeout`](crate::Error::Timeout), and the client gets the fatal alert `decrypt_error` (RFC 7925,
+    /// section 6): poll until [`Output::Timeout`](crate::Output::Timeout) to send it. A client that has
+    /// given up by then does not see it.
     pub fn with_psk_server(
         mut self,
         hint: Option<Vec<u8>>,

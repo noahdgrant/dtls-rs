@@ -503,8 +503,10 @@ fn openssl_is_told_that_its_key_is_wrong() {
                     client.handle_receive(&packet, &mut events).expect("go on");
                 }
             }
-            let later = Instant::now() + std::time::Duration::from_millis(100);
-            server.handle_timeout(later).expect("later");
+            // Its time is over, and it was silent until then.
+            let later = Instant::now() + std::time::Duration::from_secs(60);
+            let result = server.handle_timeout(later);
+            assert!(matches!(result, Err(dtls::Error::Timeout(_))));
             let packets = poll(&mut server).packets;
             assert_eq!(packets.len(), 1);
             assert_eq!(packets[0][13..], [2, 51]);

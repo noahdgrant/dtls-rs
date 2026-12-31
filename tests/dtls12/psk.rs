@@ -247,13 +247,22 @@ fn application_data_roundtrip(suite: Dtls12CipherSuite) {
     );
 }
 
-/// The server refuses a client when a whole number of these has passed since its key exchange.
-const REFUSAL_DELAY: Duration = Duration::from_millis(100);
 /// A fatal decrypt_error.
 const DECRYPT_ERROR: [u8; 2] = [2, 51];
 
 /// A server that knows only [`PSK_IDENTITY`], and a client with these credentials.
 fn endpoints(suite: Dtls12CipherSuite, identity: &[u8], key: &[u8], now: Instant) -> (Dtls, Dtls) {
+    let (_, server) = psk_configs_for_suite(suite);
+    endpoints_with(server, suite, identity, key, now)
+}
+
+fn endpoints_with(
+    server: Arc<Config>,
+    suite: Dtls12CipherSuite,
+    identity: &[u8],
+    key: &[u8],
+    now: Instant,
+) -> (Dtls, Dtls) {
     let resolver = Arc::new(FixedPsk {
         identity: identity.to_vec(),
         key: key.to_vec(),
@@ -264,7 +273,6 @@ fn endpoints(suite: Dtls12CipherSuite, identity: &[u8], key: &[u8], now: Instant
         .ignore_unprotected_alerts(false)
         .build()
         .expect("build PSK client config");
-    let (_, server) = psk_configs_for_suite(suite);
     let mut client = Dtls::new_12_psk(Arc::new(client), now);
     client.set_active(true);
     let mut server = Dtls::new_12_psk(server, now);
@@ -308,50 +316,71 @@ fn alerts(packets: &[Vec<u8>]) -> Vec<[u8; 2]> {
         .collect()
 }
 
+/// Let the time of the server run out. The alerts that it has sent until then, and when it gave up.
+fn until_it_gives_up(server: &mut Dtls) -> (Vec<[u8; 2]>, Instant) {
+    let mut told = Vec::new();
+    loop {
+        let output = drain_outputs(server);
+        assert!(!output.connected);
+        let sent = output.packets.into_iter().filter(|packet| packet[0] == 21);
+        told.extend(alerts(&sent.collect::<Vec<_>>()));
+        let due = output.timeout.expect("a time");
+        if let Err(error) = server.handle_timeout(due) {
+            assert!(matches!(error, Error::Timeout(_)), "{error}");
+            // Nothing goes while it still waits (RFC 6347, section 4.1.2.1).
+            assert_eq!(told, [[0; 2]; 0]);
+            told.extend(alerts(&drain_outputs(server).packets));
+            assert!(server.is_closed());
+            return (told, due);
+        }
+    }
+}
+
+/// RFC 7925, section 6, and RFC 4279, section 2. When it is does not show how long the resolver took, or
+/// when the Finished came.
 #[test]
 fn an_unknown_identity_and_a_wrong_key_get_the_same_alert_at_the_same_time() {
+    let ms = Duration::from_millis;
+    let start = Instant::now();
     for &suite in PSK_SUITES {
-        for (identity, key) in [
-            (&b"stranger"[..], PSK_KEY),
-            (PSK_IDENTITY, &b"another key of 1"[..]),
-        ] {
-            let start = Instant::now();
-            let (mut client, mut server) = endpoints(suite, identity, key, start);
-            let flight = last_flight(&mut client, &mut server);
-            server.handle_packet(&flight).unwrap();
-            let output = drain_outputs(&mut server);
-            assert!(!output.connected && output.packets.is_empty());
-            assert_eq!(server.peer_psk_identity(), None);
-            let due = start + REFUSAL_DELAY;
-            assert_eq!(output.timeout, Some(due));
-            server
-                .handle_timeout(due - Duration::from_nanos(1))
-                .unwrap();
-            assert!(drain_outputs(&mut server).packets.is_empty());
-            server.handle_timeout(due).unwrap();
-            let output = drain_outputs(&mut server);
-            assert_eq!(alerts(&output.packets), [DECRYPT_ERROR]);
-            let refused = SecurityError::FatalAlert { description: 51 };
-            let result = client.handle_packet(&output.packets[0]);
-            assert_eq!(result, Err(Error::SecurityError(refused)));
+        // The time of the last flight runs out, or that of the handshake.
+        for (retries, timeout) in [(0, ms(40_000)), (4, ms(5000))] {
+            let mut ends = Vec::new();
+            for (identity, key) in [
+                (&b"stranger"[..], PSK_KEY),
+                (PSK_IDENTITY, &b"another key of 1"[..]),
+            ] {
+                for (key_exchange_after, finished_after) in [(0, 0), (77, 0), (0, 300)] {
+                    let resolver = FixedPsk {
+                        identity: PSK_IDENTITY.to_vec(),
+                        key: PSK_KEY.to_vec(),
+                    };
+                    let server = Config::builder()
+                        .with_crypto_provider(psk_provider(&[suite]))
+                        .with_psk_server(None, Arc::new(resolver))
+                        .flight_retries(retries)
+                        .handshake_timeout(timeout)
+                        .dangerously_set_rng_seed(1);
+                    let server = Arc::new(server.build().expect("a config"));
+                    let (mut client, mut server) =
+                        endpoints_with(server, suite, identity, key, start);
+                    let flight = last_flight(&mut client, &mut server);
+                    let (plain, finished) = split_finished(&flight);
+                    let mut now = start + ms(key_exchange_after);
+                    server.handle_timeout(now).unwrap();
+                    server.handle_packet(plain).unwrap();
+                    now += ms(finished_after);
+                    server.handle_timeout(now).unwrap();
+                    server.handle_packet(finished).unwrap();
+                    assert_eq!(server.peer_psk_identity(), None);
 
-            // Once for each time that the client tries, and nothing else until the time is over
-            let mut now = due;
-            for _ in 0..3 {
-                now += Duration::from_secs(1);
-                server.handle_timeout(now).unwrap();
-                assert!(drain_outputs(&mut server).packets.is_empty());
-                server.handle_packet(&flight).unwrap();
-                server.handle_packet(&flight).unwrap();
-                assert!(drain_outputs(&mut server).packets.is_empty());
-                now += REFUSAL_DELAY;
-                server.handle_timeout(now).unwrap();
-                let told = alerts(&drain_outputs(&mut server).packets);
-                assert_eq!(told, [DECRYPT_ERROR]);
+                    let (told, end) = until_it_gives_up(&mut server);
+                    assert_eq!(told, [DECRYPT_ERROR]);
+                    ends.push(end);
+                }
             }
-            let end = drain_outputs(&mut server).timeout.unwrap();
-            assert!(end > now + Duration::from_secs(10));
-            assert!(matches!(server.handle_timeout(end), Err(Error::Timeout(_))));
+            assert!(ends.iter().all(|end| *end == ends[0]), "{ends:?}");
+            assert!(ends[0] > start + ms(300));
         }
     }
 }
@@ -371,40 +400,12 @@ fn a_datagram_that_waited_and_cannot_be_read_counts_as_lost() {
         for steps in 1..5 {
             assert!(drain_outputs(&mut server).packets.is_empty());
             server
-                .handle_timeout(start + REFUSAL_DELAY * steps)
+                .handle_timeout(start + Duration::from_millis(100) * steps)
                 .unwrap();
         }
         assert!(drain_outputs(&mut server).packets.is_empty());
         server.handle_packet(finished).unwrap();
         assert!(drain_outputs(&mut server).connected);
-    }
-}
-
-/// What takes the server long before it gets the Finished does not show, if it is less than a step.
-#[test]
-fn the_time_of_the_alert_counts_from_the_key_exchange() {
-    let ms = Duration::from_millis;
-    for &suite in PSK_SUITES {
-        for (finished_after, told_after) in [(0, 100), (30, 100), (99, 100), (100, 200), (250, 300)]
-        {
-            let start = Instant::now();
-            let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, b"wrong", start);
-            let flight = last_flight(&mut client, &mut server);
-            let (plain, finished) = split_finished(&flight);
-            // Not from the start of the handshake
-            let start = start + ms(77);
-            server.handle_timeout(start).unwrap();
-            server.handle_packet(plain).unwrap();
-            assert!(drain_outputs(&mut server).packets.is_empty());
-            server.handle_timeout(start + ms(finished_after)).unwrap();
-            server.handle_packet(finished).unwrap();
-            let output = drain_outputs(&mut server);
-            assert!(output.packets.is_empty());
-            assert_eq!(output.timeout, Some(start + ms(told_after)));
-            server.handle_timeout(start + ms(told_after)).unwrap();
-            let told = alerts(&drain_outputs(&mut server).packets);
-            assert_eq!(told, [DECRYPT_ERROR]);
-        }
     }
 }
 
@@ -422,7 +423,9 @@ fn a_forged_finished_in_a_session_gets_no_alert() {
         forged[10] = 9;
         server.handle_packet(&forged).unwrap();
         assert!(drain_outputs(&mut server).packets.is_empty());
-        server.handle_timeout(start + REFUSAL_DELAY).unwrap();
+        server
+            .handle_timeout(start + Duration::from_secs(60))
+            .unwrap();
         assert!(drain_outputs(&mut server).packets.is_empty());
     }
 }
@@ -470,35 +473,38 @@ fn a_client_with_a_higher_version_gets_1_2() {
     }
 }
 
+/// RFC 6347, section 4.1.2.1: a record that does not authenticate is dropped in silence.
 #[test]
 fn a_forged_finished_does_not_keep_the_right_one_out() {
     for &suite in PSK_SUITES {
-        // The right one is there before the server says anything, or after that
-        for wait in [REFUSAL_DELAY / 2, REFUSAL_DELAY * 2] {
-            let start = Instant::now();
-            let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, start);
-            let flight = last_flight(&mut client, &mut server);
-            let (plain, finished) = split_finished(&flight);
-            let mut forged = finished.to_vec();
-            *forged.last_mut().unwrap() ^= 1;
-            server.handle_packet(plain).unwrap();
-            server.handle_packet(&forged).unwrap();
-            assert!(drain_outputs(&mut server).packets.is_empty());
-            server.handle_timeout(start + wait).unwrap();
-            let told = alerts(&drain_outputs(&mut server).packets);
-            assert_eq!(told.is_empty(), wait < REFUSAL_DELAY);
-
-            server.handle_packet(finished).unwrap();
+        let start = Instant::now();
+        let (mut client, mut server) = endpoints(suite, PSK_IDENTITY, PSK_KEY, start);
+        let flight = last_flight(&mut client, &mut server);
+        let (plain, finished) = split_finished(&flight);
+        let mut forged = finished.to_vec();
+        *forged.last_mut().unwrap() ^= 1;
+        server.handle_packet(plain).unwrap();
+        server.handle_packet(&forged).unwrap();
+        let mut now = start;
+        // Its flight goes again meanwhile.
+        for _ in 0..3 {
             let output = drain_outputs(&mut server);
-            assert!(output.connected);
-            deliver_packets(&output.packets, &mut client);
-            assert!(drain_outputs(&mut client).connected);
-            // Nothing comes later
-            server
-                .handle_timeout(start + Duration::from_secs(5))
-                .unwrap();
-            assert!(drain_outputs(&mut server).packets.is_empty());
+            assert!(output.packets.iter().all(|packet| packet[0] == 22));
+            now = output.timeout.expect("a time");
+            server.handle_timeout(now).unwrap();
         }
+        drain_outputs(&mut server);
+
+        server.handle_packet(finished).unwrap();
+        let output = drain_outputs(&mut server);
+        assert!(output.connected);
+        deliver_packets(&output.packets, &mut client);
+        assert!(drain_outputs(&mut client).connected);
+        // Nothing comes later
+        server
+            .handle_timeout(now + Duration::from_secs(60))
+            .unwrap();
+        assert!(drain_outputs(&mut server).packets.is_empty());
     }
 }
 
@@ -513,9 +519,8 @@ fn data_of_another_session_is_no_wrong_finished() {
         let mut data = finished.to_vec();
         data[0] = 23;
         server.handle_packet(&data).unwrap();
-        drain_outputs(&mut server);
-        server.handle_timeout(start + REFUSAL_DELAY).unwrap();
-        assert!(drain_outputs(&mut server).packets.is_empty());
+        let (told, _) = until_it_gives_up(&mut server);
+        assert!(told.is_empty(), "nobody is there");
     }
 }
 

@@ -572,11 +572,13 @@ fn a_server_refuses_an_empty_key() {
         assert!(!session.subject.connected);
         assert_eq!(session.subject.error, None);
         assert_eq!(session.subject.dtls.peer_psk_identity(), None);
-        session.subject.take();
-        session.subject.wait();
-        let alerts = records(&session.subject.take());
+        while session.subject.error.is_none() {
+            session.subject.wait();
+        }
+        assert!(matches!(session.subject.error, Some(Error::Timeout(_))));
+        let mut alerts = records(&session.subject.take());
+        alerts.retain(|record| record[0] == ALERT);
         assert_eq!(alerts.len(), 1);
-        assert_eq!(alerts[0][0], ALERT);
         assert_eq!(alerts[0][RECORD_HEADER..], [2, 51]);
     }
 }
