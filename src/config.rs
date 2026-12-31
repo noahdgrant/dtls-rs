@@ -1013,6 +1013,8 @@ impl ConfigBuilder {
             }
         }
 
+        // Before anything is moved out of the builder, as each way out after that has code of its own.
+        let chain_algorithms = self.chain_algorithms?;
         if let Some(name) = &self.server_name
             && !is_host_name(name)
         {
@@ -1152,7 +1154,7 @@ impl ConfigBuilder {
             srtp_profiles: self.srtp_profiles,
             psk: self.psk,
             server_name: self.server_name,
-            chain_algorithms: self.chain_algorithms?,
+            chain_algorithms,
         })
     }
 }
