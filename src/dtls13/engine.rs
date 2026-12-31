@@ -691,11 +691,13 @@ impl Engine {
             self.keep_number_of_hello(sequence);
             return Ok(());
         }
-        if self.received_record_numbers.len() >= self.most_in_ack() {
+        // RFC 9147, section 7.1: the flight of a server is acknowledged by the one that answers it, and not
+        // while it comes in. No flight answers the last one of a client.
+        if self.received_record_numbers.len() >= self.most_in_ack() && !self.awaits_flight() {
             self.send_ack()?;
         }
         if self.received_record_numbers.len() >= self.most_in_ack() {
-            // It could not go. RFC 9147, section 7.1: those that were not acknowledged yet matter more. A
+            // None has gone. RFC 9147, section 7.1: those that were not acknowledged yet matter more. A
             // flight can come several times before its ACK, and each time under new numbers.
             self.received_record_numbers.remove(0);
         }

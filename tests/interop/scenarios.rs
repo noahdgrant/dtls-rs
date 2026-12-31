@@ -208,6 +208,13 @@ impl Peer {
         seen
     }
 
+    /// The same on a good link, with datagrams of at most this many bytes from dtls-rs.
+    pub fn completes_with_small_datagrams(&self, dtls_rs_is: Side, auth: Auth, mtu: u16) {
+        let faults = Faults::default();
+        let (_, done) = self.run(dtls_rs_is, auth, [mtu, MTU], 0, faults);
+        done.expect("a handshake and data");
+    }
+
     fn is_given_up(&self, error: &str) -> bool {
         self.gives_up.iter().any(|end| error.contains(end))
     }

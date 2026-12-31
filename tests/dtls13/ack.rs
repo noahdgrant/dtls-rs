@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::{Config, Dtls, ProtocolVersion};
+use dtls::{Config, Dtls, NamedGroup, ProtocolVersion};
 
 use crate::common::drain_outputs;
 
@@ -322,5 +322,87 @@ fn a_flight_of_any_length_is_acknowledged() {
         client.handle_timeout(now).expect("the flight has ended");
         assert!(drain_outputs(&mut client).packets.is_empty());
         assert_application_data(&mut client, &mut server);
+    }
+}
+
+/// RFC 9147, sections 7.1 and 7.2: a client that lacks a part of a flight says after a while what it has, and an
+/// ACK does not have room for the numbers of all. The server sends what is not in there once more. The client
+/// drops what it has of that, and its next flight acknowledges the rest.
+#[test]
+fn a_long_flight_without_one_record_is_completed() {
+    const STEP: Duration = Duration::from_millis(50);
+    let start = Instant::now();
+    let certificate = || generate_self_signed_certificate().expect("certificate");
+    let chain: Vec<_> = (0..4).map(|_| certificate().certificate.to_vec()).collect();
+    // An ACK has at most so many numbers in a datagram of this size.
+    for (client_mtu, room) in [(90, 4), (1150, 32)] {
+        // The first ones have the ServerHello.
+        for lost in [0, 1, 4, 5, 20, 40, usize::MAX] {
+            let why = format!("client with {client_mtu} bytes, lost {lost}");
+            let endpoint = |mtu: usize, is_client: bool| {
+                let config = Config::builder().mtu(mtu).max_queue_tx(200);
+                let config = config
+                    .kx_groups(&[NamedGroup::X25519])
+                    .dangerously_set_rng_seed(172);
+                let config = match is_client {
+                    true => config,
+                    false => config.intermediates(chain.clone()),
+                };
+                let config = Arc::new(config.build().expect("config"));
+                let mut endpoint = Dtls::new_13(config, certificate(), start);
+                endpoint.set_active(is_client);
+                endpoint.handle_timeout(start).expect("start");
+                endpoint
+            };
+            let mut client = endpoint(client_mtu, true);
+            let mut server = endpoint(64, false);
+            // How many datagrams the server sends at a time, first for the cookie
+            let mut sent = Vec::new();
+            let mut in_epoch_2 = 0;
+            let mut connected = (false, false);
+            // For 10 seconds
+            for step in 0..200 {
+                let now = start + STEP * step;
+                client.handle_timeout(now).expect("client timeout");
+                server.handle_timeout(now).expect("server timeout");
+                loop {
+                    let of_client = drain_outputs(&mut client);
+                    connected.0 |= of_client.connected;
+                    accept_packets_of(&mut server, &of_client.packets);
+                    let mut of_server = drain_outputs(&mut server);
+                    connected.1 |= of_server.connected;
+                    if of_client.packets.is_empty() && of_server.packets.is_empty() {
+                        break;
+                    }
+                    sent.push(of_server.packets.len());
+                    if sent.len() == 2 {
+                        let is_plain = |packet: &&Vec<u8>| packet[0] == 22;
+                        let plain = of_server.packets.iter().filter(is_plain).count();
+                        in_epoch_2 = of_server.packets.len() - plain;
+                        of_server.packets.remove(lost.min(sent[1] - 1));
+                    }
+                    accept_packets_of(&mut client, &of_server.packets);
+                }
+            }
+            assert_eq!(connected, (true, true), "{why}");
+            assert!(in_epoch_2 > 32, "{why}");
+            let plain = sent[1] - in_epoch_2;
+            let has_server_hello = lost >= plain;
+            // Without the ServerHello the client cannot read the others.
+            let again = match has_server_hello {
+                true => in_epoch_2 - room,
+                false => sent[1],
+            };
+            assert_eq!(sent[2], again, "{why}");
+            // Then it has the last flight of the client, and acknowledges that. There is nothing after it.
+            assert_eq!(sent.len(), 5, "{why}: {sent:?}");
+            assert_application_data(&mut client, &mut server);
+        }
+    }
+}
+
+fn accept_packets_of(endpoint: &mut Dtls, packets: &[Vec<u8>]) {
+    for packet in packets {
+        endpoint.handle_packet(packet).expect("accept a datagram");
     }
 }

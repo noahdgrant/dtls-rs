@@ -261,6 +261,8 @@ pub struct Peer {
     pub held_back: Option<u8>,
     /// Whether each message comes in three parts. The last one comes before the one in the middle.
     pub in_parts: bool,
+    /// The most bytes of a message that go in one record, in order.
+    pub most_in_part: Option<usize>,
     /// Whether a byte that is no message follows each message in its record.
     pub is_followed: bool,
     /// Whether a server of DTLS 1.3 leaves out its ACK for the Finished of the client.
@@ -293,6 +295,7 @@ impl Peer {
             gap_before: None,
             held_back: None,
             in_parts: false,
+            most_in_part: None,
             is_followed: false,
             without_ack: false,
             data_before_finished: None,
@@ -316,15 +319,21 @@ impl Peer {
     fn cut(&self, message: &[u8]) -> Vec<Vec<u8>> {
         let (header, body) = message.split_at(MESSAGE_HEADER);
         let len = body.len();
-        if !self.in_parts || len < 3 {
-            let after: &[u8] = if self.is_followed { &[0] } else { &[] };
-            return vec![[message, after].concat()];
-        }
         let part = |from: usize, to: usize| {
             let place = [from, to - from].map(|n| (n as u32).to_be_bytes());
             let place = place.each_ref().map(|bytes| &bytes[1..]).concat();
             [&header[..6], &place, &body[from..to]].concat()
         };
+        if let Some(most) = self.most_in_part.filter(|most| *most < len) {
+            let starts = (0..len).step_by(most);
+            return starts
+                .map(|from| part(from, len.min(from + most)))
+                .collect();
+        }
+        if !self.in_parts || len < 3 {
+            let after: &[u8] = if self.is_followed { &[0] } else { &[] };
+            return vec![[message, after].concat()];
+        }
         let (a, b) = (len / 3, 2 * len / 3);
         vec![part(0, a), part(b, len), part(a, b)]
     }
