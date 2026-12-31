@@ -91,3 +91,10 @@ path = "fuzz_targets/fuzz_reassembly.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_own_chain"
+path = "fuzz_targets/fuzz_own_chain.rs"
+test = false
+doc = false
+bench = false

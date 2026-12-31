@@ -8,6 +8,7 @@ use nom::{Err, IResult};
 use super::{DistinguishedName, Extension, ExtensionType, SignatureAlgorithmsExtension};
 #[cfg(test)]
 use crate::buffer::Buf;
+use crate::own_chain::Listed;
 
 /// Parsed CertificateRequest framing. Context and serialized bytes stay in the input buffer.
 #[derive(Debug, PartialEq, Eq)]
@@ -16,6 +17,8 @@ pub struct CertificateRequest {
     context: Range<usize>,
     /// Where the list of `signature_algorithms` is, without its length.
     schemes: Option<Range<usize>>,
+    /// The same of `signature_algorithms_cert`.
+    schemes_for_chain: Option<Range<usize>>,
     misplaced: Option<ExtensionType>,
 }
 
@@ -34,6 +37,7 @@ impl CertificateRequest {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
         let mut schemes = None;
+        let mut schemes_for_chain = None;
         let mut misplaced = None;
         let mut seen_authorities = false;
         while !extensions.is_empty() {
@@ -42,12 +46,17 @@ impl CertificateRequest {
             let range = &extension.extension_data_range;
             let data = &original[range.start - base_offset..range.end - base_offset];
             match extension.extension_type {
-                ExtensionType::SignatureAlgorithms => {
-                    if schemes.is_some() {
+                kind @ (ExtensionType::SignatureAlgorithms
+                | ExtensionType::SignatureAlgorithmsCert) => {
+                    let listed = match kind == ExtensionType::SignatureAlgorithms {
+                        true => &mut schemes,
+                        false => &mut schemes_for_chain,
+                    };
+                    if listed.is_some() {
                         return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
                     }
                     SignatureAlgorithmsExtension::parse(data)?;
-                    schemes = Some(range.start + 2..range.end);
+                    *listed = Some(range.start + 2..range.end);
                 }
                 ExtensionType::CertificateAuthorities => {
                     if seen_authorities {
@@ -64,7 +73,7 @@ impl CertificateRequest {
                         names = DistinguishedName::parse(names, offset)?.0;
                     }
                 }
-                kind if kind.is_supported() && kind != ExtensionType::SignatureAlgorithmsCert => {
+                kind if kind.is_supported() => {
                     misplaced = misplaced.or(Some(kind));
                 }
                 _ => {}
@@ -77,6 +86,7 @@ impl CertificateRequest {
                 body: base_offset..base_offset + original.len(),
                 context,
                 schemes,
+                schemes_for_chain,
                 misplaced,
             },
         ))
@@ -94,6 +104,12 @@ impl CertificateRequest {
     /// The signatures that the server takes, if it says so.
     pub fn schemes<'a>(&self, buffer: &'a [u8]) -> Option<&'a [[u8; 2]]> {
         Some(buffer[self.schemes.clone()?].as_chunks().0)
+    }
+
+    /// Those that the server takes in a chain (RFC 8446, section 4.2.3).
+    pub fn schemes_for_chain<'a>(&self, buffer: &'a [u8]) -> Option<Listed<'a>> {
+        let listed = self.schemes_for_chain.clone();
+        Some(buffer[listed.or(self.schemes.clone())?].as_chunks().0)
     }
 
     #[cfg(test)]

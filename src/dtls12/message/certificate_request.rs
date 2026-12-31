@@ -2,8 +2,10 @@ use super::{CertificateTypeVec, ClientCertificateType, DistinguishedName};
 use super::{SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec};
 use crate::buffer::Buf;
 use crate::crypto::SignatureScheme;
+use crate::own_chain::Listed;
 use crate::util::many0;
 use arrayvec::ArrayVec;
+use core::ops::Range;
 use nom::Err;
 use nom::error::{Error, ErrorKind};
 use nom::number::complete::{be_u8, be_u16};
@@ -14,6 +16,8 @@ pub struct CertificateRequest {
     pub certificate_types: CertificateTypeVec,
     pub supported_signature_algorithms: SignatureAndHashAlgorithmVec,
     pub certificate_authorities: ArrayVec<DistinguishedName, 32>,
+    /// Where the whole list of algorithms is, if this was read.
+    algorithms: Range<usize>,
 }
 
 impl CertificateRequest {
@@ -26,6 +30,7 @@ impl CertificateRequest {
             certificate_types,
             supported_signature_algorithms,
             certificate_authorities,
+            algorithms: 0..0,
         }
     }
 
@@ -55,6 +60,9 @@ impl CertificateRequest {
             return Err(Err::Failure(Error::new(rest, ErrorKind::LengthValue)));
         }
 
+        let start = base_offset + (input_sigs.as_ptr() as usize - original_input.as_ptr() as usize);
+        let algorithms = start..start + input_sigs.len();
+
         let (input, cert_auths_len) = be_u16(input)?;
         let (input, input_auths) = take(cert_auths_len)(input)?;
 
@@ -81,8 +89,14 @@ impl CertificateRequest {
                 certificate_types,
                 supported_signature_algorithms,
                 certificate_authorities,
+                algorithms,
             },
         ))
+    }
+
+    /// What the server takes in a chain, as it came. `body` is what this was read from.
+    pub fn listed<'a>(&self, body: &'a [u8]) -> Listed<'a> {
+        body[self.algorithms.clone()].as_chunks().0
     }
 
     /// `for_chain` are algorithms that only certificates may be signed with. They come after the others.

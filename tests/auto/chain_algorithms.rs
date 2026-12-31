@@ -156,7 +156,9 @@ fn a_hello_has_room_for_every_extension() {
         let ours = Config::builder()
             .kx_groups(&GROUPS)
             .with_server_name("server.example");
-        let theirs = Config::builder().use_server_cookie(true);
+        let theirs = Config::builder()
+            .use_server_cookie(true)
+            .send_chain_not_listed(true);
         let hellos = hellos_to(new, server, ours, theirs, &listed);
         let found: Vec<_> = hellos
             .iter()

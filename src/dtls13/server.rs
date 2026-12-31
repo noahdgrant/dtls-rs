@@ -66,6 +66,7 @@ use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
+use crate::own_chain::{self, Rule};
 use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
@@ -682,6 +683,12 @@ impl State {
         if ours.is_some_and(|ours| !listed.is_some_and(|listed| listed.contains(&ours))) {
             let error = crate::SecurityError::NoCommonSignatureAlgorithm;
             return Err(Error::SecurityError(error).into());
+        }
+        // Section 4.4.2.2
+        if let Some(listed) = client_hello.listed_for_chain(&server.defragment_buffer) {
+            let own = server.engine.certificate_der();
+            own_chain::check(Rule::Server13, own, server.engine.config(), listed)
+                .map_err(Error::CertificateError)?;
         }
 
         // After a retry it is the group that was asked for (RFC 8446, section 4.1.4).

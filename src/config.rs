@@ -125,6 +125,7 @@ pub struct Config {
     psk: Option<Psk>,
     server_name: Option<String>,
     chain_algorithms: ChainAlgorithms,
+    sends_chain_not_listed: bool,
 }
 
 impl Config {
@@ -155,6 +156,7 @@ impl Config {
             psk: None,
             server_name: None,
             chain_algorithms: Ok(ChainAlgorithms::default()),
+            sends_chain_not_listed: false,
         }
     }
 
@@ -331,6 +333,13 @@ impl Config {
         &self.chain_algorithms
     }
 
+    /// Whether the peer gets our certificates whatever it can check.
+    ///
+    /// See [`ConfigBuilder::send_chain_not_listed`].
+    pub fn sends_chain_not_listed(&self) -> bool {
+        self.sends_chain_not_listed
+    }
+
     /// PSK identity hint for the server to send during handshake.
     pub fn psk_identity_hint(&self) -> Option<&[u8]> {
         match &self.psk {
@@ -482,6 +491,7 @@ pub struct ConfigBuilder {
     psk: Option<Psk>,
     server_name: Option<String>,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
+    sends_chain_not_listed: bool,
 }
 
 impl ConfigBuilder {
@@ -976,6 +986,34 @@ impl ConfigBuilder {
         self
     }
 
+    /// Send our certificates also to a peer that has not listed the algorithms that they are signed with.
+    ///
+    /// Each peer lists the signatures that it can check in certificates, with `signature_algorithms_cert` or else
+    /// with `signature_algorithms`. Unless this is `true`:
+    ///
+    /// - A server of DTLS 1.2 shows its certificate only to a client that has listed the signature of each
+    ///   certificate in the chain. For another it takes its raw public key or a pre-shared key, if both ends have
+    ///   that, and else the handshake ends (RFC 5246, section 7.4.2).
+    /// - A client then sends no certificate, and the server decides what that means (RFC 5246, section 7.4.6,
+    ///   and RFC 8446, section 4.4.2.3).
+    /// - A server of DTLS 1.3 sends its chain all the same, unless a certificate has a signature with SHA-1 that
+    ///   the client has not listed (RFC 8446, section 4.4.2.2).
+    ///
+    /// In DTLS 1.3 self-signed certificates do not count, for either end.
+    ///
+    /// Our own certificates have to be in DER for that. They are read in each handshake, and not when the config
+    /// is built, so one that cannot be read shows only there: with a warning in the log, that says which one it
+    /// is and why. It counts as one that is not listed. A server of DTLS 1.3 sends it all the same, as nobody
+    /// knows of any SHA-1 in it. Raw public keys and pre-shared keys are not affected.
+    ///
+    /// `true` is for a peer that takes more than it lists. In DTLS 1.2 it breaks RFC 5246, sections 7.4.2 and
+    /// 7.4.4. In DTLS 1.3, RFC 9846, section 4.5.1.2, lets a client send such a chain too, but neither end one with
+    /// SHA-1 that the peer has not listed. Defaults to `false`.
+    pub fn send_chain_not_listed(mut self, send: bool) -> Self {
+        self.sends_chain_not_listed = send;
+        self
+    }
+
     /// Configure PSK for a server endpoint.
     ///
     /// The optional `hint` is sent to the client in ServerKeyExchange.
@@ -1160,6 +1198,7 @@ impl ConfigBuilder {
             psk: self.psk,
             server_name: self.server_name,
             chain_algorithms,
+            sends_chain_not_listed: self.sends_chain_not_listed,
         })
     }
 }
@@ -1243,6 +1282,7 @@ impl fmt::Debug for Config {
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
             .field("chain_algorithms", &self.chain_algorithms)
+            .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()
     }
 }
@@ -1282,6 +1322,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
             .field("chain_algorithms", &self.chain_algorithms)
+            .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()
     }
 }

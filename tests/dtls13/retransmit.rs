@@ -1035,7 +1035,8 @@ fn dtls13_a_flight_can_be_longer_than_the_queue() {
         let mut ends = [0, 1].map(|end| {
             let mut config = Config::builder().mtu(300).max_queue_tx(8).flight_retries(1);
             if end == with_long_flight {
-                config = config.intermediates((0..10).map(|_| vec![1; 300]));
+                let chain = (0..10).map(|_| vec![1; 300]);
+                config = config.intermediates(chain).send_chain_not_listed(true);
             }
             let config = Arc::new(config.build().expect("build config"));
             let certificate = generate_self_signed_certificate().expect("certificate");
@@ -1089,7 +1090,10 @@ fn dtls13_a_close_notify_makes_no_small_datagram_larger() {
         let mut now = Instant::now();
         let mut ends = [true, false].map(|is_client| {
             let chain = is_client.then(|| vec![1; len]);
-            let config = Config::builder().intermediates(chain).build();
+            let config = Config::builder()
+                .intermediates(chain)
+                .send_chain_not_listed(true)
+                .build();
             let certificate = generate_self_signed_certificate().expect("certificate");
             Dtls::new_13(Arc::new(config.expect("build config")), certificate, now)
         });
@@ -1136,6 +1140,7 @@ fn dtls13_flights_get_through_a_link_for_small_datagrams() {
                     let chain = (0..2).map(|_| vec![1; 900]);
                     let mut config = Config::builder()
                         .intermediates(chain)
+                        .send_chain_not_listed(true)
                         .use_server_cookie(has_cookie);
                     if !has_large_share {
                         config = config.kx_groups(&[NamedGroup::Secp256r1]);

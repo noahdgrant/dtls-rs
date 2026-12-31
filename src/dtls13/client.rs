@@ -59,6 +59,7 @@ use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::SupportedVersionsClientHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::failure::ILLEGAL_PARAMETER;
+use crate::own_chain::{self, Rule};
 use crate::records::MAX_CONTENT;
 use crate::{Error, InternalError, KeyingMaterial, Output, SecurityError};
 
@@ -825,6 +826,16 @@ impl State {
         };
         let ours = client.engine.signing_scheme();
         client.can_sign = ours.is_some_and(|ours| schemes.contains(&ours.as_u16().to_be_bytes()));
+        // Section 4.4.2.3
+        let listed = request.schemes_for_chain(&client.defragment_buffer);
+        let own = client.engine.certificate_der();
+        if let Some(listed) = listed.filter(|_| client.can_sign && !own.is_empty())
+            && let Err(error) =
+                own_chain::check(Rule::Client13, own, client.engine.config(), listed)
+        {
+            debug!("The server cannot check our certificate: {}", error);
+            client.can_sign = false;
+        }
 
         let context = request.context(&client.defragment_buffer);
         if !context.is_empty() {

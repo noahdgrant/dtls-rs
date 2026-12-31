@@ -19,6 +19,7 @@ use super::extensions::certificate_type::parse_offered;
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use super::extensions::server_name::serialize_host_name;
 use crate::buffer::Buf;
+use crate::own_chain::Listed;
 use crate::util::many0;
 use crate::{Config, SecurityError};
 
@@ -313,6 +314,9 @@ impl ClientHello {
                                 .supported_signature_algorithms,
                         );
                     }
+                    ExtensionType::SignatureAlgorithmsCert => {
+                        SignatureAlgorithmsExtension::parse(data)?;
+                    }
                     ExtensionType::UseSrtp => {
                         parsed.srtp_profiles = Some(UseSrtpExtension::parse(data)?.1.profiles);
                     }
@@ -366,6 +370,20 @@ impl ClientHello {
 
     pub fn signature_algorithms(&self) -> Option<&SignatureAndHashAlgorithmVec> {
         self.parsed_extensions.signature_algorithms.as_ref()
+    }
+
+    /// What the client takes in a chain, as it came (RFC 8446, section 4.2.3). `body` is what this hello was
+    /// read from.
+    pub fn listed_for_chain<'a>(&self, body: &'a [u8]) -> Option<Listed<'a>> {
+        let find = |kind| {
+            self.extensions
+                .iter()
+                .find(|ext| ext.extension_type == kind)
+        };
+        let listed = find(ExtensionType::SignatureAlgorithmsCert);
+        let listed = listed.or_else(|| find(ExtensionType::SignatureAlgorithms))?;
+        // Behind the length of the list
+        Some(listed.extension_data(body)[2..].as_chunks().0)
     }
 
     pub fn srtp_profiles(&self) -> Option<&SrtpProfileVec> {

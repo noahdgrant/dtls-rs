@@ -410,6 +410,12 @@ pub enum CertificateError {
     CertificateTypeNotOffered,
     /// The [`PeerVerifier`](crate::PeerVerifier) does not trust the peer.
     PeerRejected(PeerRejected),
+    /// This certificate of ours is signed in a way that the client has not listed. 0 is the certificate of the
+    /// server itself, and the intermediates come after it.
+    ChainNotListedByPeer(usize),
+    /// This certificate of ours cannot be read, so nobody knows whether the client can check it. The number is
+    /// as in [`ChainNotListedByPeer`](Self::ChainNotListedByPeer).
+    OwnCertificateNotRead(usize),
 }
 
 /// Fine-grained reason for an [`Error::SecurityError`].
@@ -1151,6 +1157,13 @@ impl fmt::Display for CertificateError {
                 write!(f, "server selected a certificate type that was not offered")
             }
             Self::PeerRejected(reason) => write!(f, "peer is not trusted: {reason}"),
+            Self::ChainNotListedByPeer(position) => write!(
+                f,
+                "certificate {position} of our chain is signed in a way that the client does not list"
+            ),
+            Self::OwnCertificateNotRead(position) => {
+                write!(f, "certificate {position} of our chain cannot be read")
+            }
         }
     }
 }

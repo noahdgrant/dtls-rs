@@ -391,6 +391,7 @@ pub use alert::ReceivedAlert;
 
 mod chain;
 mod client_hello;
+mod own_chain;
 pub use client_hello::{HelloVerdict, VerifiedClientHello, verify_client_hello};
 
 mod credentials;

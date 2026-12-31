@@ -863,6 +863,14 @@ fn take_request(
     if !request.certificate_types.contains(&ecdsa) {
         usable.clear();
     }
+    // RFC 5246, sections 7.4.4 and 7.4.6
+    if let Some(auth) = crypto.certificate_auth()
+        && auth.shows_certificate()
+        && let Err(error) = auth.check_chain(request.listed(body), client.engine.config())
+    {
+        debug!("The server cannot check our certificate: {}", error);
+        usable.clear();
+    }
     let own = own.filter(|own| usable.contains(own));
     let hash = own.or(usable.first().copied());
     debug!(

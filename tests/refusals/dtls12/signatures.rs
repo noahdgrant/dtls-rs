@@ -100,6 +100,20 @@ fn a_client_with_a_pre_shared_key_need_not_check_a_signature() {
     }
 }
 
+/// It gets no chain that it has not listed (RFC 5246, section 7.4.2), and a pre-shared key has none.
+#[test]
+fn a_client_that_cannot_check_a_chain_gets_a_pre_shared_key() {
+    for suite in suites().filter(|suite| PSK_SUITES.contains(suite)) {
+        let mut peer = honest_with(suite);
+        let listed = [&[0, 2][..], &RSA_PKCS1_SHA256.to_be_bytes()].concat();
+        peer.more_extensions = vec![(SIGNATURE_ALGORITHMS_CERT, listed)];
+        // It would rather have a certificate, and could check the signature of the server.
+        let mut session = server_with_both(peer, ECDHE_ECDSA_AES128_GCM_SHA256);
+        assert_connected(&mut session);
+        assert_eq!(session.subject.dtls.peer_psk_identity(), Some(IDENTITY));
+    }
+}
+
 /// The hash that goes with the curve of the key comes first, and then the other one, if the key can sign with
 /// it. That depends on the provider.
 #[test]
@@ -120,7 +134,7 @@ fn a_server_signs_with_what_the_client_can_check() {
             let mut peer = with_algorithms(honest_with(suite), Some(algorithms));
             // We ask for its certificate too, with the algorithms that both have.
             peer.signs_with = Some(expected);
-            let mut session = server(peer);
+            let mut session = Session::connect(peer, with_certificate(any_chain(), false));
             if expected == sha384 && !has_sha384 {
                 let error = SecurityError::NoCommonSignatureAlgorithm;
                 assert_refused_with(&mut session, error, HANDSHAKE_FAILURE);
