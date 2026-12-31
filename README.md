@@ -32,7 +32,7 @@ The tests run it against OpenSSL and wolfSSL, both ways round, and DTLS 1.2 agai
 
 Peers made for the tests send wrong messages, which it has to refuse, and a script breaks each security check in turn to see that a test fails.
 
-[Conformance](CONFORMANCE.md) goes through the RFCs rule by rule, and says which we follow and which tests show it. RFC 6347, 5246, 5746, 5764, 7627, 7925 and 8422 (DTLS 1.2) are there so far.
+[Conformance](CONFORMANCE.md) goes through the RFCs rule by rule, and says which we follow and which tests show it. RFC 6347, 5246, 5746, 5764, 7627, 7925, 8422 and 9325 are there, and what has changed DTLS 1.2 since. DTLS 1.3 has no pages yet.
 
 ## What does not
 

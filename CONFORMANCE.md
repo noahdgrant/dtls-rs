@@ -4,7 +4,7 @@ What this crate has of the rules of DTLS, one by one, and which tests show it. `
 
 **This is our own claim.** Nobody else has checked it. It is about what is on `main`.
 
-Each text gets a page with a row for each of its rules, in the order of its sections. There are seven so far, for DTLS 1.2: RFC 6347, RFC 5246 (TLS 1.2) for what DTLS takes from it, RFC 8422 for its ECC cipher suites, and the extensions of RFC 5746 (renegotiation), 5764 (SRTP) and 7627 (extended master secret), and the profile of RFC 7925 for small devices. The others for this version follow: RFC 9325, and what updates these. DTLS 1.3 is experimental, and its pages come after those (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
+Each text gets a page with a row for each of its rules, in the order of its sections. They are all for DTLS 1.2: RFC 6347, RFC 5246 (TLS 1.2) for what DTLS takes from it, RFC 8422 for its ECC cipher suites, the extensions of RFC 5746 (renegotiation), 5764 (SRTP) and 7627 (extended master secret), the profile of RFC 7925 for small devices, and the recommendations of RFC 9325. One more page has the small RFCs that have changed DTLS 1.2 since. DTLS 1.3 is experimental, and its pages come later (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
@@ -15,7 +15,9 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 | [RFC 7627](conformance/rfc7627.md) | 16 | 8 | 0 | 0 | 8 | 0 |
 | [RFC 7925](conformance/rfc7925.md) | 48 | 18 | 9 | 9 | 12 | 4 |
 | [RFC 8422](conformance/rfc8422.md) | 50 | 38 | 4 | 0 | 8 | 0 |
-| All | 370 | 208 | 55 | 19 | 88 | 12 |
+| [RFC 9325](conformance/rfc9325.md) | 37 | 15 | 6 | 6 | 10 | 4 |
+| [Updates](conformance/updates.md) | 23 | 17 | 1 | 0 | 5 | 5 |
+| All | 430 | 240 | 62 | 25 | 103 | 21 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
