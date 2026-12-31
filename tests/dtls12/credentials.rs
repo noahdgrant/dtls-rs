@@ -320,6 +320,28 @@ fn the_types_are_the_first_of_the_client_that_the_server_has() {
     }
 }
 
+/// The application can ask for it after the session, whichever way that ended.
+#[test]
+fn a_client_knows_its_server_after_the_session() {
+    let (client, server) = (Identity::new(), Identity::new());
+    for closes_itself in [true, false] {
+        let (credentials, _) = client.credentials(&[X509], &server);
+        let mut client_end = endpoint(credentials, true);
+        assert_eq!(client_end.peer_name(), None);
+        let (credentials, _) = server.credentials(&[X509], &client);
+        let mut server_end = endpoint(credentials, false);
+        assert!(handshake(&mut client_end, &mut server_end).is_connected());
+        let closing = match closes_itself {
+            true => &mut client_end,
+            false => &mut server_end,
+        };
+        closing.close().expect("close");
+        handshake(&mut client_end, &mut server_end);
+        assert!(client_end.is_closed());
+        assert_eq!(client_end.peer_name(), Some("certificate"));
+    }
+}
+
 #[test]
 fn each_direction_has_its_own_type() {
     let (client, server) = (Identity::new(), Identity::new());
