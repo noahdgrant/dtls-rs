@@ -516,6 +516,10 @@ impl Engine {
             return Ok(());
         };
         let is_protected = epoch != 0;
+        if is_protected && self.have_both_closed() {
+            // What comes after the closure alerts is ignored (RFC 5246, section 7.2.1).
+            return Ok(());
+        }
         self.alerts
             .push(ReceivedAlert::new(level, description, is_protected));
 
@@ -623,6 +627,11 @@ impl Engine {
     ) -> Result<(), Error> {
         let epoch = number.epoch;
         let msg_type = MessageType::from_u8(fragment.kind);
+        // So is this, but a peer that has not got our last flight still asks for it with an old message.
+        let is_new = self.handshakes.is_new(fragment.seq);
+        if self.have_both_closed() && is_new {
+            return Ok(());
+        }
         if self.release_app_data && self.asks_to_renegotiate(msg_type, fragment) {
             // Nothing in plaintext gets here any more. Nothing of this is kept, and what begins it stands
             // for all of it.
@@ -1183,6 +1192,10 @@ impl Engine {
     /// Whether a close_notify alert has been received from the peer.
     pub fn close_notify_received(&self) -> bool {
         self.close_notify_received
+    }
+
+    fn have_both_closed(&self) -> bool {
+        self.has_closed && self.close_notify_received
     }
 
     /// Whether a received close_notify still needs to be surfaced.

@@ -1,5 +1,6 @@
 //! HMAC implementation using RustCrypto.
 
+use hmac::digest::{FixedOutput, Output};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Sha256, Sha384};
 
@@ -24,23 +25,28 @@ impl HmacProvider for RustCryptoHmacProvider {
                 let mut mac = Hmac::<Sha256>::new_from_slice(key)
                     .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
                 mac.update(data);
-                let result = mac.finalize().into_bytes();
-                let len = result.len();
-                out[..len].copy_from_slice(&result);
-                Ok(len)
+                write(mac, out)
             }
             HashAlgorithm::SHA384 => {
                 let mut mac = Hmac::<Sha384>::new_from_slice(key)
                     .map_err(|_| CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
                 mac.update(data);
-                let result = mac.finalize().into_bytes();
-                let len = result.len();
-                out[..len].copy_from_slice(&result);
-                Ok(len)
+                write(mac, out)
             }
             _ => Err(CryptoError::UnsupportedHmacHash(hash)),
         }
     }
+}
+
+/// Right into `out`, as the output can be a key.
+fn write<M: FixedOutput>(mac: M, out: &mut [u8]) -> Result<usize, CryptoError> {
+    let len = M::output_size();
+    let out = out.get_mut(..len);
+    let out: &mut Output<M> = out
+        .and_then(|out| out.try_into().ok())
+        .ok_or(CryptoError::OperationFailed(CryptoOperation::ComputeHmac))?;
+    mac.finalize_into(out);
+    Ok(len)
 }
 
 /// Static instance of the HMAC provider.

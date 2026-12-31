@@ -7,6 +7,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use zeroize::Zeroizing;
+
 use crate::CryptoError;
 use crate::buffer::Buf;
 use crate::types::HashAlgorithm;
@@ -54,9 +56,9 @@ pub fn prf_tls12(
 
     out.clear();
     while out.len() < output_len {
-        // P(i) = HMAC(secret, A(i) || label || seed)
-        let mut hmac_block = [0u8; MAX_HASH_LEN];
-        let block_len = hmac.hmac(hash, secret, payload, &mut hmac_block)?;
+        // P(i) = HMAC(secret, A(i) || label || seed). It is a part of a key.
+        let mut hmac_block = Zeroizing::new([0u8; MAX_HASH_LEN]);
+        let block_len = hmac.hmac(hash, secret, payload, &mut hmac_block[..])?;
 
         let remaining = output_len - out.len();
         let to_copy = remaining.min(block_len);

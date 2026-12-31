@@ -22,7 +22,7 @@ use sha2::block_api::compress256;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 #[cfg(test)]
 use tests::compress256;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::{Aad, Buf, Cipher, Dtls12CipherSuite, HashAlgorithm, SupportedDtls12CipherSuite};
 use crate::types::{ContentType, Sequence};
@@ -107,12 +107,12 @@ impl CbcCipher {
         let aes = Aes128::new_from_slice(key)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CreateCipher))?;
         let after_key = |pad: u8| {
-            let mut block = [pad; HASH_BLOCK_LEN];
+            let mut block = Zeroizing::new([pad; HASH_BLOCK_LEN]);
             for (byte, key) in block.iter_mut().zip(mac_key) {
                 *byte ^= key;
             }
             let mut state = SHA256_START;
-            compress256(&mut state, &[block]);
+            compress256(&mut state, core::slice::from_ref(&*block));
             state
         };
         Ok(CbcCipher {

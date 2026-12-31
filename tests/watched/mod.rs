@@ -1,16 +1,27 @@
 //! Which blocks of the heap have a secret in them, the freed ones too.
 //!
 //! A block that is freed while somebody watches is kept as it is, and looked at in the end. So a secret is
-//! also found in what was freed before anybody could know it. What is on the stack is not seen, and neither is
-//! what C allocates.
+//! also found in what was freed before anybody could know it.
+//!
+//! Not seen is:
+//!
+//! - what C allocates;
+//! - what is on the stack. It can come to the heap, in a part of a value that nobody has written, and whether it
+//!   does depends on the build. The library does not wipe what a provider leaves there. So the stack is filled
+//!   with zeros after each step of the provider.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, RefCell};
 use std::fmt;
 
 use dtls::CryptoError;
-use dtls::crypto::{Cipher, CryptoProvider, Dtls12CipherSuite, HashAlgorithm};
-use dtls::crypto::{HmacProvider, SupportedDtls12CipherSuite};
+use dtls::crypto::{Aad, ActiveKeyExchange, Buf, Cipher, CryptoProvider, Dtls12CipherSuite};
+use dtls::crypto::{FillRandom, HashAlgorithm, HmacProvider, NamedGroup, Nonce};
+use dtls::crypto::{SupportedDtls12CipherSuite, SupportedKxGroup, TmpBuf};
+use openssl::bn::{BigNum, BigNumContext};
+use openssl::ec::EcGroup;
+use openssl::error::ErrorStack;
+use openssl::nid::Nid;
 
 /// How much of the end of a secret is looked for. That of a pre-master secret is the pre-shared key.
 const PART: usize = 16;
@@ -25,6 +36,7 @@ thread_local! {
     static IS_WATCHED: Cell<bool> = const { Cell::new(false) };
     static BLOCKS: RefCell<Vec<Block>> = const { RefCell::new(Vec::new()) };
     static SECRETS: RefCell<Vec<(String, [u8; PART])>> = const { RefCell::new(Vec::new()) };
+    static LEFT_OUT: RefCell<Vec<(&'static str, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Run this, and watch what it allocates and frees.
@@ -122,15 +134,24 @@ pub fn found() -> Vec<Found> {
                 });
             }
         });
+        LEFT_OUT.with_borrow(|all| {
+            found.retain(|one: &Found| !all.contains(&(&one.secret, one.size)));
+        });
         found.sort();
         found
     })
+}
+
+/// Until the next [`forget`], do not look for this secret in blocks of this size.
+pub fn leave_out(secret: &'static str, size: usize) {
+    unwatched(|| LEFT_OUT.with_borrow_mut(|all| all.push((secret, size))));
 }
 
 /// Give back what was freed, and forget all blocks and secrets.
 pub fn forget() {
     unwatched(|| {
         SECRETS.with_borrow_mut(Vec::clear);
+        LEFT_OUT.with_borrow_mut(Vec::clear);
         for block in BLOCKS.take() {
             if block.is_freed {
                 // SAFETY: `dealloc` has not done it.
@@ -153,9 +174,12 @@ fn note(name: &str, secret: &[u8]) {
     });
 }
 
+/// With ECDHE and a pre-shared key, both parts of it are noted.
+const PRE_MASTER: &str = "pre-master secret";
+
 /// What the key of an HMAC is, by the label of what is made with it.
 const LABELS: &[(&[u8], &str)] = &[
-    (b"extended master secret", "pre-master secret"),
+    (b"extended master secret", PRE_MASTER),
     (b"key expansion", "master secret"),
     (b"EXTRACTOR-dtls_srtp", "master secret"),
 ];
@@ -169,6 +193,15 @@ const OUTPUTS: &[(&[u8], &str)] = &[
 /// Only these are still needed once the handshake is over.
 pub const RECORD_KEYS: &str = "keys of the records";
 
+/// Our own, for one key exchange.
+pub const PRIVATE_KEY: &str = "private key";
+
+/// Fill what is below the caller with zeros, which is more than any call uses.
+#[inline(never)]
+fn clear_stack() {
+    std::hint::black_box(&mut [0; 100_000]);
+}
+
 fn has(data: &[u8], label: &[u8]) -> bool {
     data.windows(label.len()).any(|part| part == label)
 }
@@ -179,7 +212,12 @@ pub fn noting(provider: &CryptoProvider) -> CryptoProvider {
         let suite: &dyn SupportedDtls12CipherSuite = Box::leak(Box::new(Noting(*suite)));
         suite
     });
+    let groups = provider.kx_groups.iter().map(|group| {
+        let group: &dyn SupportedKxGroup = Box::leak(Box::new(Noting(*group)));
+        group
+    });
     CryptoProvider {
+        kx_groups: Vec::leak(groups.collect()),
         hmac_provider: Box::leak(Box::new(Noting(provider.hmac_provider))),
         cipher_suites: Vec::leak(suites_12.collect()),
         ..provider.clone()
@@ -200,6 +238,7 @@ impl HmacProvider for Noting<&'static dyn HmacProvider> {
         let label = LABELS.iter().find(|(label, _)| has(data, label));
         note(label.map_or("another key of HMAC", |(_, name)| name), key);
         let len = self.0.hmac(hash, key, data, out)?;
+        clear_stack();
         // What starts with the label makes a value that is no secret itself (RFC 5246, section 5: `A(1)`).
         let output = OUTPUTS.iter().find(|(label, _)| {
             let is_first = data.starts_with(label);
@@ -237,6 +276,95 @@ impl SupportedDtls12CipherSuite for Noting<&'static dyn SupportedDtls12CipherSui
 
     fn create_cipher(&self, key: &[u8]) -> Result<Box<dyn Cipher>, CryptoError> {
         note(RECORD_KEYS, key);
-        self.0.create_cipher(key)
+        let cipher = self.0.create_cipher(key)?;
+        clear_stack();
+        Ok(Box::new(Noting(cipher)))
+    }
+}
+
+/// And that of secp384r1: times 2^384, modulo the order of the curve, and also from the lowest byte on
+fn montgomery(key: &[u8]) -> Result<Vec<u8>, ErrorStack> {
+    let mut context = BigNumContext::new()?;
+    let mut order = BigNum::new()?;
+    EcGroup::from_curve_name(Nid::SECP384R1)?.order(&mut order, &mut context)?;
+    let mut shifted = BigNum::new()?;
+    shifted.lshift(&*BigNum::from_slice(key)?, 384)?;
+    let mut scalar = BigNum::new()?;
+    scalar.nnmod(&shifted, &order, &mut context)?;
+    let mut scalar = scalar.to_vec_padded(48)?;
+    scalar.reverse();
+    Ok(scalar)
+}
+
+impl SupportedKxGroup for Noting<&'static dyn SupportedKxGroup> {
+    fn name(&self) -> NamedGroup {
+        self.0.name()
+    }
+
+    fn start_exchange(&self, buf: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        self.0.start_exchange(buf)
+    }
+
+    fn complete_exchange(
+        &self,
+        peer_pub: &[u8],
+        public_key: &mut Buf,
+        shared_secret: &mut Buf,
+    ) -> Result<(), CryptoError> {
+        self.0
+            .complete_exchange(peer_pub, public_key, shared_secret)
+    }
+
+    fn start_exchange_with_rng(
+        &self,
+        buf: Buf,
+        rng: &mut FillRandom<'_>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        let exchange = self.0.start_exchange_with_rng(buf, &mut |bytes| {
+            rng(bytes)?;
+            note(PRIVATE_KEY, bytes);
+            unwatched(|| {
+                // As RustCrypto has it in memory: that of secp256r1 from the lowest byte on
+                let turned: Vec<u8> = bytes.iter().rev().copied().collect();
+                note(PRIVATE_KEY, &turned);
+                if self.name() == NamedGroup::Secp384r1 {
+                    note(PRIVATE_KEY, &montgomery(bytes).expect("a number"));
+                }
+            });
+            Ok(())
+        })?;
+        clear_stack();
+        Ok(Box::new(Noting(exchange)))
+    }
+}
+
+impl ActiveKeyExchange for Noting<Box<dyn ActiveKeyExchange>> {
+    fn pub_key(&self) -> &[u8] {
+        self.0.pub_key()
+    }
+
+    fn complete(self: Box<Self>, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
+        self.0.complete(peer_pub, out)?;
+        clear_stack();
+        note(PRE_MASTER, out);
+        Ok(())
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.0.group()
+    }
+}
+
+impl Cipher for Noting<Box<dyn Cipher>> {
+    fn encrypt(&mut self, data: &mut Buf, aad: Aad, nonce: Nonce) -> Result<(), CryptoError> {
+        self.0.encrypt(data, aad, nonce)?;
+        clear_stack();
+        Ok(())
+    }
+
+    fn decrypt(&mut self, data: &mut TmpBuf, aad: Aad, nonce: Nonce) -> Result<(), CryptoError> {
+        let result = self.0.decrypt(data, aad, nonce);
+        clear_stack();
+        result
     }
 }

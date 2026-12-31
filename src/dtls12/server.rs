@@ -1178,8 +1178,8 @@ impl Finishing {
         let srtp_keys = self.master.srtp_keys(&self.hs, &mut server.engine)?;
         debug!("Handshake complete; ready for application data");
         server.local_events.push_back(LocalEvent::Connected);
-        if let Some((keys, profile)) = srtp_keys {
-            let event = LocalEvent::KeyingMaterial(keys, profile);
+        if let Some(keys) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(Box::new(keys));
             server.local_events.push_back(event);
         }
 

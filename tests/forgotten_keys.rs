@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::Dtls12CipherSuite;
+use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
 use dtls::{Config, Dtls, Error, Output, PskResolver, SecurityError, SrtpProfile};
-use watched::{RECORD_KEYS, forget, found, noting, watch};
+use watched::{PRIVATE_KEY, RECORD_KEYS, forget, found, leave_out, noting, watch};
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const HANDSHAKE: u8 = 22;
@@ -41,6 +41,10 @@ fn suites() -> Vec<Dtls12CipherSuite> {
     suites.collect()
 }
 
+fn is_cbc(suite: Dtls12CipherSuite) -> bool {
+    format!("{suite:?}").contains("CBC")
+}
+
 struct End {
     dtls: Box<Dtls>,
     is_watched: bool,
@@ -51,6 +55,17 @@ struct End {
 
 impl End {
     fn new(suite: Dtls12CipherSuite, is_client: bool, is_watched: bool, now: Instant) -> Self {
+        Self::with_group(suite, None, is_client, is_watched, now)
+    }
+
+    /// Only with this group, if there is one given
+    fn with_group(
+        suite: Dtls12CipherSuite,
+        group: Option<NamedGroup>,
+        is_client: bool,
+        is_watched: bool,
+        now: Instant,
+    ) -> Self {
         let is_psk = format!("{suite:?}").contains("PSK");
         let config = Config::builder()
             .with_crypto_provider(noting(Config::default().crypto_provider()))
@@ -58,6 +73,10 @@ impl End {
             .use_server_cookie(false)
             .authentication_failure_limit(LIMIT)
             .srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80]);
+        let config = match group {
+            Some(group) => config.kx_groups(&[group]),
+            None => config,
+        };
         let config = match (is_psk, is_client) {
             (true, true) => config.with_psk_client(b"device".to_vec(), Arc::new(OneKey)),
             (true, false) => config.with_psk_server(None, Arc::new(OneKey)),
@@ -66,6 +85,11 @@ impl End {
         let config = Arc::new(config.build().expect("a config"));
         // What a configuration is checked with is no secret.
         forget();
+        if is_cbc(suite) {
+            // The library makes the cipher itself, and moves it into its box. What that leaves on the stack can
+            // come to the part of the session that its state does not use, and that depends on the build.
+            leave_out(RECORD_KEYS, size_of::<Dtls>());
+        }
         let mut end = End {
             dtls: call(is_watched, || {
                 Box::new(match is_psk {
@@ -155,10 +179,16 @@ impl Pair {
             now,
             why: format!("{suite:?}, client: {is_client}"),
         };
+        let last = pair.up_to_last_flight();
+        (pair, last)
+    }
+
+    fn up_to_last_flight(&mut self) -> Vec<Vec<u8>> {
+        let pair = self;
         for _ in 0..10 {
             let records = split(std::mem::take(&mut pair.other.packets));
             if records.iter().any(|record| record[0] == CHANGE_CIPHER_SPEC) {
-                return (pair, records);
+                return records;
             }
             pair.watched.give(&records.concat()).expect("a flight");
             pair.answer();
@@ -242,7 +272,7 @@ fn limit_error() -> Error {
     SecurityError::AuthenticationFailureLimit.into()
 }
 
-fn each(run: impl Fn(Dtls12CipherSuite, bool)) {
+fn each(mut run: impl FnMut(Dtls12CipherSuite, bool)) {
     for suite in suites() {
         for is_client in [true, false] {
             run(suite, is_client);
@@ -422,4 +452,44 @@ fn a_closed_server_sends_its_last_flight_again_and_then_forgets_its_keys() {
         pair.assert_forgotten();
         forget();
     }
+}
+
+/// The private key of an ECDHE exchange is used once, and then gone (RFC 5246, section 8.1).
+#[test]
+fn a_private_key_goes_with_its_key_exchange() {
+    let mut left = Vec::new();
+    for group in [
+        NamedGroup::X25519,
+        NamedGroup::Secp256r1,
+        NamedGroup::Secp384r1,
+    ] {
+        each(|suite, is_client| {
+            if !format!("{suite:?}").starts_with("ECDHE") {
+                return;
+            }
+            let now = Instant::now();
+            let mut pair = Pair {
+                other: End::with_group(suite, Some(group), !is_client, false, now),
+                watched: End::with_group(suite, Some(group), is_client, true, now),
+                now,
+                why: String::new(),
+            };
+            let last = pair.up_to_last_flight();
+            #[cfg(not(feature = "aws-lc-rs"))]
+            let is_there = found()
+                .iter()
+                .any(|one| !one.is_freed && one.secret == PRIVATE_KEY);
+            // Only a server still waits for the share of its peer. The keys of aws-lc-rs are not seen.
+            #[cfg(not(feature = "aws-lc-rs"))]
+            assert_eq!(is_there, !is_client, "{suite:?}, {group:?}");
+            pair.watched.give(&last.concat()).expect("the last flight");
+            left.extend(
+                found()
+                    .into_iter()
+                    .filter(|one| one.secret == PRIVATE_KEY)
+                    .map(|one| format!("{suite:?}, {group:?}, client: {is_client}: {one:?}")),
+            );
+        });
+    }
+    assert!(left.is_empty(), "{left:#?}");
 }

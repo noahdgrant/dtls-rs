@@ -304,8 +304,8 @@ fn a_fatal_alert_gets_no_answer_and_closes_the_session() {
 }
 
 /// Our close_notify is the last that we send (RFC 5246, section 7.2.1), whoever closes first. A Finished
-/// that comes again before that starts a timer in a server, which ends too. A client reads nothing once both
-/// have closed, and a server does while it may have to send its last flight again.
+/// that comes again before that starts a timer in a server, which ends too with an error. Once both have
+/// closed there is no error.
 #[test]
 fn nothing_follows_our_close_notify() {
     let next = FINISHED_SEQ_OF_CLIENT + 1;
@@ -320,13 +320,53 @@ fn nothing_follows_our_close_notify() {
             }
             let wrong = message(CERTIFICATE, next, &[0; 12]);
             session.give(HANDSHAKE, PROTECTED, &wrong);
-            let reads = !(is_client && peer_is_first);
-            assert_eq!(session.subject.error.is_some(), reads);
+            assert_eq!(session.subject.error.is_some(), !peer_is_first);
             let packet = session.record(HANDSHAKE, PROTECTED, &message(FINISHED, next + 1, &[]));
             assert_eq!(session.subject.dtls.handle_packet(&packet), Ok(()));
             session.subject.wait();
             assert_eq!(session.alerts(), [(PROTECTED, vec![1, 0])]);
-            assert_silent(&mut session.subject, "after our close_notify");
+            // A server may still have to send its last flight again.
+            if is_client || !peer_is_first {
+                assert_silent(&mut session.subject, "after our close_notify");
+            }
+        }
+    }
+}
+
+/// RFC 5246, section 7.2.1. A client has no keys any more to read this with. A server reads on, as the peer
+/// may not have its last flight and ask for it (RFC 6347, section 4.2.4).
+#[test]
+fn what_comes_after_both_have_closed_is_ignored() {
+    let next = FINISHED_SEQ_OF_CLIENT + 1;
+    for (start, is_client) in SIDES.into_iter().zip([true, false]) {
+        for peer_is_first in [true, false] {
+            let mut session = start(honest());
+            if !peer_is_first {
+                session.subject.dtls.close().expect("close");
+            }
+            session.give(ALERT, PROTECTED, &[1, 0]);
+            assert_eq!(session.alerts(), [(PROTECTED, vec![1, 0])]);
+            session.subject.take();
+            assert!(session.subject.dtls.poll_alert().is_some());
+
+            session.give(ALERT, PROTECTED, &[2, HANDSHAKE_FAILURE]);
+            session.give(ALERT, PROTECTED, &[1, 0]);
+            assert_eq!(session.subject.dtls.poll_alert(), None);
+            for (kind, seq) in [(CERTIFICATE, next), (FINISHED, next), (CLIENT_HELLO, 0)] {
+                session.give(HANDSHAKE, PROTECTED, &message(kind, seq, &[0; 12]));
+            }
+            assert_eq!(session.subject.error, None);
+            assert!(session.subject.take().is_empty());
+
+            let repeated = message(FINISHED, FINISHED_SEQ_OF_CLIENT, &[0; 12]);
+            session.give(HANDSHAKE, PROTECTED, &repeated);
+            assert_eq!(session.subject.error, None);
+            let kinds: Vec<_> = records(&session.subject.take())
+                .iter()
+                .map(|r| r[0])
+                .collect();
+            let last_flight = [CHANGE_CIPHER_SPEC, HANDSHAKE];
+            assert_eq!(kinds, if is_client { &[][..] } else { &last_flight });
         }
     }
 }

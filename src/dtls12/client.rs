@@ -87,7 +87,8 @@ pub(crate) enum LocalEvent {
     PeerCert(usize),
     PeerRawPublicKey,
     Connected,
-    KeyingMaterial(KeyingMaterial, SrtpProfile),
+    /// In a box, so that all events are small, and a queue of them has little unused room.
+    KeyingMaterial(Box<(KeyingMaterial, SrtpProfile)>),
 }
 
 impl Client {
@@ -1058,8 +1059,8 @@ impl AwaitFinished {
 
         let srtp_keys = self.master.srtp_keys(&self.hs, &mut client.engine)?;
         client.local_events.push_back(LocalEvent::Connected);
-        if let Some((keys, profile)) = srtp_keys {
-            let event = LocalEvent::KeyingMaterial(keys, profile);
+        if let Some(keys) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(Box::new(keys));
             client.local_events.push_back(event);
         }
 
@@ -1290,7 +1291,10 @@ impl LocalEvent {
                 }
             }
             LocalEvent::Connected => Ok(Output::Connected),
-            LocalEvent::KeyingMaterial(m, profile) => Ok(Output::KeyingMaterial(m, profile)),
+            LocalEvent::KeyingMaterial(keys) => {
+                let (keys, profile) = *keys;
+                Ok(Output::KeyingMaterial(keys, profile))
+            }
         }
     }
 }
@@ -1301,6 +1305,12 @@ mod tests {
 
     use super::*;
     use crate::dtls12::message::Dtls12CipherSuite;
+
+    /// So none has much room that nobody writes, which could then have what is on the stack.
+    #[test]
+    fn an_event_is_small() {
+        assert!(size_of::<LocalEvent>() <= 2 * size_of::<usize>());
+    }
 
     #[cfg(feature = "rcgen")]
     fn epoch0_handshake_packet(msg_type: MessageType, message_seq: u16, body: &[u8]) -> Vec<u8> {

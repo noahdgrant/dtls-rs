@@ -361,3 +361,19 @@ fn nobody_else_is_told_and_nobody_at_another_time() {
         assert_eq!(session.alerts(), []);
     }
 }
+
+/// A server that has closed still has its keys, as the client may not have its last flight. They are not for an
+/// answer after our close_notify (RFC 5246, section 7.2.1).
+#[test]
+fn a_question_after_our_close_notify_gets_no_answer() {
+    for peer_is_first in [true, false] {
+        let mut session = server(honest());
+        match peer_is_first {
+            true => session.give(21, 1, &[1, 0]),
+            false => session.subject.dtls.close().expect("a close"),
+        }
+        session.give(HANDSHAKE, 1, &ask(false, 0));
+        let alerts = session.alerts();
+        assert_eq!(alerts, [(1, vec![1, 0])], "peer first: {peer_is_first}");
+    }
+}

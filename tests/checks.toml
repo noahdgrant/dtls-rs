@@ -2515,19 +2515,13 @@ broken = 'false'
 name = "12-renegotiation/after-close"
 what = "A warning follows our close_notify"
 rfc = "RFC 5246, section 7.2.1"
-tests = ["refusals::dtls12::renegotiation::nobody_else_is_told_and_nobody_at_another_time"]
+tests = ["refusals::dtls12::renegotiation::a_question_after_our_close_notify_gets_no_answer"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
 after = 'fn send_no_renegotiation'
 code = 'self.has_closed || self.has_ended'
 broken = 'self.has_ended'
-
-# Without the keys nothing could go either.
-[[check.places]]
-file = "src/dtls12/engine.rs"
-code = 'self.records.forget_send_keys();'
-broken = '{}'
 
 [[check]]
 name = "12-renegotiation/after-end"
@@ -8993,6 +8987,39 @@ file = "src/dtls13/message/client_hello.rs"
 code = 'cipher_suites_len == 0 || cipher_suites_len % 2 != 0'
 broken = 'false'
 
+[[check]]
+name = "12-after-both-closed"
+what = "A handshake message is an error once both sides have closed"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::what_comes_after_both_have_closed_is_ignored"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.have_both_closed() && is_new'
+broken = 'false'
+
+[[check]]
+name = "12-after-both-closed/alert"
+what = "An alert counts once both sides have closed"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::what_comes_after_both_have_closed_is_ignored"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'is_protected && self.have_both_closed()'
+broken = 'false'
+
+[[check]]
+name = "12-after-both-closed/last-flight"
+what = "The last flight does not go again once both sides have closed"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["refusals::dtls12::alerts::what_comes_after_both_have_closed_is_ignored"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.have_both_closed() && is_new'
+broken = 'self.have_both_closed()'
+
 # DTLS 1.2: keys and secrets are forgotten
 
 [[check]]
@@ -9096,3 +9123,25 @@ tests = ["refusals::dtls12::shared_secret::a_secret_that_is_too_long_ends_the_ha
 file = "src/buffer.rs"
 code = 'secret.0.is_short || !secret.0.is_fixed'
 broken = 'false'
+
+[[check]]
+name = "12-forgotten-private-key"
+what = "The private key of an ECDHE exchange stays in memory"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_private_key_goes_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+code = 'self.agree(peer_pub, out)'
+broken = '{ let moved = *self; moved.agree(peer_pub, out) }'
+
+[[check]]
+name = "12-forgotten-secrets/shared"
+what = "A copy of the ECDHE secret stays in memory"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_session_has_only_the_keys_of_its_records"]
+
+[[check.places]]
+file = "src/dtls12/secrets.rs"
+code = 'out.extend_from_slice(first)'
+broken = '{ core::mem::forget(first.to_vec()); out.extend_from_slice(first) }'

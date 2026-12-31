@@ -93,19 +93,9 @@ impl EcdhKeyExchange {
             _ => Err(CryptoError::UnsupportedKeyExchangeGroup(group)),
         }
     }
-}
 
-impl ActiveKeyExchange for EcdhKeyExchange {
-    fn pub_key(&self) -> &[u8] {
+    fn agree(&self, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
         match self {
-            EcdhKeyExchange::X25519 { public_key, .. } => public_key,
-            EcdhKeyExchange::P256 { public_key, .. } => public_key,
-            EcdhKeyExchange::P384 { public_key, .. } => public_key,
-        }
-    }
-
-    fn complete(self: Box<Self>, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
-        match *self {
             EcdhKeyExchange::X25519 { secret, .. } => {
                 let peer_bytes: [u8; 32] = peer_pub
                     .try_into()
@@ -137,6 +127,21 @@ impl ActiveKeyExchange for EcdhKeyExchange {
                 Ok(())
             }
         }
+    }
+}
+
+impl ActiveKeyExchange for EcdhKeyExchange {
+    fn pub_key(&self) -> &[u8] {
+        match self {
+            EcdhKeyExchange::X25519 { public_key, .. } => public_key,
+            EcdhKeyExchange::P256 { public_key, .. } => public_key,
+            EcdhKeyExchange::P384 { public_key, .. } => public_key,
+        }
+    }
+
+    fn complete(self: Box<Self>, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
+        // Not moved out of the box, as only what is dropped there is wiped there.
+        self.agree(peer_pub, out)
     }
 
     fn group(&self) -> NamedGroup {

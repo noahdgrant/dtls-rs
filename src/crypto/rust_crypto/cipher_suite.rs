@@ -138,10 +138,10 @@ impl ChaCha20Poly1305Cipher {
                 actual: bounded_error_len(key.len()),
             });
         }
-        let key = chacha20poly1305::Key::try_from(key)
+        let cipher = ChaCha20Poly1305Aead::new_from_slice(key)
             .map_err(|_| CryptoError::OperationFailed(CryptoOperation::CreateCipher))?;
         Ok(ChaCha20Poly1305Cipher {
-            cipher: Box::new(ChaCha20Poly1305Aead::new(&key)),
+            cipher: Box::new(cipher),
         })
     }
 }
