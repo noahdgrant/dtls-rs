@@ -142,6 +142,14 @@ pub fn found() -> Vec<Found> {
     })
 }
 
+/// The size of the largest block that is in use.
+pub fn largest() -> usize {
+    BLOCKS.with_borrow(|blocks| {
+        let used = blocks.iter().filter(|block| !block.is_freed);
+        used.map(|block| block.layout.size()).max().unwrap_or(0)
+    })
+}
+
 /// Until the next [`forget`], do not look for this secret in blocks of this size.
 pub fn leave_out(secret: &'static str, size: usize) {
     unwatched(|| LEFT_OUT.with_borrow_mut(|all| all.push((secret, size))));
