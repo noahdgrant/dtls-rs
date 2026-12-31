@@ -3373,9 +3373,8 @@ tests = [
 
 [[check.places]]
 file = "src/chain.rs"
-after = 'self.0.iter().copied().filter('
-code = 'is_rsa_pkcs1'
-broken = '(|_: &SignatureScheme| true)'
+code = 'is_rsa_pkcs1(one) && !has_sha1(one)'
+broken = '!has_sha1(one)'
 
 [[check]]
 name = "chain-algorithms/none-for-12"
@@ -3389,9 +3388,8 @@ tests = [
 
 [[check.places]]
 file = "src/chain.rs"
-after = 'self.0.iter().copied().filter('
-code = 'is_rsa_pkcs1'
-broken = '(|_: &SignatureScheme| false)'
+code = 'is_rsa_pkcs1(one) && !has_sha1(one)'
+broken = 'false && has_sha1(one)'
 
 [[check]]
 name = "chain-algorithms/same"
@@ -3512,6 +3510,57 @@ tests = ["refusals::chain_algorithms::a_client_takes_the_list_of_a_server_only_w
 file = "src/dtls13/message/certificate_request.rs"
 code = 'kind != ExtensionType::SignatureAlgorithmsCert'
 broken = 'true'
+
+[[check]]
+name = "chain-algorithms/sha1-for-12"
+what = "SHA-1 is offered in signature_algorithms"
+rfc = "RFC 9155, sections 2 and 3"
+tests = [
+  "refusals::chain_algorithms::a_client_says_what_it_takes_in_a_chain",
+  "refusals::chain_algorithms::a_server_says_what_it_takes_in_a_chain",
+]
+
+[[check.places]]
+file = "src/chain.rs"
+code = 'is_rsa_pkcs1(one) && !has_sha1(one)'
+broken = 'is_rsa_pkcs1(one)'
+
+[[check]]
+name = "chain-algorithms/pairs"
+what = "Pairs with SHA-512 that nobody may offer are taken"
+rfc = "RFC 8446, section 4.2.3"
+tests = [
+  "lib::chain::tests::a_list_that_no_peer_may_get_is_refused",
+]
+
+[[check.places]]
+file = "src/chain.rs"
+code = 'pair < 0x0700'
+broken = 'pair < 0x0602'
+
+[[check]]
+name = "chain-algorithms/order"
+what = "Our two in another order count as the same"
+rfc = "RFC 8446, section 4.2.3"
+tests = [
+  "lib::chain::tests::each_list_has_what_a_peer_may_do_with_it",
+]
+
+[[check.places]]
+file = "src/chain.rs"
+code = 'self.listed().filter(|listed| *listed != ours)?'
+broken = 'self.listed().filter(|listed| !listed.iter().all(|one| ours.contains(one)))?'
+
+[[check]]
+name = "chain-algorithms/repeated"
+what = "A server of DTLS 1.2 takes the extension twice"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls12/message/extension.rs"
+code = 'Self::supported().contains(self)'
+broken = '(Self::supported().contains(self) && *self != ExtensionType::SignatureAlgorithmsCert)'
 
 [[check]]
 name = "13-client-server-name"

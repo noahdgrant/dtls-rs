@@ -735,6 +735,13 @@ fn neither_side_takes_an_extension_twice() {
         peer.more_extensions = vec![(EXTENDED_MASTER_SECRET, vec![])];
         assert!(!start(peer).subject.connected);
     }
+
+    let listed = (SIGNATURE_ALGORITHMS_CERT, vec![0, 2, 4, 1]);
+    for count in [1, 2] {
+        let mut peer = honest();
+        peer.more_extensions = vec![listed.clone(); count];
+        assert_eq!(server(peer).subject.connected, count == 1);
+    }
 }
 
 /// AES-GCM shows the key of its MAC when a nonce is used again. So the nonce is the epoch and the number

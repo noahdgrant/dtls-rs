@@ -952,7 +952,7 @@ impl ConfigBuilder {
     ///
     /// The peer gets the list in `signature_algorithms_cert`. An old peer of DTLS 1.2 may not know that
     /// extension, and a client of DTLS 1.2 is never told in that way. These only see the ECDSA algorithms above
-    /// and those of the list that are RSA with PKCS #1 v1.5.
+    /// and those of the list that are RSA with PKCS #1 v1.5, but not with SHA-1 (RFC 9155, sections 2 and 3).
     ///
     /// ```
     /// use dtls::Config;

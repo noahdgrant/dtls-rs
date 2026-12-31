@@ -136,6 +136,36 @@ fn each_hello_for_both_versions_has_the_same_lists() {
     }
 }
 
+fn count_extensions(hello: &[u8]) -> usize {
+    (0..=0xffff)
+        .filter(|kind| extension(hello, *kind).is_some())
+        .count()
+}
+
+/// Who has set all that adds an extension sends all of them, also with a cookie.
+#[test]
+fn a_hello_has_room_for_every_extension() {
+    let listed = [SignatureScheme::RSA_PKCS1_SHA256];
+    for (new, server, counts) in [
+        // Without supported_versions and key_share when the server has DTLS 1.2
+        (Dtls::new_auto as New, SERVERS[0], [10, 8]),
+        (Dtls::new_auto, SERVERS[1], [10, 11]),
+        (Dtls::new_13, SERVERS[1], [7, 8]),
+        (Dtls::new_12, SERVERS[0], [8, 8]),
+    ] {
+        let ours = Config::builder()
+            .kx_groups(&GROUPS)
+            .with_server_name("server.example");
+        let theirs = Config::builder().use_server_cookie(true);
+        let hellos = hellos_to(new, server, ours, theirs, &listed);
+        let found: Vec<_> = hellos
+            .iter()
+            .map(|(hello, _)| count_extensions(hello))
+            .collect();
+        assert_eq!(found, counts);
+    }
+}
+
 /// The longest list makes the hello longer than a datagram that was enough without it.
 #[test]
 fn a_hello_that_is_too_long_for_a_datagram_goes_in_parts() {

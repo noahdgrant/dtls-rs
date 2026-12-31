@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::crypto::{NamedGroup, SignatureScheme};
+use dtls::crypto::{Dtls12CipherSuite, NamedGroup, SignatureScheme};
 use dtls::{Config, ConfigBuilder, ConfigError, Credentials, CryptoError, Dtls, DtlsCertificate};
 use dtls::{Error, PeerRejected, PeerVerifier, SecurityError};
 
 use crate::peer::*;
 
+const RSA_PKCS1_SHA1: u16 = 0x0201;
 const RSA_PKCS1_SHA256: u16 = 0x0401;
 const RSA_PKCS1_SHA512: u16 = 0x0601;
 const ECDSA_SECP521R1_SHA512: u16 = 0x0603;
@@ -26,6 +27,8 @@ const CHAIN: [u16; 5] = [
     ECDSA_SECP521R1_SHA512,
     RSA_PKCS1_SHA256,
 ];
+/// The one with SHA-1 is only for certificates (RFC 9155, sections 2 and 3).
+const CHAIN_WITH_SHA1: [u16; 3] = [ECDSA_SECP256R1_SHA256, RSA_PKCS1_SHA256, RSA_PKCS1_SHA1];
 const WITH_RSA: [u16; 4] = [
     ECDSA_SECP256R1_SHA256,
     ECDSA_SECP384R1_SHA384,
@@ -172,6 +175,7 @@ fn lists_of_client(client: Subject, is_12: bool) -> Lists {
 fn a_client_says_what_it_takes_in_a_chain() {
     let not_told = (OURS.to_vec(), None);
     let without_rsa = &CHAIN[2..4];
+    let with_rsa = [&OURS[..], &[RSA_PKCS1_SHA256]].concat();
     for (listed, expected) in [
         (None, not_told.clone()),
         // The same for both, so there is nothing to add.
@@ -180,6 +184,10 @@ fn a_client_says_what_it_takes_in_a_chain() {
         (
             Some(without_rsa),
             (OURS.to_vec(), Some(without_rsa.to_vec())),
+        ),
+        (
+            Some(&CHAIN_WITH_SHA1),
+            (with_rsa.clone(), Some(CHAIN_WITH_SHA1.to_vec())),
         ),
         (Some(&OURS[..1]), (OURS.to_vec(), Some(OURS[..1].to_vec()))),
     ] {
@@ -205,6 +213,11 @@ fn a_server_says_what_it_takes_in_a_chain() {
             Some(&CHAIN[..]),
             WITH_RSA.to_vec(),
             (OURS.to_vec(), Some(CHAIN.to_vec())),
+        ),
+        (
+            Some(&CHAIN_WITH_SHA1),
+            [&OURS[..], &[RSA_PKCS1_SHA256]].concat(),
+            (OURS.to_vec(), Some(CHAIN_WITH_SHA1.to_vec())),
         ),
     ] {
         for new in [Dtls::new_12 as New, Dtls::new_auto] {
@@ -326,6 +339,56 @@ fn the_peer_cannot_sign_its_messages_with_what_is_only_for_a_chain() {
             }
         }
     }
+}
+
+/// RFC 9155, sections 4 and 5: a signature with MD5 or SHA-1 ends the handshake with illegal_parameter, also
+/// if the list for the chain has SHA-1.
+#[test]
+fn a_message_with_an_old_hash_is_refused() {
+    let [client, server] = [true, false];
+    for scheme in [0x0101_u16, 0x0103, 0x0201, 0x0203] {
+        let relabel = move |at: usize, body: &mut Vec<u8>| {
+            body[at..at + 2].copy_from_slice(&scheme.to_be_bytes());
+        };
+        for listed in [None, Some(&CHAIN_WITH_SHA1[..])] {
+            for new in [Dtls::new_12 as New, Dtls::new_auto] {
+                let peer = peer_of_12().alter(Part::Message(SERVER_KEY_EXCHANGE), move |body| {
+                    relabel(4 + usize::from(body[3]), body);
+                });
+                let of_server = dtls12::Session::accept(peer, subject(new, listed, client));
+                let change = move |body: &mut Vec<u8>| relabel(0, body);
+                let peer = peer_of_12().alter(Part::Message(CERTIFICATE_VERIFY), change);
+                let of_client = dtls12::Session::connect(peer, subject(new, listed, server));
+                for mut session in [of_server, of_client] {
+                    assert!(!session.subject.connected, "{scheme:04x}");
+                    assert_eq!(session.alerts(), [(0, vec![2, 47])], "{scheme:04x}");
+                }
+            }
+        }
+    }
+}
+
+/// Who has set all that adds an extension sends all of them.
+#[test]
+fn a_hello_of_dtls_12_has_room_for_every_extension() {
+    let now = Instant::now();
+    let identity = Identity::new();
+    let suites = [
+        #[cfg(feature = "cbc")]
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_CBC_SHA256,
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+    ];
+    let config = config(Some(&CHAIN)).dtls12_cipher_suites(&suites);
+    let config = config.with_server_name("server.example").build();
+    let credentials = Credentials::new(Arc::new(TrustAll(None)))
+        .with_certificate(generate_self_signed_certificate().expect("certificate"))
+        .with_raw_public_key(identity.public_key(), identity.private_key.clone());
+    let config = Arc::new(config.expect("config"));
+    let dtls = Dtls::new_12_with_credentials(config, credentials, now).expect("credentials");
+    let hello = Subject::new(dtls, true, now).take().concat();
+    let hello = Hello::parse(&hello[RECORD_HEADER + MESSAGE_HEADER..], true);
+    let count = 10 + usize::from(cfg!(feature = "cbc"));
+    assert_eq!(hello.extensions.len(), count, "{:?}", hello.extensions);
 }
 
 /// RFC 8446, section 4.2: a server of DTLS 1.3 asks for it in its CertificateRequest, and in no other message.

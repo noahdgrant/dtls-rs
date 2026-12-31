@@ -39,8 +39,11 @@ impl ChainAlgorithms {
     /// The peer may sign its messages with what is in there. These are for an RSA key: DTLS 1.3 does not have
     /// them for messages (RFC 8446, section 4.2.3), and in DTLS 1.2 none of our suites and types of client
     /// certificate goes with such a key. With any other the peer could sign in a way that we do not take.
+    ///
+    /// The one with SHA-1 must not be in there (RFC 9155, sections 2 and 3).
     pub fn for_12(&self) -> Vec<SignatureScheme> {
-        self.0.iter().copied().filter(is_rsa_pkcs1).collect()
+        let for_12 = |one: &SignatureScheme| is_rsa_pkcs1(one) && !has_sha1(one);
+        self.0.iter().copied().filter(for_12).collect()
     }
 
     /// The content of `signature_algorithms` in a ClientHello. `ours` are those for messages.
@@ -95,6 +98,13 @@ mod tests {
     fn a_list_that_no_peer_may_get_is_refused() {
         let [md5, sha1, dsa, ecdsa_sha1] =
             [0x0101, 0x0201, 0x0402, 0x0203].map(SignatureScheme::from_u16);
+        // All others of DTLS 1.2, with hashes up to SHA-512
+        for pair in 0..0x0700 {
+            let is_right =
+                (2..=6).contains(&(pair >> 8)) && pair >> 8 != 3 && [1, 3].contains(&(pair & 0xff));
+            let one = ChainAlgorithms::new(&[SignatureScheme::from_u16(pair)]);
+            assert_eq!(one.is_ok(), is_right, "{pair:04x}");
+        }
         let many: Vec<_> = (0x0900..0x0911).map(SignatureScheme::from_u16).collect();
         for wrong in [
             &[][..],
@@ -124,6 +134,15 @@ mod tests {
         let same = ChainAlgorithms::new(&OURS).unwrap();
         assert_eq!(same.signature_algorithms(&OURS), [0, 4, 4, 3, 5, 3]);
         assert_eq!(same.signature_algorithms_cert(&OURS), None);
+
+        // The order says which one is preferred.
+        let turned = ChainAlgorithms::new(&[P384, P256]).unwrap();
+        assert_eq!(turned.signature_algorithms(&OURS), [0, 4, 4, 3, 5, 3]);
+        let certificates = [0, 4, 5, 3, 4, 3];
+        assert_eq!(
+            turned.signature_algorithms_cert(&OURS).as_deref(),
+            Some(&certificates[..])
+        );
 
         let more = ChainAlgorithms::new(&[PSS, RSA, P256]).unwrap();
         let messages = [0, 6, 4, 3, 5, 3, 4, 1];
