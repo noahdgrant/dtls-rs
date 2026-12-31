@@ -10366,3 +10366,68 @@ tests = ["dtls12::credentials::a_client_gets_the_type_whose_key_is_on_a_curve_of
 file = "src/dtls12/auth.rs"
 code = 'own_chain::curve_of_public_key(&identity.shown)'
 broken = 'None'
+
+[[check]]
+name = "12-client-srtp-mki"
+what = "A client takes an MKI for SRTP that it did not offer"
+rfc = "RFC 5764, section 4.1.3"
+tests = ["refusals::dtls12::srtp::a_client_refuses_an_mki_that_it_did_not_offer"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'server_hello.has_srtp_mki()'
+broken = 'false'
+
+[[check]]
+name = "12-client-extended-master-secret-empty"
+what = "A client takes an extended_master_secret with content"
+rfc = "RFC 7627, section 5.1"
+tests = ["refusals::dtls12::neither_side_takes_an_extended_master_secret_with_content"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+after = 'ExtensionType::ExtendedMasterSecret if '
+code = '!data.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-server-extended-master-secret-empty"
+what = "So does a server"
+rfc = "RFC 7627, section 5.1"
+tests = ["refusals::dtls12::neither_side_takes_an_extended_master_secret_with_content"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+after = 'ExtensionType::ExtendedMasterSecret if '
+code = '!data.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "provider-point-format"
+what = "A key exchange takes a compressed point"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::provider::a_public_key_that_is_not_one_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+after = 'EcdhKeyExchange::P256 { secret, .. } => {'
+code = 'is_uncompressed(point)'
+broken = 'true'
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+after = 'EcdhKeyExchange::P384 { secret, .. } => {'
+code = 'is_uncompressed(point)'
+broken = 'true'
+
+[[check]]
+name = "provider-point-format/aws-lc-rs"
+what = "The same with aws-lc-rs"
+rfc = "RFC 8422, section 5.1.2"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_public_key_that_is_not_one_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/kx_group.rs"
+code = '!is_uncompressed(peer_pub)'
+broken = 'false'

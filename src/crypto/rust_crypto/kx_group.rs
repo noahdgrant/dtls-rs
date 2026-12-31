@@ -5,7 +5,9 @@ use p256::{PublicKey as P256PublicKey, ecdh::EphemeralSecret, elliptic_curve::Ge
 use p384::{PublicKey as P384PublicKey, ecdh::EphemeralSecret as P384EphemeralSecret};
 use rand::{TryCryptoRng, TryRng};
 
-use super::super::{ActiveKeyExchange, FillRandom, SecureRandom, SupportedKxGroup};
+use super::super::{
+    ActiveKeyExchange, FillRandom, SecureRandom, SupportedKxGroup, is_uncompressed,
+};
 use super::random::SECURE_RANDOM;
 use super::x25519_mlkem768::X25519MlKem768;
 use crate::buffer::Buf;
@@ -111,16 +113,20 @@ impl EcdhKeyExchange {
                 Ok(())
             }
             EcdhKeyExchange::P256 { secret, .. } => {
-                let peer_key = P256PublicKey::from_sec1_bytes(peer_pub)
-                    .map_err(|_| CryptoError::InvalidPublicKey(NamedGroup::Secp256r1))?;
+                let peer_key = Some(peer_pub)
+                    .filter(|point| is_uncompressed(point))
+                    .and_then(|point| P256PublicKey::from_sec1_bytes(point).ok())
+                    .ok_or(CryptoError::InvalidPublicKey(NamedGroup::Secp256r1))?;
                 let shared_secret = secret.diffie_hellman(&peer_key);
                 out.clear();
                 out.extend_from_slice(shared_secret.raw_secret_bytes().as_slice());
                 Ok(())
             }
             EcdhKeyExchange::P384 { secret, .. } => {
-                let peer_key = P384PublicKey::from_sec1_bytes(peer_pub)
-                    .map_err(|_| CryptoError::InvalidPublicKey(NamedGroup::Secp384r1))?;
+                let peer_key = Some(peer_pub)
+                    .filter(|point| is_uncompressed(point))
+                    .and_then(|point| P384PublicKey::from_sec1_bytes(point).ok())
+                    .ok_or(CryptoError::InvalidPublicKey(NamedGroup::Secp384r1))?;
                 let shared_secret = secret.diffie_hellman(&peer_key);
                 out.clear();
                 out.extend_from_slice(shared_secret.raw_secret_bytes().as_slice());

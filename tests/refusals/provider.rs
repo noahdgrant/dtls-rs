@@ -133,7 +133,7 @@ fn a_changed_ciphertext_is_refused() {
     }
 }
 
-/// A point that is not on the curve, or a shared secret of zeros (RFC 8422, section 5.11), would
+/// A point that is not on the curve or not uncompressed, or a shared secret of zeros (RFC 8422, section 5.11), would
 /// tell something of our key, or be known to everybody.
 #[test]
 fn a_public_key_that_is_not_one_is_refused() {
@@ -148,6 +148,12 @@ fn a_public_key_that_is_not_one_is_refused() {
             let mut not_on_the_curve = right.clone();
             *not_on_the_curve.last_mut().expect("a coordinate") ^= 1;
             wrong.push(not_on_the_curve);
+            // The same point, compressed and as a hybrid of both forms (RFC 8422, sections 5.1.2 and 5.4.1, and
+            // RFC 8446, section 4.2.8.2)
+            let y_is_odd = right.last().expect("a coordinate") & 1;
+            let x = &right[1..=right.len() / 2];
+            wrong.push([&[2 + y_is_odd], x].concat());
+            wrong.push([&[6 + y_is_odd], &right[1..]].concat());
         }
         for wrong in wrong {
             assert!(!agree(&wrong), "{:?}: {wrong:?}", group.name());

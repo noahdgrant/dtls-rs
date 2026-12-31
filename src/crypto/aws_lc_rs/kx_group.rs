@@ -3,7 +3,7 @@
 use aws_lc_rs::agreement::{ECDH_P256, ECDH_P384, UnparsedPublicKey, X25519};
 use aws_lc_rs::agreement::{EphemeralPrivateKey, agree_ephemeral};
 
-use super::super::{ActiveKeyExchange, SupportedKxGroup};
+use super::super::{ActiveKeyExchange, SupportedKxGroup, is_uncompressed};
 use super::x25519_mlkem768::X25519MlKem768;
 use crate::buffer::Buf;
 use crate::types::NamedGroup;
@@ -68,6 +68,9 @@ impl ActiveKeyExchange for EcdhKeyExchange {
     }
 
     fn complete(self: Box<Self>, peer_pub: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
+        if self.group != NamedGroup::X25519 && !is_uncompressed(peer_pub) {
+            return Err(CryptoError::InvalidPublicKey(self.group));
+        }
         let algorithm = self.algorithm();
         let peer_key = UnparsedPublicKey::new(algorithm, peer_pub);
 

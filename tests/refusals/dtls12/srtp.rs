@@ -1,5 +1,6 @@
 //! The profile that a server selects, and the keys for it (RFC 5764).
 
+use dtls::SecurityError::ServerSelectedUnofferedSrtpMki;
 use dtls::SecurityError::{ServerMustSelectOneSrtpProfile, ServerSelectedDisallowedSrtpProfile};
 
 use super::*;
@@ -59,6 +60,24 @@ fn a_server_answers_an_mki_with_an_empty_one() {
         let answer = [profiles, vec![0]].concat();
         assert_eq!(session.extension_of_hello(USE_SRTP), Some(answer));
         assert_connected(&mut session);
+    }
+}
+
+/// Section 4.1.3: an MKI in the answer has to be that of the client, which has none.
+#[test]
+fn a_client_refuses_an_mki_that_it_did_not_offer() {
+    for suite in suites() {
+        for mki in [&[0][..], &[7], &[7; 255]] {
+            let mut peer = honest_with(suite);
+            let profiles = with_len::<2>(&AES_128_GCM.to_be_bytes());
+            peer.more_extensions = vec![(USE_SRTP, [profiles, with_len::<1>(mki)].concat())];
+            let mut session = client(peer);
+            assert_refused_with(
+                &mut session,
+                ServerSelectedUnofferedSrtpMki,
+                ILLEGAL_PARAMETER,
+            );
+        }
     }
 }
 
