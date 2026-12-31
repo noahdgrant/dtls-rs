@@ -375,8 +375,7 @@ impl Engine {
         self.cipher_suite = Some(cipher_suite);
     }
 
-    /// Whether it is time for a KeyUpdate that asks for one of the peer, before a limit is reached (RFC
-    /// 9147, section 4.5.3).
+    /// Whether it is time for a KeyUpdate, before a limit is reached (RFC 9147, section 4.5.3).
     ///
     /// None begins once the peer has sent close_notify, as it sends nothing more, and so no ACK (RFC 8446,
     /// section 6.1). Data goes on until the keys are at their limit.
@@ -385,11 +384,32 @@ impl Engine {
             return false;
         }
         let has_sent = self.records.sent(self.app_send_epoch) >= self.aead_encryption_threshold;
-        // Only the peer changes the keys that it sends with. It is asked once for each.
-        let peer_epoch = self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch);
-        let refused = peer_epoch.map_or(0, |epoch| self.records.refused(epoch));
+        // Only the peer changes the keys that it sends with.
+        let refused = self
+            .peer_epoch()
+            .map_or(0, |epoch| self.records.refused(epoch));
         let has_refused = refused > self.key_limits().refused / 2;
-        has_sent || has_refused && self.asked_in_epoch != peer_epoch
+        has_sent || has_refused && !self.awaits_new_keys()
+    }
+
+    /// The epoch of the newest keys of the peer.
+    fn peer_epoch(&self) -> Option<u16> {
+        self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch)
+    }
+
+    /// Whether we have asked the peer for a KeyUpdate, and none has come since. Until then we must not ask
+    /// again (RFC 9846, section 4.7.3).
+    fn awaits_new_keys(&self) -> bool {
+        self.asked_in_epoch.is_some() && self.asked_in_epoch == self.peer_epoch()
+    }
+
+    /// Change our keys, and ask the peer to change its own if that is not asked already.
+    pub fn begin_key_update(&mut self) -> Result<(), Error> {
+        let request = match self.awaits_new_keys() {
+            true => KeyUpdateRequest::UpdateNotRequested,
+            false => KeyUpdateRequest::UpdateRequested,
+        };
+        self.create_key_update(request)
     }
 
     /// Whether a KeyUpdate can go now: not before the last one is acknowledged (RFC 9147, section 8), and
@@ -1923,7 +1943,7 @@ impl Engine {
         // Also if there is no room for it now: then the timer sends it.
         self.key_update_in_flight = true;
         if request == KeyUpdateRequest::UpdateRequested {
-            self.asked_in_epoch = self.app_recv_secret.as_ref().map(|(epoch, _)| *epoch);
+            self.asked_in_epoch = self.peer_epoch();
         }
 
         let kind = MessageType::KeyUpdate.as_u8();

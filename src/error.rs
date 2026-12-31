@@ -495,6 +495,9 @@ pub enum SecurityError {
     /// A DTLS 1.3 ClientHello has a cookie, but this server asks for none. One that asks for them waits
     /// on after a wrong one.
     InvalidCookieInClientHello,
+    /// The hello of the peer is one of DTLS 1.3, and its `legacy_version` is this one and not DTLS 1.2 (RFC
+    /// 9846, sections 4.2.2 to 4.2.4).
+    WrongLegacyVersion(ProtocolVersion),
     /// A DTLS 1.3 ClientHello carried a non-empty legacy_cookie field.
     InvalidLegacyCookieInClientHello,
     /// The server attempted to send a second HelloRetryRequest.
@@ -1263,6 +1266,9 @@ impl fmt::Display for SecurityError {
                 write!(f, "ClientHello has two key shares of group {group:?}")
             }
             Self::InvalidCookieInClientHello => write!(f, "invalid cookie in ClientHello"),
+            Self::WrongLegacyVersion(version) => {
+                write!(f, "legacy_version must be DTLS 1.2, not {version:?}")
+            }
             Self::InvalidLegacyCookieInClientHello => {
                 write!(f, "ClientHello legacy_cookie must be empty")
             }

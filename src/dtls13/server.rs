@@ -1,7 +1,8 @@
 // DTLS 1.3 Server Handshake Flow (RFC 9147):
 //
 // 1. Client sends ClientHello (plaintext, epoch 0)
-//    - Server checks supported_versions for DTLS1.3 (legacy_version is ignored)
+//    - Server checks supported_versions for DTLS1.3 (legacy_version has no part in that,
+//      but has to be that of DTLS 1.2)
 //    - Server validates: null compression and no other, the extensions that must be there
 //    - Server selects cipher suite, key exchange group, SRTP profile
 //    - If no cookie: send HelloRetryRequest with HMAC-based cookie, and forget the hello
@@ -389,11 +390,6 @@ impl Server {
         Ok(())
     }
 
-    fn initiate_key_update(&mut self) -> Result<(), Error> {
-        self.engine
-            .create_key_update(KeyUpdateRequest::UpdateRequested)
-    }
-
     /// Send application data when the server is connected.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed || self.state == State::HalfClosedLocal {
@@ -594,8 +590,8 @@ impl State {
             server.asked_group = retry.group;
         }
 
-        // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` does
-        // not count (section 4.2.1).
+        // Before anything that a client of DTLS 1.2 may send (RFC 8446, appendix D.2). `legacy_version` has
+        // no part in the choice (section 4.2.1).
         if !server.takes_dtls13(client_hello) {
             if server.auto_mode && !server.hello_retry {
                 return Err((Error::Dtls12Fallback).into());
@@ -604,6 +600,12 @@ impl State {
                 crate::SecurityError::ClientHelloMissingDtls13SupportedVersions,
             )
             .into());
+        }
+
+        // RFC 9846, section 4.2.2, and RFC 9147, section 5.3
+        if client_hello.legacy_version != ProtocolVersion::DTLS1_2 {
+            let error = crate::SecurityError::WrongLegacyVersion(client_hello.legacy_version);
+            return Err(Error::SecurityError(error).into());
         }
 
         if !client_hello.legacy_cookie.is_empty() {
@@ -1224,7 +1226,7 @@ impl State {
 
     fn await_application_data(self, server: &mut Server) -> Result<Self, InternalError> {
         if server.engine.wants_new_keys() {
-            server.initiate_key_update()?;
+            server.engine.begin_key_update()?;
         }
 
         done_if_full(server.engine.send_queued_data(&mut server.queued_data))?;

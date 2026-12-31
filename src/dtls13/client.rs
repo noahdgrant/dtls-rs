@@ -325,11 +325,6 @@ impl Client {
         }
     }
 
-    fn initiate_key_update(&mut self) -> Result<(), Error> {
-        self.engine
-            .create_key_update(KeyUpdateRequest::UpdateRequested)
-    }
-
     /// Send application data when the client is connected.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed || self.state == State::HalfClosedLocal {
@@ -586,7 +581,7 @@ impl State {
         }
 
         // The version comes before anything that a server of DTLS 1.2 may choose (RFC 8446, appendix D.1).
-        // `legacy_version` does not count (section 4.2.1).
+        // `legacy_version` has no part in the choice (section 4.2.1).
         if !is_retry && server_hello.extensions.is_none() {
             return Err(Error::IncompleteServerHello.into());
         }
@@ -595,6 +590,11 @@ impl State {
             false => SecurityError::ServerDidNotNegotiateDtls13,
         };
         check_version(client, server_hello, error)?;
+        // RFC 9846, sections 4.2.3 and 4.2.4
+        if server_hello.legacy_version != ProtocolVersion::DTLS1_2 {
+            let error = SecurityError::WrongLegacyVersion(server_hello.legacy_version);
+            return Err(Error::SecurityError(error).into());
+        }
 
         // Neither may differ in a HelloRetryRequest (RFC 8446, section 4.1.4).
         if server_hello.legacy_compression_method != CompressionMethod::Null {
@@ -1164,7 +1164,7 @@ impl State {
 
     fn await_application_data(self, client: &mut Client) -> Result<Self, InternalError> {
         if client.engine.wants_new_keys() {
-            client.initiate_key_update()?;
+            client.engine.begin_key_update()?;
         }
 
         done_if_full(client.engine.send_queued_data(&mut client.queued_data))?;

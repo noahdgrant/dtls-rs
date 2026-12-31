@@ -3830,15 +3830,37 @@ code = 'existing.extension_type == ext.extension_type'
 broken = 'false'
 
 [[check]]
-name = "13-client-ignores-legacy-version"
-what = "The client refuses another legacy version"
-rfc = "RFC 8446, section 4.2.1"
-tests = ["refusals::dtls13::a_client_ignores_the_legacy_version"]
+name = "13-client-legacy-version"
+what = "The client takes another legacy version"
+rfc = "RFC 9846, section 4.2.3"
+tests = ["refusals::dtls13::alerts::a_peer_is_told_that_its_legacy_version_is_wrong"]
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'is_retry && client.hello_retry'
-broken = '(is_retry && client.hello_retry) || server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+code = 'server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = 'false'
+
+[[check]]
+name = "13-client-legacy-version/hello"
+what = "It takes it in a ServerHello"
+rfc = "RFC 9846, section 4.2.3"
+tests = ["refusals::dtls13::alerts::a_peer_is_told_that_its_legacy_version_is_wrong"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = 'is_retry && server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+
+[[check]]
+name = "13-client-legacy-version/retry"
+what = "It takes it in a HelloRetryRequest"
+rfc = "RFC 9846, section 4.2.4"
+tests = ["refusals::dtls13::alerts::a_server_is_told_what_is_wrong_with_its_retry"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'server_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = '!is_retry && server_hello.legacy_version != ProtocolVersion::DTLS1_2'
 
 [[check]]
 name = "13-client-compression/retry"
@@ -3974,10 +3996,43 @@ code = 'self.is_supported() || is_of_12'
 broken = 'self.is_supported() || (is_of_12 && false)'
 
 [[check]]
-name = "13-server-ignores-legacy-version"
-what = "The server refuses another legacy version"
-rfc = "RFC 8446, section 4.2.1"
-tests = ["refusals::dtls13::a_server_ignores_the_legacy_version"]
+name = "13-server-legacy-version"
+what = "The server takes another legacy version"
+rfc = "RFC 9846, section 4.2.2"
+tests = ["refusals::dtls13::alerts::a_peer_is_told_that_its_legacy_version_is_wrong"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = 'false'
+
+[[check]]
+name = "13-server-legacy-version/first"
+what = "It takes it in the first ClientHello"
+rfc = "RFC 9846, section 4.2.2"
+tests = ["refusals::dtls13::alerts::a_peer_is_told_that_its_legacy_version_is_wrong"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = 'server.hello_retry && client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+
+[[check]]
+name = "13-server-legacy-version/after-retry"
+what = "It takes it after a HelloRetryRequest"
+rfc = "RFC 9846, section 4.2.2"
+tests = ["refusals::dtls13::alerts::a_peer_is_told_that_its_legacy_version_is_wrong"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+broken = '!server.hello_retry && client_hello.legacy_version != ProtocolVersion::DTLS1_2'
+
+[[check]]
+name = "13-server-legacy-version/chooses"
+what = "The server chooses the version by the legacy version"
+rfc = "RFC 9846, section 4.3.1"
+tests = ["refusals::dtls13::alerts::a_peer_is_told_that_its_legacy_version_is_wrong"]
 
 [[check.places]]
 file = "src/dtls13/server.rs"
@@ -6335,7 +6390,67 @@ tests = [
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.asked_in_epoch != peer_epoch'
+after = 'pub fn wants_new_keys('
+code = '!self.awaits_new_keys()'
+broken = 'true'
+
+[[check]]
+name = "13-key-update-request"
+what = "The peer is asked again before its KeyUpdate has come"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::a_peer_is_asked_once_until_its_key_update_has_come"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn begin_key_update('
+code = 'self.awaits_new_keys()'
+broken = 'false'
+
+[[check]]
+name = "13-key-update-request/later"
+what = "The peer is asked only once in a session"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::a_peer_is_asked_once_until_its_key_update_has_come"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+code = 'self.asked_in_epoch == self.peer_epoch()'
+broken = 'true'
+
+[[check]]
+name = "13-key-update-request/not-first"
+what = "The first KeyUpdate asks for nothing"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::a_peer_is_asked_once_until_its_key_update_has_come"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn begin_key_update('
+code = 'self.awaits_new_keys()'
+broken = 'true'
+
+[[check]]
+name = "13-key-update-request/answer"
+what = "The answer to a KeyUpdate asks for another"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::both_sides_ask_for_a_key_update_at_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn answer_key_update('
+code = 'KeyUpdateRequest::UpdateNotRequested'
+broken = 'KeyUpdateRequest::UpdateRequested'
+
+[[check]]
+name = "13-key-update-request/counts"
+what = "One that asks for nothing counts as a request"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::both_sides_ask_for_a_key_update_at_once"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn create_key_update('
+code = 'request == KeyUpdateRequest::UpdateRequested'
 broken = 'true'
 
 [[check]]

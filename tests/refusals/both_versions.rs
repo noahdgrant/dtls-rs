@@ -634,6 +634,23 @@ fn a_server_without_dtls_13_takes_each_hello_as_one_of_12() {
     assert_eq!(sent[0][RECORD_HEADER..], [2, 70], "protocol_version");
 }
 
+/// Another `legacy_version` is refused only in a hello for which DTLS 1.3 is taken (RFC 9846, section 4.2.2).
+#[test]
+fn a_hello_of_dtls_12_may_have_a_later_version() {
+    let without_13 = config().dtls13_cipher_suites(&[]);
+    for (config, new) in [
+        (config(), Dtls::new_12 as New),
+        (without_13, Dtls::new_auto),
+    ] {
+        let mut hello = hello_of(new);
+        hello[MESSAGE_HEADER..][..2].copy_from_slice(&[0xfe, 0xfc]);
+        let mut server = subject(Dtls::new_auto, config.use_server_cookie(true), false);
+        let sent = answers(&mut server, 0, &hello);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0][RECORD_HEADER], HELLO_VERIFY_REQUEST);
+    }
+}
+
 fn with_random(end: &[u8; 8]) -> Peer {
     let mut peer = honest();
     peer.random[24..].copy_from_slice(end);

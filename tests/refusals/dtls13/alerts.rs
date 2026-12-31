@@ -3,10 +3,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use dtls::CryptoError;
 use dtls::UnexpectedMessageError::HandshakeOutOfOrder;
 use dtls::crypto::{Buf, CryptoProvider, Digest, HashAlgorithm, KeyProvider};
 use dtls::crypto::{SignatureAlgorithm, SigningKey};
+use dtls::{CryptoError, ProtocolVersion};
 use openssl::nid::Nid;
 
 use super::*;
@@ -164,7 +164,54 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
     assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "a suite not offered");
 }
 
-/// RFC 8446, sections 4.1.4, 4.2 and 4.2.8.
+/// RFC 9846, sections 4.2.2 and 4.2.3: `supported_versions` alone says that a hello is one of DTLS 1.3. Then
+/// its `legacy_version` has to be that of DTLS 1.2 (RFC 9147, sections 5.3 and 5.4).
+#[test]
+fn a_peer_is_told_that_its_legacy_version_is_wrong() {
+    let automatic = |peer| {
+        let now = Instant::now();
+        let config = Arc::new(config().build().expect("config"));
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let server = Dtls::new_auto(config, certificate, now);
+        Session::connect(peer, Subject::new(server, false, now))
+    };
+    for version in WRONG_LEGACY_VERSIONS {
+        let expected = SecurityError::WrongLegacyVersion(ProtocolVersion::from_u16(version));
+        for (start, why) in [
+            (client as Start, "a ServerHello"),
+            (server, "a ClientHello"),
+            (automatic, "a ClientHello for a server of both versions"),
+        ] {
+            let mut peer = honest();
+            peer.version = version;
+            let session = start(peer);
+            let error = Some(Error::SecurityError(expected.clone()));
+            assert_eq!(session.subject.error, error, "{why}");
+            assert_told(session, PLAINTEXT, PROTOCOL_VERSION, why);
+        }
+
+        // A server that asks for a cookie waits for another hello.
+        let mut peer = honest();
+        peer.version = version;
+        let mut session = server_with_cookie(peer);
+        session.opened();
+        assert_eq!(session.alerts, [(PLAINTEXT, vec![2, PROTOCOL_VERSION])]);
+        session.subject.assert_waits_after(&expected, "no cookie");
+
+        let mut has_first = false;
+        let second = honest().alter(Part::Message(CLIENT_HELLO), move |body| {
+            if std::mem::replace(&mut has_first, true) {
+                body[..2].copy_from_slice(&version.to_be_bytes());
+            }
+        });
+        let session = server_with_cookie(second);
+        let error = Some(Error::SecurityError(expected));
+        assert_eq!(session.subject.error, error, "after a retry");
+        assert_told(session, PLAINTEXT, PROTOCOL_VERSION, "after a retry");
+    }
+}
+
+/// RFC 8446, sections 4.1.4, 4.2 and 4.2.8, and RFC 9846, section 4.2.4.
 #[test]
 fn a_server_is_told_what_is_wrong_with_its_retry() {
     const VERSION: &[u8] = &[0, 43, 0, 2, 0xfe, 0xfc];
@@ -180,6 +227,8 @@ fn a_server_is_told_what_is_wrong_with_its_retry() {
     let mut with_session_id = right.clone();
     with_session_id[RANDOM_END] = 1;
     with_session_id.insert(RANDOM_END + 1, 7);
+    let mut with_legacy_version = right.clone();
+    with_legacy_version[..2].copy_from_slice(&DTLS_1_3.to_be_bytes());
     let retry_with = |extensions: &[&[u8]]| retry(AES_128_GCM_SHA256, &extensions.concat());
     for (retries, alert, why) in [
         (
@@ -223,6 +272,11 @@ fn a_server_is_told_what_is_wrong_with_its_retry() {
             "the group of the share that was sent, and a cookie",
         ),
         (vec![with_compression], ILLEGAL_PARAMETER, "compression"),
+        (
+            vec![with_legacy_version],
+            PROTOCOL_VERSION,
+            "another legacy version",
+        ),
         (
             vec![with_session_id],
             ILLEGAL_PARAMETER,
