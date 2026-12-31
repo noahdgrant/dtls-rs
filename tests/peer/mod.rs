@@ -62,6 +62,7 @@ pub const EXTENDED_MASTER_SECRET: u16 = 23;
 pub const SUPPORTED_VERSIONS: u16 = 43;
 pub const COOKIE: u16 = 44;
 pub const KEY_SHARE: u16 = 51;
+pub const SIGNATURE_ALGORITHMS_CERT: u16 = 50;
 pub const RENEGOTIATION_INFO: u16 = 0xff01;
 
 pub const SECP256R1: u16 = 23;
@@ -623,16 +624,16 @@ fn take<'a>(input: &mut &'a [u8], len: usize) -> &'a [u8] {
 }
 
 /// What is the same in both hellos of both versions.
-struct Hello {
-    random: Vec<u8>,
-    session_id: Vec<u8>,
+pub struct Hello {
+    pub random: Vec<u8>,
+    pub session_id: Vec<u8>,
     /// Only the first one of a client.
-    suite: u16,
-    extensions: Vec<(u16, Vec<u8>)>,
+    pub suite: u16,
+    pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
 impl Hello {
-    fn parse(mut body: &[u8], is_client: bool) -> Self {
+    pub fn parse(mut body: &[u8], is_client: bool) -> Self {
         take(&mut body, 2);
         let random = take(&mut body, 32).to_vec();
         let session_id = take_with_len::<1>(&mut body).to_vec();
@@ -646,6 +647,16 @@ impl Hello {
             take(&mut body, 1);
             [suite[0], suite[1]]
         };
+        Hello {
+            random,
+            session_id,
+            suite: u16::from_be_bytes(suite),
+            extensions: Self::parse_extensions(body),
+        }
+    }
+
+    /// Those of any message, with their length in front.
+    pub fn parse_extensions(mut body: &[u8]) -> Vec<(u16, Vec<u8>)> {
         let mut rest = take_with_len::<2>(&mut body);
         let mut extensions = Vec::new();
         while !rest.is_empty() {
@@ -653,15 +664,10 @@ impl Hello {
             let kind = u16::from_be_bytes([kind[0], kind[1]]);
             extensions.push((kind, take_with_len::<2>(&mut rest).to_vec()));
         }
-        Hello {
-            random,
-            session_id,
-            suite: u16::from_be_bytes(suite),
-            extensions,
-        }
+        extensions
     }
 
-    fn extension(&self, kind: u16) -> Option<&[u8]> {
+    pub fn extension(&self, kind: u16) -> Option<&[u8]> {
         let mut extensions = self.extensions.iter();
         Some(&extensions.find(|(other, _)| *other == kind)?.1)
     }

@@ -123,7 +123,7 @@ impl ExtensionType {
     }
 
     /// Supported extension types that this implementation handles.
-    pub const fn supported() -> &'static [ExtensionType; 11] {
+    pub const fn supported() -> &'static [ExtensionType; 12] {
         &[
             ExtensionType::SupportedGroups,
             ExtensionType::EcPointFormats,
@@ -136,6 +136,7 @@ impl ExtensionType {
             ExtensionType::ClientCertificateType,
             ExtensionType::ServerCertificateType,
             ExtensionType::ServerName,
+            ExtensionType::SignatureAlgorithmsCert,
         ]
     }
 }

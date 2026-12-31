@@ -6,7 +6,8 @@ use core::time::Duration;
 
 #[cfg(feature = "cbc")]
 use crate::CryptoProviderValidationError;
-use crate::crypto::{CryptoProvider, SupportedDtls12CipherSuite};
+use crate::chain::ChainAlgorithms;
+use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
 use crate::sync::Arc;
@@ -123,6 +124,7 @@ pub struct Config {
     srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
     server_name: Option<String>,
+    chain_algorithms: ChainAlgorithms,
 }
 
 impl Config {
@@ -152,6 +154,7 @@ impl Config {
             srtp_profiles: None,
             psk: None,
             server_name: None,
+            chain_algorithms: Ok(ChainAlgorithms::default()),
         }
     }
 
@@ -317,6 +320,17 @@ impl Config {
         self.server_name.as_deref()
     }
 
+    /// The signature algorithms that the application can check in the chain of the peer, if it has listed them.
+    ///
+    /// See [`ConfigBuilder::with_chain_signature_algorithms`].
+    pub fn chain_signature_algorithms(&self) -> Option<&[SignatureScheme]> {
+        self.chain_algorithms.listed()
+    }
+
+    pub(crate) fn chain_algorithms(&self) -> &ChainAlgorithms {
+        &self.chain_algorithms
+    }
+
     /// PSK identity hint for the server to send during handshake.
     pub fn psk_identity_hint(&self) -> Option<&[u8]> {
         match &self.psk {
@@ -467,6 +481,7 @@ pub struct ConfigBuilder {
     srtp_profiles: Option<Vec<SrtpProfile>>,
     psk: Option<Psk>,
     server_name: Option<String>,
+    chain_algorithms: Result<ChainAlgorithms, ConfigError>,
 }
 
 impl ConfigBuilder {
@@ -920,6 +935,42 @@ impl ConfigBuilder {
         self
     }
 
+    /// The signature algorithms that the application can check in the certificates of the peer, the preferred
+    /// one first (RFC 8446, section 4.2.3).
+    ///
+    /// Unless this is set, they are the two that the messages of the handshake are signed with, ECDSA with
+    /// P-256 and SHA-256, and with P-384 and SHA-384. A list replaces these, so it has them too if a chain can
+    /// be signed with them.
+    ///
+    /// **To list an algorithm verifies nothing.** The peer may only be told of what the application really
+    /// checks, with its [`PeerVerifier`](crate::PeerVerifier) or with the certificates that it gets as
+    /// [`Output::PeerCert`](crate::Output::PeerCert) and
+    /// [`Output::Intermediate`](crate::Output::Intermediate). This crate checks no signature in a certificate.
+    ///
+    /// If the verifier has a [list of its own](crate::PeerVerifier::chain_signature_algorithms), only that one
+    /// counts. The key of the peer itself still has to be one for ECDSA, with P-256 or P-384.
+    ///
+    /// The peer gets the list in `signature_algorithms_cert`. An old peer of DTLS 1.2 may not know that
+    /// extension, and a client of DTLS 1.2 is never told in that way. These only see the ECDSA algorithms above
+    /// and those of the list that are RSA with PKCS #1 v1.5.
+    ///
+    /// ```
+    /// use dtls::Config;
+    /// use dtls::crypto::SignatureScheme;
+    ///
+    /// // The authority has an RSA key.
+    /// let algorithms = [SignatureScheme::RSA_PKCS1_SHA256];
+    /// let config = Config::builder().with_chain_signature_algorithms(&algorithms);
+    /// ```
+    ///
+    /// [`build`](Self::build) fails if the list is empty, has more than 16 or one twice, or has one that must
+    /// not be offered any more, such as those with MD5. Those with SHA-1 have to be the last ones.
+    pub fn with_chain_signature_algorithms(mut self, algorithms: &[SignatureScheme]) -> Self {
+        // It is checked here, so that a program without a list does not contain the check.
+        self.chain_algorithms = ChainAlgorithms::new(algorithms);
+        self
+    }
+
     /// Configure PSK for a server endpoint.
     ///
     /// The optional `hint` is sent to the client in ServerKeyExchange.
@@ -1101,6 +1152,7 @@ impl ConfigBuilder {
             srtp_profiles: self.srtp_profiles,
             psk: self.psk,
             server_name: self.server_name,
+            chain_algorithms: self.chain_algorithms?,
         })
     }
 }
@@ -1183,6 +1235,7 @@ impl fmt::Debug for Config {
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
+            .field("chain_algorithms", &self.chain_algorithms)
             .finish()
     }
 }
@@ -1221,6 +1274,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
+            .field("chain_algorithms", &self.chain_algorithms)
             .finish()
     }
 }

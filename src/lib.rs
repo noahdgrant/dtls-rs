@@ -82,6 +82,10 @@
 //! application is responsible for validating the peer certificate according to
 //! your policy (fingerprint, chain building, name/EKU checks, pinning, etc.).
 //!
+//! The peer is told that its certificates can be signed with the two ECDSA algorithms of the handshake. If your
+//! application can check others, such as those of an authority with an RSA key, it says so with
+//! `ConfigBuilder::with_chain_signature_algorithms` or `PeerVerifier::chain_signature_algorithms`.
+//!
 //! ## Raw public keys
 //! `Dtls::new_12_with_credentials` is a DTLS 1.2 endpoint with a raw
 //! public key ([RFC 7250]), a certificate, or both. The two ends agree on what each of them shows.
@@ -385,6 +389,7 @@ pub use config::{Config, ConfigBuilder, Psk, PskResolver};
 mod alert;
 pub use alert::ReceivedAlert;
 
+mod chain;
 mod client_hello;
 pub use client_hello::{HelloVerdict, VerifiedClientHello, verify_client_hello};
 

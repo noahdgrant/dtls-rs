@@ -302,6 +302,7 @@ mod test {
                 ExtensionType::KeyShare => &[0, 23, 0, 1, 7],
                 ExtensionType::SupportedGroups => &[0, 2, 0, 23],
                 ExtensionType::SignatureAlgorithms => &[0, 2, 4, 3],
+                ExtensionType::SignatureAlgorithmsCert => &[0, 2, 4, 1],
                 ExtensionType::UseSrtp => &[0, 2, 0, 1, 0],
                 ExtensionType::Cookie => &[0, 1, 7],
                 ExtensionType::ServerName => &[],

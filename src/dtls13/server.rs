@@ -37,7 +37,6 @@ use crate::alert::ReceivedAlert;
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
 use crate::client_hello::{compute_cookie, verify_cookie, verify_request};
-use crate::crypto::CryptoProvider;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
 use crate::dtls12::message::{ClientHello as ClientHello12, parse_host_name};
 use crate::dtls13::Client;
@@ -917,7 +916,7 @@ impl State {
         server
             .engine
             .create_handshake(MessageType::CertificateRequest, |body, engine| {
-                handshake_create_certificate_request(body, engine.config().crypto_provider())
+                handshake_create_certificate_request(body, engine.config())
             })?;
 
         server.client_auth_requested = true;
@@ -1444,10 +1443,7 @@ fn handshake_create_encrypted_extensions(
     Ok(())
 }
 
-fn handshake_create_certificate_request(
-    body: &mut Buf,
-    provider: &CryptoProvider,
-) -> Result<(), Error> {
+fn handshake_create_certificate_request(body: &mut Buf, config: &Config) -> Result<(), Error> {
     // CertificateRequest format (RFC 8446 Section 4.3.2):
     // certificate_request_context<0..255>
     body.push(0); // empty context
@@ -1458,13 +1454,24 @@ fn handshake_create_certificate_request(
 
     // signature_algorithms extension (required)
     let sa_start = ext_buf.len();
-    let sa = SignatureAlgorithmsExtension::supported_by(provider);
+    let sa = SignatureAlgorithmsExtension::supported_by(config.crypto_provider());
     sa.serialize(&mut ext_buf);
     let sa_end = ext_buf.len();
     extensions.push(Extension {
         extension_type: ExtensionType::SignatureAlgorithms,
         extension_data_range: sa_start..sa_end,
     });
+
+    // signature_algorithms_cert extension
+    let ours = &sa.supported_signature_algorithms;
+    if let Some(listed) = config.chain_algorithms().signature_algorithms_cert(ours) {
+        let start = ext_buf.len();
+        ext_buf.extend_from_slice(&listed);
+        extensions.push(Extension {
+            extension_type: ExtensionType::SignatureAlgorithmsCert,
+            extension_data_range: start..ext_buf.len(),
+        });
+    }
 
     // Calculate total extensions length
     let mut extensions_len = 0usize;
@@ -1542,7 +1549,7 @@ mod tests {
     #[test]
     fn certificate_request_omits_empty_certificate_authorities() {
         let mut body = Buf::new();
-        handshake_create_certificate_request(&mut body, Config::default().crypto_provider())
+        handshake_create_certificate_request(&mut body, &Config::default())
             .expect("create CertificateRequest");
 
         assert_eq!(body[0], 0, "certificate_request_context");

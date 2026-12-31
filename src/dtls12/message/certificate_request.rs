@@ -1,6 +1,7 @@
 use super::{CertificateTypeVec, ClientCertificateType, DistinguishedName};
 use super::{SignatureAndHashAlgorithm, SignatureAndHashAlgorithmVec};
 use crate::buffer::Buf;
+use crate::crypto::SignatureScheme;
 use crate::util::many0;
 use arrayvec::ArrayVec;
 use nom::Err;
@@ -84,16 +85,20 @@ impl CertificateRequest {
         ))
     }
 
-    pub fn serialize(&self, buf: &[u8], output: &mut Buf) {
+    /// `for_chain` are algorithms that only certificates may be signed with. They come after the others.
+    pub fn serialize(&self, buf: &[u8], for_chain: &[SignatureScheme], output: &mut Buf) {
         output.push(self.certificate_types.len() as u8);
         for cert_type in &self.certificate_types {
             output.push(cert_type.as_u8());
         }
 
-        let sig_algs_len = (self.supported_signature_algorithms.len() * 2) as u16;
-        output.extend_from_slice(&sig_algs_len.to_be_bytes());
+        let count = self.supported_signature_algorithms.len() + for_chain.len();
+        output.extend_from_slice(&(count as u16 * 2).to_be_bytes());
         for sig_alg in &self.supported_signature_algorithms {
             output.extend_from_slice(&sig_alg.as_u16().to_be_bytes());
+        }
+        for algorithm in for_chain {
+            output.extend_from_slice(&algorithm.as_u16().to_be_bytes());
         }
 
         let cert_auths_len: usize = self
@@ -154,7 +159,7 @@ mod test {
 
         // Serialization must not re-advertise the filtered RSA algorithm.
         let mut serialized = Buf::new();
-        parsed.serialize(MESSAGE, &mut serialized);
+        parsed.serialize(MESSAGE, &[], &mut serialized);
         let expected = [
             0x01, // Certificate types length (1 byte)
             0x40, // Certificate type: ECDSA_SIGN

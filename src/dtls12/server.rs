@@ -821,8 +821,8 @@ impl Chosen {
             );
             server
                 .engine
-                .create_handshake(MessageType::CertificateRequest, |body, _| {
-                    handshake_serialize_certificate_request(body, requested)
+                .create_handshake(MessageType::CertificateRequest, |body, engine| {
+                    handshake_serialize_certificate_request(body, requested, engine)
                 })?;
         }
         trace!("Sending ServerHelloDone");
@@ -1343,6 +1343,7 @@ fn handshake_create_server_key_exchange(
 fn handshake_serialize_certificate_request(
     body: &mut Buf,
     sig_algs: &SignatureAndHashAlgorithmVec,
+    engine: &Engine,
 ) -> Result<(), Error> {
     // Only advertise ECDSA_SIGN (the only supported client cert type)
     let mut cert_types = CertificateTypeVec::new();
@@ -1351,7 +1352,9 @@ fn handshake_serialize_certificate_request(
     let cert_auths: ArrayVec<DistinguishedName, 32> = ArrayVec::new();
 
     let cr = CertificateRequest::new(cert_types, sig_algs.clone(), cert_auths);
-    cr.serialize(&[], body);
+    let auth = engine.crypto_context().certificate_auth();
+    let for_chain = auth.map(CertificateAuth::requested_for_chain);
+    cr.serialize(&[], &for_chain.unwrap_or_default(), body);
     Ok(())
 }
 

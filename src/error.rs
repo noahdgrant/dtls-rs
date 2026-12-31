@@ -629,6 +629,9 @@ pub enum ConfigError {
     InvalidFlightStartRto,
     /// Too many intermediate certificates or an empty certificate.
     InvalidIntermediates,
+    /// The signature algorithms for a chain are none, more than 16 or not distinct, or have one that must not
+    /// be offered any more, or one with SHA-1 before another (RFC 8446, section 4.2.3).
+    InvalidChainSignatureAlgorithms,
     /// The server name is not a DNS name, or it is an IP address.
     InvalidServerName,
     /// The SRTP profile list contains duplicates.
@@ -1399,6 +1402,12 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidIntermediates => {
                 write!(f, "expected at most 31 nonempty intermediate certificates")
+            }
+            Self::InvalidChainSignatureAlgorithms => {
+                write!(
+                    f,
+                    "expected 1 to 16 distinct signature algorithms, none obsolete, and SHA-1 last"
+                )
             }
             Self::InvalidServerName => {
                 write!(f, "server_name must be a DNS name without a dot at its end")

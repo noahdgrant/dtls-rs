@@ -54,7 +54,6 @@ use crate::dtls13::message::ProtocolVersion;
 use crate::dtls13::message::Random;
 use crate::dtls13::message::ServerHello;
 use crate::dtls13::message::SessionId;
-use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SignatureScheme;
 use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::SupportedVersionsClientHello;
@@ -1290,8 +1289,9 @@ fn handshake_create_client_hello(
 
     // 4. signature_algorithms extension
     let sa_start = ext_buf.len();
-    let sa = SignatureAlgorithmsExtension::supported_by(engine.config().crypto_provider());
-    sa.serialize(&mut ext_buf);
+    let ours = SignatureScheme::supported_by(engine.config().crypto_provider());
+    let chain = engine.config().chain_algorithms();
+    ext_buf.extend_from_slice(&chain.signature_algorithms(&ours));
     let sa_end = ext_buf.len();
     extensions.push(Extension {
         extension_type: ExtensionType::SignatureAlgorithms,
@@ -1321,7 +1321,17 @@ fn handshake_create_client_hello(
         });
     }
 
-    // 7. cookie extension (echo from HRR if present)
+    // 7. signature_algorithms_cert extension
+    if let Some(listed) = chain.signature_algorithms_cert(&ours) {
+        let start = ext_buf.len();
+        ext_buf.extend_from_slice(&listed);
+        extensions.push(Extension {
+            extension_type: ExtensionType::SignatureAlgorithmsCert,
+            extension_data_range: start..ext_buf.len(),
+        });
+    }
+
+    // 8. cookie extension (echo from HRR if present)
     if let Some(cookie_range) = cookie_range {
         let cookie_start = ext_buf.len();
         // Cookie data already includes the u16 length prefix from the HRR

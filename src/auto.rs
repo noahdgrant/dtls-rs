@@ -31,7 +31,6 @@ use crate::dtls12::message::{Cookie, HelloVerifyRequest, MessageType, serialize_
 use crate::dtls13::message::KeyShareClientHello;
 use crate::dtls13::message::KeyShareEntry;
 use crate::dtls13::message::Random;
-use crate::dtls13::message::SignatureAlgorithmsExtension;
 use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::{Extension, ExtensionType, ServerHello};
@@ -40,7 +39,7 @@ use crate::reassembly::{Fragment, Message, Reassembly, Seen};
 use crate::records::{HEADER_LEN, first_plain, push_header, split_first};
 use crate::sync::Arc;
 use crate::timer::HandshakeTimers;
-use crate::types::{ContentType, NamedGroup, ProtocolVersion, Sequence};
+use crate::types::{ContentType, NamedGroup, ProtocolVersion, Sequence, SignatureScheme};
 use crate::{Config, CryptoError, DtlsCertificate, Error, Output, SeededRng, TimeoutError};
 use crate::{SecurityError, UnexpectedMessageError};
 
@@ -54,6 +53,7 @@ const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
 const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
 const EXT_COOKIE: u16 = 0x002C;
 const EXT_KEY_SHARE: u16 = 0x0033;
+const EXT_SIGNATURE_ALGORITHMS_CERT: u16 = 0x0032;
 const EXT_RENEGOTIATION_INFO: u16 = 0xFF01;
 
 /// A self-contained hybrid ClientHello compatible with both DTLS 1.2 and 1.3.
@@ -78,7 +78,7 @@ pub(crate) struct HybridClientHello {
 
     cipher_suites: ArrayVec<u16, 16>,
     cookie: Cookie,
-    extensions: ArrayVec<Extension, 10>,
+    extensions: ArrayVec<Extension, 11>,
     extension_data: Buf,
 
     /// DTLS handshake fragment: msg_type(1) + length(3) + message_seq(2)
@@ -166,8 +166,9 @@ impl HybridClientHello {
 
         // 4. signature_algorithms
         let start = ext_buf.len();
-        let sa = SignatureAlgorithmsExtension::supported_by(config.crypto_provider());
-        sa.serialize(&mut ext_buf);
+        let ours = SignatureScheme::supported_by(config.crypto_provider());
+        let chain = config.chain_algorithms();
+        ext_buf.extend_from_slice(&chain.signature_algorithms(&ours));
         ext_entries.push((EXT_SIGNATURE_ALGORITHMS, start, ext_buf.len()));
 
         // 5. use_srtp
@@ -197,6 +198,13 @@ impl HybridClientHello {
             let start = ext_buf.len();
             ext_buf.extend_from_slice(&serialize_host_name(name));
             ext_entries.push((EXT_SERVER_NAME, start, ext_buf.len()));
+        }
+
+        // 10. signature_algorithms_cert
+        if let Some(listed) = chain.signature_algorithms_cert(&ours) {
+            let start = ext_buf.len();
+            ext_buf.extend_from_slice(&listed);
+            ext_entries.push((EXT_SIGNATURE_ALGORITHMS_CERT, start, ext_buf.len()));
         }
 
         let mut hello = HybridClientHello {
