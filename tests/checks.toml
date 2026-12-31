@@ -9147,6 +9147,63 @@ file = "src/dtls12/secrets.rs"
 code = 'out.extend_from_slice(first)'
 broken = '{ core::mem::forget(first.to_vec()); out.extend_from_slice(first) }'
 
+[[check]]
+name = "12-forgotten-seed"
+what = "A session keeps the seed that its keys were made with"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_client_with_a_seed_has_a_new_one_after_the_handshake"]
+
+[[check.places]]
+file = "src/rng.rs"
+code = '**rng = StdRng::from_seed(*seed);'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-seed/connected"
+what = "It keeps it after the handshake"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_client_with_a_seed_has_a_new_one_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'self.records.read_only_alerts_in_plaintext();'
+code = 'self.rng.renew();'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-seed/failed"
+what = "It keeps it after a failure"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["forgotten_keys::a_client_with_a_seed_has_a_new_one_after_the_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end(&mut self) {'
+code = 'self.rng.renew();'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-mac-keys"
+what = "What is made of the MAC keys with CBC stays"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["forgotten_keys::a_session_that_we_end_with_an_alert_forgets_its_keys"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = 'self.inner.zeroize();'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-mac-keys/outer"
+what = "The outer one stays"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["forgotten_keys::a_session_that_we_end_with_an_alert_forgets_its_keys"]
+
+[[check.places]]
+file = "src/crypto/cbc.rs"
+code = 'self.outer.zeroize();'
+broken = '{}'
+
 # What we show of our own certificates
 
 [[check]]

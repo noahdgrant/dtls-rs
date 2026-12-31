@@ -190,6 +190,52 @@ fn a_client_with_a_seed_draws_nothing_from_the_provider() {
     }
 }
 
+/// With the same seed, and the same from the server, every datagram is the same, those after the handshake too.
+#[test]
+fn a_seed_makes_the_whole_session() {
+    let now = Instant::now();
+    let suites = [
+        Dtls12CipherSuite::PSK_AES128_CCM_8,
+        // Each record has random bytes.
+        #[cfg(feature = "cbc")]
+        Dtls12CipherSuite::PSK_AES128_CBC_SHA256,
+    ];
+    for suite in suites {
+        let session = |seed| {
+            let config = || config_with(&[suite]).dangerously_set_rng_seed(1);
+            let config_of_client = config()
+                .with_psk_client(IDENTITY.to_vec(), Arc::new(OneKey))
+                .build()
+                .expect("client config");
+            let mut client = PskClient::with_random_seed(Arc::new(config_of_client), seed, now);
+            let (_, mut server) = endpoints(config, now);
+            client.handle_timeout(now).expect("start client");
+            server.handle_timeout(now).expect("start server");
+            client.send_application_data(b"early").expect("queue data");
+            let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+            let mut sent = Vec::new();
+            for round in 0..10 {
+                if round == 8 {
+                    client.send_application_data(b"late").expect("send data");
+                }
+                client_out.drain_client(&mut client);
+                for packet in client_out.packets.drain(..) {
+                    server.handle_packet(&packet).expect("server takes it");
+                    sent.push(packet);
+                }
+                server_out.drain_server(&mut server);
+                for packet in server_out.packets.drain(..) {
+                    client.handle_packet(&packet).expect("client takes it");
+                }
+            }
+            assert_eq!(server_out.app_data, [&b"early"[..], b"late"], "{suite:?}");
+            sent
+        };
+        assert_eq!(session([1; 32]), session([1; 32]), "{suite:?}");
+        assert_ne!(session([1; 32]), session([2; 32]), "{suite:?}");
+    }
+}
+
 #[test]
 #[should_panic(expected = "requires a PSK client configuration")]
 fn needs_an_identity() {

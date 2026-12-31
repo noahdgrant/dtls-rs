@@ -30,6 +30,8 @@ impl PskClient {
     /// `ECDHE_PSK_CHACHA20_POLY1305_SHA256`, always come from the generator of aws-lc-rs itself,
     /// and not from the seed.
     ///
+    /// Once the handshake is over, the generator takes a new seed from its own output.
+    ///
     /// The seed has to be from a cryptographically secure source, be new for each client, and
     /// stay secret. [`ConfigBuilder::dangerously_set_rng_seed`](crate::ConfigBuilder::dangerously_set_rng_seed)
     /// has no effect on it. Otherwise it is as [`new`](Self::new).

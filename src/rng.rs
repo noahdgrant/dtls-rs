@@ -12,10 +12,12 @@
 //! When a seed is provided via [`Config::rng_seed`], those values come from a
 //! deterministic generator instead. This is useful for testing and debugging.
 
+use alloc::boxed::Box;
 use core::fmt;
 
 use rand::rngs::StdRng;
 use rand::{Rng, RngExt, SeedableRng};
+use zeroize::Zeroizing;
 
 use crate::CryptoError;
 use crate::crypto::SecureRandom;
@@ -27,7 +29,8 @@ use self::tests::Unused;
 /// deterministic generator when seeded.
 pub struct SeededRng {
     source: &'static dyn SecureRandom,
-    seeded: Option<StdRng>,
+    /// It is large, and few sessions have one. It stays in one place, where it is wiped when it goes.
+    seeded: Option<Box<StdRng>>,
     /// Whether nobody can guess what `seeded` gives.
     is_secret: bool,
 }
@@ -38,7 +41,7 @@ impl SeededRng {
     /// If `seed` is `Some`, values come from a deterministic generator and
     /// `source` is not used.
     pub fn new(seed: Option<u64>, source: &'static dyn SecureRandom) -> Self {
-        let seeded = seed.map(StdRng::seed_from_u64);
+        let seeded = seed.map(|seed| Box::new(StdRng::seed_from_u64(seed)));
         Self {
             source,
             seeded,
@@ -52,7 +55,7 @@ impl SeededRng {
     pub fn with_secret_seed(seed: [u8; 32], source: &'static dyn SecureRandom) -> Self {
         Self {
             source,
-            seeded: Some(StdRng::from_seed(seed)),
+            seeded: Some(Box::new(StdRng::from_seed(seed))),
             is_secret: true,
         }
     }
@@ -65,6 +68,17 @@ impl SeededRng {
                 Ok(())
             }
             _ => self.source.fill(bytes),
+        }
+    }
+
+    /// Take a new seed from its own output. What it holds then says nothing about what it gave before.
+    ///
+    /// A source without a secret seed has nothing to hide, and goes on as it is.
+    pub fn renew(&mut self) {
+        if let Some(rng) = self.seeded.as_mut().filter(|_| self.is_secret) {
+            let mut seed = Zeroizing::new([0; 32]);
+            rng.fill_bytes(&mut *seed);
+            **rng = StdRng::from_seed(*seed);
         }
     }
 
@@ -224,6 +238,27 @@ mod tests {
         assert_ne!(key, random);
         assert_eq!(draw([1; 32]), draw([1; 32]));
         assert_ne!(draw([1; 32]), draw([2; 32]));
+    }
+
+    #[test]
+    fn a_new_seed_is_of_the_old_one() {
+        let draw = |seed, is_renewed: bool| {
+            let mut rng = SeededRng::with_secret_seed(seed, &Unused);
+            if is_renewed {
+                rng.renew();
+            }
+            rng.random::<32>().unwrap()
+        };
+        assert_eq!(draw([1; 32], true), draw([1; 32], true));
+        assert_ne!(draw([1; 32], true), draw([1; 32], false));
+        assert_ne!(draw([1; 32], true), draw([2; 32], true));
+    }
+
+    #[test]
+    fn a_seed_for_tests_stays() {
+        let (mut renewed, mut other) = (SeededRng::seeded(1), SeededRng::seeded(1));
+        renewed.renew();
+        assert_eq!(renewed.jitter_u64(), other.jitter_u64());
     }
 
     #[test]

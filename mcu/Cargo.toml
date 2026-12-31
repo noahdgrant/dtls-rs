@@ -25,7 +25,7 @@ forged = []
 lwm2m = ["dep:lwm2m-client", "dep:lwm2m-core"]
 
 [dependencies]
-aes = { version = "0.9", default-features = false, optional = true }
+aes = { version = "0.9", default-features = false, features = ["zeroize"], optional = true }
 ccm = { version = "0.6", default-features = false, optional = true }
 cortex-m = { version = "0.7.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7.5"
