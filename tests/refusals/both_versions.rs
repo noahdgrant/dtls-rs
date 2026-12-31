@@ -545,6 +545,8 @@ fn a_client_offers_a_version_with_its_cipher_suites() {
             .to_vec()
     };
     let of_both = hello(config());
+    // Section 4.1.2: the version of the hello itself stays that of DTLS 1.2.
+    assert_eq!(of_both[MESSAGE_HEADER..][..2], [0xfe, 0xfd]);
     let versions = extension_of(&of_both, SUPPORTED_VERSIONS);
     assert_eq!(versions, Some(vec![4, 0xfe, 0xfc, 0xfe, 0xfd]));
     // RFC 8422, section 4: these are for the suites of DTLS 1.2, which have a curve.

@@ -990,15 +990,20 @@ fn dtls12_close_state_matrix() {
 
 #[test]
 fn dtls12_discard_pending_writes_on_close_notify() {
-    //! Send application data from the server, then deliver a close_notify from
-    //! the client before the server polls. The pending data must be discarded
+    //! Send application data from one side, then deliver a close_notify from
+    //! the other before the first polls. The pending data must be discarded
     //! per RFC 5246 §7.2.1 — only the reciprocal close_notify is emitted.
 
     let _ = env_logger::try_init();
-    let mut now = Instant::now();
-    let (mut client, mut server, now_hs) = setup_connected_12_pair(now);
-    now = now_hs;
+    let now = Instant::now();
+    let (client, server, now) = setup_connected_12_pair(now);
+    discards_pending_writes(client, server, now);
+    let (client, server, now) = setup_connected_12_pair(now);
+    discards_pending_writes(server, client, now);
+}
 
+/// The names are for the case in which the client closes.
+fn discards_pending_writes(mut client: Dtls, mut server: Dtls, mut now: Instant) {
     // Server queues some application data (not yet polled)
     server
         .send_application_data(b"pending-data")

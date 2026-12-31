@@ -80,6 +80,7 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
     };
     let without_extensions = |body: &mut Vec<u8>| body.truncate(SUITE_OF_SERVER + 3);
     let unknown_suite = |body: &mut Vec<u8>| body[SUITE_OF_SERVER..][..2].fill(0xfe);
+    let null_suite = |body: &mut Vec<u8>| body[SUITE_OF_SERVER..][..2].fill(0);
     let with_srtp = || {
         let mut peer = honest();
         peer.more_extensions = vec![(USE_SRTP, SRTP_WITH_AES_128_GCM.to_vec())];
@@ -102,6 +103,11 @@ fn a_server_is_told_what_is_wrong_with_its_hello() {
             altered(SERVER_HELLO, unknown_suite),
             ILLEGAL_PARAMETER,
             "an unknown suite",
+        ),
+        (
+            altered(SERVER_HELLO, null_suite),
+            ILLEGAL_PARAMETER,
+            "TLS_NULL_WITH_NULL_NULL",
         ),
     ] {
         assert_told(client(peer), PLAINTEXT, alert, why);
@@ -155,6 +161,15 @@ fn a_client_is_told_what_is_wrong_with_its_hello() {
     let subject = with_certificate(config().dtls12_cipher_suites(&suites), false);
     let session = Session::connect(honest(), subject);
     assert_told(session, PLAINTEXT, HANDSHAKE_FAILURE, "no suite in common");
+    // Behind the lengths of the cookie and of the list.
+    let null_suite = |body: &mut Vec<u8>| body[SUITE_OF_SERVER + 3..][..2].fill(0);
+    let session = server(altered(CLIENT_HELLO, null_suite));
+    assert_told(
+        session,
+        PLAINTEXT,
+        HANDSHAKE_FAILURE,
+        "TLS_NULL_WITH_NULL_NULL",
+    );
 }
 
 /// RFC 5246, sections 7.4.2, 7.4.3 and 7.4.8, and RFC 8422, section 5.11.

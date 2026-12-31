@@ -1,7 +1,7 @@
 //! DTLS 1.2, by RFC 5246 and 6347.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use dtls::SecurityError::FatalAlert;
 use dtls::UnexpectedMessageError::HandshakeOutOfOrder;
@@ -969,10 +969,15 @@ fn a_client_refuses_what_it_did_not_offer() {
     assert_refused_for(&session, CryptoError::SignatureAlgorithmNotOfferedByClient);
 }
 
-/// RFC 5246, sections 7.4.1.2 and 7.4.1.3. The first 4 bytes are the time, so they can come again.
+/// RFC 5246, sections 7.4.1.2 and 7.4.1.3: the time, and 28 bytes of which no part comes again.
 #[test]
 fn each_random_is_a_new_one() {
+    let seconds = || {
+        let since = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        since.expect("a time").as_secs()
+    };
     let mut seen = Vec::new();
+    let begin = seconds();
     for (start, is_client) in [(client as fn(_) -> _, true), (server, false)] {
         for _ in 0..2 {
             let session: Session = start(honest());
@@ -982,12 +987,56 @@ fn each_random_is_a_new_one() {
             let second = &first[MESSAGE_HEADER + len..];
             assert_eq!((first[0], second[0]), (CLIENT_HELLO, SERVER_HELLO));
             // It comes after the version.
-            let [first, second] = [first, second].map(|m| m[MESSAGE_HEADER + 6..][..28].to_vec());
-            assert_ne!(first, second);
+            let [first, second] = [first, second].map(|m| &m[MESSAGE_HEADER + 2..][..32]);
+            assert_ne!(first[4..], second[4..]);
             let ours = if is_client { first } else { second };
-            assert!(!seen.contains(&ours));
-            seen.push(ours);
+            let (time, random) = ours.split_first_chunk().expect("the time");
+            let time = u64::from(u32::from_be_bytes(*time));
+            // Both clocks have parts of a second.
+            assert!((begin - 1..=seconds() + 1).contains(&time), "{time}");
+            seen.extend(random.as_chunks::<4>().0.to_vec());
         }
+    }
+    let parts = seen.len();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!((parts, seen.len()), (4 * 7, 4 * 7));
+}
+
+/// RFC 5246, section 7.2.1, and RFC 6347, section 4.1.2.7: anybody can have sent a close_notify that is not
+/// protected.
+#[test]
+fn a_close_notify_in_plaintext_closes_nothing() {
+    for ignored in [true, false] {
+        for (is_client, before) in [
+            (true, SERVER_HELLO),
+            (true, CERTIFICATE),
+            (true, FINISHED),
+            (false, CLIENT_KEY_EXCHANGE),
+            (false, FINISHED),
+        ] {
+            let mut peer = honest();
+            peer.forged = vec![(Part::Message(before), record(ALERT, 0, 90, &[1, 0]))];
+            let config = config().ignore_unprotected_alerts(ignored);
+            let subject = with_certificate(config, is_client);
+            let mut session = match is_client {
+                true => Session::accept(peer, subject),
+                false => Session::connect(peer, subject),
+            };
+            assert_connected(&mut session);
+            assert_eq!(session.alerts(), []);
+        }
+    }
+}
+
+/// RFC 6347, section 4.2.1: it only comes before the ServerHello.
+#[test]
+fn a_verify_request_after_the_hello_of_the_server_is_ignored() {
+    let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xff, 1, 7]);
+    for before in [CERTIFICATE, SERVER_HELLO_DONE, FINISHED] {
+        let mut peer = honest();
+        peer.forged = vec![(Part::Message(before), record(HANDSHAKE, 0, 90, &request))];
+        assert_connected(&mut client(peer));
     }
 }
 

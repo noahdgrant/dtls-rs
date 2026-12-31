@@ -494,6 +494,51 @@ broken = 'client_random'
 after = "// unwrap: both packet and timeout handling initialize"
 
 [[check]]
+name = "12-random-time"
+what = "The random has the time"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["refusals::dtls12::each_random_is_a_new_one"]
+
+[[check.places]]
+file = "src/types.rs"
+code = 'd.as_secs() as u32'
+broken = '{ let _ = d; 0 }'
+
+[[check]]
+name = "12-random-bytes"
+what = "All of the other 28 bytes are random"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["refusals::dtls12::each_random_is_a_new_one"]
+
+[[check.places]]
+file = "src/types.rs"
+after = 'let random_bytes: [u8; 28] ='
+code = 'rng.random()?'
+broken = '{ let part: [u8; 4] = rng.random()?; core::array::from_fn(|i| *part.get(i).unwrap_or(&0)) }'
+
+[[check]]
+name = "12-client-discards-data"
+what = "A client that gets a close_notify drops what it has still to send"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["dtls12::edge::dtls12_discard_pending_writes_on_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.engine.discard_pending_writes()?'
+broken = '()'
+
+[[check]]
+name = "12-server-discards-data"
+what = "A server that gets a close_notify drops what it has still to send"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["dtls12::edge::dtls12_discard_pending_writes_on_close_notify"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'self.engine.discard_pending_writes()?'
+broken = '()'
+
+[[check]]
 name = "12-client-suite"
 what = "The client refuses a cipher suite that it did not offer"
 rfc = "RFC 5246, section 7.4.1.3"
