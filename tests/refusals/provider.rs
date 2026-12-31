@@ -2,10 +2,15 @@
 
 use dtls::Config;
 use dtls::crypto::{
-    Aad, Buf, Cipher, CryptoProvider, Digest, HashAlgorithm, Nonce, SignatureAlgorithm, TmpBuf,
+    Aad, Buf, Cipher, CryptoProvider, Digest, HashAlgorithm, NamedGroup, Nonce, SignatureAlgorithm,
+    TmpBuf,
 };
+use openssl::bn::BigNumContext;
+use openssl::derive::Deriver;
+use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
 use openssl::hash::MessageDigest;
-use openssl::pkey::PKey;
+use openssl::nid::Nid;
+use openssl::pkey::{Id, PKey, Private, Public};
 use openssl::sign::Signer;
 
 use crate::peer::{DAMAGE, Identity};
@@ -159,4 +164,69 @@ fn a_public_key_that_is_not_one_is_refused() {
             assert!(!agree(&wrong), "{:?}: {wrong:?}", group.name());
         }
     }
+}
+
+/// RFC 8422, sections 5.4 and 5.10: for a NIST curve the x-coordinate, and for X25519 what comes out. Neither
+/// loses the zeros at its start.
+#[test]
+fn the_shared_secret_is_that_of_openssl_with_all_its_bytes() {
+    let mut count = 0;
+    for group in provider().kx_groups {
+        let (curve, len) = match group.name() {
+            NamedGroup::X25519 => (None, 32),
+            NamedGroup::Secp256r1 => (Some(Nid::X9_62_PRIME256V1), 32),
+            NamedGroup::Secp384r1 => (Some(Nid::SECP384R1), 48),
+            _ => continue,
+        };
+        let ours = group.start_exchange(Buf::new()).expect("a key");
+        let ours_for_openssl = public_key(curve, ours.pub_key());
+        // One of 256 begins with a zero.
+        let (theirs, expected) = std::iter::repeat_with(|| {
+            let theirs = new_key(curve);
+            let secret = {
+                let mut deriver = Deriver::new(&theirs).expect("deriver");
+                deriver.set_peer(&ours_for_openssl).expect("our key");
+                deriver.derive_to_vec().expect("a secret")
+            };
+            (theirs, secret)
+        })
+        .find(|(_, secret)| secret[0] == 0)
+        .expect("one of them");
+        let mut secret = Buf::new();
+        ours.complete(&bytes_of(curve, &theirs), &mut secret)
+            .expect("a secret");
+        assert_eq!(expected.len(), len);
+        assert_eq!(secret[..], expected, "{:?}", group.name());
+        count += 1;
+    }
+    assert_eq!(count, 3);
+}
+
+fn new_key(curve: Option<Nid>) -> PKey<Private> {
+    let Some(curve) = curve else {
+        return PKey::generate_x25519().expect("a key");
+    };
+    let group = EcGroup::from_curve_name(curve).expect("a curve");
+    PKey::from_ec_key(EcKey::generate(&group).expect("a key")).expect("a key")
+}
+
+fn public_key(curve: Option<Nid>, bytes: &[u8]) -> PKey<Public> {
+    let Some(curve) = curve else {
+        return PKey::public_key_from_raw_bytes(bytes, Id::X25519).expect("a key");
+    };
+    let group = EcGroup::from_curve_name(curve).expect("a curve");
+    let mut context = BigNumContext::new().expect("context");
+    let point = EcPoint::from_bytes(&group, bytes, &mut context).expect("a point");
+    PKey::from_ec_key(EcKey::from_public_key(&group, &point).expect("a key")).expect("a key")
+}
+
+fn bytes_of(curve: Option<Nid>, key: &PKey<Private>) -> Vec<u8> {
+    if curve.is_none() {
+        return key.raw_public_key().expect("a key");
+    }
+    let key = key.ec_key().expect("a key");
+    let mut context = BigNumContext::new().expect("context");
+    let form = PointConversionForm::UNCOMPRESSED;
+    let point = key.public_key().to_bytes(key.group(), form, &mut context);
+    point.expect("a point")
 }
