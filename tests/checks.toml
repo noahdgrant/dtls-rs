@@ -6442,6 +6442,36 @@ code = 'KeyUpdateRequest::UpdateNotRequested'
 broken = 'KeyUpdateRequest::UpdateRequested'
 
 [[check]]
+name = "13-key-update-request/owed"
+what = "A request has no answer if a KeyUpdate of ours waits for its ACK"
+rfc = "RFC 9846, section 4.7.3"
+tests = [
+  "lib::dtls13::engine::tests::a_request_is_answered_once_our_own_key_update_is_acknowledged",
+  "refusals::dtls13::both_sides_ask_for_a_key_update_at_once",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'pub fn answer_key_update('
+code = 'self.owes_key_update = true;'
+broken = 'self.owes_key_update = !self.key_update_in_flight;'
+
+[[check]]
+name = "13-key-update-request/one-answer"
+what = "A request is answered again and again"
+rfc = "RFC 9846, section 4.7.3"
+tests = [
+  "lib::dtls13::engine::tests::a_request_is_answered_once_our_own_key_update_is_acknowledged",
+  "refusals::dtls13::both_sides_ask_for_a_key_update_at_once",
+]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'fn send_owed_key_update('
+code = 'mem::take(&mut self.owes_key_update)'
+broken = 'self.owes_key_update'
+
+[[check]]
 name = "13-key-update-request/counts"
 what = "One that asks for nothing counts as a request"
 rfc = "RFC 9846, section 4.7.3"
@@ -6457,10 +6487,7 @@ broken = 'true'
 name = "13-one-key-update"
 what = "A KeyUpdate goes before the last one is acknowledged"
 rfc = "RFC 9147, section 8"
-tests = [
-  "refusals::dtls13::only_one_key_update_waits_for_its_ack",
-  "lib::dtls13::engine::tests::a_key_update_on_its_way_is_also_the_answer",
-]
+tests = ["refusals::dtls13::only_one_key_update_waits_for_its_ack"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"

@@ -2404,14 +2404,17 @@ fn both_sides_ask_for_a_key_update_at_once() {
             }
             let request = message(KEY_UPDATE, session.message_seq, &[1]);
             session.give(HANDSHAKE, DATA_EPOCH, &request);
-            // One that is on its way is the answer.
-            let answered = [&[true][..], &[true, false]][usize::from(is_acknowledged)];
-            assert_eq!(requests(&mut session), answered);
+            if !is_acknowledged {
+                // The answer waits for the ACK of the one that is on its way (RFC 9147, section 8).
+                assert_eq!(requests(&mut session), [true]);
+                acknowledge_update(&mut session, DATA_EPOCH);
+            }
+            assert_eq!(requests(&mut session), [true, false]);
             acknowledge_update(&mut session, DATA_EPOCH);
-            assert_eq!(requests(&mut session), answered);
+            assert_eq!(requests(&mut session), [true, false]);
 
             reach_limit(&mut session);
-            assert_eq!(requests(&mut session), [answered, &[true]].concat());
+            assert_eq!(requests(&mut session), [true, false, true]);
             assert_eq!(session.subject.error, None);
         }
     }
