@@ -119,8 +119,9 @@ fn it_is_no_longer_than_the_docs_say() {
 fn it_goes_again_from_its_start() {
     let now = Instant::now();
     let later = now + Duration::from_secs(5);
-    let mut client = client(config(100), now);
+    let mut client = client(config(64), now);
     let first = collect_packets(&mut client);
+    assert!(first.len() > 2, "parts are left after the second one");
     let body = hello_in(&first, 0);
     client.handle_timeout(later).expect("a timeout");
 
