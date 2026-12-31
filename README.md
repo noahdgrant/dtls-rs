@@ -36,7 +36,8 @@ Peers made for the tests send wrong messages, which it has to refuse, and a scri
 
 ## What does not
 
-- Connection ID (RFC 9146), session resumption and renegotiation.
+- Connection ID (RFC 9146), session resumption and renegotiation. A peer that asks for a renegotiation is told no_renegotiation, once if it asks several times in a row. A question that is not protected can be of anybody, and gets no answer.
+- SRTP itself: your application takes the keys. A profile is agreed on whatever the peers show, also with pre-shared keys and raw public keys, though RFC 5764, section 4.1, has certificates on both sides. Without a profile in common there is a session, but no `Output::KeyingMaterial` comes after `Output::Connected`: an application that needs SRTP closes the session then.
 - In DTLS 1.3: pre-shared keys, raw public keys and CCM.
 - RSA signatures. All signatures in the handshake are ECDSA, with P-256 or P-384, so a peer whose certificate has an RSA key cannot connect with it. RFC 8446, section 9.1, wants RSA from every implementation that has no profile of its own, so in this point DTLS 1.3 is not complete here. RFC 7925, the profile of DTLS 1.2 for small devices, uses ECDSA. The signatures in the chain of a certificate are for your application to check, and it can take other algorithms there, as those of an authority with an RSA key. Your own chain can have them too: a peer gets it if it lists them, or if you set `send_chain_not_listed`.
 - DTLS 1.0, and `no_std` without `alloc`.

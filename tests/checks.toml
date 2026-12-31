@@ -2857,6 +2857,40 @@ code = 'ranges.push((ExtensionType::RenegotiationInfo, start_pos, buf.len()));'
 broken = '{}'
 
 [[check]]
+name = "12-renegotiation-info/second-hello"
+what = "The hello with the cookie does not say that the client knows renegotiation_info"
+rfc = "RFC 5746, section 3.4"
+tests = ["auto::chain_algorithms::each_hello_has_what_the_first_handshake_needs"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+after = '// There was no handshake before this one'
+code = 'ranges.push((ExtensionType::RenegotiationInfo, start_pos, buf.len()));'
+broken = 'if self.cookie.is_empty() { ranges.push((ExtensionType::RenegotiationInfo, start_pos, buf.len())); }'
+
+[[check]]
+name = "12-renegotiation-info/second-hello-of-both"
+what = "That of a client of both versions does not"
+rfc = "RFC 5746, section 3.4"
+tests = ["auto::chain_algorithms::each_hello_has_what_the_first_handshake_needs"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'ext.extension_type != ExtensionType::KeyShare'
+broken = '(ext.extension_type != ExtensionType::KeyShare && ext.extension_type.as_u16() != EXT_RENEGOTIATION_INFO)'
+
+[[check]]
+name = "12-renegotiation-info/scsv-selected"
+what = "A client goes on when the server selects a cipher suite that is none"
+rfc = "RFC 5746, section 3.3"
+tests = ["refusals::dtls12::renegotiation::a_client_refuses_the_value_as_a_cipher_suite"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'cs.is_unknown()'
+broken = 'false'
+
+[[check]]
 name = "12-renegotiation-info/acknowledged"
 what = "A client takes a server that does not acknowledge renegotiation_info"
 rfc = "RFC 9325, section 3.5"
@@ -4400,6 +4434,40 @@ file = "src/dtls12/message/client_hello.rs"
 after = 'ExtensionType::ExtendedMasterSecret,'
 code = 'start_pos'
 broken = 'start_pos - 1'
+
+[[check]]
+name = "12-client-says-extended-master-secret/both-versions"
+what = "A client of both versions says something in it"
+rfc = "RFC 7627, section 5.1"
+tests = ["refusals::dtls12::each_hello_has_an_empty_extended_master_secret"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'ext_entries.push((EXT_EXTENDED_MASTER_SECRET, ext_buf.len(), ext_buf.len()))'
+broken = 'ext_entries.push((EXT_EXTENDED_MASTER_SECRET, ext_buf.len() - 1, ext_buf.len()))'
+
+[[check]]
+name = "12-client-says-extended-master-secret/second-hello"
+what = "The hello with the cookie does not have the extension"
+rfc = "RFC 7627, section 5.2"
+tests = ["auto::chain_algorithms::each_hello_has_what_the_first_handshake_needs"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+after = 'which is empty (RFC 7366, section 2)'
+code = 'ExtensionType::ExtendedMasterSecret'
+broken = 'match self.cookie.is_empty() { true => ExtensionType::ExtendedMasterSecret, false => ExtensionType::EncryptThenMac }'
+
+[[check]]
+name = "12-client-says-extended-master-secret/second-hello-of-both"
+what = "That of a client of both versions does not"
+rfc = "RFC 7627, section 5.2"
+tests = ["auto::chain_algorithms::each_hello_has_what_the_first_handshake_needs"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'ext.extension_type != ExtensionType::KeyShare'
+broken = '(ext.extension_type != ExtensionType::KeyShare && ext.extension_type.as_u16() != EXT_EXTENDED_MASTER_SECRET)'
 
 [[check]]
 name = "12-server-says-extended-master-secret"

@@ -9,6 +9,7 @@ const HELLO_REQUEST: u8 = 0;
 
 const UNEXPECTED_MESSAGE: u8 = 10;
 const HANDSHAKE_FAILURE: u8 = 40;
+const ILLEGAL_PARAMETER: u8 = 47;
 const NO_RENEGOTIATION: u8 = 100;
 
 /// TLS_EMPTY_RENEGOTIATION_INFO_SCSV
@@ -123,6 +124,21 @@ fn a_client_of_both_versions_wants_it_after_a_verify_request_too() {
         let sent = client.take();
         let sent = sent.first().map(|alert| alert[RECORD_HEADER..].to_vec());
         assert_eq!(sent, refusal);
+    }
+}
+
+/// RFC 5746, section 3.3.
+#[test]
+fn a_client_refuses_the_value_as_a_cipher_suite() {
+    for peer in [honest, honest_psk] {
+        // It comes after the version, the random, and the session ID with its length.
+        let select = |hello: &mut Vec<u8>| {
+            let at = 2 + 32 + 1 + usize::from(hello[2 + 32]);
+            hello[at..at + 2].copy_from_slice(&SCSV);
+        };
+        let mut session = client(peer().alter(Part::Message(SERVER_HELLO), select));
+        let error = SecurityError::ServerSelectedUnknownCipherSuite;
+        assert_refused_with(&mut session, error, ILLEGAL_PARAMETER);
     }
 }
 
