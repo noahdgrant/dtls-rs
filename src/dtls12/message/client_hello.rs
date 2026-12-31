@@ -331,6 +331,10 @@ impl ClientHello {
                     ExtensionType::EncryptThenMac if cfg!(feature = "cbc") && !data.is_empty() => {
                         return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
                     }
+                    // RFC 7627, section 5.1: it is empty.
+                    ExtensionType::ExtendedMasterSecret if !data.is_empty() => {
+                        return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
+                    }
                     _ => {}
                 }
                 extensions.try_push(extension).map_err(|_| {

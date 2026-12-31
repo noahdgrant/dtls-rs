@@ -670,6 +670,9 @@ impl AwaitHello {
             let profile = profile.ok_or(SecurityError::ServerMustSelectOneSrtpProfile)?;
             let profile = profile.into();
             config.validate_srtp_profile(profile)?;
+            if server_hello.has_srtp_mki() {
+                return Err(SecurityError::ServerSelectedUnofferedSrtpMki.into());
+            }
             srtp_profile = Some(profile);
         }
 

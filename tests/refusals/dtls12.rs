@@ -537,6 +537,21 @@ fn each_hello_has_an_empty_extended_master_secret() {
     }
 }
 
+/// RFC 7627, section 5.1. A server waits for another hello then, as with each that it cannot read.
+#[test]
+fn neither_side_takes_an_extended_master_secret_with_content() {
+    for start in SIDES {
+        for peer in [honest, honest_psk] {
+            for (data, connects) in [(vec![], true), (vec![0], false), (vec![7; 48], false)] {
+                let mut peer = peer();
+                peer.without_extensions = vec![EXTENDED_MASTER_SECRET];
+                peer.more_extensions = vec![(EXTENDED_MASTER_SECRET, data)];
+                assert_eq!(start(peer).subject.connected, connects);
+            }
+        }
+    }
+}
+
 /// RFC 5746, section 3.6, and RFC 5246, section 7.4.1.4.
 #[test]
 fn a_server_passes_over_an_extension_that_it_does_not_know() {

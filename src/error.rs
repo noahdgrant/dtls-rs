@@ -410,6 +410,8 @@ pub enum SecurityError {
     /// The `use_srtp` of a server has more than one profile, or one that nobody knows (RFC 5764, section
     /// 4.1.1).
     ServerMustSelectOneSrtpProfile,
+    /// The `use_srtp` of a server has an MKI, and we never offer one (RFC 5764, section 4.1.3).
+    ServerSelectedUnofferedSrtpMki,
     /// The server sent an unsolicited `use_srtp` extension.
     UnexpectedUseSrtpExtension,
     /// More records failed authentication than a session takes with one key. It is closed.
@@ -1156,6 +1158,9 @@ impl fmt::Display for SecurityError {
             }
             Self::ServerMustSelectOneSrtpProfile => {
                 write!(f, "server must select one SRTP profile that we offered")
+            }
+            Self::ServerSelectedUnofferedSrtpMki => {
+                write!(f, "server selected an SRTP MKI that we did not offer")
             }
             Self::ServerSelectedDisallowedSrtpProfile(profile) => {
                 write!(f, "server selected disallowed SRTP profile: {profile}")

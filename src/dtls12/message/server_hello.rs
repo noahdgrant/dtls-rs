@@ -21,6 +21,8 @@ pub struct ServerHello {
     pub extensions: Option<ExtensionVec>,
     // Receive-side values; outbound serialization uses the raw extensions above.
     srtp_profile: Option<Option<SrtpProfileId>>,
+    /// Whether use_srtp has an MKI
+    has_srtp_mki: bool,
     certificate_types: SelectedTypes,
     /// Whether the uncompressed point format is in ec_point_formats, if the server sends that
     has_uncompressed: Option<bool>,
@@ -45,6 +47,7 @@ impl ServerHello {
             compression_method,
             extensions,
             srtp_profile: None,
+            has_srtp_mki: false,
             certificate_types: SelectedTypes::default(),
             has_uncompressed: None,
             extension_block: 0..0,
@@ -141,6 +144,7 @@ impl ServerHello {
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], ServerHello> {
         let original_input = input;
         let mut srtp_profile = None;
+        let mut has_srtp_mki = false;
         let mut certificate_types = SelectedTypes::default();
         let mut has_uncompressed = None;
         let mut extension_block = 0..0;
@@ -202,6 +206,7 @@ impl ServerHello {
                                 let is_one = data.starts_with(&[0, 2]);
                                 srtp_profile =
                                     Some(listed.profiles.first().copied().filter(|_| is_one));
+                                has_srtp_mki = !listed.mki.is_empty();
                             }
                             ExtensionType::EcPointFormats => {
                                 has_uncompressed = Some(parse_has_uncompressed(data)?.1);
@@ -216,6 +221,10 @@ impl ServerHello {
                             ExtensionType::EncryptThenMac
                                 if cfg!(feature = "cbc") && !data.is_empty() =>
                             {
+                                return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
+                            }
+                            // RFC 7627, section 5.1: it is empty.
+                            ExtensionType::ExtendedMasterSecret if !data.is_empty() => {
                                 return Err(Err::Failure(Error::new(data, ErrorKind::LengthValue)));
                             }
                             _ => {}
@@ -244,6 +253,7 @@ impl ServerHello {
                 compression_method,
                 extensions,
                 srtp_profile,
+                has_srtp_mki,
                 certificate_types,
                 has_uncompressed,
                 extension_block,
@@ -255,6 +265,11 @@ impl ServerHello {
     /// profile, or has one that we do not know (RFC 5764, section 4.1.1).
     pub fn srtp_profile(&self) -> Option<Option<SrtpProfileId>> {
         self.srtp_profile
+    }
+
+    /// Whether `use_srtp` has an MKI (RFC 5764, section 4.1.3).
+    pub fn has_srtp_mki(&self) -> bool {
+        self.has_srtp_mki
     }
 
     /// Whether the server leaves the uncompressed format out of its ec_point_formats, where it has to be (RFC
