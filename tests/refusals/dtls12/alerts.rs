@@ -395,7 +395,7 @@ fn an_alert_is_in_plaintext_until_our_change_cipher_spec_has_gone() {
     assert_told(session, PLAINTEXT, BAD_RECORD_MAC, "a client");
 }
 
-/// The alert for a wrong pre-shared key goes some time after the Finished, but not once the application has
+/// The alert for a wrong pre-shared key goes at the end of the handshake, but not once the application has
 /// closed the session.
 #[test]
 fn an_alert_that_is_still_to_go_does_not_go_after_a_close() {
@@ -404,7 +404,6 @@ fn an_alert_that_is_still_to_go_does_not_go_after_a_close() {
         Some((IDENTITY, b"another key")),
     ));
     assert_eq!(session.alerts(), []);
-    assert!(session.subject.rests_for() <= Duration::from_millis(100));
     session.subject.dtls.close().expect("close");
     assert_silent(&mut session.subject, "a close");
 }

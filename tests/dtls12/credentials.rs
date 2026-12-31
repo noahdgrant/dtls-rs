@@ -714,11 +714,10 @@ fn without_a_pre_shared_key_a_forged_finished_gets_no_alert() {
         // It has only said who it is.
         assert_eq!(server.peer_name(), None);
         assert_eq!(outcome.server_error, None);
-        let later = Instant::now() + Duration::from_millis(200);
-        server.handle_timeout(later).unwrap();
-        for packet in drain_outputs(&mut server).packets {
-            assert_ne!(packet[0], 21);
-        }
+        let later = Instant::now() + Duration::from_secs(60);
+        let result = server.handle_timeout(later);
+        assert!(matches!(result, Err(Error::Timeout(_))));
+        assert!(drain_outputs(&mut server).packets.is_empty());
     }
 }
 

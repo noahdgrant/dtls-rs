@@ -1060,7 +1060,7 @@ impl AwaitKeyExchange {
 impl NeedsPsk {
     /// Ask the application for the key.
     fn look_up(&self, server: &mut Server) -> Result<Option<PreSharedKey>, Error> {
-        server.engine.note_psk_lookup(server.last_now);
+        server.engine.await_psk_finished();
         let identity = &server.defragment_buffer[self.identity.clone()];
         trace!("PSK identity ({} bytes)", identity.len());
         let resolver = server.engine.config().psk_resolver();

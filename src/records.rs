@@ -134,8 +134,6 @@ pub struct Datagram {
     refused: u8,
     /// The records whose keys are not there yet.
     early: Buf,
-    /// Whether it came before its keys.
-    pub has_waited: bool,
 }
 
 /// A record that was read. In an epoch with keys it is authentic, and none before had its number.
@@ -474,7 +472,6 @@ impl Datagram {
             at: 0,
             refused: 0,
             early: Buf::new(),
-            has_waited: false,
         }
     }
 

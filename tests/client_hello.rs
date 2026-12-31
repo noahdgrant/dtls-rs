@@ -399,7 +399,8 @@ fn a_server_connects_when_all_of_its_last_flight_has_room() {
     assert!(drain(&mut client).1);
 }
 
-/// RFC 6347, section 4.2.4: a server is connected once its Finished is made, whatever comes before that.
+/// RFC 6347, section 4.2.4: a server is connected once its Finished is made, whatever comes before that. If
+/// its time runs out first, nothing was wrong with the Finished of the client.
 #[test]
 #[cfg(feature = "rust-crypto")]
 fn a_server_connects_with_its_finished_after_any_record() {
@@ -410,6 +411,12 @@ fn a_server_connects_with_its_finished_after_any_record() {
     server.handle_packet(&record).expect("it is dropped");
     let (packets, connected) = drain(&mut server);
     assert!(!connected && packets.is_empty());
+
+    let (_, mut late) = before_the_last_finished(now);
+    late.handle_packet(&record).expect("it is dropped");
+    let result = late.handle_timeout(now + Duration::from_secs(60));
+    assert!(matches!(result, Err(Error::Timeout(_))));
+    assert!(drain(&mut late).0.is_empty());
 
     let later = now + Duration::from_millis(100);
     server.handle_timeout(later).expect("there is room now");

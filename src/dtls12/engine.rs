@@ -25,13 +25,6 @@ use crate::transcript::Transcript;
 use crate::types::Sequence;
 use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
 
-/// A server tells a client that its Finished does not fit the pre-shared key only when a whole number
-/// of these has passed since the ClientKeyExchange came. The resolver runs in between, and may take
-/// another time for an identity that it knows. That does not show in the time of the alert as long as
-/// the resolver, and what the server computes with the key, are done within one step. It also lets the
-/// right Finished arrive after one that somebody has forged.
-const DECRYPT_ERROR_STEP: Duration = Duration::from_millis(100);
-
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
 const NO_RENEGOTIATION: u8 = 100;
@@ -155,13 +148,18 @@ pub struct Engine {
     /// Alerts of the peer that the application has not taken.
     alerts: AlertQueue,
 
-    /// When the ClientKeyExchange of a client with a pre-shared key came, before its key was looked
-    /// for. `None` in all other handshakes, and once its Finished is right.
-    psk_lookup_began: Option<Instant>,
+    /// What a server knows of the Finished of a client with a pre-shared key.
+    psk_finished: PskFinished,
+}
 
-    /// When to send `decrypt_error` to a client with a pre-shared key. Unarmed
-    /// once a Finished could not be decrypted, and armed when polled for output.
-    decrypt_error_timeout: Timeout,
+/// The Finished shows that a client has the key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PskFinished {
+    /// There is no such client, or its Finished was right.
+    NotExpected,
+    Awaited,
+    /// What came did not authenticate. The right one can still come.
+    Refused,
 }
 
 enum PollOutput<'a> {
@@ -258,8 +256,7 @@ impl Engine {
             owes_no_renegotiation: false,
             has_ended: false,
             alerts: AlertQueue::default(),
-            psk_lookup_began: None,
-            decrypt_error_timeout: Timeout::Disabled,
+            psk_finished: PskFinished::NotExpected,
         }
     }
 
@@ -365,21 +362,16 @@ impl Engine {
             return None;
         }
         let waiting = self.waiting.take()?;
-        let mut datagram = self.datagram(&waiting);
-        datagram.has_waited = true;
-        Some(datagram)
+        Some(self.datagram(&waiting))
     }
 
     /// Take the next record of a datagram. False if there is none.
     ///
     /// The states have to run after each record, as it can lead to the keys of the next.
     pub fn take_record(&mut self, datagram: &mut Datagram, now: Instant) -> Result<bool, Error> {
-        let has_waited = datagram.has_waited;
         let record = loop {
             match self.records.next(datagram) {
                 Ok(Next::Record(record)) => break record,
-                // One that has waited and cannot be read counts as one that was lost.
-                Ok(Next::Refused(_)) if has_waited => {}
                 Ok(Next::Refused(kind)) => self.note_refused_record(kind),
                 Ok(Next::End) => {
                     // Before the cookie there is no handshake whose keys it could wait for.
@@ -448,13 +440,12 @@ impl Engine {
 
     /// Until the client has proved that it has the key, a handshake record that does not authenticate is
     /// what a Finished with another key looks like. Data can be of the session that it had before.
+    ///
+    /// The record is dropped as any other, and the handshake waits on (RFC 6347, section 4.1.2.1). See
+    /// [`Self::fail`] for when it waits in vain.
     fn note_refused_record(&mut self, kind: Option<ContentType>) {
-        if kind == Some(ContentType::Handshake)
-            && self.psk_lookup_began.is_some()
-            && !self.release_app_data
-            && self.decrypt_error_timeout == Timeout::Disabled
-        {
-            self.decrypt_error_timeout = Timeout::Unarmed;
+        if kind == Some(ContentType::Handshake) && self.psk_finished == PskFinished::Awaited {
+            self.psk_finished = PskFinished::Refused;
         }
     }
 
@@ -465,7 +456,13 @@ impl Engine {
             // There will be room again for what is left of our flight.
             return error;
         }
-        match failure::alert(&error, ProtocolVersion::DTLS1_2) {
+        let alert = match error {
+            // The key of the client is wrong, or nobody knows its identity. It is not told which (RFC 7925,
+            // section 6, and RFC 4279, section 2).
+            Error::Timeout(_) if self.psk_finished == PskFinished::Refused => Some(DECRYPT_ERROR),
+            _ => failure::alert(&error, ProtocolVersion::DTLS1_2),
+        };
+        match alert {
             Some(description) => self.end_session(description, error),
             None => {
                 self.abort();
@@ -793,38 +790,14 @@ impl Engine {
             self.flight_resend("flight timeout")?;
             self.flight_dupe_timeout = Timeout::Unarmed;
         }
-        if let Timeout::Armed(deadline) = self.decrypt_error_timeout
-            && now >= deadline
-        {
-            self.send_decrypt_error()?;
-        }
 
         Ok(is_late)
     }
 
-    /// A server is about to look for the key of a client, whose ClientKeyExchange came at this time.
-    pub fn note_psk_lookup(&mut self, now: Instant) {
-        self.psk_lookup_began = Some(now);
-    }
-
-    /// Tell a client that its Finished does not fit the pre-shared key: RFC 7925, section 6, and RFC
-    /// 4279, section 2. It is the same for an identity that nobody knows and for a wrong key.
-    ///
-    /// The handshake does not end by this, as anyone can have forged that Finished (RFC 6347, section
-    /// 4.1.2.7). If the client sends another wrong one it is told again (section 4.2.7).
-    fn send_decrypt_error(&mut self) -> Result<(), Error> {
-        self.decrypt_error_timeout = Timeout::Disabled;
-        // The client has answered our flight, so there is no use in sending that again.
-        self.timers.stop_flight();
-        self.flight.clear();
-        match self.create_record(ContentType::Alert, 0, |body| {
-            body.push(2); // fatal
-            body.push(DECRYPT_ERROR);
-        }) {
-            // Like one that is lost.
-            Err(Error::TransmitQueueFull) => Ok(()),
-            result => result,
-        }
+    /// The next message is the Finished of a client with a pre-shared key, whether we know its identity or
+    /// not.
+    pub fn await_psk_finished(&mut self) {
+        self.psk_finished = PskFinished::Awaited;
     }
 
     pub fn poll_output<'a>(&mut self, buf: &'a mut [u8], now: Instant) -> Output<'a> {
@@ -858,16 +831,6 @@ impl Engine {
         if self.is_new_handshake_due() {
             self.new_handshake_reported = true;
             return Output::NewHandshakeDue;
-        }
-
-        if self.decrypt_error_timeout == Timeout::Unarmed
-            && let Some(began) = self.psk_lookup_began
-        {
-            let step = DECRYPT_ERROR_STEP.as_nanos();
-            let into_step = now.saturating_duration_since(began).as_nanos() % step;
-            // Less than a step, which is far less than 2^64 nanoseconds.
-            let left = Duration::from_nanos((step - into_step) as u64);
-            self.decrypt_error_timeout = Timeout::Armed(deadline(now, left));
         }
 
         let next_timeout = self.poll_timeout(now);
@@ -921,15 +884,11 @@ impl Engine {
             // It waits for room, and the queue is empty now.
             return now;
         }
-        [self.flight_dupe_timeout, self.decrypt_error_timeout]
-            .into_iter()
-            .fold(
-                self.timers.poll_timeout(now),
-                |timeout, other| match other {
-                    Timeout::Armed(deadline) => timeout.min(deadline),
-                    _ => timeout,
-                },
-            )
+        let timeout = self.timers.poll_timeout(now);
+        match self.flight_dupe_timeout {
+            Timeout::Armed(deadline) => timeout.min(deadline),
+            _ => timeout,
+        }
     }
 
     pub fn flight_begin(&mut self, flight_no: u8) {
@@ -939,10 +898,9 @@ impl Engine {
         self.flight_no = flight_no;
         self.queue_tx.begin_flight();
         self.flight_dupe_timeout = Timeout::Disabled;
-        // A server that has looked for a key only gets to its next flight with the right Finished, and no
-        // record after that can be a wrong one.
-        self.psk_lookup_began = None;
-        self.decrypt_error_timeout = Timeout::Disabled;
+        // A server that awaits the Finished only gets to its next flight with the right one, and no record
+        // after that can be a wrong one.
+        self.psk_finished = PskFinished::NotExpected;
     }
 
     /// Send another flight in place of the current one, with its timer and what is left of its retries.
@@ -1294,7 +1252,6 @@ impl Engine {
         self.rng.renew();
         // With it the keys go.
         self.end_last_flight();
-        self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
     }
 
