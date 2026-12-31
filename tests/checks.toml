@@ -2759,12 +2759,23 @@ broken = 'matches!(u16::from_be_bytes(*group), 23 | 24 | 29)'
 name = "12-point-formats/no-curve"
 what = "The rule is also for a client without a curve"
 rfc = "RFC 8422, section 5.1.2"
-tests = ["refusals::dtls12::point_formats::a_client_without_a_curve_may_say_anything_about_points"]
+tests = ["refusals::dtls12::point_formats::a_client_without_uncompressed_points_gets_no_suite_with_a_curve"]
 
 [[check.places]]
 file = "src/dtls12/message/client_hello.rs"
 code = 'parsed.has_curve && parsed.has_uncompressed == Some(false)'
 broken = 'parsed.has_uncompressed == Some(false)'
+
+[[check]]
+name = "12-point-formats/suite"
+what = "The server passes over the formats of a client without a curve when it selects the suite"
+rfc = "RFC 8422, section 5.1"
+tests = ["refusals::dtls12::point_formats::a_client_without_uncompressed_points_gets_no_suite_with_a_curve"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'ch.takes_uncompressed_points()'
+broken = 'true'
 
 [[check]]
 name = "12-point-formats/alert"

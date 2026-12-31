@@ -1,7 +1,8 @@
-//! `ec_point_formats`, in both hellos (RFC 8422, sections 4, 5.1.2 and 5.2).
+//! `ec_point_formats`, in both hellos (RFC 8422, sections 4, 5.1, 5.1.2 and 5.2).
 
 use super::*;
 
+const HANDSHAKE_FAILURE: u8 = 40;
 const ILLEGAL_PARAMETER: u8 = 47;
 
 const SECP521R1: u16 = 25;
@@ -46,19 +47,31 @@ fn a_server_refuses_a_client_that_takes_no_uncompressed_points() {
     }
 }
 
-/// The rule is for a client that names a curve of RFC 8422.
+/// RFC 8422, section 5.1: without a curve of the RFC, the list of formats counts all the same. There is no suite with a
+/// curve for this client then, and one without a curve is as good as ever.
 #[test]
-fn a_client_without_a_curve_may_say_anything_about_points() {
+fn a_client_without_uncompressed_points_gets_no_suite_with_a_curve() {
     for suite in suites() {
-        let peer = |group| with_group(with_formats(honest_with(suite), Some(&[1])), group);
-        assert_connected(&mut server(peer(None)));
-        let mut session = server(peer(Some(FFDHE2048)));
-        if suite == PSK_AES128_CCM_8 {
-            assert_connected(&mut session);
-        } else {
-            // It has no curve for this suite.
-            let error = SecurityError::NoMutuallyAcceptableCipherSuite;
-            assert_refused_for(&session, error);
+        for formats in WITHOUT_UNCOMPRESSED {
+            for group in [None, Some(FFDHE2048)] {
+                let peer = with_group(with_formats(honest_with(suite), Some(formats)), group);
+                if suite != PSK_AES128_CCM_8 {
+                    let error = SecurityError::NoMutuallyAcceptableCipherSuite;
+                    assert_refused_with(&mut server(peer), error, HANDSHAKE_FAILURE);
+                    continue;
+                }
+                // It would rather have one with a curve.
+                let peer = peer.alter(Part::Message(CLIENT_HELLO), |body| {
+                    // After the version, the random, and no session ID nor cookie.
+                    let suites = 2 + 32 + 1 + 1;
+                    assert_eq!(body[suites..suites + 2], [0, 2]);
+                    body[suites + 1] = 4;
+                    let after = suites + 2;
+                    let preferred = ECDHE_PSK_CHACHA20_POLY1305_SHA256.to_be_bytes();
+                    body.splice(after..after, preferred);
+                });
+                assert_connected(&mut server(peer));
+            }
         }
     }
 }
