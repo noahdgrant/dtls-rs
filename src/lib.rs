@@ -223,6 +223,9 @@
 //!                     // Peer initiated graceful shutdown — leave the event loop
 //!                     return Ok(());
 //!                 }
+//!                 Output::NewHandshakeDue => {
+//!                     // Make a new session with the peer, then close this one
+//!                 }
 //!                 _ => {}
 //!             }
 //!         }
@@ -1314,6 +1317,16 @@ pub enum Output<'a> {
     ApplicationData(&'a [u8]),
     /// The peer sent a `close_notify` alert, indicating graceful connection closure.
     CloseNotify,
+    /// This side has sent as many records with its key as it should, so a new handshake is due
+    /// (RFC 9325, section 4.4).
+    ///
+    /// Only DTLS 1.2 has this, as DTLS 1.3 changes its keys by itself. It comes once in a session, after
+    /// [`ConfigBuilder::aead_encryption_limit`] records or fewer. The session goes on as before. There
+    /// is no renegotiation, so the application makes a new session with the peer, and then closes this
+    /// one with [`Dtls::close`].
+    ///
+    /// Only the records that this side has sent count. What the peer has sent is for the peer to count.
+    NewHandshakeDue,
     /// A ClientHello was refused, and the server waits for another. Anyone can send one.
     ///
     /// Only a server that asks for cookies ([`ConfigBuilder::use_server_cookie`]) has these, and only
@@ -1339,6 +1352,7 @@ impl fmt::Debug for Output<'_> {
             Self::KeyingMaterial(v, p) => write!(f, "KeyingMaterial({}, {:?})", v.len(), p),
             Self::ApplicationData(v) => write!(f, "ApplicationData({})", v.len()),
             Self::CloseNotify => write!(f, "CloseNotify"),
+            Self::NewHandshakeDue => write!(f, "NewHandshakeDue"),
             Self::HelloRefused(error) => write!(f, "HelloRefused({error:?})"),
         }
     }

@@ -134,6 +134,9 @@ pub struct Engine {
     /// Whether [`Output::CloseNotify`] has already been emitted.
     close_notify_reported: bool,
 
+    /// Whether [`Output::NewHandshakeDue`] has already been emitted.
+    new_handshake_reported: bool,
+
     /// Whether this is a server that no ClientHello with its cookie has come to yet.
     awaits_cookie: bool,
 
@@ -174,6 +177,21 @@ fn failure_limit(suite: Dtls12CipherSuite) -> u64 {
             1 << 32
         }
         _ => 1 << 36,
+    }
+}
+
+/// After how many records of ours a new handshake is due at the latest.
+fn encryption_limit(suite: Dtls12CipherSuite) -> u64 {
+    match suite {
+        // RFC 9325, section 4.4: 2^24.5.
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256
+        | Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384 => 23_726_566,
+        // RFC 9147, appendices B.1 and B.3, which are for DTLS 1.3.
+        Dtls12CipherSuite::PSK_AES128_CCM_8 | Dtls12CipherSuite::ECDHE_ECDSA_AES128_CCM_8 => {
+            1 << 23
+        }
+        // No RFC has a number for the others.
+        _ => u64::MAX,
     }
 }
 
@@ -233,6 +251,7 @@ impl Engine {
             release_app_data: false,
             close_notify_received: false,
             close_notify_reported: false,
+            new_handshake_reported: false,
             awaits_cookie: false,
             has_changed_cipher_spec: false,
             has_closed: false,
@@ -836,6 +855,11 @@ impl Engine {
             return Output::CloseNotify;
         }
 
+        if self.is_new_handshake_due() {
+            self.new_handshake_reported = true;
+            return Output::NewHandshakeDue;
+        }
+
         if self.decrypt_error_timeout == Timeout::Unarmed
             && let Some(began) = self.psk_lookup_began
         {
@@ -1195,6 +1219,21 @@ impl Engine {
         self.close_notify_received
     }
 
+    /// Whether we have sent as many records as our key is for, and nobody has been told (RFC 9325,
+    /// section 4.4). Once the session has ended there is no key.
+    fn is_new_handshake_due(&self) -> bool {
+        self.release_app_data
+            && !self.has_closed
+            && !self.new_handshake_reported
+            && self.records.sent(1) >= self.most_to_send()
+    }
+
+    /// The limit of the suite, or less if the configuration says so.
+    fn most_to_send(&self) -> u64 {
+        let limit = self.cipher_suite.map_or(u64::MAX, encryption_limit);
+        self.config.aead_encryption_limit().min(limit)
+    }
+
     fn have_both_closed(&self) -> bool {
         self.has_closed && self.close_notify_received
     }
@@ -1437,6 +1476,25 @@ mod tests {
             let is_ccm = format!("{suite:?}").contains("CCM");
             let expected = if is_ccm { 1 << 32 } else { 1 << 36 };
             assert_eq!(failure_limit(*suite), expected, "{suite:?}");
+        }
+    }
+
+    /// RFC 9325, section 4.4, and RFC 9147, appendices B.1 and B.3.
+    #[test]
+    fn a_new_handshake_is_due_at_the_limit_of_the_suite_or_the_lower_setting() {
+        for suite in Dtls12CipherSuite::supported() {
+            let name = format!("{suite:?}");
+            let limit = match () {
+                () if name.contains("GCM") => 23_726_566,
+                () if name.contains("CCM") => 1 << 23,
+                () => u64::MAX,
+            };
+            for setting in [1, 1 << 23, 23_726_566, u64::MAX] {
+                let config = Config::builder().aead_encryption_limit(setting).build();
+                let mut engine = Engine::new(Arc::new(config.expect("config")), AuthMode::Psk);
+                engine.set_cipher_suite(*suite);
+                assert_eq!(engine.most_to_send(), setting.min(limit), "{name}");
+            }
         }
     }
 

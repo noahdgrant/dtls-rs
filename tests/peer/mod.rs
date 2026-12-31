@@ -96,6 +96,8 @@ pub struct Subject {
     pub errors: usize,
     /// Why it refused a ClientHello and waited for another.
     pub refused: Vec<SecurityError>,
+    /// How often it said that a new handshake is due.
+    pub new_handshakes_due: usize,
     packets: Vec<Vec<u8>>,
     /// When it wants to be called next.
     timeout: dtls::Instant,
@@ -114,6 +116,7 @@ impl Subject {
             error: None,
             errors: 0,
             refused: Vec::new(),
+            new_handshakes_due: 0,
             packets: Vec::new(),
             timeout: now.into(),
         };
@@ -187,6 +190,11 @@ impl Subject {
                 Output::PeerRawPublicKey(der) => self.show(Shown::RawPublicKey(der.to_vec())),
                 Output::CloseNotify => self.close_notify = true,
                 Output::HelloRefused(error) => self.refused.push(error),
+                Output::NewHandshakeDue => {
+                    assert!(self.connected, "due before the first one is over");
+                    assert_eq!(self.new_handshakes_due, 0, "it comes once");
+                    self.new_handshakes_due += 1;
+                }
                 Output::BufferTooSmall { needed } => panic!("an output of {needed} bytes"),
                 Output::Timeout(when) => {
                     self.timeout = when;
