@@ -135,14 +135,28 @@ impl OsslDtlsCert {
         Self::issued(name, Some(issuer), false).expect("create certificate")
     }
 
+    /// An authority with an RSA key, which signs itself and others with `rsa_pkcs1_sha256`.
+    pub fn rsa_authority(name: &str) -> Self {
+        Self::issued_with(name, None, true, DtlsPKeyType::Rsa2048).expect("create authority")
+    }
+
     fn issued(
         name: &str,
         issuer: Option<&OsslDtlsCert>,
         is_authority: bool,
     ) -> Result<Self, CryptoError> {
+        Self::issued_with(name, issuer, is_authority, DtlsPKeyType::default())
+    }
+
+    fn issued_with(
+        name: &str,
+        issuer: Option<&OsslDtlsCert>,
+        is_authority: bool,
+        pkey_type: DtlsPKeyType,
+    ) -> Result<Self, CryptoError> {
         let own = Self::self_signed(DtlsCertOptions {
             common_name: name.into(),
-            ..DtlsCertOptions::default()
+            pkey_type,
         })?;
         let mut builder = X509::builder()?;
         builder.set_version(2)?;

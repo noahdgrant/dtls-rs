@@ -9,9 +9,10 @@ use arrayvec::ArrayVec;
 use zeroize::Zeroizing;
 
 use crate::buffer::Buf;
+use crate::chain::ChainAlgorithms;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
 use crate::credentials::{PeerRejected, PeerVerifier};
-use crate::crypto::SigningKey;
+use crate::crypto::{SignatureScheme, SigningKey};
 use crate::dtls12::client::{CertificateStates, certificate_states};
 use crate::dtls12::message::{Asn1Cert, Certificate, Dtls12CipherSuite, ExtensionType};
 use crate::dtls12::message::{OfferedTypes, SelectedTypes, is_host_name, serialize_host_name};
@@ -44,6 +45,8 @@ pub struct CertificateAuth {
     /// that never makes a `CertificateAuth` does not contain it.
     pub(super) client_states: CertificateStates,
     client_hello_extensions: Vec<ExtraExtension>,
+    /// What we take in the certificates of the peer.
+    chain_algorithms: ChainAlgorithms,
 }
 
 struct LoadedIdentity {
@@ -119,14 +122,17 @@ impl CertificateAuth {
             shown: certificate.certificate,
             private_key,
         };
+        let accepted = CertificateTypes::from_iter([CertificateType::X509]);
+        let chain_algorithms = config.chain_algorithms().clone();
         CertificateAuth {
+            client_hello_extensions: chain_extensions(&chain_algorithms, &accepted, config),
+            chain_algorithms,
             identities: ArrayVec::from_iter([identity]),
-            accepted: CertificateTypes::from_iter([CertificateType::X509]),
+            accepted,
             verifier: None,
             selected: None,
             peer_type: None,
             client_states: certificate_states,
-            client_hello_extensions: Vec::new(),
         }
     }
 
@@ -156,6 +162,11 @@ impl CertificateAuth {
         }
         let own = own_types(&identities);
         let mut client_hello_extensions = certificate_type_extensions(&own, &accepted);
+        let chain_algorithms = match credentials.verifier.chain_signature_algorithms() {
+            Some(listed) => ChainAlgorithms::new(listed)?,
+            None => config.chain_algorithms().clone(),
+        };
+        client_hello_extensions.extend(chain_extensions(&chain_algorithms, &accepted, config));
         if let Some(name) = credentials.server_name {
             if !is_host_name(&name) {
                 return Err(ConfigError::InvalidServerName.into());
@@ -164,6 +175,7 @@ impl CertificateAuth {
         }
         Ok(CertificateAuth {
             client_hello_extensions,
+            chain_algorithms,
             identities,
             accepted,
             verifier: Some(credentials.verifier),
@@ -194,6 +206,15 @@ impl CertificateAuth {
     /// without certificates contains of it.
     pub fn client_hello_extensions(&self) -> &[ExtraExtension] {
         &self.client_hello_extensions
+    }
+
+    /// For a server: what its CertificateRequest lists for the chain, beside what the client can sign with. A
+    /// raw public key has no chain.
+    pub fn requested_for_chain(&self) -> Vec<SignatureScheme> {
+        match self.peer_type {
+            Some(CertificateType::X509) => self.chain_algorithms.for_12(),
+            _ => Vec::new(),
+        }
     }
 
     /// For a client: take what the server chose, which must be what we offered.
@@ -367,6 +388,26 @@ fn certificate_type_extensions(
     .collect()
 }
 
+/// The extensions of RFC 8446, section 4.2.3, for a client that takes other algorithms in a chain than in the
+/// messages of the server. Without them its hello has the default `signature_algorithms`.
+fn chain_extensions(
+    chain: &ChainAlgorithms,
+    accepted: &CertificateTypes,
+    config: &Config,
+) -> Vec<ExtraExtension> {
+    let ours = SignatureScheme::supported_by(config.crypto_provider());
+    match chain.signature_algorithms_cert(&ours) {
+        Some(listed) if accepted.contains(&CertificateType::X509) => vec![
+            (
+                ExtensionType::SignatureAlgorithms,
+                chain.signature_algorithms(&ours),
+            ),
+            (ExtensionType::SignatureAlgorithmsCert, listed),
+        ],
+        _ => Vec::new(),
+    }
+}
+
 /// The type a server chose, given what we offered it.
 fn server_choice(
     offered: &CertificateTypes,
@@ -438,6 +479,7 @@ mod tests {
             peer_type: None,
             client_states: certificate_states,
             client_hello_extensions: Vec::new(),
+            chain_algorithms: ChainAlgorithms::default(),
         };
         let mut shown = Buf::new();
         shown.push(1);

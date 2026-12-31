@@ -39,6 +39,7 @@ macro_rules! interop_tests {
             client_handshake,
             client_handshake_auto,
             client_names_the_server,
+            both_ends_with_algorithms_for_a_chain,
             client_data_exchange,
             client_bidirectional_data,
             client_multiple_messages,
@@ -316,6 +317,17 @@ pub fn client_names_the_server<P: Peer>() {
     for new in [Dtls::new_13, Dtls::new_auto] {
         let config = build(config().with_server_name(name));
         Link::new(config, new, P::named(name), true).connect();
+    }
+}
+
+/// The peer reads the list in our ClientHello, or in our CertificateRequest.
+pub fn both_ends_with_algorithms_for_a_chain<P: Peer>() {
+    let listed = dtls::crypto::SignatureScheme::all();
+    for is_client in [true, false] {
+        for new in [Dtls::new_13, Dtls::new_auto] {
+            let config = build(config().with_chain_signature_algorithms(listed));
+            Link::new(config, new, P::new(is_client), is_client).connect();
+        }
     }
 }
 

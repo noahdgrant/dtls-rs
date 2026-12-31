@@ -64,7 +64,9 @@ impl CertificateRequest {
                         names = DistinguishedName::parse(names, offset)?.0;
                     }
                 }
-                kind if kind.is_supported() => misplaced = misplaced.or(Some(kind)),
+                kind if kind.is_supported() && kind != ExtensionType::SignatureAlgorithmsCert => {
+                    misplaced = misplaced.or(Some(kind));
+                }
                 _ => {}
             }
             extensions = remaining;

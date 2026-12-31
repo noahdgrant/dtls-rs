@@ -10,7 +10,7 @@ use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVer
 
 use crate::common::*;
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+pub type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
 
 const NAME: &str = "server.example.org";
 
@@ -21,7 +21,7 @@ fn config(groups: &[NamedGroup]) -> ConfigBuilder {
     Config::builder().kx_groups(groups)
 }
 
-fn endpoint(new: New, config: ConfigBuilder, is_client: bool, now: Instant) -> Dtls {
+pub fn endpoint(new: New, config: ConfigBuilder, is_client: bool, now: Instant) -> Dtls {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(config.build().expect("config"));
     let mut endpoint = new(config, certificate, now);
@@ -30,7 +30,7 @@ fn endpoint(new: New, config: ConfigBuilder, is_client: bool, now: Instant) -> D
 }
 
 /// Connect the two, and give the ClientHellos.
-fn connect(client: &mut Dtls, server: &mut Dtls, mut now: Instant) -> Vec<Vec<u8>> {
+pub fn connect(client: &mut Dtls, server: &mut Dtls, mut now: Instant) -> Vec<Vec<u8>> {
     let mut hellos = Vec::new();
     let (mut client_connected, mut server_connected) = (false, false);
     for _ in 0..40 {

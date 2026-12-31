@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use dtls::SecurityError;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Digest, Dtls12CipherSuite};
-use dtls::crypto::{SignatureAlgorithm, SignatureVerifier};
+use dtls::crypto::{SignatureAlgorithm, SignatureScheme, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
 use dtls::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
 
@@ -1468,6 +1468,64 @@ fn chains_work_with_openssl_in_both_roles() {
             if with_chain {
                 assert_eq!(*known.asked.lock().unwrap(), [(X509, chain)]);
             }
+        }
+    }
+}
+
+/// Checks that the certificate of the peer is signed by an authority with an RSA key.
+struct SignedByRsa {
+    authority: OsslDtlsCert,
+    takes: Vec<SignatureScheme>,
+}
+
+impl PeerVerifier for SignedByRsa {
+    fn verify_certificate(&self, chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        let own = openssl::x509::X509::from_der(chain[0]).expect("a certificate");
+        assert_eq!(
+            own.signature_algorithm().object().nid(),
+            openssl::nid::Nid::SHA256WITHRSAENCRYPTION
+        );
+        let is_right = own.verify(&self.authority.pkey).expect("a key");
+        is_right.then_some(None).ok_or(PeerRejected::BadCertificate)
+    }
+
+    fn chain_signature_algorithms(&self) -> Option<&[SignatureScheme]> {
+        Some(&self.takes)
+    }
+}
+
+/// OpenSSL only shows a certificate that is signed in a way that `signature_algorithms_cert` has, if a client
+/// sends that. So it has read ours.
+#[test]
+fn openssl_shows_a_certificate_of_an_authority_with_an_rsa_key_if_we_take_it() {
+    let authority = OsslDtlsCert::rsa_authority("root");
+    let der = |cert: &OsslDtlsCert| cert.x509.to_der().expect("DER");
+    for active in [true, false] {
+        for (takes, is_taken) in [
+            (SignatureScheme::RSA_PKCS1_SHA256, true),
+            (SignatureScheme::ECDSA_SECP521R1_SHA512, false),
+        ] {
+            // A server of DTLS 1.2 has no way to say the second.
+            if !active && !is_taken {
+                continue;
+            }
+            let ours = OsslDtlsCert::signed("dtls-rs", &authority);
+            let theirs = OsslDtlsCert::signed("openssl", &authority);
+            let mut ossl = OsslDtlsImpl::new_configured(theirs.clone(), OSSL_SUITE, |_| {})
+                .expect("OpenSSL endpoint");
+            let verifier = Arc::new(SignedByRsa {
+                authority: authority.clone(),
+                takes: vec![takes],
+            });
+            let credentials = Credentials::new(verifier).with_certificate(DtlsCertificate {
+                certificate: der(&ours),
+                private_key: ours.pkey.private_key_to_pkcs8().expect("private key"),
+            });
+            let mut dtls_rs = endpoint_with(one_suite(), credentials, active);
+            let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
+            assert_eq!(passed, is_taken, "client {active}: {outputs:?}");
+            let shown = is_taken.then(|| der(&theirs));
+            assert_eq!(outputs.peer_cert, shown);
         }
     }
 }

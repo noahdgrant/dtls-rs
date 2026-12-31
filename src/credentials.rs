@@ -7,6 +7,7 @@ use arrayvec::ArrayVec;
 use zeroize::Zeroizing;
 
 use crate::DtlsCertificate;
+use crate::crypto::SignatureScheme;
 use crate::sync::Arc;
 
 /// At most one identity of each [`CertificateType`].
@@ -111,6 +112,19 @@ pub trait PeerVerifier: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// one that is known.
     fn verify_certificate(&self, _chain: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
         Err(PeerRejected::UnknownCa)
+    }
+
+    /// The signature algorithms that [`verify_certificate`](Self::verify_certificate) can check in a chain, the
+    /// preferred one first. The peer is told these, so that it shows a chain that can be checked.
+    ///
+    /// **To list an algorithm verifies nothing.** `verify_certificate` has to be able to check each of them.
+    ///
+    /// With `None`, the default, the list is that of
+    /// [`ConfigBuilder::with_chain_signature_algorithms`](crate::ConfigBuilder::with_chain_signature_algorithms),
+    /// which also says what can be in it, what the peer sees of it, and what it is if that has none. It is
+    /// asked for once, when the session is made.
+    fn chain_signature_algorithms(&self) -> Option<&[SignatureScheme]> {
+        None
     }
 }
 

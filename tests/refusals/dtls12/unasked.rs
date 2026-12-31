@@ -60,6 +60,27 @@ fn a_client_refuses_an_extension_that_it_did_not_ask_for() {
     }
 }
 
+/// RFC 5246, section 7.4.1.4.1, and RFC 8446, section 4.2: what a client takes is no question to the server,
+/// whether the client has sent it or not.
+#[test]
+fn a_client_refuses_the_algorithms_of_a_server() {
+    use dtls::crypto::SignatureScheme;
+
+    let rsa = [SignatureScheme::RSA_PKCS1_SHA256];
+    for config in [config(), config().with_chain_signature_algorithms(&rsa)] {
+        let config = Arc::new(config.build().expect("config"));
+        for extension in [SIGNATURE_ALGORITHMS, SIGNATURE_ALGORITHMS_CERT] {
+            for new in [Dtls::new_12, Dtls::new_auto] {
+                let now = Instant::now();
+                let certificate = generate_self_signed_certificate().expect("certificate");
+                let client = Subject::new(new(config.clone(), certificate, now), true, now);
+                let peer = with(honest(), extension, &[0, 2, 4, 3]);
+                assert_unasked(Session::accept(peer, client), extension);
+            }
+        }
+    }
+}
+
 /// The same extension is right in one session and wrong in the next.
 #[test]
 fn it_depends_on_what_this_client_has_sent() {

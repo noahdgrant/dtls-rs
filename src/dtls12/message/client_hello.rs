@@ -107,15 +107,20 @@ impl ClientHello {
             ranges.push((ExtensionType::EcPointFormats, start_pos, buf.len()));
         }
 
-        // Add signature algorithms extension (required for TLS 1.2+)
-        let signature_algorithms = SignatureAlgorithmsExtension {
-            supported_signature_algorithms: SignatureAndHashAlgorithm::supported_by(
-                config.crypto_provider(),
-            ),
-        };
-        let start_pos = buf.len();
-        signature_algorithms.serialize(buf);
-        ranges.push((ExtensionType::SignatureAlgorithms, start_pos, buf.len()));
+        // Add signature algorithms extension (required for TLS 1.2+), unless there is another for the chain
+        let is_listed = extra
+            .iter()
+            .any(|(kind, _)| *kind == ExtensionType::SignatureAlgorithms);
+        if !is_listed {
+            let signature_algorithms = SignatureAlgorithmsExtension {
+                supported_signature_algorithms: SignatureAndHashAlgorithm::supported_by(
+                    config.crypto_provider(),
+                ),
+            };
+            let start_pos = buf.len();
+            signature_algorithms.serialize(buf);
+            ranges.push((ExtensionType::SignatureAlgorithms, start_pos, buf.len()));
+        }
 
         // Add use_srtp extension for DTLS-SRTP support
         let srtp_profiles = config.effective_srtp_profiles();
