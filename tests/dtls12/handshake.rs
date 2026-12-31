@@ -1046,18 +1046,20 @@ fn dtls12_client_rejects_non_named_curve() {
 #[test]
 #[cfg(feature = "rcgen")]
 fn dtls12_client_rejects_group_it_did_not_offer() {
-    //! The client offers only X25519; rewrite the ServerKeyExchange group to P-256,
+    //! The client offers X25519, and P-384 for the certificate; rewrite the ServerKeyExchange group to P-256,
     //! which the provider supports but the client's kx_groups filter excludes. The
     //! client must reject the group rather than fail later on the signature.
 
     use dtls::certificate::generate_self_signed_certificate;
     use dtls::{CryptoError, Error, NamedGroup};
 
+    use crate::ossl_helper::{DtlsCertOptions, DtlsPKeyType, OsslDtlsCert};
+
     let client_config = Arc::new(
         Config::builder()
-            .kx_groups(&[NamedGroup::X25519])
+            .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp384r1])
             .build()
-            .expect("build X25519-only client config"),
+            .expect("build client config without P-256"),
     );
     let now = Instant::now();
 
@@ -1065,7 +1067,17 @@ fn dtls12_client_rejects_group_it_did_not_offer() {
     let mut client = Dtls::new_12(client_config, client_cert, now);
     client.set_active(true);
 
-    let server_cert = generate_self_signed_certificate().expect("gen server cert");
+    let server_cert = OsslDtlsCert::new(DtlsCertOptions {
+        common_name: "WebRTC".into(),
+        pkey_type: DtlsPKeyType::EcDsaP384,
+    });
+    let server_cert = dtls::DtlsCertificate {
+        certificate: server_cert.x509.to_der().expect("server cert der"),
+        private_key: server_cert
+            .pkey
+            .private_key_to_der()
+            .expect("server key der"),
+    };
     let mut server = Dtls::new_12(dtls12_config(), server_cert, now);
     server.set_active(false);
 

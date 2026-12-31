@@ -1,11 +1,13 @@
 //! Which chain of ours a peer gets, by the signatures that it lists (RFC 5246, sections 7.4.2 and 7.4.6, and
 //! RFC 8446, sections 4.2.3 and 4.4.2).
 
+use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::time::Instant;
 
 use dtls::crypto::NamedGroup;
-use dtls::{CertificateError, Config, Dtls, DtlsCertificate, Error};
+use dtls::{CertificateError, Config, Credentials, Dtls, DtlsCertificate, Error};
+use dtls::{PeerRejected, PeerVerifier};
 use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time};
 use openssl::dsa::Dsa;
 use openssl::ec::{EcGroup, EcKey};
@@ -88,6 +90,30 @@ impl Party {
                 }
             }
             builder.sign(&issuer.key, digest)?;
+            builder.build().to_der()
+        };
+        make().expect("make a certificate")
+    }
+}
+
+impl Party {
+    /// One that it signs itself, with this key usage if there is one.
+    fn with_key_usage(&self, usage: Option<&[u8]>) -> Vec<u8> {
+        let make = || {
+            let mut builder = X509::builder()?;
+            builder.set_version(2)?;
+            builder.set_subject_name(&self.name())?;
+            builder.set_issuer_name(&self.name())?;
+            let (from, until) = (Asn1Time::days_from_now(0)?, Asn1Time::days_from_now(1)?);
+            builder.set_not_before(&from)?;
+            builder.set_not_after(&until)?;
+            builder.set_pubkey(&self.key)?;
+            if let Some(usage) = usage {
+                let id = Asn1Object::from_str("2.5.29.15")?;
+                let value = Asn1OctetString::new_from_bytes(usage)?;
+                builder.append_extension(X509Extension::new_from_der(&id, true, &value)?)?;
+            }
+            builder.sign(&self.key, MessageDigest::sha256())?;
             builder.build().to_der()
         };
         make().expect("make a certificate")
@@ -638,5 +664,49 @@ fn a_list_for_the_chain_that_cannot_be_read_is_not_taken() {
         let client = subject(Dtls::new_13, &chain, false, true);
         let session = dtls13::Session::accept(peer, client);
         assert_eq!(session.subject.connected, count == 1);
+    }
+}
+
+struct TrustAll;
+
+impl PeerVerifier for TrustAll {
+    fn verify_certificate(&self, _: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
+    }
+}
+
+/// RFC 5246, sections 7.4.2 and 7.4.6, and RFC 8446, section 4.4.2.2: if there is a key usage, it has
+/// digitalSignature, which is the first bit (RFC 5280, section 4.2.1.3).
+#[test]
+fn a_certificate_whose_key_must_not_sign_is_refused_at_once() {
+    const DIGITAL_SIGNATURE: &[u8] = &[3, 2, 7, 0x80];
+    const SIGNATURE_AND_AGREEMENT: &[u8] = &[3, 2, 3, 0x88];
+    const KEY_AGREEMENT: &[u8] = &[3, 2, 3, 0x08];
+    const ALL_BUT_SIGNATURE: &[u8] = &[3, 3, 7, 0x7F, 0x80];
+    const NOTHING: &[u8] = &[3, 1, 0];
+    let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);
+    for (usage, can_sign) in [
+        (None, true),
+        (Some(DIGITAL_SIGNATURE), true),
+        (Some(SIGNATURE_AND_AGREEMENT), true),
+        (Some(KEY_AGREEMENT), false),
+        (Some(ALL_BUT_SIGNATURE), false),
+        (Some(NOTHING), false),
+    ] {
+        let certificate = DtlsCertificate {
+            certificate: us.with_key_usage(usage),
+            private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
+        };
+        let now = Instant::now();
+        let credentials =
+            Credentials::new(Arc::new(TrustAll)).with_certificate(certificate.clone());
+        let error = Dtls::new_12_with_credentials(Arc::default(), credentials, now).err();
+        let expected = (!can_sign).then(|| CertificateError::KeyUsageForbidsSigning.into());
+        assert_eq!(error, expected, "{usage:?}");
+        for new in [Dtls::new_12 as New, Dtls::new_13, Dtls::new_auto] {
+            let certificate = certificate.clone();
+            let made = catch_unwind(move || drop(new(Arc::default(), certificate, now)));
+            assert_eq!(made.is_ok(), can_sign, "{usage:?}");
+        }
     }
 }

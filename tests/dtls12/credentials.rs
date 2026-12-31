@@ -5,12 +5,13 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use dtls::PskResolver;
 use dtls::SecurityError;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Digest, Dtls12CipherSuite};
 use dtls::crypto::{SignatureAlgorithm, SignatureScheme, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
-use dtls::{CryptoError, Dtls, DtlsCertificate, Error, PeerRejected, PeerVerifier, PskResolver};
+use dtls::{CryptoError, Dtls, DtlsCertificate, Error, NamedGroup, PeerRejected, PeerVerifier};
 
 use CertificateType::{RawPublicKey, X509};
 
@@ -1522,6 +1523,71 @@ fn a_client_that_cannot_check_a_chain_gets_a_raw_public_key() {
     let outcome = handshake(&mut client_end, &mut server_end);
     assert!(outcome.is_connected(), "{outcome:?}");
     assert_eq!(outcome.server.peer_raw_public_key, Some(server.public_key));
+}
+
+/// RFC 8422, section 5.3: the key is on a curve that the client lists, also if it is a raw public key.
+#[test]
+fn a_client_gets_the_type_whose_key_is_on_a_curve_of_its_own() {
+    let client = Identity::new();
+    let [(p256, _), (p384, _)] =
+        [DtlsPKeyType::EcDsaP256, DtlsPKeyType::EcDsaP384].map(ossl_identity_with);
+    let server = Identity {
+        certificate: p256.certificate,
+        ..p384
+    };
+    let shown_as = |types: &[CertificateType], curves: &[NamedGroup]| {
+        let groups = [&[NamedGroup::X25519], curves].concat();
+        let (credentials, _) = client.credentials(&[X509, RawPublicKey], &server);
+        let mut client_end = endpoint_with(Config::builder().kx_groups(&groups), credentials, true);
+        let (credentials, _) = server.credentials(types, &client);
+        let mut server_end = endpoint(credentials, false);
+        handshake(&mut client_end, &mut server_end)
+    };
+    let both = [X509, RawPublicKey];
+    let [p256, p384] = [NamedGroup::Secp256r1, NamedGroup::Secp384r1];
+    // The server takes the first type of the client that it can show: a certificate.
+    for (types, curves, shown) in [
+        (&both[..], &[p256, p384][..], Some(X509)),
+        (&both, &[p256], Some(X509)),
+        (&both, &[p384], Some(RawPublicKey)),
+        (&both, &[], None),
+        (&[X509], &[p384], None),
+        (&[RawPublicKey], &[p384], Some(RawPublicKey)),
+        (&[RawPublicKey], &[p256], None),
+    ] {
+        let outcome = shown_as(types, curves);
+        let what = format!("{types:?}, {curves:?}: {outcome:?}");
+        assert_eq!(outcome.is_connected(), shown.is_some(), "{what}");
+        let of = |kind| (shown == Some(kind)).then(|| server.shown(kind).to_vec());
+        assert_eq!(outcome.client.peer_cert, of(X509), "{what}");
+        assert_eq!(
+            outcome.client.peer_raw_public_key,
+            of(RawPublicKey),
+            "{what}"
+        );
+        if shown.is_none() {
+            assert!(outcome.nobody_connected(), "{what}");
+            let error = CertificateError::CurveNotListedByPeer;
+            assert_eq!(outcome.server_error, Some(error.into()), "{what}");
+            assert_eq!(outcome.client_error, alert(40), "{what}");
+        }
+    }
+}
+
+/// OpenSSL has a certificate with P-256, and holds to the same rule as a server.
+#[test]
+fn openssl_shows_its_certificate_only_to_a_client_that_lists_the_curve() {
+    let us = Identity::new();
+    let [x25519, p256] = [NamedGroup::X25519, NamedGroup::Secp256r1];
+    for (groups, connects) in [(&[x25519][..], false), (&[x25519, p256], true)] {
+        let (peer, cert) = ossl_identity();
+        let mut ossl =
+            OsslDtlsImpl::new_configured(cert, OSSL_SUITE, |_| {}).expect("OpenSSL endpoint");
+        let (credentials, _) = us.credentials(&[X509], &peer);
+        let mut dtls_rs = endpoint_with(one_suite().kx_groups(groups), credentials, true);
+        let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
+        assert_eq!(passed, connects, "{groups:?}: {outputs:?}");
+    }
 }
 
 /// The other way round, OpenSSL says what it takes in its ClientHello and in its CertificateRequest.

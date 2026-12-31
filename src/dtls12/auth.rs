@@ -19,6 +19,7 @@ use crate::dtls12::message::{OfferedTypes, SelectedTypes, is_host_name, serializ
 use crate::failure::HANDSHAKE_FAILURE;
 use crate::own_chain::{self, Listed, Rule};
 use crate::sync::Arc;
+use crate::types::{NamedGroup, NamedGroupVec};
 use crate::{CertificateError, Config, ConfigError, CryptoError, DtlsCertificate, Error};
 
 /// Alerts of RFC 5246, section 7.2.
@@ -54,6 +55,8 @@ struct LoadedIdentity {
     certificate_type: CertificateType,
     shown: Vec<u8>,
     private_key: Box<dyn SigningKey>,
+    /// The curve of the key, if it is one that a client can list.
+    curve: Option<NamedGroup>,
 }
 
 /// Why a handshake ends, and the alert that tells the peer.
@@ -118,7 +121,10 @@ impl CertificateAuth {
             .key_provider
             .load_private_key(&key_der)
             .unwrap_or_else(|e| panic!("Failed to parse {role} private key: {e:?}"));
+        own_chain::check_key_usage(&certificate.certificate)
+            .unwrap_or_else(|e| panic!("{role} certificate: {e}"));
         let identity = LoadedIdentity {
+            curve: own_chain::curve_of_certificate(&certificate.certificate),
             certificate_type: CertificateType::X509,
             shown: certificate.certificate,
             private_key,
@@ -149,13 +155,21 @@ impl CertificateAuth {
                 .key_provider
                 .load_private_key(&identity.private_key)
                 .map_err(Error::CryptoError)?;
-            if identity.certificate_type == CertificateType::RawPublicKey {
-                check_key_pair(&identity.shown, &mut *private_key, config)?;
-            }
+            let curve = match identity.certificate_type {
+                CertificateType::RawPublicKey => {
+                    check_key_pair(&identity.shown, &mut *private_key, config)?;
+                    own_chain::curve_of_public_key(&identity.shown)
+                }
+                CertificateType::X509 => {
+                    own_chain::check_key_usage(&identity.shown)?;
+                    own_chain::curve_of_certificate(&identity.shown)
+                }
+            };
             identities.push(LoadedIdentity {
                 certificate_type: identity.certificate_type,
                 shown: identity.shown,
                 private_key,
+                curve,
             });
         }
         if identities.is_empty() || accepted.is_empty() {
@@ -249,12 +263,14 @@ impl CertificateAuth {
     }
 
     /// For a server: choose the types, in the client's order. The answer has the types that
-    /// belong in the ServerHello, by RFC 7250, section 4.2. `chain` is what [`Self::check_chain`] says.
+    /// belong in the ServerHello, by RFC 7250, section 4.2. `chain` is what [`Self::check_chain`] says, and
+    /// `groups` what the client has in supported_groups, if it has that.
     pub fn choose_types(
         &mut self,
         offered: &OfferedTypes,
         ask_client: bool,
         chain: Result<(), CertificateError>,
+        groups: Option<&NamedGroupVec>,
     ) -> Result<SelectedTypes, Refusal> {
         const DEFAULT: &[CertificateType] = &[CertificateType::X509];
 
@@ -266,14 +282,30 @@ impl CertificateAuth {
         let ours = offered.server.as_deref().unwrap_or(DEFAULT);
         let mut common = ours.iter().filter(|t| own.contains(t)).peekable();
         let has_common = common.peek().is_some();
-        let Some(ours) = common.find(|t| **t != CertificateType::X509 || chain.is_ok()) else {
+        // The key has to be on a curve of the client (RFC 8422, section 5.3).
+        let is_on_listed_curve = |kind: CertificateType| {
+            let own = self
+                .identities
+                .iter()
+                .find(|own| own.certificate_type == kind);
+            match (own.and_then(|own| own.curve), groups) {
+                (Some(curve), Some(groups)) => groups.contains(&curve),
+                _ => true,
+            }
+        };
+        let fits = |t: &&CertificateType| {
+            (**t != CertificateType::X509 || chain.is_ok()) && is_on_listed_curve(**t)
+        };
+        let Some(ours) = common.find(fits) else {
+            if !has_common {
+                return Err(nothing_in_common);
+            }
             // RFC 5246, section 7.4.2
-            return Err(match chain {
-                Err(error) if has_common => Refusal {
-                    alert: HANDSHAKE_FAILURE,
-                    error,
-                },
-                _ => nothing_in_common,
+            return Err(Refusal {
+                alert: HANDSHAKE_FAILURE,
+                error: chain
+                    .err()
+                    .unwrap_or(CertificateError::CurveNotListedByPeer),
             });
         };
         self.selected = self.identity(*ours);

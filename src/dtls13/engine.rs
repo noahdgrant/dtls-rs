@@ -272,6 +272,8 @@ impl Engine {
             .key_provider
             .load_private_key(&certificate.private_key)
             .expect("Failed to load private key");
+        crate::own_chain::check_key_usage(&certificate.certificate)
+            .unwrap_or_else(|e| panic!("certificate: {e}"));
 
         let buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());

@@ -145,9 +145,12 @@ fn of_certificate(error: &CertificateError) -> u8 {
         PeerRejected(rejected) => rejected.alert(),
         // RFC 5246, section 7.4.1.3, and RFC 8446, section 4.4.2.2
         ChainNotListedByPeer(_) | OwnCertificateNotRead(_) => HANDSHAKE_FAILURE,
+        // RFC 8422, section 5.3
+        CurveNotListedByPeer => HANDSHAKE_FAILURE,
         NoClientCertificateForVerification
         | NoServerCertificateForVerification
         | NoCredentials
+        | KeyUsageForbidsSigning
         | PrivateKeyMismatch => INTERNAL_ERROR,
     }
 }

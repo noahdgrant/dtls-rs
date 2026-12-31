@@ -4,7 +4,6 @@ use super::*;
 
 const ILLEGAL_PARAMETER: u8 = 47;
 
-const SECP384R1: u16 = 24;
 const SECP521R1: u16 = 25;
 const X25519: u16 = 29;
 const X448: u16 = 30;

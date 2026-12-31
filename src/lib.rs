@@ -597,6 +597,11 @@ impl Dtls {
     /// Only for an application that has DTLS 1.2 and nothing else. One that takes both versions at
     /// one address uses [`new_auto`](Self::new_auto): only then does each side notice if both have
     /// DTLS 1.3 and somebody between them made them take 1.2 (RFC 8446, section 4.1.3).
+    ///
+    /// # Panics
+    ///
+    /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
+    /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
     pub fn new_12(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -623,7 +628,8 @@ impl Dtls {
     /// [`Output::Timeout`].
     ///
     /// Fails if a private key cannot be read, if a raw public key is not one or not that of its
-    /// private key, and if there is no key and no certificate.
+    /// private key, if the certificate has a key usage without digitalSignature, and if there is no key and no
+    /// certificate.
     pub fn new_12_with_credentials(
         config: Arc<Config>,
         credentials: Credentials,
@@ -663,6 +669,11 @@ impl Dtls {
     /// [`Output::PeerCert`], once the peer has proven that it has the private key.
     /// It is up to the application to validate that certificate according to its
     /// security policy.
+    ///
+    /// # Panics
+    ///
+    /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
+    /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
     pub fn new_13(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -702,6 +713,11 @@ impl Dtls {
     /// Two sides that both have DTLS 1.3 do not connect with 1.2. A server that takes 1.2 says in its
     /// random that it has 1.3, and a client then ends the handshake with [`SecurityError::Downgrade`]
     /// (RFC 8446, section 4.1.3).
+    ///
+    /// # Panics
+    ///
+    /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
+    /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
     pub fn new_auto(
         config: Arc<Config>,
         certificate: DtlsCertificate,

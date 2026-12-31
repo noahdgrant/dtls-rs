@@ -58,7 +58,7 @@ impl End {
         Self::with_group(suite, None, is_client, is_watched, now)
     }
 
-    /// Only with this group, if there is one given
+    /// With this group, if there is one given. P-256 is there for the certificate.
     fn with_group(
         suite: Dtls12CipherSuite,
         group: Option<NamedGroup>,
@@ -74,7 +74,8 @@ impl End {
             .authentication_failure_limit(LIMIT)
             .srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80]);
         let config = match group {
-            Some(group) => config.kx_groups(&[group]),
+            Some(NamedGroup::Secp256r1) => config.kx_groups(&[NamedGroup::Secp256r1]),
+            Some(group) => config.kx_groups(&[group, NamedGroup::Secp256r1]),
             None => config,
         };
         let config = match (is_psk, is_client) {

@@ -8,9 +8,9 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [RFC 5246](conformance/rfc5246.md) | 125 | 70 | 24 | 8 | 23 | 5 |
+| [RFC 5246](conformance/rfc5246.md) | 125 | 73 | 24 | 5 | 23 | 5 |
 | [RFC 6347](conformance/rfc6347.md) | 68 | 43 | 16 | 4 | 5 | 1 |
-| All | 193 | 113 | 40 | 12 | 28 | 6 |
+| All | 193 | 116 | 40 | 9 | 28 | 6 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 

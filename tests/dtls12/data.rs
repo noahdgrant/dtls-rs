@@ -507,7 +507,7 @@ fn dtls12_data_from_before_the_handshake_waits_for_room() {
         let mut ends = [(); 2].map(|_| {
             let config = Config::builder()
                 .max_queue_tx(2)
-                .kx_groups(&[NamedGroup::X25519])
+                .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
                 .build();
             let certificate = generate_self_signed_certificate().expect("certificate");
             Dtls::new_12(Arc::new(config.expect("build config")), certificate, now)
