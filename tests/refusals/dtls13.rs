@@ -2234,9 +2234,12 @@ fn an_ack_for_a_part_takes_no_room_from_what_is_behind_it() {
 /// RFC 9147, sections 5.8 and 7.1: while the rest of the flight of the server does not come, a client has
 /// something to send each time that it wakes, until its retries end the handshake. An ACK names no record of
 /// which something was dropped (section 7).
+///
+/// The times are drawn, so both clients have the same seed. With the second one an ACK is due at the moment
+/// when the retries end, and the client gives up without it.
 #[test]
 fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
-    for has_gap in [false, true] {
+    for (has_gap, seed, expected) in [(false, 0, 5), (true, 0, 25), (true, 1718, 24)] {
         let mut sent = Vec::new();
         for is_followed in [false, true] {
             let mut peer = honest();
@@ -2248,7 +2251,8 @@ fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
                 peer.without_messages
                     .extend([ENCRYPTED_EXTENSIONS, CERTIFICATE]);
             }
-            let mut session = client(peer);
+            let config = config().dangerously_set_rng_seed(seed);
+            let mut session = Session::accept(peer, subject(config, true));
             let mut wakes = 0;
             while session.subject.error.is_none() {
                 assert!(session.subject.rests_for() > Duration::ZERO, "{wakes}");
@@ -2261,7 +2265,7 @@ fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
             assert_eq!(acknowledged(&mut session).is_empty(), is_followed);
             sent.push(session.opened().len());
         }
-        assert!(sent[0] > 4 && sent[0] == sent[1], "{sent:?}");
+        assert_eq!(sent, [expected; 2], "seed {seed}");
     }
 }
 
