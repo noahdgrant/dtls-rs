@@ -997,18 +997,22 @@ impl ConfigBuilder {
     /// - A client then sends no certificate, and the server decides what that means (RFC 5246, section 7.4.6,
     ///   and RFC 8446, section 4.4.2.3).
     /// - A server of DTLS 1.3 sends its chain all the same, unless a certificate has a signature with SHA-1 that
-    ///   the client has not listed (RFC 8446, section 4.4.2.2).
+    ///   the client has not listed (RFC 8446, section 4.4.2.2), or one with MD5, SHA-224 or DSA.
     ///
-    /// In DTLS 1.3 self-signed certificates do not count, for either end.
+    /// MD5, SHA-224 and DSA must not be used in any version, so a list does not help them (RFC 8446, section 4.2.3).
+    ///
+    /// In DTLS 1.3 self-signed certificates do not count, for either end. One is taken for self-signed if it has
+    /// the same name for issuer and subject, a signature that its own type of key makes, and no
+    /// authorityKeyIdentifier of another key.
     ///
     /// Our own certificates have to be in DER for that. They are read in each handshake, and not when the config
     /// is built, so one that cannot be read shows only there: with a warning in the log, that says which one it
     /// is and why. It counts as one that is not listed. A server of DTLS 1.3 sends it all the same, as nobody
-    /// knows of any SHA-1 in it. Raw public keys and pre-shared keys are not affected.
+    /// knows of any such signature in it. Raw public keys and pre-shared keys are not affected.
     ///
     /// `true` is for a peer that takes more than it lists. In DTLS 1.2 it breaks RFC 5246, sections 7.4.2 and
     /// 7.4.4. In DTLS 1.3, RFC 9846, section 4.5.1.2, lets a client send such a chain too, but neither end one with
-    /// SHA-1 that the peer has not listed. Defaults to `false`.
+    /// SHA-1 that the peer has not listed. MD5, SHA-224 and DSA stay forbidden. Defaults to `false`.
     pub fn send_chain_not_listed(mut self, send: bool) -> Self {
         self.sends_chain_not_listed = send;
         self

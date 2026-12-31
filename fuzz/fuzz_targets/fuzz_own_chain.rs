@@ -4,7 +4,7 @@
 
 extern crate alloc;
 
-use dtls::CertificateError;
+use dtls::{CertificateError, ConfigError, crypto};
 use libfuzzer_sys::fuzz_target;
 use own_chain::{Rule, check};
 
@@ -15,7 +15,10 @@ macro_rules! warn {
     };
 }
 
-// The module is private, so this has it as its own.
+// The modules are private, so this has them as its own.
+#[allow(dead_code)]
+#[path = "../../src/chain.rs"]
+mod chain;
 #[allow(dead_code)]
 #[path = "../../src/own_chain.rs"]
 mod own_chain;

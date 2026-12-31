@@ -1,6 +1,8 @@
 //! How the certificates that we show are signed, and whether that is what the peer has listed (RFC 5246,
 //! sections 7.4.2 and 7.4.6, and RFC 8446, section 4.4.2).
 
+use crate::chain::is_obsolete;
+use crate::crypto::SignatureScheme;
 use crate::{CertificateError, Config};
 
 /// What a peer lists of the signatures that it can check, as it came.
@@ -14,8 +16,8 @@ pub enum Rule {
     /// Each that is not self-signed (RFC 8446, sections 4.4.2.2 and 4.4.2.3). RFC 9846, section 4.5.1.2, lets the
     /// client choose whether it goes on without one.
     Client13,
-    /// Only those with SHA-1. For the others a server of DTLS 1.3 goes on with what it has (RFC 8446, section
-    /// 4.4.2.2, and RFC 9846, section 4.5.1.2).
+    /// Only those with SHA-1, or with what must not be used at all. For the others a server of DTLS 1.3 goes on
+    /// with what it has (RFC 8446, section 4.4.2.2, and RFC 9846, section 4.5.1.2).
     Server13,
 }
 
@@ -48,7 +50,7 @@ pub fn check(
         let is_exempt = match rule {
             Rule::Dtls12 => false,
             Rule::Client13 => shown.is_self_signed(),
-            Rule::Server13 => shown.is_self_signed() || !shown.signature.has_sha1(),
+            Rule::Server13 => shown.is_self_signed() || !shown.signature.is_deprecated(),
         };
         // The next one is that of the issuer, if the chain is in order. The peer may know the issuer already.
         let issuer = chain.peek().and_then(|(_, next)| next.as_ref().ok());
@@ -73,6 +75,9 @@ struct Shown<'a> {
     subject: &'a [u8],
     signature: Signature,
     key: Key,
+    serial: &'a [u8],
+    /// What comes after the key: the extensions, if it has any.
+    rest: &'a [u8],
 }
 
 /// With the number that DTLS 1.2 has for the hash (RFC 5246, section 7.4.1.4.1).
@@ -83,6 +88,8 @@ enum Signature {
     RsaPss(u8),
     Ed25519,
     Ed448,
+    /// With any hash
+    Dsa,
     Unknown,
 }
 
@@ -91,12 +98,18 @@ enum Key {
     P256,
     P384,
     P521,
+    OtherCurve,
     Rsa,
     RsaPss,
+    Ed25519,
+    Ed448,
+    Dsa,
     Other,
 }
 
+const MD5: u8 = 1;
 const SHA1: u8 = 2;
+const SHA224: u8 = 3;
 const SHA256: u8 = 4;
 const SHA384: u8 = 5;
 const SHA512: u8 = 6;
@@ -105,17 +118,44 @@ const SHA512: u8 = 6;
 const NONE: u16 = 0;
 
 impl Signature {
-    fn has_sha1(self) -> bool {
-        matches!(
-            self,
-            Signature::Ecdsa(SHA1) | Signature::RsaPkcs1(SHA1) | Signature::RsaPss(SHA1)
-        )
+    /// SHA-1 has to be listed for DTLS 1.3 (RFC 8446, section 4.4.2.2). MD5, SHA-224 and DSA must not be used
+    /// (section 4.2.3), so no list has them.
+    /// What counts is the hash of the signature, and not that of the mask of RSASSA-PSS.
+    fn is_deprecated(self) -> bool {
+        match self {
+            Signature::Ecdsa(hash) | Signature::RsaPkcs1(hash) | Signature::RsaPss(hash) => {
+                is_deprecated(hash)
+            }
+            Signature::Dsa => true,
+            Signature::Ed25519 | Signature::Ed448 | Signature::Unknown => false,
+        }
+    }
+
+    /// Whether a key of this type makes it.
+    fn fits(self, key: Key) -> bool {
+        use Key::*;
+        match self {
+            Signature::Ecdsa(_) => matches!(key, P256 | P384 | P521 | OtherCurve),
+            Signature::RsaPkcs1(_) => key == Rsa,
+            Signature::RsaPss(_) => matches!(key, Rsa | RsaPss),
+            Signature::Ed25519 => key == Ed25519,
+            Signature::Ed448 => key == Ed448,
+            Signature::Dsa => key == Dsa,
+            Signature::Unknown => false,
+        }
     }
 
     /// The values of RFC 8446, section 4.2.3, that a list can have for this. Which one it is can depend on the
     /// key of the issuer, and that is not always in the chain.
     fn schemes(self, rule: Rule, issuer: Option<Key>) -> [u16; 2] {
-        let pair = |hash: u8, algorithm: u8| u16::from_be_bytes([hash, algorithm]);
+        // One that must not be negotiated fits no list, whatever that has.
+        let pair = |hash: u8, algorithm: u8| {
+            let pair = u16::from_be_bytes([hash, algorithm]);
+            match is_obsolete(&SignatureScheme::from_u16(pair)) {
+                true => NONE,
+                false => pair,
+            }
+        };
         match self {
             Signature::RsaPkcs1(hash) => [pair(hash, 1), NONE],
             // In DTLS 1.2 the value does not say which curve it is.
@@ -136,18 +176,28 @@ impl Signature {
             },
             Signature::Ed25519 => [0x0807, NONE],
             Signature::Ed448 => [0x0808, NONE],
-            Signature::RsaPss(_) | Signature::Unknown => [NONE; 2],
+            Signature::RsaPss(_) | Signature::Dsa | Signature::Unknown => [NONE; 2],
         }
     }
 }
 
+fn is_deprecated(hash: u8) -> bool {
+    matches!(hash, MD5 | SHA1 | SHA224)
+}
+
 const SEQUENCE: u8 = 0x30;
+const BOOLEAN: u8 = 0x01;
 const INTEGER: u8 = 0x02;
 const BIT_STRING: u8 = 0x03;
+const OCTET_STRING: u8 = 0x04;
 const OBJECT_IDENTIFIER: u8 = 0x06;
 /// An explicit tag with this number
 const fn context(number: u8) -> u8 {
     0xA0 | number
+}
+/// An implicit tag with this number, for a value without parts
+const fn implicit(number: u8) -> u8 {
+    0x80 | number
 }
 
 impl<'a> Shown<'a> {
@@ -162,7 +212,7 @@ impl<'a> Shown<'a> {
         certificate.end("something follows the signature")?;
 
         tbs.take_if(context(0));
-        tbs.take(INTEGER, "serialNumber")?;
+        let serial = tbs.take(INTEGER, "serialNumber")?;
         if tbs.take(SEQUENCE, "signature")? != algorithm {
             return Err(Unreadable("it names two signature algorithms"));
         }
@@ -175,15 +225,60 @@ impl<'a> Shown<'a> {
             subject,
             signature: signature(algorithm)?,
             key: self::key(key.take(SEQUENCE, "algorithm of the key")?)?,
+            serial,
+            rest: tbs.0,
         })
     }
 
+    /// Whether it is signed with its own key. One with the same name for issuer and subject need not be: an
+    /// authority signs its next key with the one before (RFC 5280, section 3.2: self-issued).
+    ///
+    /// This does not check the signature. So one without identifiers of the keys, that is signed with another
+    /// key of the same type and under the same name, looks like one that is self-signed.
     fn is_self_signed(&self) -> bool {
         self.issuer == self.subject
+            && self.signature.fits(self.key)
+            && self.names_itself() == Some(true)
+    }
+
+    /// Whether the authorityKeyIdentifier, if there is one, is for this certificate itself (RFC 5280, sections
+    /// 4.2.1.1 and 4.2.1.2). `None` if the extensions cannot be read.
+    fn names_itself(&self) -> Option<bool> {
+        let mut rest = Der(self.rest);
+        // issuerUniqueID and subjectUniqueID
+        rest.take_if(implicit(1));
+        rest.take_if(implicit(2));
+        if rest.0.is_empty() {
+            return Some(true);
+        }
+        let mut extensions = Der(Der(rest.take_if(context(3))?).take_if(SEQUENCE)?);
+        let (mut own, mut authority) = (None, None);
+        while !extensions.0.is_empty() {
+            let mut extension = Der(extensions.take_if(SEQUENCE)?);
+            let name = extension.take_if(OBJECT_IDENTIFIER)?;
+            extension.take_if(BOOLEAN);
+            let mut value = Der(extension.take_if(OCTET_STRING)?);
+            match *name {
+                [0x55, 0x1D, 14] => own = Some(value.take_if(OCTET_STRING)?),
+                [0x55, 0x1D, 35] => authority = Some(Der(value.take_if(SEQUENCE)?)),
+                _ => {}
+            }
+        }
+        let Some(mut authority) = authority else {
+            return Some(true);
+        };
+        // It has the identifier of the key, or the name and the number of the certificate, or both.
+        let key = authority.take_if(implicit(0));
+        authority.take_if(context(1));
+        let serial = authority.take_if(implicit(2));
+        let is_ours = key.is_none_or(|key| own == Some(key))
+            && serial.is_none_or(|serial| serial == self.serial);
+        authority.0.is_empty().then_some(is_ours)
     }
 }
 
-/// The algorithm of a signature (RFC 5758, section 3.2, RFC 4055, section 5, and RFC 8410, section 3)
+/// The algorithm of a signature (RFC 5758, section 3, RFC 4055, section 5, RFC 8410, section 3, and RFC 3279,
+/// section 2.2)
 fn signature(algorithm: &[u8]) -> Result<Signature, Unreadable> {
     let mut algorithm = Der(algorithm);
     let name = algorithm.take(OBJECT_IDENTIFIER, "name of the signature algorithm")?;
@@ -192,15 +287,18 @@ fn signature(algorithm: &[u8]) -> Result<Signature, Unreadable> {
         // From SHA-224
         [0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, hash @ 1..=4] => Signature::Ecdsa(hash + 2),
         [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 1, 1, last] => match last {
-            4 => Signature::RsaPkcs1(1),
+            4 => Signature::RsaPkcs1(MD5),
             5 => Signature::RsaPkcs1(SHA1),
             10 => Signature::RsaPss(pss_hash(algorithm)?),
             11..=13 => Signature::RsaPkcs1(last - 7),
-            14 => Signature::RsaPkcs1(3),
+            14 => Signature::RsaPkcs1(SHA224),
             _ => Signature::Unknown,
         },
         [0x2B, 0x65, 0x70] => Signature::Ed25519,
         [0x2B, 0x65, 0x71] => Signature::Ed448,
+        // With SHA-1, and with SHA-2
+        [0x2A, 0x86, 0x48, 0xCE, 0x38, 4, 3] => Signature::Dsa,
+        [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, 1..=4] => Signature::Dsa,
         _ => Signature::Unknown,
     })
 }
@@ -231,22 +329,24 @@ fn pss_hash(mut algorithm: Der<'_>) -> Result<u8, Unreadable> {
         SHA384 => 48,
         _ => 64,
     };
-    // With SHA-1 the server of DTLS 1.3 has to know it, whatever the rest is.
-    let is_right = hash == SHA1 || (mask, salt) == (hash, &[len]);
+    // The server of DTLS 1.3 has to know such a hash, whatever the rest is.
+    let is_right = is_deprecated(hash) || (mask, salt) == (hash, &[len]);
     Ok(if is_right { hash } else { 0 })
 }
 
-/// 0 for any other (RFC 4055, section 2.1).
+/// 0 for any other (RFC 4055, section 2.1, and RFC 3279, section 2.1).
 fn hash_of(algorithm: &[u8]) -> Result<u8, Unreadable> {
     let name = Der(algorithm).take(OBJECT_IDENTIFIER, "name of a hash")?;
     Ok(match *name {
         [0x2B, 0x0E, 3, 2, 0x1A] => SHA1,
+        [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 4] => SHA224,
         [0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, hash @ 1..=3] => hash + 3,
+        [0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 2, 5] => MD5,
         _ => 0,
     })
 }
 
-/// RFC 5480, section 2.1.1, and RFC 4055, section 1.2
+/// RFC 5480, section 2.1.1, RFC 4055, section 1.2, RFC 8410, section 3, and RFC 3279, section 2.3.2
 fn key(algorithm: &[u8]) -> Result<Key, Unreadable> {
     let mut algorithm = Der(algorithm);
     let name = algorithm.take(OBJECT_IDENTIFIER, "name of the key")?;
@@ -257,8 +357,11 @@ fn key(algorithm: &[u8]) -> Result<Key, Unreadable> {
             Some([0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7]) => Key::P256,
             Some([0x2B, 0x81, 4, 0, 0x22]) => Key::P384,
             Some([0x2B, 0x81, 4, 0, 0x23]) => Key::P521,
-            _ => Key::Other,
+            _ => Key::OtherCurve,
         },
+        [0x2B, 0x65, 0x70] => Key::Ed25519,
+        [0x2B, 0x65, 0x71] => Key::Ed448,
+        [0x2A, 0x86, 0x48, 0xCE, 0x38, 4, 1] => Key::Dsa,
         _ => Key::Other,
     })
 }
@@ -313,6 +416,9 @@ mod tests {
     const P256: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 3, 1, 7];
     const P384: &[u8] = &[0x2B, 0x81, 4, 0, 0x22];
     const P521: &[u8] = &[0x2B, 0x81, 4, 0, 0x23];
+    const DSA_KEY: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x38, 4, 1];
+    const DSA_WITH_SHA1: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x38, 4, 3];
+    const MD5_NAME: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 2, 5];
     const SHA1_NAME: &[u8] = &[0x2B, 0x0E, 3, 2, 0x1A];
 
     fn element(tag: u8, content: &[u8]) -> Vec<u8> {
@@ -335,6 +441,10 @@ mod tests {
 
     fn ecdsa_sha2(last: u8) -> Vec<u8> {
         name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 3, last])
+    }
+
+    fn dsa_sha2(last: u8) -> Vec<u8> {
+        name(&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 3, last])
     }
 
     fn sha2(last: u8) -> Vec<u8> {
@@ -363,6 +473,17 @@ mod tests {
 
     /// A certificate as RFC 5280, section 4.1, has it, with a signature that is none.
     fn certificate(issuer: &[u8], subject: &[u8], algorithm: &[u8], key: &[u8]) -> Vec<u8> {
+        certificate_with(&[], issuer, subject, algorithm, key)
+    }
+
+    /// The same with this behind its key. The serial number is 1.
+    fn certificate_with(
+        rest: &[u8],
+        issuer: &[u8],
+        subject: &[u8],
+        algorithm: &[u8],
+        key: &[u8],
+    ) -> Vec<u8> {
         let algorithm = element(SEQUENCE, algorithm);
         let key = [element(SEQUENCE, key), element(BIT_STRING, &[0; 65])].concat();
         let tbs = [
@@ -373,6 +494,7 @@ mod tests {
             element(SEQUENCE, b"validity"),
             element(SEQUENCE, subject),
             element(SEQUENCE, &key),
+            rest.to_vec(),
         ];
         let tbs = element(SEQUENCE, &tbs.concat());
         let signature = element(BIT_STRING, &[0; 72]);
@@ -394,13 +516,10 @@ mod tests {
         let own = |hash: u8, len| pss(Some(&sha2(hash)), Some(&sha2(hash)), Some(len));
         for (algorithm, expected) in [
             (name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 1]), &[0x0203][..]),
-            (ecdsa_sha2(1), &[0x0303]),
             (ecdsa_sha2(2), &[0x0403]),
             (ecdsa_sha2(3), &[0x0503]),
             (ecdsa_sha2(4), &[0x0603]),
-            (rsa(4), &[0x0101]),
             (rsa(5), &[0x0201]),
-            (rsa(14), &[0x0301]),
             (rsa(11), &[0x0401]),
             (rsa(12), &[0x0501]),
             (rsa(13), &[0x0601]),
@@ -416,15 +535,19 @@ mod tests {
             (pss(Some(&sha2(1)), Some(&sha2(1)), None), &[]),
             (pss(None, None, None), &[]),
             (pss(Some(&sha1), Some(&sha1), Some(20)), &[]),
-            // SHA-224, and names that nobody has
+            // Those that must not be negotiated: MD5, SHA-224 and DSA
+            (rsa(4), &[]),
+            (rsa(14), &[]),
+            (ecdsa_sha2(1), &[]),
             (pss(Some(&sha2(4)), Some(&sha2(4)), Some(28)), &[]),
+            (name(DSA_WITH_SHA1), &[]),
+            (dsa_sha2(2), &[]),
+            // Names that nobody has
             (ecdsa_sha2(5), &[]),
             (rsa(15), &[]),
             (name(&[1]), &[]),
         ] {
             assert_eq!(wanted(Rule::Dtls12, &algorithm, None), expected);
-            // SHA-224 has a value in DTLS 1.2 alone.
-            let expected = if expected == [0x0303] { &[] } else { expected };
             assert_eq!(wanted(Rule::Client13, &algorithm, None), expected);
         }
     }
@@ -459,29 +582,192 @@ mod tests {
         }
     }
 
-    /// RFC 8446, section 4.4.2.2: whatever else is unusual about it.
+    /// RFC 8446, sections 4.2.3 and 4.4.2.2: whatever else is unusual about it.
     #[test]
-    fn a_server_of_dtls_13_knows_each_signature_with_sha1() {
+    fn a_server_of_dtls_13_knows_each_signature_that_is_deprecated() {
         let sha1 = name(SHA1_NAME);
-        for (algorithm, has_sha1) in [
-            (name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 1]), true),
-            (rsa(5), true),
-            (pss(None, None, None), true),
-            (pss(None, Some(&sha2(1)), Some(32)), true),
-            (pss(Some(&sha1), None, None), true),
-            (pss(Some(&sha2(1)), Some(&sha2(1)), Some(32)), false),
-            (rsa(4), false),
-            (ecdsa_sha2(2), false),
-            (name(&[1]), false),
+        let md5 = name(MD5_NAME);
+        let dsa = name(DSA_KEY);
+        for (algorithm, is_deprecated, key) in [
+            (
+                name(&[0x2A, 0x86, 0x48, 0xCE, 0x3D, 4, 1]),
+                true,
+                &ec_key(P256),
+            ),
+            (rsa(5), true, &rsa(1)),
+            (pss(None, None, None), true, &rsa(1)),
+            (pss(None, Some(&sha2(1)), Some(32)), true, &rsa(10)),
+            (pss(Some(&sha1), None, None), true, &rsa(1)),
+            (rsa(4), true, &rsa(1)),
+            (rsa(14), true, &rsa(1)),
+            (ecdsa_sha2(1), true, &ec_key(P384)),
+            (pss(Some(&md5), Some(&md5), Some(16)), true, &rsa(1)),
+            (pss(Some(&sha2(4)), Some(&sha2(4)), Some(28)), true, &rsa(1)),
+            (name(DSA_WITH_SHA1), true, &dsa),
+            (dsa_sha2(2), true, &dsa),
+            (
+                pss(Some(&sha2(1)), Some(&sha2(1)), Some(32)),
+                false,
+                &rsa(1),
+            ),
+            (ecdsa_sha2(2), false, &ec_key(P256)),
+            (name(&[1]), false, &ec_key(P256)),
+        ] {
+            let der = certificate(b"issuer", b"subject", &algorithm, key);
+            let config = Config::default();
+            let refused = Err(CertificateError::ChainNotListedByPeer(0));
+            let expected = if is_deprecated { refused } else { Ok(()) };
+            assert_eq!(check(Rule::Server13, &der, &config, &[[4, 3]]), expected);
+            // Self-signed
+            let der = certificate(b"root", b"root", &algorithm, key);
+            assert_eq!(check(Rule::Server13, &der, &config, &[[4, 3]]), Ok(()));
+        }
+    }
+
+    /// RFC 8446, section 4.2.3: also if the peer lists them all the same.
+    #[test]
+    fn what_must_not_be_negotiated_fits_no_list() {
+        let config = Config::default();
+        let listed = [[1, 1], [3, 1], [3, 3], [2, 2], [4, 2]];
+        for algorithm in [
+            rsa(4),
+            rsa(14),
+            ecdsa_sha2(1),
+            name(DSA_WITH_SHA1),
+            dsa_sha2(2),
         ] {
             let der = certificate(b"issuer", b"subject", &algorithm, &ec_key(P256));
-            let config = Config::default();
-            let result = check(Rule::Server13, &der, &config, &[[4, 3]]);
-            let refused = Err(CertificateError::ChainNotListedByPeer(0));
-            assert_eq!(result, if has_sha1 { refused } else { Ok(()) });
-            // Self-signed
-            let der = certificate(b"root", b"root", &algorithm, &ec_key(P256));
-            assert_eq!(check(Rule::Server13, &der, &config, &[[4, 3]]), Ok(()));
+            for rule in [Rule::Dtls12, Rule::Client13, Rule::Server13] {
+                let result = check(rule, &der, &config, &listed);
+                assert_eq!(result, Err(CertificateError::ChainNotListedByPeer(0)));
+            }
+        }
+    }
+
+    fn extension(last: u8, value: &[u8]) -> Vec<u8> {
+        let value = element(OCTET_STRING, value);
+        element(SEQUENCE, &[name(&[0x55, 0x1D, last]), value].concat())
+    }
+
+    fn extensions(all: &[Vec<u8>]) -> Vec<u8> {
+        element(context(3), &element(SEQUENCE, &all.concat()))
+    }
+
+    /// RFC 5280, section 3.2: a self-issued certificate has one name twice, and a self-signed one is signed with
+    /// its own key too.
+    #[test]
+    fn a_self_signed_certificate_has_its_own_name_and_its_own_key() {
+        let is_self_signed = |der: &[u8]| Shown::read(der).expect("readable").is_self_signed();
+        let keys = [
+            (name(ECDSA_KEY), &[0][..]),
+            (ec_key(P256), &[0]),
+            (ec_key(P384), &[0]),
+            (ec_key(P521), &[0]),
+            (rsa(1), &[1, 2]),
+            (rsa(10), &[2]),
+            (name(&[0x2B, 0x65, 0x70]), &[3]),
+            (name(&[0x2B, 0x65, 0x71]), &[4]),
+            (name(DSA_KEY), &[5]),
+            (name(&[1]), &[]),
+        ];
+        let signatures = [
+            ecdsa_sha2(2),
+            rsa(11),
+            pss(Some(&sha2(1)), Some(&sha2(1)), Some(32)),
+            name(&[0x2B, 0x65, 0x70]),
+            name(&[0x2B, 0x65, 0x71]),
+            dsa_sha2(2),
+            name(&[1]),
+        ];
+        for (key, fitting) in &keys {
+            for (i, algorithm) in signatures.iter().enumerate() {
+                let own = certificate(b"root", b"root", algorithm, key);
+                assert_eq!(is_self_signed(&own), fitting.contains(&i), "{key:x?}, {i}");
+                let other = certificate(b"root", b"other", algorithm, key);
+                assert!(!is_self_signed(&other));
+            }
+        }
+    }
+
+    /// RFC 5280, section 4.2.1.1: authorityKeyIdentifier says which key has signed, by an identifier of the key,
+    /// or by the name and the number of its certificate.
+    #[test]
+    fn a_certificate_that_names_another_key_is_not_self_signed() {
+        let own = extension(14, &element(OCTET_STRING, b"own key"));
+        let authority = |parts: &[Vec<u8>]| extension(35, &element(SEQUENCE, &parts.concat()));
+        let by_key = |id: &[u8]| element(implicit(0), id);
+        let by_number = |number| {
+            [
+                element(context(1), b"root"),
+                element(implicit(2), &[number]),
+            ]
+        };
+        let [issuer, first] = by_number(1);
+        let [_, second] = by_number(2);
+        let critical = [
+            name(&[0x55, 0x1D, 19]),
+            element(BOOLEAN, &[0xFF]),
+            element(OCTET_STRING, &element(SEQUENCE, &[])),
+        ];
+        let critical = element(SEQUENCE, &critical.concat());
+        let unique = [element(implicit(1), &[0, 1]), element(implicit(2), &[0, 1])].concat();
+        for (rest, expected) in [
+            (vec![], true),
+            (unique.clone(), true),
+            (extensions(&[]), true),
+            (extensions(&[critical.clone(), own.clone()]), true),
+            (extensions(&[own.clone(), authority(&[])]), true),
+            (
+                extensions(&[own.clone(), authority(&[by_key(b"own key")])]),
+                true,
+            ),
+            (
+                extensions(&[authority(&[by_key(b"own key")]), own.clone()]),
+                true,
+            ),
+            (
+                extensions(&[own.clone(), authority(&[by_key(b"another")])]),
+                false,
+            ),
+            (
+                extensions(&[critical, own.clone(), authority(&[by_key(b"another")])]),
+                false,
+            ),
+            (
+                [
+                    unique,
+                    extensions(&[own.clone(), authority(&[by_key(b"another")])]),
+                ]
+                .concat(),
+                false,
+            ),
+            // It has no identifier of its own that could be the same.
+            (extensions(&[authority(&[by_key(b"own key")])]), false),
+            (
+                extensions(&[authority(&[issuer.clone(), first.clone()])]),
+                true,
+            ),
+            (
+                extensions(&[authority(&[issuer.clone(), second.clone()])]),
+                false,
+            ),
+            (
+                extensions(&[
+                    own.clone(),
+                    authority(&[by_key(b"own key"), issuer, second]),
+                ]),
+                false,
+            ),
+            // Those that cannot be read say nothing.
+            (vec![7], false),
+            (element(context(3), &[]), false),
+            (extensions(&[vec![7]]), false),
+            (extensions(&[own.clone(), extension(35, &[])]), false),
+            (extensions(&[own, authority(&[vec![7]])]), false),
+        ] {
+            let der = certificate_with(&rest, b"root", b"root", &ecdsa_sha2(2), &ec_key(P256));
+            let shown = Shown::read(&der).expect("readable");
+            assert_eq!(shown.is_self_signed(), expected, "{rest:x?}");
         }
     }
 
@@ -513,6 +799,8 @@ mod tests {
             subject: &long_name,
             signature: Signature::RsaPss(SHA256),
             key: Key::P256,
+            serial: &[1],
+            rest: &[],
         };
         assert_eq!(Shown::read(&der), Ok(expected));
         for len in 0..der.len() {

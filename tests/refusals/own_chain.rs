@@ -6,13 +6,13 @@ use std::time::Instant;
 
 use dtls::crypto::NamedGroup;
 use dtls::{CertificateError, Config, Dtls, DtlsCertificate, Error};
-use openssl::asn1::Asn1Time;
+use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time};
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private};
 use openssl::rsa::Rsa;
-use openssl::x509::{X509, X509Name, X509NameBuilder};
+use openssl::x509::{X509, X509Extension, X509Name, X509NameBuilder};
 
 use crate::peer::*;
 
@@ -30,6 +30,8 @@ type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
 struct Party {
     name: &'static str,
     key: PKey<Private>,
+    /// What its certificates have as the identifier of its key, if they have one.
+    key_id: Option<u8>,
 }
 
 impl Party {
@@ -37,13 +39,15 @@ impl Party {
         let group = EcGroup::from_curve_name(curve).expect("a curve");
         let key = EcKey::generate(&group).expect("make a key");
         let key = PKey::from_ec_key(key).expect("a private key");
-        Party { name, key }
+        let key_id = None;
+        Party { name, key, key_id }
     }
 
     fn with_rsa(name: &'static str) -> Self {
         let key = Rsa::generate(2048).expect("make a key");
         let key = PKey::from_rsa(key).expect("a private key");
-        Party { name, key }
+        let key_id = None;
+        Party { name, key, key_id }
     }
 
     fn name(&self) -> X509Name {
@@ -64,6 +68,17 @@ impl Party {
             builder.set_not_before(&from)?;
             builder.set_not_after(&until)?;
             builder.set_pubkey(&self.key)?;
+            // RFC 5280, sections 4.2.1.1 and 4.2.1.2
+            if let Some((own, authority)) = self.key_id.zip(issuer.key_id) {
+                for (id, value) in [
+                    ("2.5.29.14", &[4, 1, own][..]),
+                    ("2.5.29.35", &[0x30, 3, 0x80, 1, authority]),
+                ] {
+                    let id = Asn1Object::from_str(id)?;
+                    let value = Asn1OctetString::new_from_bytes(value)?;
+                    builder.append_extension(X509Extension::new_from_der(&id, false, &value)?)?;
+                }
+            }
             builder.sign(&issuer.key, digest)?;
             builder.build().to_der()
         };
@@ -167,7 +182,7 @@ fn cases() -> Vec<Case> {
     let listed = (&[P256, P384][..], None);
     case(with_issuer, listed, Ok(()), not_listed(0), Ok(()));
 
-    // A server of DTLS 1.3 holds back only what has SHA-1.
+    // A server of DTLS 1.3 holds back what has SHA-1.
     let one = || chain("SHA-1", &[us.by(&with_p256, sha1)]);
     let refused = || not_listed(0);
     case(one(), (&[P256], None), refused(), refused(), refused());
@@ -175,6 +190,46 @@ fn cases() -> Vec<Case> {
     case(one(), (&[P256], Some(&[SHA1])), Ok(()), Ok(()), Ok(()));
     let listed = (&[P256, SHA1][..], Some(&[P256][..]));
     case(one(), listed, refused(), refused(), refused());
+
+    // The next key of an authority, signed with the one before: the name is the same, and the key is not.
+    let mut next = Party::with_curve("authority", Nid::X9_62_PRIME256V1);
+    let rsa = Party::with_rsa("authority");
+    let mut same_type = Party::with_curve("authority", Nid::X9_62_PRIME256V1);
+    (next.key_id, same_type.key_id) = (Some(2), Some(1));
+    for (before, digest, is_sha1) in [
+        (&rsa, sha1, true),
+        (&rsa, sha256, false),
+        (&same_type, sha1, true),
+        (&same_type, sha384, false),
+    ] {
+        let two = [us.by(&next, sha256), next.by(before, digest)];
+        let server_of_13 = if is_sha1 { not_listed(1) } else { Ok(()) };
+        let two = chain("the next key of an authority", &two);
+        case(
+            two,
+            (&[P256], None),
+            not_listed(1),
+            not_listed(1),
+            server_of_13,
+        );
+    }
+    let two = [us.by(&next, sha256), next.by(&next, sha1)];
+    let two = chain("the root of its next key", &two);
+    case(two, (&[P256], None), not_listed(1), Ok(()), Ok(()));
+    let namesake = Party::with_rsa("us");
+    let one = chain("an authority with our name", &[us.by(&namesake, sha1)]);
+    case(one, (&[P256], None), refused(), refused(), refused());
+
+    // These must not be used, also if the peer lists them.
+    for (issuer, digest, listed) in [
+        (&with_rsa, MessageDigest::md5(), &[P256, 0x0101][..]),
+        (&with_rsa, MessageDigest::sha224(), &[P256, 0x0301]),
+        (&with_p256, MessageDigest::sha224(), &[P256, 0x0303]),
+    ] {
+        let one = chain("MD5 or SHA-224", &[us.by(issuer, digest)]);
+        case(one, (listed, None), refused(), refused(), refused());
+    }
+
     let between = with_p256.by(&with_p384, sha1);
     let two = chain("SHA-1 above", &[by_p256.clone(), between]);
     let refused = || not_listed(1);
@@ -363,8 +418,8 @@ fn a_server_ends_the_handshake_if_the_client_cannot_get_its_chain() {
     cases().iter().for_each(assert_server);
 }
 
-/// Nobody knows how such a certificate is signed. So it fits no list, and it is not known to have SHA-1, which
-/// is all that a server of DTLS 1.3 asks.
+/// Nobody knows how such a certificate is signed. So it fits no list, and it is not known to have SHA-1 or
+/// anything older, which is all that a server of DTLS 1.3 asks.
 #[test]
 fn a_chain_with_a_certificate_that_cannot_be_read_is_held_back() {
     let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);

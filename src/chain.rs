@@ -77,9 +77,9 @@ fn has_sha1(algorithm: &SignatureScheme) -> bool {
     matches!(algorithm.as_u16(), 0x0201 | 0x0203)
 }
 
-/// The pairs of DTLS 1.2 that must not be offered any more, as those with MD5, SHA-224 and DSA (RFC 8446,
+/// The pairs of DTLS 1.2 that must not be offered or negotiated any more, as those with MD5, SHA-224 and DSA (RFC 8446,
 /// section 4.2.3 and appendix B.3.1.3).
-fn is_obsolete(algorithm: &SignatureScheme) -> bool {
+pub fn is_obsolete(algorithm: &SignatureScheme) -> bool {
     let pair = algorithm.as_u16();
     pair < 0x0700 && !is_rsa_pkcs1(algorithm) && !matches!(pair, 0x0203 | 0x0403 | 0x0503 | 0x0603)
 }
