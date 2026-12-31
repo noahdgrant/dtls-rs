@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
 use dtls::{Config, Dtls, Error, Output, PskClient, PskResolver, SecurityError, SrtpProfile};
-use watched::{PRIVATE_KEY, RECORD_KEYS, forget, found, leave_out, note, noting, watch};
+use watched::{PRIVATE_KEY, RECORD_KEYS, forget, found, largest, leave_out, note, noting, watch};
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const HANDSHAKE: u8 = 22;
@@ -85,11 +85,6 @@ impl End {
         let config = Arc::new(config.build().expect("a config"));
         // What a configuration is checked with is no secret.
         forget();
-        if is_cbc(suite) {
-            // The library makes the cipher itself, and moves it into its box. What that leaves on the stack can
-            // come to the part of the session that its state does not use, and that depends on the build.
-            leave_out(RECORD_KEYS, size_of::<Dtls>());
-        }
         let mut end = End {
             dtls: call(is_watched, || {
                 Box::new(match is_psk {
@@ -106,6 +101,12 @@ impl End {
             has_srtp_keys: false,
         };
         call(is_watched, || end.dtls.set_active(is_client));
+        if is_watched && is_cbc(suite) {
+            // The library makes the cipher itself, and moves it into its box. What that leaves on the stack can
+            // come to the part of the session that its state does not use, and that depends on the build. The
+            // session is in the largest block that there is so far.
+            leave_out(RECORD_KEYS, largest());
+        }
         end.wait(now).expect("a start");
         end
     }

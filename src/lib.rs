@@ -339,6 +339,7 @@ extern crate alloc;
 #[macro_use]
 extern crate log;
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -451,14 +452,14 @@ pub struct Dtls {
     early_alerts: AlertQueue,
 }
 
-// A session has one of these, so a box for the largest would save next to nothing.
-#[allow(clippy::large_enum_variant)]
+/// Each in a box, so that a session takes no more than its own version and role need, and only the pointer
+/// moves when it turns into another one.
 enum Inner {
-    Client12(Client12),
-    Server12(Server12),
-    Client13(Client13),
-    Server13(Server13),
-    ClientPending(ClientPending),
+    Client12(Box<Client12>),
+    Server12(Box<Server12>),
+    Client13(Box<Client13>),
+    Server13(Box<Server13>),
+    ClientPending(Box<ClientPending>),
 }
 
 /// A version only counts with a cipher suite of it (RFC 8446, section 4.2.1).
@@ -657,7 +658,7 @@ impl Dtls {
         now: impl Into<Instant>,
     ) -> Self {
         let now = now.into();
-        let inner = Inner::Server12(Server12::new(config, certificate, now));
+        let inner = Inner::Server12(Box::new(Server12::new(config, certificate, now)));
         Self::with(inner)
     }
 
@@ -684,7 +685,7 @@ impl Dtls {
         now: impl Into<Instant>,
     ) -> Result<Self, Error> {
         let server = Server12::with_credentials(config, credentials, now.into())?;
-        Ok(Self::with(Inner::Server12(server)))
+        Ok(Self::with(Inner::Server12(Box::new(server))))
     }
 
     /// Create a new DTLS 1.2 PSK-only instance (no certificate).
@@ -704,7 +705,7 @@ impl Dtls {
             "Dtls::new_12_psk requires a PSK configuration; \
              set one via ConfigBuilder::with_psk_client or with_psk_server"
         );
-        let inner = Inner::Server12(Server12::new_psk(config, now));
+        let inner = Inner::Server12(Box::new(Server12::new_psk(config, now)));
         Self::with(inner)
     }
 
@@ -723,7 +724,7 @@ impl Dtls {
         now: impl Into<Instant>,
     ) -> Self {
         let now = now.into();
-        let inner = Inner::Server13(Server13::new(config, certificate, now));
+        let inner = Inner::Server13(Box::new(Server13::new(config, certificate, now)));
         Self::with(inner)
     }
 
@@ -763,9 +764,9 @@ impl Dtls {
     ) -> Self {
         let now = now.into();
         let inner = if is_dtls12_psk_only(config.as_ref()) {
-            Inner::Server12(Server12::new_psk(config, now))
+            Inner::Server12(Box::new(Server12::new_psk(config, now)))
         } else {
-            Inner::Server13(Server13::new_auto(config, certificate, now))
+            Inner::Server13(Box::new(Server13::new_auto(config, certificate, now)))
         };
         Self::with(inner)
     }
@@ -1033,9 +1034,9 @@ impl Dtls {
                 };
                 let begun = client.into_begun(hybrid);
                 if version == ProtocolVersion::DTLS1_3 {
-                    Inner::Client13(Client13::new_from_hybrid(begun))
+                    Inner::Client13(Box::new(Client13::new_from_hybrid(begun)))
                 } else {
-                    Inner::Client12(Client12::new_from_hybrid(begun))
+                    Inner::Client12(Box::new(Client12::new_from_hybrid(begun)))
                 }
             }
             other => other,
@@ -1079,7 +1080,7 @@ impl Dtls {
             if let Some(message_seq) = hello.verified {
                 server12.await_verified(message_seq);
             }
-            Inner::Server12(server12)
+            Inner::Server12(Box::new(server12))
         });
         result
     }
@@ -1219,26 +1220,26 @@ impl Dtls {
 impl Inner {
     fn into_other_role(self) -> Self {
         match self {
-            Inner::Client12(client) => Inner::Server12(client.into_server()),
-            Inner::Client13(client) => Inner::Server13(client.into_server()),
+            Inner::Client12(client) => Inner::Server12(Box::new(client.into_server())),
+            Inner::Client13(client) => Inner::Server13(Box::new(client.into_server())),
             Inner::ClientPending(_) => {
                 panic!("cannot switch auto-sense client back to server: version unknown");
             }
-            Inner::Server12(server) => Inner::Client12(server.into_client()),
+            Inner::Server12(server) => Inner::Client12(Box::new(server.into_client())),
             Inner::Server13(server) if server.is_auto_mode() => {
                 let (config, certificate, now, _, _) = server.into_parts();
                 if !has_dtls13(&config) {
                     let server = Server12::new(config, certificate, now);
-                    return Inner::Client12(server.into_client());
+                    return Inner::Client12(Box::new(server.into_client()));
                 }
                 if auto::dtls12_suites(&config).next().is_none() {
                     let server = Server13::new(config, certificate, now);
-                    return Inner::Client13(server.into_client());
+                    return Inner::Client13(Box::new(server.into_client()));
                 }
-                Inner::ClientPending(ClientPending::new(config, certificate, now))
+                Inner::ClientPending(Box::new(ClientPending::new(config, certificate, now)))
             }
             // Not auto mode, or already consumed — just convert
-            Inner::Server13(server) => Inner::Client13(server.into_client()),
+            Inner::Server13(server) => Inner::Client13(Box::new(server.into_client())),
         }
     }
 
@@ -1377,6 +1378,12 @@ mod test {
         fn resolve(&self, _identity: &[u8]) -> Option<Vec<u8>> {
             Some(b"0123456789abcdef".to_vec())
         }
+    }
+
+    /// Whatever the version and the role, only a pointer moves with it.
+    #[test]
+    fn a_session_is_in_a_box() {
+        assert!(size_of::<Inner>() <= 2 * size_of::<usize>());
     }
 
     fn new_instance() -> Dtls {
