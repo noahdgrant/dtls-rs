@@ -188,6 +188,13 @@ fn a_client_gets_through_with_more_than_one_verify_request() {
     interop::verify_requests::complete(new_peer);
 }
 
+/// It asks for its cookie with a HelloVerifyRequest.
+#[test]
+fn it_takes_the_first_hello_of_a_client_of_both_versions_in_fragments() {
+    interop::first_hello::completes(new_peer, Auth::Certificate, 1150, 1);
+    interop::first_hello::completes(new_peer, Auth::Certificate, 100, 3);
+}
+
 #[test]
 fn it_is_told_why_the_handshake_ends() {
     // MBEDTLS_ERR_SSL_FATAL_ALERT_MESSAGE

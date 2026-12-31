@@ -175,11 +175,11 @@ fn a_hello_that_is_too_long_for_a_datagram_goes_in_parts() {
     let in_messages = list(SignatureScheme::supported().into_iter().chain(rsa));
     assert_eq!(in_messages.len(), 2 + 2 * 5);
     let ours = SignatureScheme::supported();
-    for (new, is_auto, server) in [
-        (Dtls::new_12 as New, false, SERVERS[0]),
-        (Dtls::new_13, false, SERVERS[1]),
-        (Dtls::new_auto, true, SERVERS[0]),
-        (Dtls::new_auto, true, SERVERS[1]),
+    for (new, server) in [
+        (Dtls::new_12 as New, SERVERS[0]),
+        (Dtls::new_13, SERVERS[1]),
+        (Dtls::new_auto, SERVERS[0]),
+        (Dtls::new_auto, SERVERS[1]),
     ] {
         for has_cookie in [false, true] {
             let hellos_with = |mtu: usize, listed: &[SignatureScheme]| {
@@ -196,17 +196,14 @@ fn a_hello_that_is_too_long_for_a_datagram_goes_in_parts() {
             let long = hellos_with(mtu, &listed);
             assert_eq!(long.len(), 1 + usize::from(has_cookie));
             assert_eq!(long.len(), short.len());
-            for (i, ((hello, datagrams), (short, _))) in long.iter().zip(&short).enumerate() {
+            for ((hello, datagrams), (short, _)) in long.iter().zip(&short) {
                 // The header, the length and 16 values, and three more in the other list
                 assert_eq!(hello.len(), short.len() + 4 + 2 + 2 * 16 + 2 * 3);
                 assert_eq!(extension(hello, 13), Some(&in_messages[..]));
                 let in_chain = list(listed.iter().copied());
                 assert_eq!(extension(hello, 50), Some(&in_chain[..]));
-                // The first one for both versions is always in one datagram.
-                if !is_auto || i > 0 {
-                    let is_longer = RECORD_HEADER + MESSAGE_HEADER + hello.len() > mtu;
-                    assert_eq!(*datagrams, 1 + usize::from(is_longer));
-                }
+                let is_longer = RECORD_HEADER + MESSAGE_HEADER + hello.len() > mtu;
+                assert_eq!(*datagrams, 1 + usize::from(is_longer));
             }
         }
     }

@@ -7,7 +7,7 @@
 //! The first ClientHello has a classical share. With X25519MLKEM768 in the configuration it is in
 //! `supported_groups`, so a server can ask for it in a HelloRetryRequest. That says that the version is
 //! 1.3, so only a client of 1.3 has to send the larger share. Some embedded peers do not take a first
-//! ClientHello in fragments. See
+//! ClientHello in fragments, so it goes in one datagram if the MTU has room for it. See
 //! [Pion's interoperability notes](https://joturk.net/posts/dtls#why-tls-falls-apart-on-postcards).
 //!
 //! A server needs nothing of this: it is one of DTLS 1.3, which asks a client without that for the cookie
@@ -35,7 +35,7 @@ use crate::dtls13::message::SupportedGroupsExtension;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::{Extension, ExtensionType, ServerHello};
 use crate::failure;
-use crate::reassembly::{Fragment, Message, Reassembly, Seen};
+use crate::reassembly::{FRAGMENT_HEADER_LEN, Fragment, Message, Reassembly, Seen};
 use crate::records::{HEADER_LEN, first_plain, push_header, split_first};
 use crate::sync::Arc;
 use crate::timer::HandshakeTimers;
@@ -83,7 +83,7 @@ pub(crate) struct HybridClientHello {
 
     /// DTLS handshake fragment: msg_type(1) + length(3) + message_seq(2)
     ///     + fragment_offset(3) + fragment_length(3) + CH body.
-    ///     Goes in a record as it is, and both clients have it in their transcripts.
+    ///     Both clients have it in their transcripts, also if it goes in fragments.
     pub handshake_fragment: Buf,
 }
 
@@ -347,7 +347,10 @@ pub(crate) struct ClientPending {
     failure: Option<Error>,
     config: Arc<Config>,
     certificate: DtlsCertificate,
-    /// What is to be sent.
+    /// The first byte of the body of the ClientHello that has to go out, with all after it. `None` if all has
+    /// gone.
+    due: Option<usize>,
+    /// The datagram that goes next.
     packet: Option<Buf>,
     /// The number of the next record. Each repeat of the ClientHello has one of its own (RFC 9147, section
     /// 4.2).
@@ -399,6 +402,7 @@ impl ClientPending {
             failure,
             config,
             certificate,
+            due: None,
             packet: None,
             next_number: 0,
             handshakes,
@@ -412,12 +416,35 @@ impl ClientPending {
         client
     }
 
-    /// The timer of the last one only runs once that has gone, so this does not replace it.
+    /// The timer of the last one only runs once that has gone, or its first fragment. What is left of it then
+    /// does not go, as this one has all.
     fn send_hello(&mut self) {
+        self.due = Some(0);
+        self.cut_hello();
+    }
+
+    /// Make the next datagram with what is due of the ClientHello. It has all if that fits, and a fragment if
+    /// not (RFC 6347, section 4.2.3, and RFC 9147, section 5.5).
+    fn cut_hello(&mut self) {
         let Some(hybrid) = &self.hybrid else { return };
+        let Some(offset) = self.due.take() else {
+            return;
+        };
+        let body = &hybrid.handshake_fragment[FRAGMENT_HEADER_LEN..];
+        // No `Config` has an MTU without room for some of it.
+        let room = self.config.mtu() - HEADER_LEN - FRAGMENT_HEADER_LEN;
+        let end = body.len().min(offset + room);
+        let fragment = Fragment {
+            kind: MessageType::ClientHello.as_u8(),
+            seq: 0,
+            total: body.len(),
+            offset,
+            bytes: &body[offset..end],
+        };
+        let content = [&fragment.header()[..], fragment.bytes];
         let number = take_number(&mut self.next_number);
-        let hello = &hybrid.handshake_fragment;
-        self.packet = Some(plain_record(ContentType::Handshake, number, hello));
+        self.packet = Some(plain_record(ContentType::Handshake, number, &content));
+        self.due = (end < body.len()).then_some(end);
     }
 
     /// Take a datagram, until the server has told its version. Alerts go to `alerts`, but not those in what
@@ -543,7 +570,7 @@ impl ClientPending {
         if let Some(description) = failure::alert(&error, ProtocolVersion::DTLS1_3) {
             let number = take_number(&mut self.next_number);
             let fatal = [2, description];
-            self.packet = Some(plain_record(ContentType::Alert, number, &fatal));
+            self.packet = Some(plain_record(ContentType::Alert, number, &[&fatal]));
         }
         error
     }
@@ -587,6 +614,7 @@ impl ClientPending {
         if !self.has_ended {
             self.timers.start_handshake(self.last_now);
             self.timers.flight_sent(self.last_now);
+            self.cut_hello();
         }
         Output::Packet(&buf[..len])
     }
@@ -626,7 +654,7 @@ impl ClientPending {
             next_number,
             ..
         } = self;
-        // A repeat of the ClientHello that has not gone is as one that the network lost.
+        // A repeat of the ClientHello that has not gone, or a part of one, is as if the network lost it.
         timers.start_handshake(last_now);
         timers.flight_sent(last_now);
         Begun {
@@ -651,12 +679,16 @@ fn take_number(next_number: &mut u64) -> Sequence {
     }
 }
 
-fn plain_record(kind: ContentType, number: Sequence, content: &[u8]) -> Buf {
+/// The content is in pieces, which follow each other.
+fn plain_record(kind: ContentType, number: Sequence, content: &[&[u8]]) -> Buf {
+    let len = content.iter().map(|piece| piece.len()).sum();
     let mut record = Buf::new();
-    record.reserve_exact(HEADER_LEN + content.len());
+    record.reserve_exact(HEADER_LEN + len);
     let version = ProtocolVersion::DTLS1_2;
-    push_header(kind, version, number, content.len(), &mut record);
-    record.extend_from_slice(content);
+    push_header(kind, version, number, len, &mut record);
+    for piece in content {
+        record.extend_from_slice(piece);
+    }
     record
 }
 
