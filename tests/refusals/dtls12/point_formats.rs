@@ -110,6 +110,34 @@ fn a_client_sends_its_groups_and_point_formats_only_with_a_curve() {
     }
 }
 
+/// RFC 8422, section 5.1.1: what it likes best comes first.
+#[test]
+fn a_client_lists_its_groups_in_the_order_of_its_config() {
+    const P256: NamedGroup = NamedGroup::Secp256r1;
+    const P384: NamedGroup = NamedGroup::Secp384r1;
+    const X25519: NamedGroup = NamedGroup::X25519;
+
+    for groups in [
+        &[X25519, P256, P384][..],
+        &[P384, P256, X25519],
+        &[P256, X25519],
+        &[P256],
+    ] {
+        let numbers = groups.iter().flat_map(|group| group.as_u16().to_be_bytes());
+        let expected = with_len::<2>(&numbers.collect::<Vec<_>>());
+        for new in [Dtls::new_12, Dtls::new_auto] {
+            let now = Instant::now();
+            let config = Arc::new(config().kx_groups(groups).build().expect("config"));
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            let subject = Subject::new(new(config, certificate, now), true, now);
+            let mut session = Session::accept(honest(), subject);
+            let listed = session.extension_of_hello(SUPPORTED_GROUPS);
+            assert_eq!(listed.as_ref(), Some(&expected));
+            assert_connected(&mut session);
+        }
+    }
+}
+
 /// RFC 8422, section 5.2: the server's list has the uncompressed format.
 #[test]
 fn a_client_refuses_a_server_that_takes_no_uncompressed_points() {
