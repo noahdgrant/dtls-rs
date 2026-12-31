@@ -436,6 +436,30 @@ code = 'self.handshake == Timeout::Unarmed'
 broken = 'self.handshake != Timeout::Disabled'
 
 [[check]]
+name = "12-client-sends-early"
+what = "A client sends no data before the Finished of the server"
+rfc = "RFC 6347, section 4.1"
+tests = ["dtls12::data::no_data_goes_before_the_handshake_is_complete"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!matches!(self.state, State::Open(_))'
+broken = '!matches!(self.state, State::Open(_) | State::AwaitFinished(_))'
+after = "return Err(Error::RecordTooLarge);"
+
+[[check]]
+name = "12-server-sends-early"
+what = "A server sends no data before the Finished of the client"
+rfc = "RFC 6347, section 4.1"
+tests = ["dtls12::data::no_data_goes_before_the_handshake_is_complete"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!matches!(self.state, State::Open(_))'
+broken = '!matches!(self.state, State::Open(_) | State::AwaitFinished(_))'
+after = "return Err(Error::RecordTooLarge);"
+
+[[check]]
 name = "12-client-suite"
 what = "The client refuses a cipher suite that it did not offer"
 rfc = "RFC 5246, section 7.4.1.3"

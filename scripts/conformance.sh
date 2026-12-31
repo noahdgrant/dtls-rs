@@ -6,8 +6,8 @@
 #   scripts/conformance.sh "RFC 6347, section 4.2"      those of a section, with the ones below it
 #   scripts/conformance.sh "RFC 6347, section 4.2.1-3"  those of one rule
 #
-# The tests against OpenSSL, wolfSSL and mbedTLS run only with --interop. Without it the output says
-# which rules they are left out of. Fails when a test fails, or when one that a page names did not run.
+# The files of tests against OpenSSL, wolfSSL and mbedTLS run only with --interop. Without it the output
+# says which rules they are left out of. Fails when a test fails, or when one that a page names did not run.
 # --check runs nothing, and checks the pages themselves.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -60,20 +60,21 @@ functions='
     return found
   }'
 
-# What the sources have: whether it is a test, an "interop" test against another library or something
-# else, and its name with its modules. The pages name fields and functions too.
+# What the sources have: whether it is a test, one that is ignored or something else, its name with its
+# modules, and whether it is an "interop" test against another library. The pages name fields and functions too.
 sources() {
   find src tests -name '*.rs' -not -path '*/target/*' -exec awk "$functions"'
     function found(kind, name) {
       print kind "\t" modules_of(FILENAME) "::" name "\t" (FILENAME ~ /(interop_|ossl|wolfssl|dtls13\/(interop|openssl))[^\/]*$/)
     }
-    FNR == 1 { is_test = 0 }
+    FNR == 1 { is_test = is_ignored = 0 }
     /^[ \t]*#\[test\]/ { is_test = 1 }
+    /^[ \t]*#\[ignore/ { is_ignored = 1 }
     match($0, /^[ \t]*(pub(\([a-z]+\))? )?((async|const) )*fn [a-z0-9_]+/) {
       name = substr($0, RSTART, RLENGTH)
       sub(/.* /, "", name)
-      found(is_test ? "test" : "other", name)
-      is_test = 0
+      found(!is_test ? "other" : is_ignored ? "ignored" : "test", name)
+      is_test = is_ignored = 0
     }
     match($0, /^[ \t]*pub [a-z0-9_]+: /) {
       name = substr($0, RSTART, RLENGTH - 2)
@@ -101,7 +102,9 @@ resolve() {
     NR == FNR {
       n = names_of($2, names)
       for (i = 1; i <= n; i++) {
-        if ($1 == "test") { count[names[i]]++; is_interop[names[i]] = $3 } else other[names[i]] = 1
+        if ($1 == "test") { count[names[i]]++; is_interop[names[i]] = $3 }
+        else if ($1 == "ignored") ignored[names[i]] = 1
+        else other[names[i]] = 1
         delete names[i]
       }
       next
@@ -114,6 +117,7 @@ resolve() {
         seen[name] = 1
         if (count[name] == 1) print name "\t" is_interop[name]
         else if (count[name] > 1) wrong($1 " has the name of more than one test: " name)
+        else if (name in ignored) wrong($1 " names a test that is ignored: " name)
         else if (!(name in other)) wrong($1 " names what is not there: " name)
       }
     }

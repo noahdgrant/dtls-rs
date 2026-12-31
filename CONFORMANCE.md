@@ -8,7 +8,7 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [RFC 6347](conformance/rfc6347.md) | 67 | 44 | 14 | 4 | 5 | 1 |
+| [RFC 6347](conformance/rfc6347.md) | 68 | 43 | 16 | 4 | 5 | 1 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
@@ -18,8 +18,8 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 - A rule has the number of its section, and then its own in that section: `scripts/conformance.sh "RFC 6347, section 4.2"` runs the tests of a section with those below it, and `scripts/conformance.sh "RFC 6347, section 4.2.1-3"` those of one rule.
 - "For" is who has to follow it, a client, a server or both. "Both" with a yes means that both do.
 - **Yes**: the code follows it. **Partly**: it does so but for what the last column names. **No**: it does not. **Does not apply**: it is about something that we do not do, and need not. The last column says what.
-- The last column has the names of tests, and not all that there are. "No test" is what we have and no test shows. `grep -rn "fn <name>" src tests` finds one. When several tests have the same name, modules are in front of it, as in `dtls12::a_record_is_taken_once` in `tests/refusals/dtls12.rs`. `scripts/check.sh` fails when one of them is not there.
-- Most tests run against our own client or server, or a peer in `tests/peer` that is made for them. Those in files with the name of another library, such as `tests/interop_openssl.rs`, run against that. `scripts/conformance.sh` leaves them out, and says so, unless it has `--interop`.
+- The last column has the names of tests, and not all that there are. "No test" is what we have and no test shows. `grep -rn "fn <name>" src tests` finds one. When several tests have the same name, modules are in front of it, as in `dtls12::a_record_is_taken_once` in `tests/refusals/dtls12.rs`. `scripts/check.sh` fails when one of them is not there, or is ignored.
+- Most tests run against our own client or server, or a peer in `tests/peer` that is made for them. Those in files with the name of another library, such as `tests/interop_openssl.rs`, run against that. `scripts/conformance.sh` leaves them out, and says so, unless it has `--interop`. A few in other files use OpenSSL too, such as `pre_shared_keys_work_with_openssl`, and always run.
 
 ## Which build this is about
 
