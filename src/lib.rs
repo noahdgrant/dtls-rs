@@ -602,7 +602,8 @@ impl Dtls {
     /// # Panics
     ///
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
-    /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
+    /// must not sign the handshake then (RFC 5280, section 4.2.1.3). Also if the point of its key is compressed, as
+    /// DTLS 1.2 has only uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
     pub fn new_12(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -629,8 +630,8 @@ impl Dtls {
     /// [`Output::Timeout`].
     ///
     /// Fails if a private key cannot be read, if a raw public key is not one or not that of its
-    /// private key, if the certificate has a key usage without digitalSignature, and if there is no key and no
-    /// certificate.
+    /// private key, if the certificate has a key usage without digitalSignature, if the point of a public key is
+    /// compressed (RFC 8422, sections 5.1.2 and 5.6), and if there is no key and no certificate.
     pub fn new_12_with_credentials(
         config: Arc<Config>,
         credentials: Credentials,
@@ -718,7 +719,8 @@ impl Dtls {
     /// # Panics
     ///
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
-    /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
+    /// must not sign the handshake then (RFC 5280, section 4.2.1.3). Also if the point of its key is compressed, as
+    /// DTLS 1.2 has only uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
     pub fn new_auto(
         config: Arc<Config>,
         certificate: DtlsCertificate,

@@ -26,7 +26,7 @@ use openssl::derive::Deriver;
 use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
 use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
-use openssl::pkey::{PKey, Private};
+use openssl::pkey::{PKey, Private, Public};
 use openssl::sign::{Signer, Verifier};
 use openssl::x509::{X509, X509NameBuilder};
 
@@ -401,6 +401,7 @@ pub fn damage(bytes: &mut Vec<u8>) {
 pub struct Identity {
     pub certificate: Vec<u8>,
     pub private_key: Vec<u8>,
+    public_key: Vec<u8>,
 }
 
 impl Identity {
@@ -415,13 +416,27 @@ impl Identity {
     }
 
     pub fn with_curve(curve: Nid) -> Self {
+        Identity::with_format(curve, false)
+    }
+
+    /// Its public key can be a compressed point.
+    pub fn with_format(curve: Nid, is_compressed: bool) -> Self {
         let group = EcGroup::from_curve_name(curve).expect("a curve");
         let key = EcKey::generate(&group).expect("make a key");
+        let mut public_key = key.public_key_to_der().expect("DER");
+        if is_compressed {
+            let mut context = BigNumContext::new().expect("context");
+            let form = PointConversionForm::COMPRESSED;
+            let point = key.public_key().to_bytes(&group, form, &mut context);
+            public_key = with_point(&public_key, &point.expect("a point"));
+        }
         let key = PKey::from_ec_key(key).expect("a private key");
-        let certificate = certificate(&key).expect("make a certificate");
+        let shown = PKey::public_key_from_der(&public_key).expect("a public key");
+        let certificate = certificate(&key, &shown).expect("make a certificate");
         Identity {
             certificate: certificate.to_der().expect("DER"),
             private_key: key.private_key_to_pkcs8().expect("PKCS #8"),
+            public_key,
         }
     }
 
@@ -431,7 +446,7 @@ impl Identity {
 
     /// Its raw public key: a SubjectPublicKeyInfo in DER.
     pub fn public_key(&self) -> Vec<u8> {
-        self.key().public_key_to_der().expect("DER")
+        self.public_key.clone()
     }
 
     pub fn scheme(&self) -> u16 {
@@ -448,8 +463,25 @@ impl Identity {
     }
 }
 
+/// A SubjectPublicKeyInfo with this in the place of its point, which is what comes last. All of it stays below the
+/// 128 bytes from which on a length takes more than one.
+fn with_point(public_key: &[u8], point: &[u8]) -> Vec<u8> {
+    let algorithm = &public_key[2..][..2 + usize::from(public_key[3])];
+    // The number of bits that do not count comes before the point.
+    let bits = [&[3, 1 + point.len() as u8, 0], point].concat();
+    [
+        &[0x30, (algorithm.len() + bits.len()) as u8],
+        algorithm,
+        &bits,
+    ]
+    .concat()
+}
+
 /// One that the key signs itself.
-fn certificate(key: &PKey<Private>) -> Result<X509, openssl::error::ErrorStack> {
+fn certificate(
+    key: &PKey<Private>,
+    shown: &PKey<Public>,
+) -> Result<X509, openssl::error::ErrorStack> {
     let mut name = X509NameBuilder::new()?;
     name.append_entry_by_nid(Nid::COMMONNAME, "peer")?;
     let name = name.build();
@@ -460,7 +492,7 @@ fn certificate(key: &PKey<Private>) -> Result<X509, openssl::error::ErrorStack> 
     let (from, until) = (Asn1Time::days_from_now(0)?, Asn1Time::days_from_now(1)?);
     builder.set_not_before(&from)?;
     builder.set_not_after(&until)?;
-    builder.set_pubkey(key)?;
+    builder.set_pubkey(shown)?;
     builder.sign(key, MessageDigest::sha256())?;
     Ok(builder.build())
 }

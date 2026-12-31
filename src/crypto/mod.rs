@@ -67,7 +67,6 @@ impl Deref for Nonce {
 
 /// Whether a point of a NIST curve has the only form that a key exchange has (RFC 8422, sections 5.1.2 and 5.4.1,
 /// and RFC 8446, section 4.2.8.2).
-#[cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
-fn is_uncompressed(point: &[u8]) -> bool {
+pub(crate) fn is_uncompressed(point: &[u8]) -> bool {
     point.first() == Some(&4)
 }

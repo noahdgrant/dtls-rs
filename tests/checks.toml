@@ -10527,3 +10527,69 @@ file = "src/auto.rs"
 after = 'if advertised_hybrid {'
 code = 'Dtls12SupportedGroups { groups }'
 broken = '{ let mut groups: crate::types::NamedGroupVec = groups; groups.reverse(); Dtls12SupportedGroups { groups } }'
+
+[[check]]
+name = "12-peer-point-format"
+what = "A peer shows a key that is a compressed point"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::certificate_events::neither_side_takes_a_compressed_point_as_the_key_of_the_peer"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+code = 'own_chain::check_format_of_peer(peer, is_raw)'
+broken = 'Ok(())'
+
+[[check]]
+name = "12-peer-point-format/certificate"
+what = "The same for a certificate only"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::certificate_events::neither_side_takes_a_compressed_point_as_the_key_of_the_peer"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+code = 'own_chain::check_format_of_peer(peer, is_raw)'
+broken = 'match is_raw { true => own_chain::check_format_of_peer(peer, is_raw), false => Ok(()) }'
+
+[[check]]
+name = "12-peer-point-format/raw-public-key"
+what = "The same for a raw public key only"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::certificate_events::neither_side_takes_a_compressed_point_as_the_key_of_the_peer"]
+
+[[check.places]]
+file = "src/dtls12/context.rs"
+code = 'own_chain::check_format_of_peer(peer, is_raw)'
+broken = 'match is_raw { false => own_chain::check_format_of_peer(peer, is_raw), true => Ok(()) }'
+
+[[check]]
+name = "12-own-point-format"
+what = "We show a key that is a compressed point"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is_refused_at_once"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'own_chain::check_format(&identity.shown, is_raw)'
+broken = 'Ok::<(), CertificateError>(())'
+
+[[check]]
+name = "12-own-point-format/certificate"
+what = "The same without credentials"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is_refused_at_once"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'own_chain::check_format(&certificate.certificate, false)'
+broken = 'Ok::<(), CertificateError>(())'
+
+[[check]]
+name = "12-own-point-format/both-versions"
+what = "The same for an endpoint of both versions"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is_refused_at_once"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'crate::own_chain::check_format(&certificate.certificate, false)'
+broken = 'Ok::<(), crate::CertificateError>(())'

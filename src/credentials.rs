@@ -165,7 +165,7 @@ impl Credentials {
     /// [`DtlsCertificate`]. This replaces one that was set before.
     ///
     /// [`Dtls::new_12_with_credentials`](crate::Dtls::new_12_with_credentials) fails if the public
-    /// key is not one, or not that of the private key.
+    /// key is not one, not that of the private key, or a compressed point.
     pub fn with_raw_public_key(self, public_key: Vec<u8>, private_key: Vec<u8>) -> Self {
         self.with_identity(Identity {
             certificate_type: CertificateType::RawPublicKey,

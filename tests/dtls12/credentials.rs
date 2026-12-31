@@ -886,7 +886,8 @@ fn a_raw_public_key_has_to_belong_to_its_private_key() {
         assert_eq!(new(public_key, &own.private_key), not_a_key);
     }
 
-    // The same key with a compressed point (RFC 5480, section 2.2) is the same key.
+    // The same key with a compressed point is the same key (RFC 5480, section 2.2), but not one that DTLS 1.2 can
+    // show (RFC 8422, section 5.1.2).
     let x = &own.public_key[27..59];
     let compressed = |sign| {
         let mut key = own.public_key[..26].to_vec();
@@ -897,7 +898,8 @@ fn a_raw_public_key_has_to_belong_to_its_private_key() {
         key
     };
     let sign = 2 + (own.public_key[90] & 1);
-    assert_eq!(new(&compressed(sign), &own.private_key), None);
+    let is_compressed = Some(CertificateError::CompressedPublicKey.into());
+    assert_eq!(new(&compressed(sign), &own.private_key), is_compressed);
     assert_eq!(new(&compressed(sign ^ 1), &own.private_key), mismatch);
 }
 
