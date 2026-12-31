@@ -287,7 +287,7 @@ impl Config {
         self.rng_seed
     }
 
-    /// After how many records at most a DTLS 1.3 session begins to change its keys.
+    /// After how many records of ours at most a session needs new keys.
     ///
     /// See [`ConfigBuilder::aead_encryption_limit`].
     #[inline(always)]
@@ -769,9 +769,25 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set after how many records at most a DTLS 1.3 session begins to change its keys.
+    /// Set after how many records of ours at most a session needs new keys. This is for both versions.
     ///
-    /// It sends a KeyUpdate at a random point in the last quarter before that, and asks the peer for one.
+    /// Defaults to 2^23 (8,388,608).
+    ///
+    /// # DTLS 1.2
+    ///
+    /// A session has one key for all that it sends. After this many records
+    /// [`poll_output`](crate::Dtls::poll_output) returns
+    /// [`NewHandshakeDue`](crate::Output::NewHandshakeDue), once. The session goes on, and it is for the
+    /// application to make a new one and then close the old one. Only what this side sends counts.
+    ///
+    /// The suite can make it fewer: 23,726,566 records with AES-GCM (RFC 9325, section 4.4), and 2^23
+    /// with AES-CCM, which is the number for DTLS 1.3 (RFC 9147, appendix B). No RFC has a number for
+    /// ChaCha20-Poly1305 or CBC, so only this setting counts for them.
+    ///
+    /// # DTLS 1.3
+    ///
+    /// The session sends a KeyUpdate at a random point in the last quarter before that, and asks the peer
+    /// for one.
     /// Until the peer has acknowledged it, the session goes on with the old keys, but not for long: without
     /// an ACK, [`handle_timeout`](crate::Dtls::handle_timeout) returns
     /// [`Timeout`](crate::Error::Timeout) once [`flight_retries`](Self::flight_retries) are used up. That
@@ -782,7 +798,7 @@ impl ConfigBuilder {
     /// ends: the peer gets the alert `internal_error`, and the call that needed another record returns
     /// [`EncryptionLimit`](crate::SecurityError::EncryptionLimit).
     ///
-    /// Defaults to 2^23 (8,388,608). More than half of that limit counts as half of it, and 1 counts as 2.
+    /// More than half of that limit counts as half of it, and 1 counts as 2.
     pub fn aead_encryption_limit(mut self, limit: u64) -> Self {
         self.aead_encryption_limit = limit;
         self

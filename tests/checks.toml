@@ -9204,6 +9204,98 @@ file = "src/crypto/cbc.rs"
 code = 'self.outer.zeroize();'
 broken = '{}'
 
+[[check]]
+name = "12-new-handshake"
+what = "A new handshake is due once as many records as the limit have gone"
+rfc = "RFC 9325, section 4.4"
+tests = ["refusals::dtls12::new_handshake::a_new_handshake_is_due_once_when_as_many_records_as_the_setting_says_have_gone"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.records.sent(1) >= self.most_to_send()'
+broken = 'false'
+
+[[check]]
+name = "12-new-handshake/one-late"
+what = "Not only with the record after it"
+rfc = "RFC 9325, section 4.4"
+tests = ["refusals::dtls12::new_handshake::a_new_handshake_is_due_once_when_as_many_records_as_the_setting_says_have_gone"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.records.sent(1) >= self.most_to_send()'
+broken = 'self.records.sent(1) > self.most_to_send()'
+
+[[check]]
+name = "12-new-handshake-once"
+what = "The application hears it once"
+rfc = "RFC 9325, section 4.4"
+tests = ["refusals::dtls12::new_handshake::a_new_handshake_is_due_once_when_as_many_records_as_the_setting_says_have_gone"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.new_handshake_reported = true'
+broken = 'self.new_handshake_reported = false'
+
+[[check]]
+name = "12-new-handshake-after-the-first"
+what = "It is due only once the first handshake is over"
+rfc = "RFC 9325, section 4.4"
+tests = ["refusals::dtls12::new_handshake::a_new_handshake_is_due_only_after_the_first_one"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn is_new_handshake_due(&self) -> bool {'
+code = 'self.release_app_data'
+broken = 'true'
+
+[[check]]
+name = "12-new-handshake-closed"
+what = "It is not due in a session that we have closed"
+rfc = "RFC 9325, section 4.4"
+tests = ["refusals::dtls12::new_handshake::no_new_handshake_is_due_once_the_session_is_closed"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn is_new_handshake_due(&self) -> bool {'
+code = '!self.has_closed'
+broken = 'true'
+
+[[check]]
+name = "12-new-handshake-with-gcm"
+what = "The limit of the suites with GCM"
+rfc = "RFC 9325, section 4.4"
+tests = ["lib::dtls12::engine::tests::a_new_handshake_is_due_at_the_limit_of_the_suite_or_the_lower_setting"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn encryption_limit(suite: Dtls12CipherSuite) -> u64 {'
+code = '23_726_566'
+broken = 'u64::MAX'
+
+[[check]]
+name = "12-new-handshake-with-ccm"
+what = "The limit of the suites with CCM"
+rfc = "RFC 9147, appendices B.1 and B.3"
+tests = ["lib::dtls12::engine::tests::a_new_handshake_is_due_at_the_limit_of_the_suite_or_the_lower_setting"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn encryption_limit(suite: Dtls12CipherSuite) -> u64 {'
+code = '1 << 23'
+broken = '23_726_566'
+
+[[check]]
+name = "12-new-handshake-setting"
+what = "A lower setting counts instead"
+rfc = "RFC 9325, section 4.4"
+tests = ["lib::dtls12::engine::tests::a_new_handshake_is_due_at_the_limit_of_the_suite_or_the_lower_setting"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.config.aead_encryption_limit().min(limit)'
+broken = 'limit'
+
 # What we show of our own certificates
 
 [[check]]
