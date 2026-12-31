@@ -94,9 +94,9 @@ fn it_goes_in_fragments_only_if_it_does_not_fit() {
 fn it_is_no_longer_than_the_docs_say() {
     let long = [&["a"; 60].concat()[..]; 4].join(".");
     let names = [
-        (None, 184),
-        (Some("server.example.org"), 211),
-        (Some(&long[..]), 436),
+        (None, 171),
+        (Some("server.example.org"), 198),
+        (Some(&long[..]), 423),
     ];
     for (name, most) in names {
         let config = Config::builder();

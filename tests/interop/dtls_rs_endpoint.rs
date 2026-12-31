@@ -70,9 +70,12 @@ impl DtlsRs {
         Self::with(Config::builder(), setup)
     }
 
-    /// A client that offers both versions, though the server has the one of `setup`.
+    /// A client that offers both versions, though the server has the one of `setup`. It asks for SRTP too, which
+    /// makes its hello longer.
     pub fn of_both_versions(setup: &Setup) -> Self {
-        let config = Config::builder().flight_retries(12);
+        let config = Config::builder()
+            .flight_retries(12)
+            .srtp_profiles(dtls::SrtpProfile::ALL);
         Self::with_constructor(config, setup, Some(Dtls::new_auto))
     }
 

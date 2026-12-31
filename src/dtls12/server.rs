@@ -759,7 +759,7 @@ impl AwaitHello {
         // Select a shared SRTP profile in the server's configured or default order.
         let mut srtp_profile: Option<SrtpProfile> = None;
         if let Some(profiles) = client_srtp_profiles {
-            for &preferred in server.engine.config().effective_srtp_profiles() {
+            for &preferred in server.engine.config().srtp_profiles() {
                 if profiles.iter().any(|pid| preferred == (*pid).into()) {
                     srtp_profile = Some(preferred);
                     break;

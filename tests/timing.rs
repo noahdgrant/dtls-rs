@@ -211,6 +211,7 @@ fn rejected_extensions_and_corrected_hello_share_original_deadline() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)
@@ -324,6 +325,7 @@ fn handshake_completes_after_rejected_client_hello() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)
@@ -373,6 +375,7 @@ fn rejected_later_fragments_keep_first_reception_deadline() {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1])
             .dangerously_set_rng_seed(42)
             .use_server_cookie(false)

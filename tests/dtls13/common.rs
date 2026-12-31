@@ -105,10 +105,11 @@ pub fn complete_dtls13_handshake(
     panic!("DTLS 1.3 handshake did not complete within iteration limit");
 }
 
-/// Create a DTLS 1.3 config with default settings.
+/// Create a DTLS 1.3 config with default settings, that also asks for SRTP.
 pub fn dtls13_config() -> Arc<Config> {
     Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .build()
             .expect("Failed to build DTLS 1.3 config"),
     )
@@ -118,6 +119,7 @@ pub fn dtls13_config() -> Arc<Config> {
 pub fn dtls13_config_with_mtu(mtu: usize) -> Arc<Config> {
     Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .mtu(mtu)
             .kx_groups(&[
                 NamedGroup::X25519,

@@ -379,6 +379,7 @@ fn a_hello_of_dtls_12_has_room_for_every_extension() {
         Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
     ];
     let config = config(Some(&CHAIN)).dtls12_cipher_suites(&suites);
+    let config = config.srtp_profiles(dtls::SrtpProfile::ALL);
     let config = config.with_server_name("server.example").build();
     let credentials = Credentials::new(Arc::new(TrustAll(None)))
         .with_certificate(generate_self_signed_certificate().expect("certificate"))

@@ -38,7 +38,12 @@ fn exchange(dtls_rs_is_client: bool) {
     let mut openssl = peer.new_dtls_impl().unwrap();
     openssl.set_active(!dtls_rs_is_client);
     let mut dtls = Dtls::new_13(
-        Arc::new(Config::default()),
+        Arc::new(
+            Config::builder()
+                .srtp_profiles(dtls::SrtpProfile::ALL)
+                .build()
+                .unwrap(),
+        ),
         DtlsCertificate {
             certificate: local.x509.to_der().unwrap(),
             private_key: local.pkey.private_key_to_pkcs8().unwrap(),

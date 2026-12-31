@@ -30,7 +30,7 @@ fn dtls13_configured_srtp_order_and_allowlist() {
 }
 
 #[test]
-fn dtls13_configured_srtp_client_order_and_default_server_behavior() {
+fn dtls13_configured_srtp_client_order_and_server_with_all_profiles() {
     use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
 
     for client_profiles in [
@@ -45,7 +45,7 @@ fn dtls13_configured_srtp_client_order_and_default_server_behavior() {
             Dtls::new_13,
             Dtls::new_13,
             Some(&client_profiles),
-            None,
+            Some(SrtpProfile::ALL),
             true,
         );
         assert_eq!(
@@ -58,7 +58,7 @@ fn dtls13_configured_srtp_client_order_and_default_server_behavior() {
         Dtls::new_13,
         Dtls::new_13,
         Some(&[AEAD_AES_128_GCM, AES128_CM_SHA1_80]),
-        None,
+        Some(SrtpProfile::ALL),
         true,
     );
     assert_eq!(
@@ -341,6 +341,7 @@ mod pqc {
             .mtu(mtu)
             .max_queue_tx(50)
             .max_queue_rx(50)
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .use_server_cookie(cookie);
         if let Some(group) = group {
             builder = builder.kx_groups(&[group]);

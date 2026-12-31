@@ -72,7 +72,8 @@ fn an_srtp_profile_of_a_client_may_come_again() {
     let profiles = repeated(AES_128_GCM);
     let without_mki = [with_len::<2>(&profiles), vec![0]].concat();
     let peer = with_extension(honest(), USE_SRTP, without_mki);
-    let mut session = server(peer);
+    let config = config().srtp_profiles(SrtpProfile::ALL);
+    let mut session = Session::connect(peer, with_certificate(config, false));
     assert_connected(&mut session);
     assert!(session.extension_of_hello(USE_SRTP).is_some());
 }

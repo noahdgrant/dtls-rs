@@ -163,9 +163,10 @@ pub fn trigger_timeout(ep: &mut Dtls, now: &mut Instant) {
     ep.handle_timeout(*now).expect("handle_timeout");
 }
 
-/// Create a DTLS 1.2 config with default settings.
+/// Create a DTLS 1.2 config with default settings, that also asks for SRTP.
 pub fn dtls12_config() -> Arc<Config> {
-    Arc::new(Config::default())
+    let config = Config::builder().srtp_profiles(dtls::SrtpProfile::ALL);
+    Arc::new(config.build().expect("Failed to build config"))
 }
 
 /// Create a DTLS 1.2 config with custom MTU.

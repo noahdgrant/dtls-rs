@@ -13,6 +13,53 @@ const INTERNAL_ERROR: u8 = 80;
 const AES_128_CM: u16 = 1;
 const UNKNOWN: u16 = 0xfafa;
 
+/// An application that has RTP asks for it.
+fn config() -> ConfigBuilder {
+    super::config().srtp_profiles(SrtpProfile::ALL)
+}
+
+fn client(peer: Peer) -> Session {
+    let subject = new(&peer, config(), true);
+    Session::accept(peer, subject)
+}
+
+fn server(peer: Peer) -> Session {
+    let subject = new(&peer, config(), false);
+    Session::connect(peer, subject)
+}
+
+/// Section 4.1: it is only used for RTP and RTCP, which the application knows of.
+#[test]
+fn nobody_has_srtp_who_does_not_ask_for_it() {
+    for suite in suites() {
+        for profiles in [None, Some(&[][..]), Some(SrtpProfile::ALL)] {
+            let config = |is_client| {
+                let peer = match is_client {
+                    true => honest_with(suite),
+                    false => with_profiles(honest_with(suite), &[AES_128_GCM]),
+                };
+                let config = super::config();
+                let config = match profiles {
+                    Some(profiles) => config.srtp_profiles(profiles),
+                    None => config,
+                };
+                (new(&peer, config, is_client), peer)
+            };
+            let is_asked_for = profiles.is_some_and(|profiles| !profiles.is_empty());
+            let (subject, peer) = config(true);
+            let mut session = Session::accept(peer, subject);
+            let offered = session.extension_of_hello(USE_SRTP);
+            assert_eq!(offered.is_some(), is_asked_for);
+            assert_connected(&mut session);
+            let (subject, peer) = config(false);
+            let mut session = Session::connect(peer, subject);
+            let answer = session.extension_of_hello(USE_SRTP);
+            assert_eq!(answer.is_some(), is_asked_for);
+            assert_connected(&mut session);
+        }
+    }
+}
+
 /// The peer has these profiles in its hello, and no MKI.
 fn with_profiles(mut peer: Peer, profiles: &[u16]) -> Peer {
     let profiles: Vec<u8> = profiles.iter().flat_map(|one| one.to_be_bytes()).collect();

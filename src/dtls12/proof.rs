@@ -201,6 +201,7 @@ impl Master {
         let Some(profile) = hs.srtp_profile else {
             return Ok(None);
         };
+        engine.use_srtp();
         let seed = [hs.client_random.bytes, hs.server_random.bytes].concat();
         let len = profile.keying_material_len();
         let keys = prf(&self.0, "EXTRACTOR-dtls_srtp", &seed, len, hs, engine)?;

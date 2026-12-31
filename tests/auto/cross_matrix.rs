@@ -51,6 +51,7 @@ fn make_endpoint(ver: Ver, config: Arc<Config>, active: bool) -> Dtls {
 fn cfg(mtu: usize) -> Arc<Config> {
     Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .mtu(mtu)
             .max_queue_tx(50)
             .max_queue_rx(50)

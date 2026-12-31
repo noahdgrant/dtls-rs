@@ -64,15 +64,21 @@ pub fn deliver_packets(packets: &[Vec<u8>], dest: &mut Dtls) {
     }
 }
 
-/// Create a default config.
+/// Create a default config, that also asks for SRTP.
 pub fn default_config() -> Arc<Config> {
-    Arc::new(Config::builder().build().expect("Failed to build config"))
+    Arc::new(
+        Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
+            .build()
+            .expect("Failed to build config"),
+    )
 }
 
 /// Create a config with the server cookie exchange disabled.
 pub fn no_cookie_config() -> Arc<Config> {
     Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .use_server_cookie(false)
             .build()
             .expect("Failed to build config"),
@@ -83,6 +89,7 @@ pub fn no_cookie_config() -> Arc<Config> {
 pub fn small_mtu_config(mtu: usize) -> Arc<Config> {
     Arc::new(
         Config::builder()
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .mtu(mtu)
             .build()
             .expect("Failed to build config"),

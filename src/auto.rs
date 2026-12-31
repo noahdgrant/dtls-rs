@@ -172,7 +172,7 @@ impl HybridClientHello {
         ext_entries.push((EXT_SIGNATURE_ALGORITHMS, start, ext_buf.len()));
 
         // 5. use_srtp
-        let srtp_profiles = config.effective_srtp_profiles();
+        let srtp_profiles = config.srtp_profiles();
         if !srtp_profiles.is_empty() {
             let start = ext_buf.len();
             let use_srtp = UseSrtpExtension::new(srtp_profiles.iter().copied(), []);

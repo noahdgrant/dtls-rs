@@ -789,7 +789,7 @@ impl State {
         // Per RFC 5764 Section 4.1.1, the server MUST select a profile that
         // both sides support.
         if let Some(profiles) = client_srtp_profiles {
-            for &profile in server.engine.config().effective_srtp_profiles() {
+            for &profile in server.engine.config().srtp_profiles() {
                 if profiles.iter().any(|id| profile == (*id).into()) {
                     server.negotiated_srtp_profile = Some(profile);
                     break;

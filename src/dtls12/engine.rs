@@ -18,6 +18,7 @@ use crate::failure;
 use crate::flight::Flight;
 use crate::queue::QueueTx;
 use crate::reassembly::{Fragment, Reassembly, Seen};
+use crate::records::has_record;
 use crate::records::{Datagram, HEADER_LEN, Next, Protection, Records, RecvEpoch, SendEpoch};
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
@@ -120,6 +121,9 @@ pub struct Engine {
 
     /// Whether we are ready to release application data from poll_output.
     release_app_data: bool,
+
+    /// Whether a profile for SRTP was agreed on.
+    has_srtp: bool,
 
     /// Whether a close_notify alert has been received from the peer.
     close_notify_received: bool,
@@ -247,6 +251,7 @@ impl Engine {
             timers,
             flight_dupe_timeout: Timeout::Disabled,
             release_app_data: false,
+            has_srtp: false,
             close_notify_received: false,
             close_notify_reported: false,
             new_handshake_reported: false,
@@ -1066,6 +1071,11 @@ impl Engine {
         self.transcript.add(body);
     }
 
+    /// A profile for SRTP was agreed on.
+    pub fn use_srtp(&mut self) {
+        self.has_srtp = true;
+    }
+
     /// Whether the peer protects what comes next, if there are keys.
     pub fn has_change_cipher_spec(&self) -> bool {
         self.has_change_cipher_spec
@@ -1086,7 +1096,12 @@ impl Engine {
         let mut fragment = self.buffers_free.pop();
         f(&mut fragment);
 
+        // With SRTP a datagram has one record of application data at most (RFC 5764, section 4.1).
+        let is_only_one = self.has_srtp && content_type == ContentType::ApplicationData;
         let can_append = self.queue_tx.back().is_some_and(|datagram| {
+            if is_only_one && has_record(datagram, content_type) {
+                return false;
+            }
             let room = self.config.mtu().saturating_sub(datagram.len());
             let most = self.records.max_content(epoch, room);
             most.is_some_and(|most| fragment.len() <= most)

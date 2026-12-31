@@ -72,7 +72,7 @@ fn a_server_with_a_pre_shared_key_gets_other_fragments() {
         Auth::Psk,
         Kind::OtherFragments,
         10,
-        &[4, 5, 11],
+        &[5, 8, 13],
     );
 }
 

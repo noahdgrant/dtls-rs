@@ -431,7 +431,7 @@ fn dtls12_ossl_client_retransmit_on_timeout() {
     server.set_active(false);
 
     // Initialize dtls-rs client
-    let config = Arc::new(Config::default());
+    let config = super::common::dtls12_config();
     let client_x509_der = client_cert
         .x509
         .to_der()
@@ -589,7 +589,7 @@ fn dtls12_ossl_client_handles_duplicates() {
     server.set_active(false);
 
     // Initialize dtls-rs client
-    let config = Arc::new(Config::default());
+    let config = super::common::dtls12_config();
     let client_x509_der = client_cert
         .x509
         .to_der()
@@ -747,7 +747,7 @@ fn dtls12_ossl_server_bidirectional_data() {
     client.set_active(true);
 
     // Initialize dtls-rs server
-    let config = Arc::new(Config::default());
+    let config = super::common::dtls12_config();
     let server_x509_der = server_cert
         .x509
         .to_der()

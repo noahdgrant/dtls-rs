@@ -21,7 +21,11 @@ interop_tests!(OsslDtlsImpl);
 #[test]
 fn client_hrr_flow() {
     let groups = [NamedGroup::X25519, NamedGroup::Secp384r1];
-    let config = Config::builder().kx_groups(&groups).build().unwrap();
+    let config = Config::builder()
+        .srtp_profiles(dtls::SrtpProfile::ALL)
+        .kx_groups(&groups)
+        .build()
+        .unwrap();
     let mut server = OsslDtlsCert::new(DtlsCertOptions::default())
         .new_dtls_impl_with_groups("P-384")
         .expect("OpenSSL server");
@@ -57,7 +61,8 @@ fn check_small_peer_mtu(dtls_rs_is_client: bool) {
         connected.expect("OpenSSL ClientHello");
     }
 
-    let config = Arc::new(Config::default());
+    let config = Config::builder().srtp_profiles(dtls::SrtpProfile::ALL);
+    let config = Arc::new(config.build().unwrap());
     let mut link = Link::new(config, Dtls::new_13, peer, dtls_rs_is_client);
     link.connect();
     assert!(link.max_peer_packet() <= 256, "{}", link.max_peer_packet());

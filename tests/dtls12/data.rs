@@ -560,3 +560,54 @@ fn dtls12_data_from_before_the_handshake_waits_for_room() {
         assert!(close_came);
     }
 }
+
+/// RFC 5764, section 4.1: a datagram has one record of application data at most, once a profile for SRTP is
+/// agreed on. This also goes for data that waited for the end of the handshake.
+#[test]
+fn with_srtp_each_record_of_data_has_its_own_datagram() {
+    use dtls::certificate::generate_self_signed_certificate;
+    use dtls::{Config, SrtpProfile};
+
+    const DATA: u8 = 23;
+    for (profiles, at_most) in [(SrtpProfile::ALL, 1), (&[], 3)] {
+        // Only with a profile of both sides is one agreed on.
+        let mut ends = [SrtpProfile::ALL, profiles].map(|profiles| {
+            let config = Config::builder().srtp_profiles(profiles).build();
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            let config = Arc::new(config.expect("config"));
+            Dtls::new_12(config, certificate, Instant::now())
+        });
+        ends[0].set_active(true);
+        let mut now = Instant::now();
+        let send = |end: &mut Dtls| {
+            for number in 0..3 {
+                end.send_application_data(&[number; 20]).expect("send");
+            }
+        };
+        ends.iter_mut().for_each(send);
+        let mut is_connected = [false; 2];
+        let mut came = [Vec::new(), Vec::new()];
+        let mut most = [0; 2];
+        for step in 0..60 {
+            let from = step % 2;
+            ends[from].handle_timeout(now).expect("go on");
+            let sent = drain_outputs(&mut ends[from]);
+            if sent.connected {
+                is_connected[from] = true;
+                send(&mut ends[from]);
+            }
+            came[from].extend(sent.app_data);
+            for packet in &sent.packets {
+                let records = parse_records(packet);
+                let count = records.iter().filter(|one| one.ctype == DATA).count();
+                most[from] = count.max(most[from]);
+                ends[1 - from].handle_packet(packet).expect("take");
+            }
+            now += Duration::from_millis(1);
+        }
+        assert_eq!(is_connected, [true; 2]);
+        let all: Vec<_> = [0, 1, 2, 0, 1, 2].map(|number| vec![number; 20]).into();
+        assert_eq!(came, [all.clone(), all]);
+        assert_eq!(most, [at_most; 2]);
+    }
+}

@@ -102,6 +102,7 @@ fn config_for_suite(suite: Dtls12CipherSuite) -> Arc<Config> {
     Arc::new(
         Config::builder()
             .with_crypto_provider(provider)
+            .srtp_profiles(dtls::SrtpProfile::ALL)
             .build()
             .expect("build config for single suite"),
     )
