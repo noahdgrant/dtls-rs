@@ -8403,6 +8403,42 @@ code = 'self.send_ack()?;'
 broken = '{}'
 
 [[check]]
+name = "13-ack-full/client"
+what = "A client acknowledges a flight that still comes in"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_client_sends_no_ack_while_the_flight_of_the_server_comes_in"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '// while it comes in. No flight answers the last one of a client.'
+code = '!self.awaits_flight()'
+broken = 'true'
+
+[[check]]
+name = "13-ack-full/server"
+what = "A server does not acknowledge each record of the last flight of a client"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::a_server_acknowledges_each_record_of_a_long_flight"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = '// while it comes in. No flight answers the last one of a client.'
+code = '!self.awaits_flight()'
+broken = '(!self.awaits_flight() && false)'
+
+[[check]]
+name = "13-ack-full/newest"
+what = "The ACK for a part of a flight has the oldest records"
+rfc = "RFC 9147, section 7.1"
+tests = ["refusals::dtls13::an_ack_for_a_part_of_a_long_flight_has_the_newest_records"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'let excess = len.saturating_sub(self.most_in_ack());'
+code = 'self.received_record_numbers.drain(..excess);'
+broken = 'self.received_record_numbers.truncate(len - excess);'
+
+[[check]]
 name = "13-ack-full/datagram"
 what = "An ACK can be larger than a datagram"
 rfc = "RFC 9147, section 4.4"

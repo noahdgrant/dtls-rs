@@ -445,6 +445,12 @@ fn a_finished_in_fragments_comes_again_whole() {
     PEER.completes_with(Side::Server, Auth::RawPublicKey, 340, faults);
 }
 
+/// The flight of the server has more records than an ACK in so small a datagram has room for.
+#[test]
+fn a_client_of_dtls_13_with_small_datagrams() {
+    PEER.completes_with_small_datagrams(Side::Client, Auth::Certificate13SmallHello, 130);
+}
+
 #[test]
 fn it_takes_the_first_hello_of_a_client_of_both_versions_in_fragments() {
     interop::first_hello::completes(new_peer, Auth::Certificate, 1150, 1);

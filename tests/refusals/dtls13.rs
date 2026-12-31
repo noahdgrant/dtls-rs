@@ -2420,6 +2420,55 @@ fn an_ack_has_the_right_records_in_order() {
     assert_eq!(since, [(2, 3), (3, 0)]);
 }
 
+/// RFC 9147, section 7.1: the next flight of the client acknowledges that of the server. So there is no ACK
+/// for it while it comes in, also if an ACK has no room for the numbers of all its records.
+#[test]
+fn a_client_sends_no_ack_while_the_flight_of_the_server_comes_in() {
+    // More records than an ACK has room for, and more than the client keeps numbers of.
+    for (most, least) in [(50, 8), (10, 33)] {
+        let mut peer = honest();
+        peer.requested = vec![ECDSA_SECP256R1_SHA256];
+        peer.most_in_part = Some(most);
+        let config = config().mtu(150).max_queue_tx(30);
+        let mut session = Session::accept(peer, subject(config, true));
+        assert_eq!(session.subject.error, None);
+        assert!(session.subject.connected);
+        assert!(session.seq[usize::from(HANDSHAKE_EPOCH)] >= least);
+        assert_eq!(acknowledged(&mut session), []);
+    }
+}
+
+/// RFC 9147, section 7.1: if the rest of a flight does not come, the ACK has the numbers of as many records
+/// as it has room for. Those that came last were in no ACK before.
+#[test]
+fn an_ack_for_a_part_of_a_long_flight_has_the_newest_records() {
+    let mut peer = honest();
+    peer.most_in_part = Some(10);
+    peer.without_messages = vec![FINISHED];
+    let mut session = Session::accept(peer, subject(config().mtu(150), true));
+    assert_eq!(acknowledged(&mut session), []);
+    session.subject.wait();
+    let came = session.seq[usize::from(HANDSHAKE_EPOCH)];
+    // 150 bytes without 5 and 2 for the headers, one for the type and 16 for the tag
+    let newest: Vec<_> = (came - 7..came).map(|number| (2, number)).collect();
+    assert_eq!(acknowledged(&mut session), newest);
+    assert_eq!(session.subject.error, None);
+}
+
+/// RFC 9147, section 7.1: no flight of the server acknowledges the last one of the client. So each of its
+/// records is in an ACK, also if one has no room for all.
+#[test]
+fn a_server_acknowledges_each_record_of_a_long_flight() {
+    let mut peer = honest();
+    peer.most_in_part = Some(10);
+    let mut session = Session::connect(peer, subject(config().mtu(150), false));
+    assert!(session.subject.connected);
+    let came = session.seq[usize::from(HANDSHAKE_EPOCH)];
+    assert!(came > 32);
+    let all: Vec<_> = (0..came).map(|number| (2, number)).collect();
+    assert_eq!(acknowledged(&mut session), all);
+}
+
 /// RFC 9147, section 7.1: what comes after a gap is acknowledged at once.
 #[test]
 fn a_gap_is_answered_with_an_ack_at_once() {
