@@ -17,6 +17,7 @@ use std::time::Duration;
 
 pub mod alerts;
 pub mod dtls_rs_endpoint;
+pub mod first_hello;
 pub mod refragment;
 pub mod scenarios;
 mod trace;
@@ -283,6 +284,11 @@ impl Seen {
             let pairs = parts.iter().zip(parts.iter().skip(1));
             pairs.into_iter().any(|(first, next)| next.0 < first.1)
         })
+    }
+
+    /// In how many parts a message has come that is not encrypted.
+    pub fn parts(&self, from: Side, number: usize) -> usize {
+        self.fragments.get(&(from, number)).map_or(0, BTreeSet::len)
     }
 
     fn add(&mut self, from: Side, datagram: &[u8]) {

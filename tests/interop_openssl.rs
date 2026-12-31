@@ -446,6 +446,14 @@ fn a_finished_in_fragments_comes_again_whole() {
 }
 
 #[test]
+fn it_takes_the_first_hello_of_a_client_of_both_versions_in_fragments() {
+    interop::first_hello::completes(new_peer, Auth::Certificate, 1150, 1);
+    interop::first_hello::completes(new_peer, Auth::Certificate, 100, 3);
+    interop::first_hello::completes(new_peer, Auth::Certificate13SmallHello, 160, 2);
+    interop::first_hello::completes(new_peer, Auth::Certificate13Retry, 160, 2);
+}
+
+#[test]
 fn it_is_told_why_the_handshake_ends() {
     // It names the alert.
     interop::alerts::peer_is_told(new_peer, "alert decrypt error");

@@ -494,6 +494,11 @@ impl ConfigBuilder {
     /// 508 bytes (RFC 6347, section 4.1.1.1, and RFC 9147, section 4.4). It does not if they would be more
     /// than [`max_queue_tx`](Self::max_queue_tx). The ClientHellos of a client of DTLS 1.2 never
     /// do, nor does the first one of a client of both versions.
+    ///
+    /// A ClientHello that does not fit goes in fragments, and some servers take none of those. So there
+    /// should be room for it. The first one of a client of both versions takes a datagram of up to 184
+    /// bytes by default, 211 with a [server name](Self::with_server_name) of 18 bytes, and 436 with one of
+    /// 243.
     pub fn mtu(mut self, mtu: usize) -> Self {
         self.mtu = mtu;
         self

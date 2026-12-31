@@ -2125,6 +2125,87 @@ code = 'self.handshakes.memory()'
 broken = '0'
 
 [[check]]
+name = "auto-hello-fragments"
+what = "The first hello of a client of both versions goes in one datagram, though it does not fit"
+rfc = "RFC 6347, section 4.2.3, and RFC 9147, section 5.5"
+tests = [
+  "auto::first_hello::it_goes_in_fragments_only_if_it_does_not_fit",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'body.len().min(offset + room)'
+broken = 'body.len()'
+
+[[check]]
+name = "auto-hello-fragments/rest"
+what = "Only the first fragment of the hello goes"
+rfc = "RFC 6347, section 4.2.3, and RFC 9147, section 5.5"
+tests = [
+  "auto::first_hello::our_servers_take_it_in_fragments",
+  "auto::first_hello::it_goes_in_fragments_only_if_it_does_not_fit",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = '(end < body.len()).then_some(end)'
+broken = 'None'
+
+[[check]]
+name = "auto-hello-fragments/room"
+what = "The headers do not count for the size of a datagram"
+rfc = "RFC 6347, section 4.2.3, and RFC 9147, section 5.5"
+tests = [
+  "auto::first_hello::it_goes_in_fragments_only_if_it_does_not_fit",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.config.mtu() - HEADER_LEN - FRAGMENT_HEADER_LEN'
+broken = 'self.config.mtu()'
+
+[[check]]
+name = "auto-hello-fragments/total"
+what = "Each fragment names its own length as that of the message"
+rfc = "RFC 6347, section 4.2.3, and RFC 9147, section 5.5"
+tests = [
+  "auto::first_hello::it_goes_in_fragments_only_if_it_does_not_fit",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+after = 'seq: 0,'
+code = 'body.len()'
+broken = 'end - offset'
+
+[[check]]
+name = "auto-hello-fragments/again"
+what = "A hello that goes again goes on where it was"
+rfc = "RFC 6347, section 4.2.3, and RFC 9147, section 5.5"
+tests = [
+  "auto::first_hello::it_goes_again_from_its_start",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'self.due = Some(0)'
+broken = 'self.due = self.due.or(Some(0))'
+
+[[check]]
+name = "auto-hello-fragments/number"
+what = "The fragments have the same record number"
+rfc = "RFC 6347, section 4.1, and RFC 9147, section 4.2"
+tests = [
+  "auto::first_hello::it_goes_in_fragments_only_if_it_does_not_fit",
+]
+
+[[check.places]]
+file = "src/auto.rs"
+after = 'let content = [&fragment.header()[..], fragment.bytes];'
+code = 'take_number(&mut self.next_number)'
+broken = 'take_number(&mut 0)'
+
+[[check]]
 name = "auto-other-message"
 what = "Another message in place of the first is dropped"
 rfc = "RFC 8446, section 4"

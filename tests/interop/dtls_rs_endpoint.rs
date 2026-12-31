@@ -25,6 +25,8 @@ pub struct DtlsRs {
     lacks_credential: bool,
 }
 
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+
 struct Psk;
 
 impl PskResolver for Psk {
@@ -68,6 +70,12 @@ impl DtlsRs {
         Self::with(Config::builder(), setup)
     }
 
+    /// A client that offers both versions, though the server has the one of `setup`.
+    pub fn of_both_versions(setup: &Setup) -> Self {
+        let config = Config::builder().flight_retries(12);
+        Self::with_constructor(config, setup, Some(Dtls::new_auto))
+    }
+
     /// A server that begins with a hello whose cookie was right.
     pub fn with_client_hello(
         setup: &Setup,
@@ -83,8 +91,12 @@ impl DtlsRs {
     }
 
     fn with(config: ConfigBuilder, setup: &Setup) -> Self {
+        Self::with_constructor(config, setup, None)
+    }
+
+    /// With certificates, `new` can make the endpoint in place of what `setup` has.
+    fn with_constructor(config: ConfigBuilder, setup: &Setup, new: Option<New>) -> Self {
         let own = setup.side.identity();
-        let peer = setup.side.other().identity();
         let config = config
             .mtu(setup.mtu.into())
             .dangerously_set_rng_seed(setup.seed * 2 + setup.side as u64);
@@ -96,7 +108,7 @@ impl DtlsRs {
             private_key: own.private_key.to_vec(),
         };
 
-        let mut dtls = match setup.auth {
+        let dtls = match setup.auth {
             Auth::Psk => {
                 let config = config.dtls12_cipher_suites(&[Dtls12CipherSuite::PSK_AES128_CCM_8]);
                 let config = match setup.side {
@@ -112,21 +124,28 @@ impl DtlsRs {
                 Dtls::new_12_with_credentials(config, credentials, START).expect("credentials")
             }
             Auth::Certificate => {
-                let credentials = credentials.with_certificate(certificate);
                 let config = build(config.dtls12_cipher_suites(&ecdsa));
+                if let Some(new) = new {
+                    return Self::around(new(config, certificate, START), setup, true);
+                }
+                let credentials = credentials.with_certificate(certificate);
                 Dtls::new_12_with_credentials(config, credentials, START).expect("credentials")
             }
-            Auth::Certificate13 => Dtls::new_13(build(config), certificate, START),
+            Auth::Certificate13 => new.unwrap_or(Dtls::new_13)(build(config), certificate, START),
             Auth::Certificate13SmallHello | Auth::Certificate13Retry => {
                 let config = config.kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1]);
-                Dtls::new_13(build(config), certificate, START)
+                new.unwrap_or(Dtls::new_13)(build(config), certificate, START)
             }
         };
-        dtls.set_active(setup.side == Side::Client);
+        Self::around(dtls, setup, setup.auth.is_13())
+    }
 
+    fn around(mut dtls: Dtls, setup: &Setup, compares_certificate: bool) -> Self {
+        dtls.set_active(setup.side == Side::Client);
+        let peer = setup.side.other().identity();
         DtlsRs {
             dtls,
-            expected: setup.auth.is_13().then_some(peer.certificate),
+            expected: compares_certificate.then_some(peer.certificate),
             deadline: None,
             datagrams: VecDeque::new(),
             received: Vec::new(),

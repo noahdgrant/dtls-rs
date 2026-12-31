@@ -4,6 +4,8 @@ mod chain_algorithms;
 mod common;
 mod cross_matrix;
 #[cfg(feature = "rcgen")]
+mod first_hello;
+#[cfg(feature = "rcgen")]
 mod handshake;
 mod send;
 #[cfg(feature = "rcgen")]
