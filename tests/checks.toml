@@ -10401,3 +10401,33 @@ file = "src/dtls12/message/client_hello.rs"
 after = 'ExtensionType::ExtendedMasterSecret if '
 code = '!data.is_empty()'
 broken = 'false'
+
+[[check]]
+name = "provider-point-format"
+what = "A key exchange takes a compressed point"
+rfc = "RFC 8422, section 5.1.2"
+tests = ["refusals::provider::a_public_key_that_is_not_one_is_refused"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+after = 'EcdhKeyExchange::P256 { secret, .. } => {'
+code = 'is_uncompressed(point)'
+broken = 'true'
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+after = 'EcdhKeyExchange::P384 { secret, .. } => {'
+code = 'is_uncompressed(point)'
+broken = 'true'
+
+[[check]]
+name = "provider-point-format/aws-lc-rs"
+what = "The same with aws-lc-rs"
+rfc = "RFC 8422, section 5.1.2"
+provider = "aws-lc-rs"
+tests = ["refusals::provider::a_public_key_that_is_not_one_is_refused"]
+
+[[check.places]]
+file = "src/crypto/aws_lc_rs/kx_group.rs"
+code = '!is_uncompressed(peer_pub)'
+broken = 'false'
