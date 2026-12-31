@@ -1,18 +1,28 @@
 #![no_main]
 
-//! Any bytes as one of our certificates, which the application gives, and any list of the peer.
+//! Any bytes as one of our certificates, which the application gives, and any list of the peer. And any bytes as
+//! the certificate or raw public key of the peer.
 
 extern crate alloc;
 
-use dtls::{CertificateError, ConfigError, crypto};
+use dtls::{CertificateError, ConfigError, CryptoError};
 use libfuzzer_sys::fuzz_target;
-use own_chain::{Rule, check};
+use own_chain::{Rule, check, check_format, check_format_of_peer};
 
 // Before the module, which has it from the crate otherwise.
 macro_rules! warn {
     ($($argument:tt)*) => {
         let _ = format!($($argument)*);
     };
+}
+
+/// That of the crate, with what is private there.
+mod crypto {
+    pub use dtls::crypto::*;
+
+    pub fn is_uncompressed(point: &[u8]) -> bool {
+        point.first() == Some(&4)
+    }
 }
 
 // The modules are private, so this has them as its own.
@@ -59,5 +69,11 @@ fuzz_target!(|data: &[u8]| {
     }
     if let Err(CertificateError::OwnCertificateNotRead(_)) = server_of_13 {
         panic!("a server of DTLS 1.3 goes on with it");
+    }
+    for is_raw in [false, true] {
+        // What the peer may have is right for us too.
+        if check_format_of_peer(own, is_raw).is_ok() {
+            assert_eq!(check_format(own, is_raw), Ok(()));
+        }
     }
 });
