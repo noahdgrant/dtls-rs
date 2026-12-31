@@ -304,11 +304,12 @@ fn a_fatal_alert_gets_no_answer_and_closes_the_session() {
 }
 
 /// Our close_notify is the last that we send (RFC 5246, section 7.2.1), whoever closes first. A Finished
-/// that comes again before that starts a timer in a server, which ends too.
+/// that comes again before that starts a timer in a server, which ends too. A client reads nothing once both
+/// have closed, and a server does while it may have to send its last flight again.
 #[test]
 fn nothing_follows_our_close_notify() {
     let next = FINISHED_SEQ_OF_CLIENT + 1;
-    for start in SIDES {
+    for (start, is_client) in SIDES.into_iter().zip([true, false]) {
         for peer_is_first in [true, false] {
             let mut session = start(honest());
             let repeated = message(FINISHED, FINISHED_SEQ_OF_CLIENT, &[0; 12]);
@@ -319,7 +320,8 @@ fn nothing_follows_our_close_notify() {
             }
             let wrong = message(CERTIFICATE, next, &[0; 12]);
             session.give(HANDSHAKE, PROTECTED, &wrong);
-            assert!(session.subject.error.is_some());
+            let reads = !(is_client && peer_is_first);
+            assert_eq!(session.subject.error.is_some(), reads);
             let packet = session.record(HANDSHAKE, PROTECTED, &message(FINISHED, next + 1, &[]));
             assert_eq!(session.subject.dtls.handle_packet(&packet), Ok(()));
             session.subject.wait();

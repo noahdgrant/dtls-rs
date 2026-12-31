@@ -9,7 +9,7 @@ use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
 use crate::buffer::{Buf, BufferPool};
 use crate::client_hello::{refuse_hello, verify_request};
-use crate::crypto::{Digest, SrtpProfile};
+use crate::crypto::Digest;
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::message::HelloVerifyRequest;
 use crate::dtls12::message::{ContentType, Cookie, Dtls12CipherSuite, Form};
@@ -295,11 +295,6 @@ impl Engine {
         &self.config
     }
 
-    /// Get a reference to the cipher suite
-    pub fn cipher_suite(&self) -> Option<Dtls12CipherSuite> {
-        self.cipher_suite
-    }
-
     /// Is the given cipher suite allowed by configuration
     pub fn is_cipher_suite_allowed(&self, suite: Dtls12CipherSuite) -> bool {
         self.config
@@ -471,7 +466,8 @@ impl Engine {
             self.end();
             return error;
         }
-        self.abort();
+        self.queue_tx.clear();
+        self.end_last_flight();
         // Once our ChangeCipherSpec has gone, the peer reads nothing else (RFC 5246, section 7.1). One that
         // was still in the queue is lost.
         let epoch = u16::from(self.has_changed_cipher_spec);
@@ -482,6 +478,8 @@ impl Engine {
         if let Err(error) = told {
             debug!("No alert for the end of the session: {}", error);
         }
+        // Only now, as the alert needs the keys.
+        self.end();
         error
     }
 
@@ -493,6 +491,24 @@ impl Engine {
     /// Our close_notify is the last that we send.
     pub fn note_closed(&mut self) {
         self.has_closed = true;
+        self.forget_keys();
+    }
+
+    /// Forget the keys that nothing needs any more. Of a session that has failed that is all of them (RFC 5246,
+    /// section 7.2.2).
+    ///
+    /// After our close_notify a server may have to send its last flight again (RFC 6347, section 4.2.4). The
+    /// peer is read until it closes too.
+    fn forget_keys(&mut self) {
+        let may_send = !self.has_closed || !self.flight.is_empty();
+        if may_send && !self.has_ended {
+            return;
+        }
+        self.records.forget_send_keys();
+        if self.has_ended || self.close_notify_received {
+            self.records.forget_read_keys();
+            self.peer_epoch = None;
+        }
     }
 
     fn take_alert(&mut self, epoch: u16, content: &[u8]) -> Result<(), Error> {
@@ -505,6 +521,7 @@ impl Engine {
 
         if is_protected && description == 0 {
             self.close_notify_received = true;
+            self.forget_keys();
             return Ok(());
         }
         // Anyone can send one that is not protected. Once there are keys it never counts, and before that
@@ -920,6 +937,7 @@ impl Engine {
         self.flight.clear();
         self.flight_dupe_timeout = Timeout::Disabled;
         self.last_flight_ends = Timeout::Disabled;
+        self.forget_keys();
     }
 
     fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
@@ -1220,6 +1238,7 @@ impl Engine {
     /// The session is over, and nothing goes any more but what is in the queue.
     fn end(&mut self) {
         self.has_ended = true;
+        // With it the keys go.
         self.end_last_flight();
         self.decrypt_error_timeout = Timeout::Disabled;
         self.timers.stop();
@@ -1295,68 +1314,6 @@ impl Engine {
         }
         self.handshakes.raise(1);
         Ok(())
-    }
-
-    /// The keys for this SRTP profile, if one was agreed on (RFC 5764, section 4.2).
-    #[inline(never)]
-    pub fn srtp_keying_material(
-        &mut self,
-        profile: Option<SrtpProfile>,
-    ) -> Result<Option<(ArrayVec<u8, 88>, SrtpProfile)>, Error> {
-        let Some(profile) = profile else {
-            return Ok(None);
-        };
-        let suite = self.cipher_suite().ok_or(Error::InvalidState(
-            crate::InvalidStateError::NoCipherSuiteSelected,
-        ))?;
-        let mut out = self.buffers_free.pop();
-        let mut scratch = self.buffers_free.pop();
-        let keys = self.crypto_context().extract_srtp_keying_material(
-            profile,
-            suite.hash_algorithm(),
-            &mut out,
-            &mut scratch,
-        )?;
-        self.buffers_free.push(out);
-        self.buffers_free.push(scratch);
-        debug!("Extracted {} bytes of keys for {profile:?}", keys.len());
-        Ok(Some((keys, profile)))
-    }
-
-    pub fn generate_verify_data(&mut self, is_client: bool) -> Result<[u8; 12], Error> {
-        let Some(suite) = self.cipher_suite() else {
-            return Err(Error::InvalidState(
-                crate::InvalidStateError::NoCipherSuiteSelected,
-            ));
-        };
-        let suite_hash = suite.hash_algorithm();
-        let digest = self.transcript_digest(suite_hash)?;
-        let mut out = self.buffers_free.pop();
-        let mut scratch = self.buffers_free.pop();
-        let verify_data_vec = self
-            .crypto_context()
-            .generate_verify_data(
-                digest.as_ref(),
-                is_client,
-                suite_hash,
-                &mut out,
-                &mut scratch,
-            )
-            .map_err(Error::CryptoError)?;
-
-        if verify_data_vec.len() != 12 {
-            return Err(Error::CryptoError(
-                crate::CryptoError::InvalidVerifyDataLength,
-            ));
-        }
-
-        let mut verify_data = [0u8; 12];
-        verify_data.copy_from_slice(&verify_data_vec);
-
-        self.buffers_free.push(out);
-        self.buffers_free.push(scratch);
-
-        Ok(verify_data)
     }
 }
 

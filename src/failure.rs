@@ -97,7 +97,6 @@ fn of_crypto(error: &CryptoError) -> u8 {
         | SendSequenceNumberExhausted { .. }
         | NoEpochLeft
         | SendKeysNotAvailable { .. }
-        | KeyExchangeNotInitialized
         | UnsupportedKeyExchangeGroup(_)
         | UnsupportedCipherSuite(_)
         | UnsupportedHash(_)
@@ -117,17 +116,9 @@ fn of_crypto(error: &CryptoError) -> u8 {
         | HkdfLabelTooLong
         | HkdfContextTooLong
         | HkdfOutputLengthTooLarge
-        | InvalidVerifyDataLength
-        | VerifyDataTooLong
-        | MasterSecretTooLong
-        | KeyingMaterialTooLong
-        | PreMasterSecretNotAvailable
-        | MasterSecretNotAvailable
-        | ClientRandomNotAvailable
-        | ServerRandomNotAvailable
+        | SecretTooLong
         | UnsupportedDtls12RecordIvLen { .. }
         | NoPrivateKeyConfigured
-        | PskNotSet
         | ExporterMasterSecretNotDerived
         | OperationFailed(_) => INTERNAL_ERROR,
     }

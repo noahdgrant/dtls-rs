@@ -22,6 +22,7 @@ use sha2::block_api::compress256;
 use subtle::{Choice, ConditionallySelectable, ConstantTimeEq, ConstantTimeLess};
 #[cfg(test)]
 use tests::compress256;
+use zeroize::Zeroize;
 
 use super::{Aad, Buf, Cipher, Dtls12CipherSuite, HashAlgorithm, SupportedDtls12CipherSuite};
 use crate::types::{ContentType, Sequence};
@@ -91,6 +92,14 @@ pub(crate) struct CbcCipher {
     inner: [u32; 8],
     outer: [u32; 8],
     encrypt_then_mac: bool,
+}
+
+impl Drop for CbcCipher {
+    fn drop(&mut self) {
+        // Whoever has these can make every MAC. The key schedule of AES is wiped by its own crate.
+        self.inner.zeroize();
+        self.outer.zeroize();
+    }
 }
 
 impl CbcCipher {
@@ -371,7 +380,7 @@ mod tests {
 
     /// Encrypt whole blocks as they are, padding and all.
     fn encrypt_blocks(plaintext: &[u8]) -> Vec<u8> {
-        let aes = cipher(true).aes;
+        let aes = &cipher(true).aes;
         let mut out = IV.to_vec();
         for (i, block) in plaintext.as_chunks::<BLOCK_LEN>().0.iter().enumerate() {
             let mut next: [u8; BLOCK_LEN] = core::array::from_fn(|j| block[j] ^ out[i * 16 + j]);
