@@ -583,6 +583,17 @@ code = 'existing.extension_type == extension.extension_type'
 broken = 'false'
 
 [[check]]
+name = "12-server-versions-twice"
+what = "The server refuses supported_versions that is there twice"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'existing.extension_type == extension.extension_type'
+broken = '(existing.extension_type == extension.extension_type && existing.extension_type != ExtensionType::SupportedVersions)'
+
+[[check]]
 name = "12-client-group"
 what = "The client refuses a group that it did not offer"
 rfc = "RFC 8422, section 5.4"

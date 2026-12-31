@@ -752,6 +752,20 @@ fn neither_side_takes_an_extension_twice() {
         peer.more_extensions = vec![listed.clone(); count];
         assert_eq!(server(peer).subject.connected, count == 1);
     }
+
+    let versions = (SUPPORTED_VERSIONS, vec![2, 0xfe, 0xfd]);
+    for new in [Dtls::new_12, Dtls::new_auto] {
+        for count in [1, 2] {
+            let now = Instant::now();
+            let certificate = generate_self_signed_certificate().expect("certificate");
+            let config = Arc::new(config().build().expect("config"));
+            let subject = Subject::new(new(config, certificate, now), false, now);
+            let mut peer = honest();
+            peer.more_extensions = vec![versions.clone(); count];
+            let session = Session::connect(peer, subject);
+            assert_eq!(session.subject.connected, count == 1);
+        }
+    }
 }
 
 /// AES-GCM shows the key of its MAC when a nonce is used again. So the nonce is the epoch and the number

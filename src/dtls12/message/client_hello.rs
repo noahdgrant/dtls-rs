@@ -280,12 +280,6 @@ impl ClientHello {
             let parsed_len = before_len - rest.len();
             current_offset += parsed_len;
 
-            if extension.extension_type == ExtensionType::SupportedVersions {
-                let range = &extension.extension_data_range;
-                let data = &original_input[range.start - base_offset..range.end - base_offset];
-                parsed.other_version = other_version(data);
-            }
-
             // Only keep supported extension types
             if extension.extension_type.is_supported() {
                 if extensions
@@ -302,6 +296,9 @@ impl ClientHello {
                 let range = &extension.extension_data_range;
                 let data = &original_input[range.start - base_offset..range.end - base_offset];
                 match extension.extension_type {
+                    ExtensionType::SupportedVersions => {
+                        parsed.other_version = other_version(data);
+                    }
                     ExtensionType::SupportedGroups => {
                         parsed.supported_groups =
                             Some(SupportedGroupsExtension::parse(data)?.1.groups);
