@@ -48,6 +48,20 @@ fn a_client_takes_exactly_one_srtp_profile() {
     assert_refused_with(&mut session, error, ILLEGAL_PARAMETER);
 }
 
+/// Section 4.1.3: no MKI in the answer says that the server does not use that of the client.
+#[test]
+fn a_server_answers_an_mki_with_an_empty_one() {
+    for mki in [&[][..], &[7], &[7; 255]] {
+        let mut peer = honest();
+        let profiles = with_len::<2>(&AES_128_GCM.to_be_bytes());
+        peer.more_extensions = vec![(USE_SRTP, [profiles.clone(), with_len::<1>(mki)].concat())];
+        let mut session = server(peer);
+        let answer = [profiles, vec![0]].concat();
+        assert_eq!(session.extension_of_hello(USE_SRTP), Some(answer));
+        assert_connected(&mut session);
+    }
+}
+
 /// Section 4.2: SRTP has no other keys, so the session is not complete without them.
 #[test]
 fn neither_side_connects_without_the_keys_for_srtp() {

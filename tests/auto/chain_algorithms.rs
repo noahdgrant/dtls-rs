@@ -136,6 +136,24 @@ fn each_hello_for_both_versions_has_the_same_lists() {
     }
 }
 
+/// RFC 5746, section 3.4, and RFC 7627, section 5.2: also the hello with the cookie.
+#[test]
+fn each_hello_has_what_the_first_handshake_needs() {
+    const EXTENDED_MASTER_SECRET: usize = 23;
+    const RENEGOTIATION_INFO: usize = 0xff01;
+
+    for new in [Dtls::new_12 as New, Dtls::new_auto] {
+        let theirs = Config::builder().use_server_cookie(true);
+        let listed = SignatureScheme::supported();
+        let hellos = hellos_to(new, SERVERS[0], Config::builder(), theirs, &listed);
+        assert_eq!(hellos.len(), 2);
+        for (hello, _) in hellos {
+            assert_eq!(extension(&hello, EXTENDED_MASTER_SECRET), Some(&[][..]));
+            assert_eq!(extension(&hello, RENEGOTIATION_INFO), Some(&[0][..]));
+        }
+    }
+}
+
 fn count_extensions(hello: &[u8]) -> usize {
     (0..=0xffff)
         .filter(|kind| extension(hello, *kind).is_some())

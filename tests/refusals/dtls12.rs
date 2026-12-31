@@ -517,6 +517,41 @@ fn neither_side_goes_on_without_extended_master_secret() {
     }
 }
 
+/// RFC 7627, sections 5.1 and 5.2.
+#[test]
+fn each_hello_has_an_empty_extended_master_secret() {
+    let now = Instant::now();
+    let certificate = generate_self_signed_certificate().expect("certificate");
+    let config = Arc::new(config().build().expect("config"));
+    let of_both_versions = Subject::new(Dtls::new_auto(config, certificate, now), true, now);
+    for session in [
+        Session::accept(honest(), of_both_versions),
+        client(honest()),
+        client(honest_psk()),
+        server(honest()),
+        server(honest_psk()),
+        server_with_cookie(honest()),
+    ] {
+        let extension = session.extension_of_hello(EXTENDED_MASTER_SECRET);
+        assert_eq!(extension, Some(vec![]));
+    }
+}
+
+/// RFC 5746, section 3.6, and RFC 5246, section 7.4.1.4.
+#[test]
+fn a_server_passes_over_an_extension_that_it_does_not_know() {
+    const UNKNOWN: u16 = 0xfafa;
+    for start in [server, server_with_cookie] {
+        for data in [vec![], vec![7; 300]] {
+            let mut peer = honest();
+            peer.more_extensions = vec![(UNKNOWN, data)];
+            let mut session = start(peer);
+            assert_eq!(session.extension_of_hello(UNKNOWN), None);
+            assert_connected(&mut session);
+        }
+    }
+}
+
 /// The key that stands in for an unknown identity makes Finished fail. This knows that key too.
 #[test]
 fn a_server_refuses_an_unknown_identity_even_from_who_knows_the_key_that_stands_in() {

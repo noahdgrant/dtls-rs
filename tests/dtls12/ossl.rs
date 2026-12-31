@@ -4,14 +4,47 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls::{Config, Dtls, Output};
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, Dtls, Output, SrtpProfile};
 
 use crate::ossl_helper::{DtlsCertOptions, DtlsEvent, OsslDtlsCert};
 
+/// A configuration for each profile of SRTP, with a cipher suite of each hash.
+fn each_srtp_profile() -> impl Iterator<Item = (SrtpProfile, Arc<Config>)> {
+    let suites = [
+        Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+        Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
+    ];
+    let each = move |&profile: &SrtpProfile| {
+        suites.map(|suite| {
+            let config = Config::builder().srtp_profiles(&[profile]);
+            let config = config.dtls12_cipher_suites(&[suite]).build();
+            (profile, Arc::new(config.expect("config")))
+        })
+    };
+    SrtpProfile::ALL.iter().flat_map(each)
+}
+
+/// Two keys and two salts (RFC 5764, section 4.1.2, and RFC 7714, section 14.2).
+fn length_of_keys(profile: SrtpProfile) -> usize {
+    match profile {
+        SrtpProfile::AES128_CM_SHA1_80 => 2 * (16 + 14),
+        SrtpProfile::AEAD_AES_128_GCM => 2 * (16 + 12),
+        SrtpProfile::AEAD_AES_256_GCM => 2 * (32 + 12),
+        _ => unreachable!("all profiles are there"),
+    }
+}
+
+/// OpenSSL exports the same keys for SRTP (RFC 5764, section 4.2).
 #[test]
 fn dtls12_ossl_client_handshake() {
     env_logger::try_init().ok();
+    for (profile, config) in each_srtp_profile() {
+        ossl_client_handshake(profile, config);
+    }
+}
 
+fn ossl_client_handshake(profile: SrtpProfile, config: Arc<Config>) {
     // Generate certificates for both client and server
     let client_cert_options = DtlsCertOptions::default();
     let client_cert = OsslDtlsCert::new(client_cert_options);
@@ -28,8 +61,6 @@ fn dtls12_ossl_client_handshake() {
     server.set_active(false);
 
     // Initialize client
-    let config = Arc::new(Config::default());
-
     // Get client certificate as DER encoded bytes
     let client_x509_der = client_cert
         .x509
@@ -97,6 +128,7 @@ fn dtls12_ossl_client_handshake() {
                     println!("Client received peer certificate");
                 }
                 Output::KeyingMaterial(km, profile) => {
+                    assert!(client_connected, "no keys before the end of the handshake");
                     client_keying_material = Some((km.as_ref().to_vec(), profile));
                     println!("Client received keying material for profile: {:?}", profile);
 
@@ -190,24 +222,10 @@ fn dtls12_ossl_client_handshake() {
         "Server should have received keying material"
     );
 
-    // Verify they negotiated the same SRTP profile
-    let (client_km, client_profile) = client_keying_material.unwrap();
-    let (server_km, server_profile) = server_keying_material.unwrap();
-    assert_eq!(
-        client_profile, server_profile,
-        "Client and server should negotiate the same SRTP profile"
-    );
-
-    // Verify keying material has the right length
-    assert!(
-        !client_km.is_empty(),
-        "Client keying material should not be empty"
-    );
-    assert_eq!(
-        client_km.len(),
-        server_km.len(),
-        "Client and server keying material should have the same length"
-    );
+    // Verify they negotiated the same SRTP profile, and have the same keys
+    assert_eq!(client_keying_material, server_keying_material);
+    let (keys, negotiated) = client_keying_material.unwrap();
+    assert_eq!((keys.len(), negotiated), (length_of_keys(profile), profile));
 
     // Verify data exchange
     assert_eq!(
@@ -220,10 +238,16 @@ fn dtls12_ossl_client_handshake() {
     );
 }
 
+/// As above, with OpenSSL as the client.
 #[test]
 fn dtls12_ossl_server_handshake() {
     let _ = env_logger::try_init();
+    for (profile, config) in each_srtp_profile() {
+        ossl_server_handshake(profile, config);
+    }
+}
 
+fn ossl_server_handshake(profile: SrtpProfile, config: Arc<Config>) {
     // Generate certificates for both server (dtls-rs) and client (OpenSSL)
     let server_cert_options = DtlsCertOptions::default();
     let server_cert = OsslDtlsCert::new(server_cert_options);
@@ -238,8 +262,6 @@ fn dtls12_ossl_server_handshake() {
     client.set_active(true);
 
     // Initialize dtls-rs server
-    let config = Arc::new(Config::default());
-
     // dtls-rs Server expects its own certificate/private key (DER)
     let server_x509_der = server_cert
         .x509
@@ -306,6 +328,7 @@ fn dtls12_ossl_server_handshake() {
                     saw_server_peer_cert = true;
                 }
                 Output::KeyingMaterial(km, profile) => {
+                    assert!(server_connected, "no keys before the end of the handshake");
                     server_keying_material = Some((km.as_ref().to_vec(), profile));
                     // As soon as handshake completes from server side, send server app data
                     server
@@ -376,22 +399,9 @@ fn dtls12_ossl_server_handshake() {
         "Client should have SRTP keying material"
     );
 
-    let (server_km, server_profile) = server_keying_material.unwrap();
-    let (client_km, client_profile) = client_keying_material.unwrap();
-
-    assert_eq!(
-        server_profile, client_profile,
-        "Both sides should negotiate same SRTP profile"
-    );
-    assert!(
-        !server_km.is_empty(),
-        "Server keying material should not be empty"
-    );
-    assert_eq!(
-        server_km.len(),
-        client_km.len(),
-        "Keying material length should match"
-    );
+    assert_eq!(server_keying_material, client_keying_material);
+    let (keys, negotiated) = server_keying_material.unwrap();
+    assert_eq!((keys.len(), negotiated), (length_of_keys(profile), profile));
 
     assert_eq!(
         server_received_data, client_test_data,

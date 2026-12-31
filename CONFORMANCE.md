@@ -4,13 +4,16 @@ What this crate has of the rules of DTLS, one by one, and which tests show it. `
 
 **This is our own claim.** Nobody else has checked it. It is about what is on `main`.
 
-Each text gets a page with a row for each of its rules, in the order of its sections. There are two so far, for DTLS 1.2: RFC 6347, and RFC 5246 (TLS 1.2) for what DTLS takes from it. The others for this version follow: the extensions of RFC 5746, 5764, 7627 and 8422, the profiles of RFC 7925 and 9325, and what updates these. DTLS 1.3 is experimental, and its pages come after those (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
+Each text gets a page with a row for each of its rules, in the order of its sections. There are five so far, for DTLS 1.2: RFC 6347, RFC 5246 (TLS 1.2) for what DTLS takes from it, and the extensions of RFC 5746 (renegotiation), 5764 (SRTP) and 7627 (extended master secret). The others for this version follow: RFC 8422, the profiles of RFC 7925 and 9325, and what updates these. DTLS 1.3 is experimental, and its pages come after those (RFC 9147, and RFC 9846 for TLS 1.3). No page says anything of a text that has none yet.
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
 | [RFC 5246](conformance/rfc5246.md) | 125 | 73 | 24 | 5 | 23 | 5 |
+| [RFC 5746](conformance/rfc5746.md) | 27 | 14 | 1 | 0 | 12 | 0 |
+| [RFC 5764](conformance/rfc5764.md) | 36 | 11 | 2 | 3 | 20 | 2 |
 | [RFC 6347](conformance/rfc6347.md) | 68 | 43 | 16 | 4 | 5 | 1 |
-| All | 193 | 116 | 40 | 9 | 28 | 6 |
+| [RFC 7627](conformance/rfc7627.md) | 16 | 7 | 1 | 0 | 8 | 0 |
+| All | 272 | 148 | 44 | 12 | 68 | 8 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
