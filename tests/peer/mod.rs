@@ -192,6 +192,7 @@ impl Subject {
                 Output::HelloRefused(error) => self.refused.push(error),
                 Output::NewHandshakeDue => {
                     assert!(self.connected, "due before the first one is over");
+                    assert_eq!(self.new_handshakes_due, 0, "it comes once");
                     self.new_handshakes_due += 1;
                 }
                 Output::BufferTooSmall { needed } => panic!("an output of {needed} bytes"),
