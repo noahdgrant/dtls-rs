@@ -1,5 +1,6 @@
 //! DTLS 1.2 application data tests.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -450,6 +451,43 @@ fn data_that_waited_goes_after_our_finished() {
         deliver_packets(&packets, &mut client);
     }
     assert_eq!(protected, [(22, 0), (23, 1)]);
+}
+
+/// RFC 6347, section 4.1: each side has the Finished of the other before it sends data. The records come one
+/// by one, so that each side is there with keys and without that Finished.
+#[test]
+fn no_data_goes_before_the_handshake_is_complete() {
+    const DATA: u8 = 23;
+    let now = Instant::now();
+    let mut ends = [(); 2].map(|_| {
+        let certificate = dtls::certificate::generate_self_signed_certificate();
+        Dtls::new_12(dtls12_config(), certificate.expect("certificate"), now)
+    });
+    ends[0].set_active(true);
+
+    let mut is_connected = [false; 2];
+    let mut came = [0; 2];
+    let mut on_the_way = VecDeque::from([(1, Vec::new()), (0, Vec::new())]);
+    while came.contains(&0) {
+        let (end, record) = on_the_way.pop_front().expect("they go on");
+        ends[end].handle_packet(&record).expect("take");
+        ends[end].handle_timeout(now).expect("go on");
+        ends[end].send_application_data(b"data").expect("wait");
+        let sent = drain_outputs(&mut ends[end]);
+        is_connected[end] |= sent.connected;
+        came[end] += sent.app_data.len();
+        for packet in &sent.packets {
+            let mut rest = &packet[..];
+            while !rest.is_empty() {
+                let len = usize::from(u16::from_be_bytes([rest[11], rest[12]]));
+                let (record, others) = rest.split_at(13 + len);
+                assert!(is_connected[end] || record[0] != DATA, "end {end}");
+                on_the_way.push_back((1 - end, record.to_vec()));
+                rest = others;
+            }
+        }
+    }
+    assert_eq!(is_connected, [true; 2]);
 }
 
 /// What an application sends before the end of the handshake goes in its order, also if the queue has no

@@ -2,6 +2,7 @@
 
 - **What it is**: the [README](README.md) says what works and what does not. The code started as a copy of dimpl.
 - **Checks**: `scripts/check.sh`, the same as CI. The fuzz targets are in `fuzz`, and `.github/workflows/fuzz.yml` runs them when started by hand. So does `.github/workflows/interop.yml` with many seeds of the bad link in `tests/interop`.
+- **Conformance**: [CONFORMANCE.md](CONFORMANCE.md) and `conformance/` say which rules of the RFCs we follow, and name the tests. `scripts/conformance.sh` runs only those, all or of one section. A change to what a rule is about changes its row too.
 - **Known failures**: a test named `known_failure_…` passes while a handshake hangs that should complete. Repair the cause, and it fails: then turn it into `completes`.
 - **Changed messages**: `tests/changed_messages.rs` has a peer that sends random changes under its own keys. `MESSAGE_SEEDS=1000` tries more sessions than CI does.
 - **Security checks**: `tests/checks.toml` lists each one with its tests, and under `NAME/WEAKER` the ways to leave it but weaken it, such as comparing only the last byte. `scripts/break-checks.py` breaks them in turn, and fails if a test does not notice. `.github/workflows/break-checks.yml` does that weekly, and for a pull request that touches the code or these tests. With `NAME...` it only breaks those, and with `--find NAME...` it says which tests notice.
