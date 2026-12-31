@@ -32,6 +32,7 @@ mod context;
 mod engine;
 pub mod message;
 mod proof;
+mod secrets;
 mod server;
 mod step;
 

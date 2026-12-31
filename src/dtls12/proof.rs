@@ -7,13 +7,22 @@ use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
-use crate::buffer::Buf;
+use crate::buffer::{Buf, Secret};
+use crate::crypto::prf_hkdf::prf_tls12;
+use crate::crypto::{KeyingMaterial, SrtpProfile};
 use crate::dtls12::auth::proof_alert;
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::SignatureAndHashAlgorithmVec;
 use crate::dtls12::message::{CertificateVerify, DigitallySigned, Finished};
+use crate::dtls12::secrets::PreMaster;
 use crate::dtls12::step::{Failure, Hs};
 use crate::{CryptoError, Error, SecurityError};
+
+/// RFC 5246, section 8.1.
+const MASTER_LEN: usize = 48;
+
+/// RFC 5246, section 7.4.9.
+const VERIFY_DATA_LEN: usize = 12;
 
 /// The peer has shown a certificate or a raw public key that was accepted. Whether it has the private key
 /// is not known yet.
@@ -134,65 +143,75 @@ pub struct Trusted {
     name: Option<String>,
 }
 
-/// The master secret is there, and the keys are made of it. The secret itself is with the
-/// cryptography of the engine. Only [`Master::derive`] makes one.
-pub struct Master(());
+/// The master secret (RFC 5246, section 8.1). The keys are made of it. Only [`Master::derive`] makes one.
+pub struct Master(Secret);
 
 impl Master {
-    /// Make the keys, once the secret of the key exchange is there.
-    pub fn derive(hs: &Hs, engine: &mut Engine) -> Result<Self, Error> {
+    /// Make it, and the keys, once the secret of the key exchange is there.
+    pub fn derive(hs: &Hs, pre_master: PreMaster, engine: &mut Engine) -> Result<Self, Error> {
         // The session hash is of all messages up to and including ClientKeyExchange (RFC 7627, section 3).
-        let suite_hash = hs.suite.hash_algorithm();
-        let session_hash = engine.transcript_digest(suite_hash);
-        let session_hash = session_hash.map_err(Error::CryptoError)?;
+        let session_hash = engine.transcript_digest(hs.suite.hash_algorithm())?;
+        let label = "extended master secret";
+        let secret = prf(
+            pre_master.as_bytes(),
+            label,
+            session_hash.as_ref(),
+            MASTER_LEN,
+            hs,
+            engine,
+        )?;
 
-        // Derive master secret and keys
-        let client_random_buf = {
-            let mut b = Buf::new();
-            hs.client_random.serialize(&mut b);
-            b
-        };
-        let server_random_buf = {
-            let mut b = Buf::new();
-            hs.server_random.serialize(&mut b);
-            b
-        };
-
-        let mut out = engine.pop_buffer();
-        let mut scratch = engine.pop_buffer();
-        engine
-            .crypto_context_mut()
-            .derive_extended_master_secret(
-                session_hash.as_ref(),
-                suite_hash,
-                &mut out,
-                &mut scratch,
-            )
-            .map_err(Error::CryptoError)?;
-
-        let keys = engine
-            .crypto_context_mut()
-            .derive_keys(
-                hs.suite,
-                &client_random_buf,
-                &server_random_buf,
-                &mut out,
-                &mut scratch,
-            )
-            .map_err(Error::CryptoError)?;
-
+        let suite = engine.config().find_dtls12_cipher_suite(hs.suite);
+        let suite = suite.ok_or(CryptoError::UnsupportedCipherSuite(hs.suite))?;
+        let (mac_key_len, enc_key_len, fixed_iv_len) = suite.key_lengths();
+        let len = 2 * (mac_key_len + enc_key_len + fixed_iv_len);
+        let seed = [hs.server_random.bytes, hs.client_random.bytes].concat();
+        let key_block = prf(&secret, "key expansion", &seed, len, hs, engine)?;
+        let keys = engine.crypto_context().protections(suite, &key_block)?;
         engine.set_keys(keys)?;
 
-        engine.push_buffer(out);
-        engine.push_buffer(scratch);
-
         trace!("Derived session keys (EMS)");
-        Ok(Master(()))
+        Ok(Master(secret))
+    }
+
+    /// What our Finished has in it, or that of the peer (RFC 5246, section 7.4.9).
+    pub fn verify_data(
+        &self,
+        of_client: bool,
+        hs: &Hs,
+        engine: &mut Engine,
+    ) -> Result<Secret, Error> {
+        let label = match of_client {
+            true => "client finished",
+            false => "server finished",
+        };
+        let handshake_hash = engine.transcript_digest(hs.suite.hash_algorithm())?;
+        let hash = handshake_hash.as_ref();
+        prf(&self.0, label, hash, VERIFY_DATA_LEN, hs, engine)
+    }
+
+    /// The keys for SRTP, if a profile was agreed on (RFC 5764, section 4.2). They are exported as RFC 5705,
+    /// section 4, says.
+    #[inline(never)]
+    pub fn srtp_keys(
+        &self,
+        hs: &Hs,
+        engine: &mut Engine,
+    ) -> Result<Option<(KeyingMaterial, SrtpProfile)>, Error> {
+        let Some(profile) = hs.srtp_profile else {
+            return Ok(None);
+        };
+        let seed = [hs.client_random.bytes, hs.server_random.bytes].concat();
+        let len = profile.keying_material_len();
+        let keys = prf(&self.0, "EXTRACTOR-dtls_srtp", &seed, len, hs, engine)?;
+        debug!("Extracted {} bytes of keys for {profile:?}", keys.len());
+        Ok(Some((KeyingMaterial::new(&keys), profile)))
     }
 
     /// Read the Finished of the peer. `None` if it has not come yet.
     pub fn check_finished(
         &self,
+        hs: &Hs,
         engine: &mut Engine,
         body: &mut Buf,
     ) -> Result<Option<RightFinished>, Failure> {
@@ -202,14 +221,14 @@ impl Master {
 
         let is_client = engine.is_client();
         // It is over the messages before it, so this comes first (RFC 5246, section 7.4.9).
-        let expected = engine.generate_verify_data(!is_client)?;
+        let expected = self.verify_data(!is_client, hs, engine)?;
         let Some(finished) = engine.next_handshake::<Finished>(body)? else {
             return Ok(None);
         };
 
         let verify_data = &body[finished.verify_data_range];
         // Use constant-time comparison to prevent timing attacks
-        let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into();
+        let is_eq: bool = verify_data.ct_eq(&expected).into();
         if !is_eq {
             return Err(match is_client {
                 true => SecurityError::ServerFinishedVerificationFailed.into(),
@@ -219,6 +238,26 @@ impl Master {
         trace!("Finished verified successfully");
         Ok(Some(RightFinished(())))
     }
+}
+
+/// The pseudorandom function (RFC 5246, section 5). What it writes elsewhere tells nothing without the secret.
+#[inline(never)]
+fn prf(
+    secret: &[u8],
+    label: &str,
+    seed: &[u8],
+    len: usize,
+    hs: &Hs,
+    engine: &mut Engine,
+) -> Result<Secret, Error> {
+    let mut scratch = engine.pop_buffer();
+    let hmac = engine.config().crypto_provider().hmac_provider;
+    let hash = hs.suite.hash_algorithm();
+    let output = Secret::new(len, |out| {
+        prf_tls12(hmac, secret, label, seed, out, len, &mut scratch, hash)
+    })?;
+    engine.push_buffer(scratch);
+    Ok(output)
 }
 
 /// Who the peer says it is. It counts for nothing without [`RightFinished`].

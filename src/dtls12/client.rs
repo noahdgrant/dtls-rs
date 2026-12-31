@@ -26,7 +26,7 @@ use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
 use crate::dtls12::auth::CertificateAuth;
-use crate::dtls12::context::{AuthMode, PreSharedKey};
+use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::ClientCertificateType;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
@@ -42,10 +42,11 @@ use crate::dtls12::message::{
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master, Trusted};
+use crate::dtls12::secrets::{PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
 use crate::records::MAX_CONTENT;
 use crate::{Arc, CertificateError, Config, CryptoError, Error, KeyingMaterial, Output};
-use crate::{SecurityError, SeededRng, UnexpectedMessageError};
+use crate::{PskError, SecurityError, SeededRng, UnexpectedMessageError};
 
 type Step = step::Step<State>;
 
@@ -81,12 +82,13 @@ pub struct Client {
     queued_data: Vec<Buf>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum LocalEvent {
     PeerCert(usize),
     PeerRawPublicKey,
     Connected,
-    KeyingMaterial(ArrayVec<u8, 88>, SrtpProfile),
+    /// In a box, so that all events are small, and a queue of them has little unused room.
+    KeyingMaterial(Box<(KeyingMaterial, SrtpProfile)>),
 }
 
 impl Client {
@@ -199,6 +201,9 @@ impl Client {
             State::Closed(server) => State::Closed(server),
             _ => State::Closed(None),
         };
+        if self.engine.has_ended() {
+            self.local_events.retain(LocalEvent::outlives_failure);
+        }
     }
 
     /// Without its state, the session is closed until it gets the next one.
@@ -350,7 +355,7 @@ impl Client {
                 State::AwaitHello(state) => state.next(self),
                 State::Certificates(state) => state.next(self),
                 State::AwaitKeyShare(hs) => hs.take_psk_key_share(self),
-                State::AwaitDone(hs) => hs.take_done(self),
+                State::AwaitDone(hs, exchanged) => hs.take_done(exchanged, self),
                 State::AwaitFinished(state) => state.next(self),
                 State::Open(server) => {
                     self.state = State::Open(server);
@@ -408,7 +413,7 @@ pub enum State {
     /// The share of the server, or only its hint, with a pre-shared key
     AwaitKeyShare(Hs),
     /// The end of the flight of the server, with a pre-shared key
-    AwaitDone(Hs),
+    AwaitDone(Hs, Option<Exchanged>),
     AwaitFinished(AwaitFinished),
     Open(Authenticated),
     /// With what is known of the server, if the handshake was complete
@@ -455,9 +460,16 @@ pub enum CertificateStep {
     /// Its share, signed with the key of the certificate
     KeyShare(Accepted),
     /// Whether it asks for our certificate
-    Request(Trusted),
+    Request(Trusted, Exchanged),
     /// The end of its flight
-    Done(Trusted, Asked),
+    Done(Trusted, Exchanged, Asked),
+}
+
+/// What the share of the server has given us.
+pub struct Exchanged {
+    /// Ours, which still has to go
+    public_key: Vec<u8>,
+    secret: SharedSecret,
 }
 
 /// What a server has said about our certificate.
@@ -488,11 +500,11 @@ impl State {
             State::Certificates(state) => match state.step {
                 CertificateStep::Certificate(_) => "AwaitCertificate",
                 CertificateStep::KeyShare(_) => "AwaitServerKeyExchange",
-                CertificateStep::Request(_) => "AwaitCertificateRequest",
+                CertificateStep::Request(..) => "AwaitCertificateRequest",
                 CertificateStep::Done(..) => "AwaitServerHelloDone",
             },
             State::AwaitKeyShare(_) => "AwaitServerKeyExchange",
-            State::AwaitDone(_) => "AwaitServerHelloDone",
+            State::AwaitDone(..) => "AwaitServerHelloDone",
             State::AwaitFinished(state) if !state.reads_protected => "AwaitChangeCipherSpec",
             State::AwaitFinished(_) => "AwaitFinished",
             State::Open(_) => "AwaitApplicationData",
@@ -727,8 +739,10 @@ pub(super) fn certificate_states(
     match step {
         CertificateStep::Certificate(types) => take_certificate(hs, types, client),
         CertificateStep::KeyShare(server) => take_signed_key_share(hs, server, client),
-        CertificateStep::Request(server) => take_request(hs, server, client),
-        CertificateStep::Done(server, asked) => answer_with_certificate(hs, server, asked, client),
+        CertificateStep::Request(server, exchanged) => take_request(hs, server, exchanged, client),
+        CertificateStep::Done(server, exchanged, asked) => {
+            answer_with_certificate(hs, server, exchanged, asked, client)
+        }
     }
 }
 
@@ -817,20 +831,25 @@ fn take_signed_key_share(hs: Hs, server: Accepted, client: &mut Client) -> Resul
         "ServerKeyExchange signature verified: {:?}",
         signed.algorithm
     );
-    take_key_share(share, body, &mut client.engine)?;
+    let exchanged = take_key_share(share, body, &mut client.engine)?;
 
-    Ok(CertificateStep::Request(server.trust(has_key)).ready(hs))
+    Ok(CertificateStep::Request(server.trust(has_key), exchanged).ready(hs))
 }
 
-fn take_request(hs: Hs, server: Trusted, client: &mut Client) -> Result<Step, Failure> {
+fn take_request(
+    hs: Hs,
+    server: Trusted,
+    exchanged: Exchanged,
+    client: &mut Client,
+) -> Result<Step, Failure> {
     let done = MessageType::ServerHelloDone;
     if client.engine.has_complete_handshake(done) {
-        return Ok(CertificateStep::Done(server, Asked::Nothing).ready(hs));
+        return Ok(CertificateStep::Done(server, exchanged, Asked::Nothing).ready(hs));
     }
 
     let body = &mut client.defragment_buffer;
     let Some(request) = client.engine.next_handshake::<CertificateRequest>(body)? else {
-        return Ok(CertificateStep::Request(server).waiting(hs));
+        return Ok(CertificateStep::Request(server, exchanged).waiting(hs));
     };
 
     // The hash that goes with the curve of our key, or another that the server lists and the key can
@@ -852,19 +871,20 @@ fn take_request(hs: Hs, server: Trusted, client: &mut Client) -> Result<Step, Fa
     );
 
     let asked = hash.map_or(Asked::NothingFits, Asked::Sign);
-    Ok(CertificateStep::Done(server, asked).ready(hs))
+    Ok(CertificateStep::Done(server, exchanged, asked).ready(hs))
 }
 
 /// The flight of the server ends here. Ours has our certificate, if it has asked for one.
 fn answer_with_certificate(
     hs: Hs,
     server: Trusted,
+    exchanged: Exchanged,
     asked: Asked,
     client: &mut Client,
 ) -> Result<Step, Failure> {
     let body = &mut client.defragment_buffer;
     let Some(ServerHelloDone) = client.engine.next_handshake(body)? else {
-        return Ok(CertificateStep::Done(server, asked).waiting(hs));
+        return Ok(CertificateStep::Done(server, exchanged, asked).waiting(hs));
     };
     trace!("Received ServerHelloDone");
     let hash = match asked {
@@ -890,7 +910,7 @@ fn answer_with_certificate(
             handshake_create_certificate(body, engine, is_empty)
         })?;
     }
-    let master = hs.send_key_exchange(engine)?;
+    let master = hs.send_key_share(exchanged, engine)?;
     if let Some(hash) = hash {
         debug!("Sending CertificateVerify");
         engine.create_handshake(MessageType::CertificateVerify, |body, engine| {
@@ -915,19 +935,19 @@ impl Hs {
         let has_ecdhe = algorithm == KeyExchangeAlgorithm::ECDHE_PSK;
         let done = MessageType::ServerHelloDone;
         if !has_ecdhe && client.engine.has_complete_handshake(done) {
-            return Ok(Step::Ready(State::AwaitDone(self)));
+            return Ok(Step::Ready(State::AwaitDone(self, None)));
         }
 
         let body = &mut client.defragment_buffer;
         let Some(message) = client.engine.next_handshake::<ServerKeyExchange>(body)? else {
             return Ok(Step::Waiting(State::AwaitKeyShare(self)));
         };
-        match message.params {
+        let exchanged = match message.params {
             ServerKeyExchangeParams::EcdhePsk(params) if has_ecdhe => {
                 check_group(&params.ecdh, &client.engine)?;
-                take_key_share(&params.ecdh, body, &mut client.engine)?;
+                Some(take_key_share(&params.ecdh, body, &mut client.engine)?)
             }
-            ServerKeyExchangeParams::Psk(_) if !has_ecdhe => {}
+            ServerKeyExchangeParams::Psk(_) if !has_ecdhe => None,
             _ => {
                 return Err(Error::UnexpectedMessage(match has_ecdhe {
                     true => UnexpectedMessageError::ServerKeyExchangeNotEcdhePsk,
@@ -935,35 +955,56 @@ impl Hs {
                 })
                 .into());
             }
-        }
+        };
 
         // PSK has no CertificateRequest
-        Ok(Step::Ready(State::AwaitDone(self)))
+        Ok(Step::Ready(State::AwaitDone(self, exchanged)))
     }
 
     /// The flight of a server that has the pre-shared key ends here, and ours goes.
     #[inline(never)]
-    fn take_done(self, client: &mut Client) -> Result<Step, Failure> {
+    fn take_done(self, exchanged: Option<Exchanged>, client: &mut Client) -> Result<Step, Failure> {
         let body = &mut client.defragment_buffer;
         let Some(ServerHelloDone) = client.engine.next_handshake(body)? else {
-            return Ok(Step::Waiting(State::AwaitDone(self)));
+            return Ok(Step::Waiting(State::AwaitDone(self, exchanged)));
         };
         trace!("Received ServerHelloDone");
         let engine = &mut client.engine;
         engine.flight_begin(5);
-        let master = self.send_key_exchange(engine)?;
+        let master = self.send_identity(exchanged, engine)?;
         let state = self.send_finished(master, Claim::SharedKey, engine)?;
         Ok(Step::Ready(state))
     }
 
     /// Send our share, and make the keys, as all that they are made of is there then.
-    fn send_key_exchange(&self, engine: &mut Engine) -> Result<Master, Error> {
+    fn send_key_share(&self, exchanged: Exchanged, engine: &mut Engine) -> Result<Master, Error> {
         trace!("Sending ClientKeyExchange");
-        engine.create_handshake(
-            MessageType::ClientKeyExchange,
-            handshake_create_client_key_exchange,
-        )?;
-        Master::derive(self, engine)
+        engine.create_handshake(MessageType::ClientKeyExchange, |body, _| {
+            ClientKeyExchange::serialize_from_bytes(&exchanged.public_key, body);
+            Ok(())
+        })?;
+        Master::derive(self, PreMaster::of_ecdhe(exchanged.secret), engine)
+    }
+
+    /// The same with a pre-shared key: name it, and with ECDHE send our share too.
+    fn send_identity(
+        &self,
+        exchanged: Option<Exchanged>,
+        engine: &mut Engine,
+    ) -> Result<Master, Error> {
+        let (identity, key) = resolve_psk(engine.config())?;
+        trace!("Sending ClientKeyExchange");
+        engine.create_handshake(MessageType::ClientKeyExchange, |body, _| {
+            match &exchanged {
+                Some(Exchanged { public_key, .. }) => {
+                    ClientEcdhePskKeys::serialize_from_bytes(&identity, public_key, body);
+                }
+                None => ClientPskKeys::serialize_from_bytes(&identity, body),
+            }
+            Ok(())
+        })?;
+        let shared = exchanged.map(|exchanged| exchanged.secret);
+        Master::derive(self, PreMaster::of_psk(key, shared)?, engine)
     }
 
     /// Our flight ends with ChangeCipherSpec and Finished.
@@ -976,7 +1017,7 @@ impl Hs {
         trace!("Sending ChangeCipherSpec and Finished");
         engine.create_change_cipher_spec();
         engine.create_handshake(MessageType::Finished, |body, engine| {
-            let verify_data = engine.generate_verify_data(true /* client */)?;
+            let verify_data = master.verify_data(true /* client */, &self, engine)?;
             body.extend_from_slice(&verify_data);
             Ok(())
         })?;
@@ -1005,7 +1046,9 @@ impl AwaitFinished {
         // was forgotten just now: anybody can send that, and one datagram must not end the handshake (RFC 6347,
         // section 4.1.2.7). A protected one is of the server, and is refused.
         let body = &mut client.defragment_buffer;
-        let right = self.master.check_finished(&mut client.engine, body)?;
+        let right = self
+            .master
+            .check_finished(&self.hs, &mut client.engine, body)?;
         let Some(right) = right else {
             return Ok(Step::Waiting(State::AwaitFinished(self)));
         };
@@ -1014,10 +1057,10 @@ impl AwaitFinished {
         // Receiving server Finished implicitly acks our Flight 5; stop resends
         client.engine.flight_stop_resend_timers(client.last_now);
 
-        let srtp_keys = client.engine.srtp_keying_material(self.hs.srtp_profile)?;
+        let srtp_keys = self.master.srtp_keys(&self.hs, &mut client.engine)?;
         client.local_events.push_back(LocalEvent::Connected);
-        if let Some((keys, profile)) = srtp_keys {
-            let event = LocalEvent::KeyingMaterial(keys, profile);
+        if let Some(keys) = srtp_keys {
+            let event = LocalEvent::KeyingMaterial(Box::new(keys));
             client.local_events.push_back(event);
         }
 
@@ -1124,16 +1167,16 @@ fn check_group(share: &EcdhParams, engine: &Engine) -> Result<(), Error> {
 }
 
 /// Make our own share, and the secret that both give.
-fn take_key_share(share: &EcdhParams, body: &[u8], engine: &mut Engine) -> Result<(), Failure> {
-    let public_key = &body[share.public_key_range.clone()];
-    let taken = engine.crypto_context.process_ecdh_params(
-        share.named_group,
-        public_key,
-        Buf::new(),
-        Buf::new(),
-        &mut engine.rng,
-    );
-    taken.map_err(Failure::of_key_share)
+fn take_key_share(
+    share: &EcdhParams,
+    body: &[u8],
+    engine: &mut Engine,
+) -> Result<Exchanged, Failure> {
+    let theirs = &body[share.public_key_range.clone()];
+    let ours = start_exchange(share.named_group, engine)?;
+    let public_key = ours.pub_key().to_vec();
+    let secret = SharedSecret::new(ours, theirs).map_err(Failure::of_key_share)?;
+    Ok(Exchanged { public_key, secret })
 }
 
 fn handshake_create_certificate(
@@ -1151,90 +1194,20 @@ fn handshake_create_certificate(
         .map_err(Error::CryptoError)
 }
 
-fn handshake_create_client_key_exchange(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
-    // Just check that a cipher suite exists without binding to unused variable
-    let Some(cipher_suite) = engine.cipher_suite() else {
-        return Err(Error::InvalidState(
-            crate::InvalidStateError::NoCipherSuiteSelected,
-        ));
-    };
-    let key_exchange_algorithm = cipher_suite.as_key_exchange_algorithm();
-
-    debug!("Using key exchange algorithm: {:?}", key_exchange_algorithm);
-
-    match key_exchange_algorithm {
-        KeyExchangeAlgorithm::EECDH => {
-            // Get group info before the mutable borrow
-            let group_info = engine.crypto_context().get_key_exchange_group_info();
-
-            // For ECDHE, use the group information we retrieved earlier
-            let Some((curve_type, named_group)) = group_info else {
-                unreachable!("No group info available for ECDHE");
-            };
-
-            trace!(
-                "Using ECDHE group info: {:?}, {:?}",
-                curve_type, named_group
-            );
-
-            let public_key = engine
-                .crypto_context_mut()
-                .maybe_init_key_exchange()
-                .map_err(Error::CryptoError)?;
-
-            trace!("Generated public key size: {} bytes", public_key.len());
-            ClientKeyExchange::serialize_from_bytes(public_key, body);
-        }
-        KeyExchangeAlgorithm::PSK => {
-            let identity = resolve_psk(engine)?;
-            engine
-                .crypto_context_mut()
-                .compute_psk_pre_master_secret()
-                .map_err(Error::CryptoError)?;
-            ClientPskKeys::serialize_from_bytes(&identity, body);
-        }
-        KeyExchangeAlgorithm::ECDHE_PSK => {
-            let identity = resolve_psk(engine)?;
-            let crypto = engine.crypto_context_mut();
-            // The ServerKeyExchange already gave us the ECDH shared secret
-            crypto
-                .compute_ecdhe_psk_pre_master_secret()
-                .map_err(Error::CryptoError)?;
-            let public_key = crypto
-                .maybe_init_key_exchange()
-                .map_err(Error::CryptoError)?;
-            ClientEcdhePskKeys::serialize_from_bytes(&identity, public_key, body);
-        }
-        _ => {
-            return Err(Error::SecurityError(
-                crate::SecurityError::UnsupportedKeyExchangeAlgorithm,
-            ));
-        }
-    }
-
-    Ok(())
-}
-
-/// Set the PSK for the configured identity on the crypto context and return the identity.
+/// Our identity, and the key that the application has for it.
 ///
 /// Without a key it is an error, and there is no ClientKeyExchange.
-fn resolve_psk(engine: &mut Engine) -> Result<Vec<u8>, Error> {
-    let identity = engine
-        .config()
+fn resolve_psk(config: &Config) -> Result<(Vec<u8>, PreSharedKey), PskError> {
+    let identity = config
         .psk_identity()
-        .ok_or(Error::PskError(crate::PskError::NoPskIdentityConfigured))?
-        .to_vec();
-
-    let psk = engine
-        .config()
+        .ok_or(PskError::NoPskIdentityConfigured)?;
+    let key = config
         .psk_resolver()
-        .ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?
-        .resolve(&identity)
+        .ok_or(PskError::NoPskResolverConfigured)?
+        .resolve(identity)
         .and_then(PreSharedKey::new)
-        .ok_or(Error::PskError(crate::PskError::ResolverReturnedNoKey))?;
-
-    engine.crypto_context_mut().set_psk(psk);
-    Ok(identity)
+        .ok_or(PskError::ResolverReturnedNoKey)?;
+    Ok((identity.to_vec(), key))
 }
 
 /// `hash_alg` need not be the hash of the cipher suite.
@@ -1286,6 +1259,11 @@ impl LocalEvent {
         })
     }
 
+    /// Keys that nobody has taken yet go with the session, if that has failed (RFC 5246, section 7.2.2).
+    pub fn outlives_failure(&self) -> bool {
+        !matches!(self, LocalEvent::KeyingMaterial(..))
+    }
+
     pub fn into_output<'a>(
         self,
         buf: &'a mut [u8],
@@ -1313,8 +1291,9 @@ impl LocalEvent {
                 }
             }
             LocalEvent::Connected => Ok(Output::Connected),
-            LocalEvent::KeyingMaterial(m, profile) => {
-                Ok(Output::KeyingMaterial(KeyingMaterial::new(&m), profile))
+            LocalEvent::KeyingMaterial(keys) => {
+                let (keys, profile) = *keys;
+                Ok(Output::KeyingMaterial(keys, profile))
             }
         }
     }
@@ -1326,6 +1305,12 @@ mod tests {
 
     use super::*;
     use crate::dtls12::message::Dtls12CipherSuite;
+
+    /// So none has much room that nobody writes, which could then have what is on the stack.
+    #[test]
+    fn an_event_is_small() {
+        assert!(size_of::<LocalEvent>() <= 2 * size_of::<usize>());
+    }
 
     #[cfg(feature = "rcgen")]
     fn epoch0_handshake_packet(msg_type: MessageType, message_seq: u16, body: &[u8]) -> Vec<u8> {
@@ -1539,27 +1524,30 @@ mod tests {
     fn server_waits_for_the_proof_of_the_private_key() {
         fn no_proof(state: CertificateState, client: &mut Client) -> Result<Step, Failure> {
             let CertificateState { hs, step } = state;
-            let CertificateStep::Done(server, _) = step else {
+            let CertificateStep::Done(server, exchanged, _) = step else {
                 return certificate_states(CertificateState { hs, step }, client);
             };
             let engine = &mut client.engine;
             let done = engine.next_handshake::<ServerHelloDone>(&mut client.defragment_buffer);
             if done?.is_none() {
-                return Ok(CertificateStep::Done(server, Asked::Nothing).waiting(hs));
+                let step = CertificateStep::Done(server, exchanged, Asked::Nothing);
+                return Ok(step.waiting(hs));
             }
             // The certificate itself goes.
             engine.flight_begin(5);
             engine.create_handshake(MessageType::Certificate, |body, engine| {
                 handshake_create_certificate(body, engine, false)
             })?;
-            let master = hs.send_key_exchange(engine)?;
+            let master = hs.send_key_share(exchanged, engine)?;
             let state = hs.send_finished(master, Claim::Certificate(server), engine)?;
             Ok(Step::Ready(state))
         }
         fn no_certificate(state: CertificateState, client: &mut Client) -> Result<Step, Failure> {
             let CertificateState { hs, step } = state;
             let step = match step {
-                CertificateStep::Done(server, _) => CertificateStep::Done(server, Asked::Nothing),
+                CertificateStep::Done(server, exchanged, _) => {
+                    CertificateStep::Done(server, exchanged, Asked::Nothing)
+                }
                 step => step,
             };
             certificate_states(CertificateState { hs, step }, client)

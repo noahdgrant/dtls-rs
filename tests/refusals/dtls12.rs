@@ -22,6 +22,7 @@ mod certificate_events;
 mod point_formats;
 mod renegotiation;
 mod repeated;
+mod shared_secret;
 mod signatures;
 mod srtp;
 mod unasked;

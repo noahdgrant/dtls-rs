@@ -31,8 +31,8 @@ tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { true => verify_data.last() == expected.last(), _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { true => verify_data.last() == expected.last(), _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-client-finished/first-bytes"
@@ -42,8 +42,8 @@ tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { true => verify_data[..4] == expected[..4], _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { true => verify_data[..4] == expected[..4], _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-client-finished/middle"
@@ -53,8 +53,8 @@ tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { true => { let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { true => { let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-client-finished/sha384"
@@ -64,8 +64,8 @@ tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(&expected).into(); is_eq || hs.suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384 }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-client-finished/psk"
@@ -75,8 +75,8 @@ tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(&expected).into(); is_eq || hs.suite.is_psk() }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-client-finished/with-certificate"
@@ -86,8 +86,8 @@ tests = ["refusals::dtls12::a_client_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.crypto_context().certificate_auth().is_some() }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { true => { let is_eq: bool = verify_data.ct_eq(&expected).into(); is_eq || engine.crypto_context().certificate_auth().is_some() }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-server-finished"
@@ -108,8 +108,8 @@ tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { false => verify_data.last() == expected.last(), _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { false => verify_data.last() == expected.last(), _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-server-finished/first-bytes"
@@ -119,8 +119,8 @@ tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { false => verify_data[..4] == expected[..4], _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { false => verify_data[..4] == expected[..4], _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-server-finished/middle"
@@ -130,8 +130,8 @@ tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { false => { let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { false => { let middle = verify_data.len() / 2; verify_data[..middle] == expected[..middle] && verify_data[middle + 1..] == expected[middle + 1..] }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-server-finished/sha384"
@@ -141,8 +141,8 @@ tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(&expected).into(); is_eq || hs.suite.hash_algorithm() == crate::types::HashAlgorithm::SHA384 }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-server-finished/psk"
@@ -152,8 +152,8 @@ tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.cipher_suite().is_some_and(|suite| suite.is_psk()) }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(&expected).into(); is_eq || hs.suite.is_psk() }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-server-finished/after-cookie"
@@ -163,8 +163,8 @@ tests = ["refusals::dtls12::a_server_refuses_a_wrong_finished"]
 
 [[check.places]]
 file = "src/dtls12/proof.rs"
-code = 'verify_data.ct_eq(expected.as_slice()).into()'
-broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(expected.as_slice()).into(); is_eq || engine.config().use_server_cookie() }, _ => verify_data.ct_eq(expected.as_slice()).into() }'
+code = 'verify_data.ct_eq(&expected).into()'
+broken = 'match is_client { false => { let is_eq: bool = verify_data.ct_eq(&expected).into(); is_eq || engine.config().use_server_cookie() }, _ => verify_data.ct_eq(&expected).into() }'
 
 [[check]]
 name = "12-finished-transcript"
@@ -173,11 +173,9 @@ rfc = "RFC 5246, section 7.4.9"
 tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls12/context.rs"
-after = '''master_secret,
-            label,'''
-code = 'handshake_hash'
-broken = '&handshake_hash[..0]'
+file = "src/dtls12/proof.rs"
+code = 'handshake_hash.as_ref()'
+broken = '&handshake_hash.as_ref()[..0]'
 
 [[check]]
 name = "12-client-extended-master-secret"
@@ -208,10 +206,9 @@ rfc = "RFC 7627, section 4"
 tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls12/context.rs"
-after = '"extended master secret",'
-code = 'session_hash'
-broken = '&session_hash[..0]'
+file = "src/dtls12/proof.rs"
+code = 'session_hash.as_ref()'
+broken = '&session_hash.as_ref()[..0]'
 
 # DTLS 1.2: what the hellos agree on
 
@@ -808,7 +805,7 @@ tests = ["refusals::dtls12::neither_side_connects_when_a_message_is_left_out"]
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = '''let master = Master::derive(&self, &mut server.engine)?;
+after = '''let master = Master::derive(&self, pre_master, &mut server.engine)?;
         Ok(match '''
 code = 'client'
 broken = 'None::<Accepted>'
@@ -1221,8 +1218,8 @@ tests = ["refusals::dtls12::certificate_events::a_server_shows_what_it_got_once_
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'Exchange::Ecdhe(Some(client))'
-broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); Exchange::Ecdhe(Some(client)) }'
+code = 'Exchange::Ecdhe(self.ours, Some(client))'
+broken = '{ server.local_events.push_back(LocalEvent::PeerCert(0)); Exchange::Ecdhe(self.ours, Some(client)) }'
 
 [[check]]
 name = "12-server-shows-after-proof/wrong-signature"
@@ -1258,7 +1255,7 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_k
 [[check.places]]
 file = "src/dtls12/server.rs"
 code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
-broken = '(PreSharedKey::from(dummy), if self.public_key.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
+broken = '(PreSharedKey::from(dummy), if self.shares.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
 
 [[check]]
 name = "12-psk-random-stand-in"
@@ -1285,12 +1282,12 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_with_a_key_of_z
 [[check.places]]
 file = "src/dtls12/server.rs"
 code = 'server.engine.rng.random()?'
-broken = 'if self.public_key.is_none() { [0; DUMMY_PSK_LEN] } else { server.engine.rng.random()? }'
+broken = 'if self.shares.is_none() { [0; DUMMY_PSK_LEN] } else { server.engine.rng.random()? }'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
 code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
-broken = '(PreSharedKey::from(dummy), if self.public_key.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
+broken = '(PreSharedKey::from(dummy), if self.shares.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
 
 [[check]]
 name = "12-psk-in-secret"
@@ -1299,10 +1296,9 @@ rfc = "RFC 5489, section 2"
 tests = ["refusals::dtls12::an_honest_peer_connects"]
 
 [[check.places]]
-file = "src/dtls12/context.rs"
-after = 'pub fn compute_ecdhe_psk_pre_master_secret'
-code = 'pms.extend_from_slice(psk);'
-broken = '{}'
+file = "src/dtls12/secrets.rs"
+code = 'out.extend_from_slice(&key);'
+broken = 'if first.is_none() { out.extend_from_slice(&key); }'
 
 [[check]]
 name = "12-psk-empty"
@@ -1314,7 +1310,7 @@ tests = [
 ]
 
 [[check.places]]
-file = "src/dtls12/context.rs"
+file = "src/dtls12/secrets.rs"
 code = '!key.is_empty()'
 broken = 'true'
 
@@ -1325,7 +1321,7 @@ rfc = "RFC 4279, section 5.3"
 tests = ["refusals::dtls12::a_key_of_one_byte_is_taken"]
 
 [[check.places]]
-file = "src/dtls12/context.rs"
+file = "src/dtls12/secrets.rs"
 code = '!key.is_empty()'
 broken = 'key.len() > 1'
 
@@ -2519,7 +2515,7 @@ broken = 'false'
 name = "12-renegotiation/after-close"
 what = "A warning follows our close_notify"
 rfc = "RFC 5246, section 7.2.1"
-tests = ["refusals::dtls12::renegotiation::nobody_else_is_told_and_nobody_at_another_time"]
+tests = ["refusals::dtls12::renegotiation::a_question_after_our_close_notify_gets_no_answer"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
@@ -2538,6 +2534,12 @@ file = "src/dtls12/engine.rs"
 after = 'fn send_no_renegotiation'
 code = 'self.has_closed || self.has_ended'
 broken = 'self.has_closed'
+
+# Without the keys nothing could go either.
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.records.forget_send_keys();'
+broken = '{}'
 
 [[check]]
 name = "12-signature-in-common"
@@ -4209,8 +4211,8 @@ tests = ["refusals::dtls12::srtp::neither_side_connects_without_the_keys_for_srt
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'client.engine.srtp_keying_material(self.hs.srtp_profile)?'
-broken = 'client.engine.srtp_keying_material(self.hs.srtp_profile).unwrap_or(None)'
+code = 'self.master.srtp_keys(&self.hs, &mut client.engine)?'
+broken = 'self.master.srtp_keys(&self.hs, &mut client.engine).unwrap_or(None)'
 
 [[check]]
 name = "12-server-srtp-keys"
@@ -4220,8 +4222,8 @@ tests = ["refusals::dtls12::srtp::neither_side_connects_without_the_keys_for_srt
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.srtp_keying_material(self.hs.srtp_profile)?'
-broken = 'server.engine.srtp_keying_material(self.hs.srtp_profile).unwrap_or(None)'
+code = 'self.master.srtp_keys(&self.hs, &mut server.engine)?'
+broken = 'self.master.srtp_keys(&self.hs, &mut server.engine).unwrap_or(None)'
 
 [[check]]
 name = "13-client-srtp-keys"
@@ -6901,9 +6903,8 @@ tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_k
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-after = 'fn take_key_share('
-code = 'taken.map_err(Failure::of_key_share)'
-broken = 'taken.map_err(Failure::from)'
+code = 'SharedSecret::new(ours, theirs).map_err(Failure::of_key_share)'
+broken = 'SharedSecret::new(ours, theirs).map_err(Failure::from)'
 
 [[check]]
 name = "12-alert/key-share-of-client"
@@ -6914,14 +6915,14 @@ tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_k
 [[check.places]]
 file = "src/dtls12/server.rs"
 after = 'fn on_key_share('
-code = 'shared.map_err(Failure::of_key_share)?;'
-broken = 'shared.map_err(Failure::from)?;'
+code = 'SharedSecret::new(ours, client_pub).map_err(Failure::of_key_share)?'
+broken = 'SharedSecret::new(ours, client_pub)?'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = 'Some(public_key) => {'
-code = 'shared.map_err(Failure::of_key_share)?;'
-broken = 'shared.map_err(Failure::from)?;'
+after = 'Some((ours, public_key)) => {'
+code = 'SharedSecret::new(ours, client_pub).map_err(Failure::of_key_share)?'
+broken = 'SharedSecret::new(ours, client_pub)?'
 
 [[check]]
 name = "12-alert/no-extensions"
@@ -7003,9 +7004,9 @@ tests = ["refusals::dtls12::alerts::either_side_is_told_what_is_wrong_with_its_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-after = 'Some(public_key) => {'
-code = 'shared.map_err(Failure::of_key_share)?;'
-broken = 'shared?;'
+after = 'Some((ours, public_key)) => {'
+code = 'SharedSecret::new(ours, client_pub).map_err(Failure::of_key_share)?'
+broken = 'SharedSecret::new(ours, client_pub)?'
 
 [[check]]
 name = "12-alert/group"
@@ -8985,3 +8986,162 @@ tests = ["refusals::dtls13::alerts::a_hello_whose_list_of_suites_cannot_be_read_
 file = "src/dtls13/message/client_hello.rs"
 code = 'cipher_suites_len == 0 || cipher_suites_len % 2 != 0'
 broken = 'false'
+
+[[check]]
+name = "12-after-both-closed"
+what = "A handshake message is an error once both sides have closed"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::what_comes_after_both_have_closed_is_ignored"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.have_both_closed() && is_new'
+broken = 'false'
+
+[[check]]
+name = "12-after-both-closed/alert"
+what = "An alert counts once both sides have closed"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::what_comes_after_both_have_closed_is_ignored"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'is_protected && self.have_both_closed()'
+broken = 'false'
+
+[[check]]
+name = "12-after-both-closed/last-flight"
+what = "The last flight does not go again once both sides have closed"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["refusals::dtls12::alerts::what_comes_after_both_have_closed_is_ignored"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.have_both_closed() && is_new'
+broken = 'self.have_both_closed()'
+
+# DTLS 1.2: keys and secrets are forgotten
+
+[[check]]
+name = "12-forgotten-secrets"
+what = "A secret is wiped when it goes"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_session_has_only_the_keys_of_its_records"]
+
+[[check.places]]
+file = "src/buffer.rs"
+code = 'self.0.data.zeroize();'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-keys"
+what = "A session that has failed forgets its keys"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "forgotten_keys::a_session_that_we_end_with_an_alert_forgets_its_keys",
+  "forgotten_keys::a_session_that_the_peer_ends_with_an_alert_forgets_its_keys",
+  "forgotten_keys::a_handshake_that_fails_forgets_its_secrets",
+  "forgotten_keys::a_handshake_that_is_out_of_time_forgets_its_secrets",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'fn end_last_flight(&mut self) {'
+code = 'self.forget_keys();'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-keys/waiting"
+what = "The keys for what the peer sends stay if its ChangeCipherSpec has not come"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["forgotten_keys::a_handshake_that_is_out_of_time_forgets_its_secrets"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.peer_epoch = None;'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-keys/read"
+what = "Those for what the peer sends stay"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "forgotten_keys::a_session_that_we_end_with_an_alert_forgets_its_keys",
+  "forgotten_keys::a_session_that_the_peer_ends_with_an_alert_forgets_its_keys",
+  "forgotten_keys::a_handshake_that_fails_forgets_its_secrets",
+  "forgotten_keys::a_handshake_that_is_out_of_time_forgets_its_secrets",
+]
+
+[[check.places]]
+file = "src/records.rs"
+after = 'pub fn forget_read_keys(&mut self) {'
+code = 'self.recv.retain(|e| e.epoch == 0);'
+broken = '{}'
+
+[[check]]
+name = "12-forgotten-keys/closed"
+what = "They stay after a clean close"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["forgotten_keys::a_session_that_both_have_closed_forgets_its_keys"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let may_send ='
+code = '!self.has_closed || !self.flight.is_empty()'
+broken = 'true'
+
+[[check]]
+name = "12-forgotten-keys/last-flight"
+what = "A server forgets them while the client may not have its last flight"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["forgotten_keys::a_closed_server_sends_its_last_flight_again_and_then_forgets_its_keys"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'let may_send ='
+code = '!self.has_closed || !self.flight.is_empty()'
+broken = '!self.has_closed'
+
+[[check]]
+name = "12-forgotten-keys/srtp"
+what = "The application still gets those for SRTP"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["forgotten_keys::keys_for_srtp_that_nobody_has_taken_go_with_a_failed_session"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!matches!(self, LocalEvent::KeyingMaterial(..))'
+broken = 'true'
+
+[[check]]
+name = "12-shared-secret-length"
+what = "A secret that is too long leaves out its end"
+rfc = "RFC 8422, section 5.10"
+tests = ["refusals::dtls12::shared_secret::a_secret_that_is_too_long_ends_the_handshake"]
+
+[[check.places]]
+file = "src/buffer.rs"
+code = 'secret.0.is_short || !secret.0.is_fixed'
+broken = 'false'
+
+[[check]]
+name = "12-forgotten-private-key"
+what = "The private key of an ECDHE exchange stays in memory"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_private_key_goes_with_its_key_exchange"]
+
+[[check.places]]
+file = "src/crypto/rust_crypto/kx_group.rs"
+code = 'self.agree(peer_pub, out)'
+broken = '{ let moved = *self; moved.agree(peer_pub, out) }'
+
+[[check]]
+name = "12-forgotten-secrets/shared"
+what = "A copy of the ECDHE secret stays in memory"
+rfc = "RFC 5246, section 8.1"
+tests = ["forgotten_keys::a_session_has_only_the_keys_of_its_records"]
+
+[[check.places]]
+file = "src/dtls12/secrets.rs"
+code = 'out.extend_from_slice(first)'
+broken = '{ core::mem::forget(first.to_vec()); out.extend_from_slice(first) }'

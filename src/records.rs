@@ -247,6 +247,16 @@ impl Records {
         self.recv.retain(|e| e.epoch != epoch);
     }
 
+    /// Forget all keys that we send with. Without them nothing but plaintext can go.
+    pub fn forget_send_keys(&mut self) {
+        self.send.retain(|e| e.epoch == 0);
+    }
+
+    /// Forget all keys that we read with, and so drop all that is protected.
+    pub fn forget_read_keys(&mut self) {
+        self.recv.retain(|e| e.epoch == 0);
+    }
+
     /// How many records we have sent in this epoch, if it has keys.
     pub fn sent(&self, epoch: u16) -> u64 {
         let sending = self.send.iter().find(|e| e.epoch == epoch);

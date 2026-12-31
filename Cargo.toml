@@ -77,17 +77,17 @@ x509-cert = { version = "0.3", default-features = false, optional = true }
 aws-lc-rs = { version = "^1.16.2", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
 
 # RustCrypto backend
-aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"], optional = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"], optional = true }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pkcs8", "alloc", "getrandom"], optional = true }
 p384 = { version = "0.14", default-features = false, features = ["arithmetic", "ecdh", "ecdsa", "pkcs8", "alloc", "getrandom"], optional = true }
 sha2 = { version = "0.11", default-features = false, optional = true }
 hmac = { version = "0.13", default-features = false, optional = true }
 hkdf = { version = "0.13", default-features = false, optional = true }
 ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "pkcs8", "alloc"], optional = true }
-chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"], optional = true }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"], optional = true }
 chacha20 = { version = "0.10", default-features = false, optional = true }
 ccm = { version = "0.6", default-features = false, optional = true }
-aes = { version = "0.9", default-features = false, optional = true }
+aes = { version = "0.9", default-features = false, features = ["zeroize"], optional = true }
 x25519-dalek = { version = "3", default-features = false, features = ["getrandom", "static_secrets", "zeroize"], optional = true }
 ml-kem = { version = "0.3.4", default-features = false, features = ["getrandom", "zeroize"], optional = true }
 

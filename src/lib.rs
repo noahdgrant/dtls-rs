@@ -1191,6 +1191,11 @@ impl Dtls {
     /// The alert is not retransmitted (per RFC 6347 §4.2.7 / RFC 9147 §5.10). Only in DTLS 1.3, if the
     /// peer has not acknowledged the last flight of the handshake, the two go again together: call
     /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
+    ///
+    /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only a server that got no data from
+    /// the client keeps them, as its last flight may have to go again. It forgets them at the first
+    /// [`handle_timeout`](Self::handle_timeout) after 4 minutes, for which [`poll_output`](Self::poll_output)
+    /// does not ask, or when it is dropped.
     pub fn close(&mut self) -> Result<(), Error> {
         let inner = self.inner.as_mut().unwrap();
 

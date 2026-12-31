@@ -9,6 +9,10 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
+use zeroize::Zeroize;
+
+use crate::CryptoError;
+
 /// Buffer pool for reusing allocated buffers.
 ///
 /// This pool manages a collection of reusable `Buf` instances to reduce allocations
@@ -88,6 +92,10 @@ impl fmt::Debug for BufferPool {
 pub struct Buf {
     data: Vec<u8>,
     from_pool: bool,
+    /// Whether it is that of a [`Secret`], which never grows.
+    is_fixed: bool,
+    /// Whether it was given more than it has room for. Nothing of that is there.
+    is_short: bool,
 }
 
 impl Buf {
@@ -105,18 +113,36 @@ impl Buf {
     }
 
     /// Extend the buffer with a slice of bytes.
+    // Inlined in all its callers it takes kilobytes of flash.
+    #[inline(never)]
     pub fn extend_from_slice(&mut self, other: &[u8]) {
-        self.data.extend_from_slice(other);
+        if self.takes(other.len()) {
+            self.data.extend_from_slice(other);
+        }
+    }
+
+    /// Whether this many more bytes can go in. Only a [`Secret`] says no, as growing would leave a copy.
+    fn takes(&mut self, additional: usize) -> bool {
+        if self.is_fixed && additional > self.data.capacity() - self.data.len() {
+            self.is_short = true;
+            return false;
+        }
+        true
     }
 
     /// Push a single byte onto the buffer.
     pub fn push(&mut self, byte: u8) {
-        self.data.push(byte);
+        if self.takes(1) {
+            self.data.push(byte);
+        }
     }
 
     /// Resize the buffer to the specified length, filling with the given value.
+    #[inline(never)]
     pub fn resize(&mut self, len: usize, value: u8) {
-        self.data.resize(len, value);
+        if self.takes(len.saturating_sub(self.data.len())) {
+            self.data.resize(len, value);
+        }
     }
 
     /// Make room for exactly `additional` more bytes.
@@ -143,7 +169,11 @@ impl Buf {
 // aws-lc-rs AEAD operations require Extend<&u8> for appending authentication tags
 impl<'a> Extend<&'a u8> for Buf {
     fn extend<T: IntoIterator<Item = &'a u8>>(&mut self, iter: T) {
-        self.data.extend(iter.into_iter().copied());
+        if self.is_fixed {
+            iter.into_iter().for_each(|byte| self.push(*byte));
+        } else {
+            self.data.extend(iter.into_iter().copied());
+        }
     }
 }
 
@@ -181,6 +211,51 @@ impl fmt::Debug for Buf {
     }
 }
 
+/// Bytes that are wiped when this is dropped. They are on the heap, and stay in one place.
+///
+/// An array would be copied with each move of the state that it is in, and growing copies too, and a copy
+/// is not wiped. So this has all its room from the start, and what does not fit is an error.
+pub(crate) struct Secret(Buf);
+
+impl Secret {
+    /// What `write` gives, which has at most this many bytes.
+    pub fn new(
+        most: usize,
+        write: impl FnOnce(&mut Buf) -> Result<(), CryptoError>,
+    ) -> Result<Self, CryptoError> {
+        let mut secret = Secret(Buf::new());
+        secret.0.reserve_exact(most);
+        secret.0.is_fixed = true;
+        write(&mut secret.0)?;
+        // Another one in its place could have grown.
+        if secret.0.is_short || !secret.0.is_fixed {
+            return Err(CryptoError::SecretTooLong);
+        }
+        Ok(secret)
+    }
+}
+
+impl From<Vec<u8>> for Secret {
+    fn from(secret: Vec<u8>) -> Self {
+        Secret(secret.to_buf())
+    }
+}
+
+impl Deref for Secret {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // With the room that is not used.
+        self.0.data.zeroize();
+    }
+}
+
 /// Trait for types that can be converted into a `Buf`.
 pub trait ToBuf {
     /// Convert this value into a `Buf`.
@@ -191,7 +266,7 @@ impl ToBuf for Vec<u8> {
     fn to_buf(self) -> Buf {
         Buf {
             data: self,
-            from_pool: false,
+            ..Buf::new()
         }
     }
 }
@@ -271,6 +346,9 @@ impl<'a> aes_gcm::aead::Buffer for TmpBuf<'a> {
 #[cfg(feature = "rust-crypto")]
 impl aes_gcm::aead::Buffer for Buf {
     fn extend_from_slice(&mut self, other: &[u8]) -> Result<(), aes_gcm::aead::Error> {
+        if !self.takes(other.len()) {
+            return Err(aes_gcm::aead::Error);
+        }
         self.data.extend_from_slice(other);
         Ok(())
     }

@@ -127,6 +127,18 @@
 //! static ALL_CIPHER_SUITES: &[&dyn SupportedDtls12CipherSuite] = &[&MY_CIPHER_SUITE];
 //! ```
 //!
+//! # Secrets
+//!
+//! Some secrets are only in the types of a provider, which has to wipe them itself, for example with the crate
+//! `zeroize`:
+//!
+//! - A [`Cipher`] holds the keys of a connection, and an [`ActiveKeyExchange`] a private key. Each is dropped
+//!   as soon as nothing needs it any more, so it should wipe itself then.
+//! - A secret for a [`Buf`] should go right into it, and not into another one that then takes its place.
+//! - The library does not wipe what a provider leaves on the stack.
+//! - A type can have room that it does not use, such as an enum with one large variant. What was on the stack
+//!   can then come to the heap with it.
+//!
 //! # Requirements
 //!
 //! For DTLS 1.2, implementations must support:

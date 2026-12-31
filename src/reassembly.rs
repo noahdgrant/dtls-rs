@@ -100,6 +100,11 @@ impl Reassembly {
         self.awaited == u32::from(seq)
     }
 
+    /// Whether no message with this number has been accepted yet.
+    pub fn is_new(&self, seq: u16) -> bool {
+        self.awaited <= u32::from(seq)
+    }
+
     /// Await this message, and forget all fragments.
     pub fn start_at(&mut self, seq: u16) {
         self.awaited = u32::from(seq);

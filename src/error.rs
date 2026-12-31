@@ -104,14 +104,10 @@ pub enum UnexpectedMessageError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InvalidStateError {
-    /// No cipher suite has been selected for the connection.
-    NoCipherSuiteSelected,
     /// A cipher suite was required but not available.
     NoCipherSuite,
     /// The client random was required but not available.
     NoClientRandom,
-    /// The server random was required but not available.
-    NoServerRandom,
     /// The handshake key schedule was used before a shared secret existed.
     NoSharedSecretForHandshakeKeyDerivation,
     /// The server handshake traffic secret was required but not available.
@@ -161,8 +157,6 @@ pub enum CryptoError {
     },
     /// No provider key exchange group matches the negotiated group.
     KeyExchangeGroupNotFound(NamedGroup),
-    /// A key exchange operation was requested before initialization.
-    KeyExchangeNotInitialized,
     /// The requested key exchange group is unsupported.
     UnsupportedKeyExchangeGroup(NamedGroup),
     /// The requested ECDHE group is unsupported.
@@ -283,22 +277,8 @@ pub enum CryptoError {
     HkdfContextTooLong,
     /// The HKDF-Expand-Label output length is too large to encode.
     HkdfOutputLengthTooLarge,
-    /// The `Finished` verify-data length was invalid.
-    InvalidVerifyDataLength,
-    /// The `Finished` verify-data is too long to encode.
-    VerifyDataTooLong,
-    /// The TLS 1.2 master secret is too long to encode.
-    MasterSecretTooLong,
-    /// The requested exported keying material is too long.
-    KeyingMaterialTooLong,
-    /// The TLS 1.2 pre-master secret is not available.
-    PreMasterSecretNotAvailable,
-    /// The TLS 1.2 master secret is not available.
-    MasterSecretNotAvailable,
-    /// The client random is not available.
-    ClientRandomNotAvailable,
-    /// The server random is not available.
-    ServerRandomNotAvailable,
+    /// The provider gave a secret that is longer than one of any key exchange here.
+    SecretTooLong,
     /// The DTLS 1.2 record IV length is unsupported for the selected suite.
     UnsupportedDtls12RecordIvLen {
         /// The unsupported record IV length.
@@ -310,8 +290,6 @@ pub enum CryptoError {
     },
     /// No private key is configured.
     NoPrivateKeyConfigured,
-    /// A PSK operation was requested before a PSK was set.
-    PskNotSet,
     /// The exporter master secret is not available.
     ExporterMasterSecretNotDerived,
     /// A provider operation failed without a more specific reason.
@@ -923,10 +901,8 @@ impl fmt::Display for UnexpectedMessageError {
 impl fmt::Display for InvalidStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoCipherSuiteSelected => write!(f, "no cipher suite selected"),
             Self::NoCipherSuite => write!(f, "no cipher suite"),
             Self::NoClientRandom => write!(f, "no client random"),
-            Self::NoServerRandom => write!(f, "no server random"),
             Self::NoSharedSecretForHandshakeKeyDerivation => {
                 write!(f, "no shared secret for handshake key derivation")
             }
@@ -982,7 +958,6 @@ impl fmt::Display for CryptoError {
             Self::KeyExchangeGroupNotFound(group) => {
                 write!(f, "key exchange group not found: {group:?}")
             }
-            Self::KeyExchangeNotInitialized => write!(f, "key exchange not initialized"),
             Self::UnsupportedKeyExchangeGroup(group) => {
                 write!(f, "unsupported key exchange group: {group:?}")
             }
@@ -1082,19 +1057,11 @@ impl fmt::Display for CryptoError {
             Self::HkdfOutputLengthTooLarge => {
                 write!(f, "output length too large for HKDF-Expand-Label")
             }
-            Self::InvalidVerifyDataLength => write!(f, "invalid verify data length"),
-            Self::VerifyDataTooLong => write!(f, "verify data too long"),
-            Self::MasterSecretTooLong => write!(f, "master secret too long"),
-            Self::KeyingMaterialTooLong => write!(f, "keying material too long"),
-            Self::PreMasterSecretNotAvailable => write!(f, "pre-master secret not available"),
-            Self::MasterSecretNotAvailable => write!(f, "master secret not available"),
-            Self::ClientRandomNotAvailable => write!(f, "client random not available"),
-            Self::ServerRandomNotAvailable => write!(f, "server random not available"),
+            Self::SecretTooLong => write!(f, "secret too long"),
             Self::UnsupportedDtls12RecordIvLen { len, suite } => {
                 write!(f, "unsupported DTLS 1.2 record_iv_len={len} for {suite:?}")
             }
             Self::NoPrivateKeyConfigured => write!(f, "no private key configured"),
-            Self::PskNotSet => write!(f, "PSK not set"),
             Self::ExporterMasterSecretNotDerived => {
                 write!(f, "exporter master secret not yet derived")
             }
