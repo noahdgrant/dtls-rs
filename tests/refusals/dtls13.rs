@@ -2388,7 +2388,35 @@ fn a_peer_is_asked_once_until_its_key_update_has_come() {
         session.update_keys();
         reach_limit(&mut session);
         assert_eq!(requests(&mut session), [true, true, false, false, true]);
+        // Our keys are of a later epoch by now than those of the peer.
+        acknowledge_update(&mut session, DATA_EPOCH + 1);
+        reach_limit(&mut session);
+        let last = requests(&mut session).pop();
+        assert_eq!(last, Some(false));
         assert_eq!(session.subject.error, None);
+    }
+}
+
+/// RFC 9846, section 4.7.3: a KeyUpdate of the peer that comes when dtls-rs is at its limit counts before
+/// the one that dtls-rs then sends.
+#[test]
+fn a_key_update_of_the_peer_counts_before_our_own_at_the_limit() {
+    for is_request in [false, true] {
+        for mut session in with_few_records() {
+            for _ in 0..8 {
+                let sent = session.subject.dtls.send_application_data(b"data");
+                sent.expect("send data");
+            }
+            let update = message(KEY_UPDATE, session.message_seq, &[u8::from(is_request)]);
+            session.give(HANDSHAKE, DATA_EPOCH, &update);
+            // The answer to a request, or a request of its own.
+            assert_eq!(requests(&mut session), [!is_request]);
+            acknowledge_update(&mut session, DATA_EPOCH);
+
+            reach_limit(&mut session);
+            assert_eq!(requests(&mut session), [!is_request, is_request]);
+            assert_eq!(session.subject.error, None);
+        }
     }
 }
 

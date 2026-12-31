@@ -1225,13 +1225,8 @@ impl State {
     }
 
     fn await_application_data(self, server: &mut Server) -> Result<Self, InternalError> {
-        if server.engine.wants_new_keys() {
-            server.engine.begin_key_update()?;
-        }
-
-        done_if_full(server.engine.send_queued_data(&mut server.queued_data))?;
-
-        // Check for incoming KeyUpdate
+        // One of the peer counts before we begin one of our own, and is answered before our next data (RFC
+        // 9846, section 4.7.3).
         if server.engine.has_complete_handshake(MessageType::KeyUpdate) {
             let maybe = server.engine.next_handshake_no_transcript(
                 MessageType::KeyUpdate,
@@ -1246,7 +1241,6 @@ impl State {
                 // Install new recv keys
                 server.engine.update_recv_keys()?;
 
-                // Our own comes before our next data (RFC 8446, section 4.6.3).
                 let acknowledged = server.engine.send_ack();
                 if request == KeyUpdateRequest::UpdateRequested {
                     server.engine.answer_key_update()?;
@@ -1256,6 +1250,12 @@ impl State {
                 debug!("Received KeyUpdate (request={:?})", request);
             }
         }
+
+        if server.engine.wants_new_keys() {
+            server.engine.begin_key_update()?;
+        }
+
+        done_if_full(server.engine.send_queued_data(&mut server.queued_data))?;
 
         Ok(self)
     }

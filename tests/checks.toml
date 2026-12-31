@@ -6472,6 +6472,42 @@ code = 'mem::take(&mut self.owes_key_update)'
 broken = 'self.owes_key_update'
 
 [[check]]
+name = "13-key-update-request/epoch"
+what = "A request is remembered with the epoch of our own keys"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::a_peer_is_asked_once_until_its_key_update_has_come"]
+
+[[check.places]]
+file = "src/dtls13/engine.rs"
+after = 'if request == KeyUpdateRequest::UpdateRequested {'
+code = 'self.peer_epoch()'
+broken = 'Some(self.app_send_epoch)'
+
+[[check]]
+name = "13-key-update-request/client-reads-first"
+what = "A client begins a KeyUpdate before it reads the one that has come"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::a_key_update_of_the_peer_counts_before_our_own_at_the_limit"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'fn await_application_data('
+code = 'client.engine.has_complete_handshake(MessageType::KeyUpdate)'
+broken = '{ if client.engine.wants_new_keys() { client.engine.begin_key_update()?; } client.engine.has_complete_handshake(MessageType::KeyUpdate) }'
+
+[[check]]
+name = "13-key-update-request/server-reads-first"
+what = "A server begins a KeyUpdate before it reads the one that has come"
+rfc = "RFC 9846, section 4.7.3"
+tests = ["refusals::dtls13::a_key_update_of_the_peer_counts_before_our_own_at_the_limit"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+after = 'fn await_application_data('
+code = 'server.engine.has_complete_handshake(MessageType::KeyUpdate)'
+broken = '{ if server.engine.wants_new_keys() { server.engine.begin_key_update()?; } server.engine.has_complete_handshake(MessageType::KeyUpdate) }'
+
+[[check]]
 name = "13-key-update-request/counts"
 what = "One that asks for nothing counts as a request"
 rfc = "RFC 9846, section 4.7.3"
