@@ -3552,6 +3552,19 @@ code = 'self.listed().filter(|listed| *listed != ours)?'
 broken = 'self.listed().filter(|listed| !listed.iter().all(|one| ours.contains(one)))?'
 
 [[check]]
+name = "chain-algorithms/answer"
+what = "A client takes the algorithms of a server in its ServerHello"
+rfc = "RFC 5246, section 7.4.1.4.1"
+tests = [
+  "refusals::dtls12::unasked::a_client_refuses_the_algorithms_of_a_server",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '!lists.contains(kind)'
+broken = 'true'
+
+[[check]]
 name = "chain-algorithms/repeated"
 what = "A server of DTLS 1.2 takes the extension twice"
 rfc = "RFC 5246, section 7.4.1.4"

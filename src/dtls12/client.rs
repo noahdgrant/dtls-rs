@@ -430,7 +430,7 @@ pub struct AwaitHello {
     /// Original auto-sense offer, retained for cookie retries.
     hybrid: Option<Hybrid>,
 
-    /// The types of the extensions in our ClientHello
+    /// The types of the extensions in our ClientHello that a server can answer
     asked_extensions: ExtensionTypes,
 }
 
@@ -1077,7 +1077,8 @@ fn handshake_create_client_hello(
 
     client_hello.serialize(extension_data, body);
     let extensions = client_hello.extensions.iter();
-    *asked_extensions = extensions.map(|ext| ext.extension_type).collect();
+    let types = extensions.map(|ext| ext.extension_type);
+    *asked_extensions = types.filter(can_be_answered).collect();
     Ok(())
 }
 
@@ -1097,7 +1098,16 @@ fn types_of(hello: &HybridClientHello) -> ExtensionTypes {
     hello
         .extension_types()
         .map(ExtensionType::from_u16)
+        .filter(can_be_answered)
         .collect()
+}
+
+/// Whether a ServerHello can have an extension that we sent. What we take in a signature is no question (RFC
+/// 5246, section 7.4.1.4.1, and RFC 8446, section 4.2).
+fn can_be_answered(kind: &ExtensionType) -> bool {
+    let for_messages = ExtensionType::SignatureAlgorithms;
+    let lists = [for_messages, ExtensionType::SignatureAlgorithmsCert];
+    !lists.contains(kind)
 }
 
 /// Check that the server-chosen group is one the client was configured to offer.

@@ -125,6 +125,11 @@ impl PeerVerifier for TrustAll {
 fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
     let now = Instant::now();
     let psk_suite = [Dtls12CipherSuite::PSK_AES128_CCM_8];
+    // With one that has a use for a group, so that the groups are in its hello
+    let suites_of_client = [
+        psk_suite[0],
+        Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256,
+    ];
     #[cfg(feature = "rust-crypto")]
     let config = match endpoint.is_psk() {
         true => config.with_crypto_provider(dtls::crypto::rust_crypto::default_provider()),
@@ -132,7 +137,7 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
     };
     let config = match endpoint {
         Endpoint::PskClient12 => config
-            .dtls12_cipher_suites(&psk_suite)
+            .dtls12_cipher_suites(&suites_of_client)
             .with_psk_client(b"device".to_vec(), Arc::new(FixedPsk)),
         Endpoint::PskServer12 | Endpoint::PskServer12WithoutCookie => config
             .dtls12_cipher_suites(&psk_suite)
@@ -533,8 +538,9 @@ fn public_key() -> Vec<u8> {
 
 /// An extension that nobody knows.
 const UNKNOWN: [u8; 2] = [0xff, 0x77];
-/// signature_algorithms. A client has it in its hello, so it takes one back.
-const ASKED_FOR: [u8; 2] = [0, 13];
+/// supported_groups, which a client takes back in DTLS 1.2: it has offered it, and nothing there says to refuse it
+/// (RFC 5246, section 7.4.1.4, and RFC 8422, section 5.1.1). It does nothing with it.
+const ASKED_FOR: [u8; 2] = [0, 10];
 
 /// The end of a hello: extended master secret, renegotiation_info, and a large one of this type.
 fn extensions(known: &[u8], large: [u8; 2], size: usize) -> Vec<u8> {
