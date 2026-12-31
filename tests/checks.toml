@@ -9720,6 +9720,40 @@ code = 'true'
 broken = 'false'
 
 [[check]]
+name = "own-chain/issuer-of-issuer"
+what = "The issuer of the certificate of the issuer does not count"
+rfc = "RFC 5280, section 4.2.1.1"
+tests = ["lib::own_chain::tests::a_certificate_that_names_another_key_is_not_self_signed"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = 'self.is_issued_by(names)?'
+broken = '{ self.is_issued_by(names)?; true }'
+
+[[check]]
+name = "own-chain/issuer-key"
+what = "A certificate with the name of the issuer counts whatever its key is"
+rfc = "RFC 8446, section 4.2.3"
+tests = ["refusals::own_chain::a_client_sends_only_a_chain_that_the_server_lists"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = 'shown.signature.fits(other.key)'
+broken = 'true'
+
+[[check]]
+name = "own-chain/above-unread"
+what = "What comes above a certificate that cannot be read does not count"
+rfc = "RFC 8446, section 4.4.2.2"
+tests = ["refusals::own_chain::a_chain_with_a_certificate_that_cannot_be_read_is_held_back"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+after = 'cannot be read: {what}'
+code = 'continue'
+broken = 'return Ok(())'
+
+[[check]]
 name = "own-chain/two-algorithms"
 what = "A certificate can name one signature algorithm and have another"
 rfc = "RFC 5280, section 4.1.1.2"
