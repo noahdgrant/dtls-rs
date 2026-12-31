@@ -1181,6 +1181,7 @@ impl Engine {
         // Finished was the last that needed it.
         self.transcript.keep(&[]);
         self.records.read_only_alerts_in_plaintext();
+        self.rng.renew();
         self.release_app_data = true;
     }
 
@@ -1251,6 +1252,7 @@ impl Engine {
     /// The session is over, and nothing goes any more but what is in the queue.
     fn end(&mut self) {
         self.has_ended = true;
+        self.rng.renew();
         // With it the keys go.
         self.end_last_flight();
         self.decrypt_error_timeout = Timeout::Disabled;

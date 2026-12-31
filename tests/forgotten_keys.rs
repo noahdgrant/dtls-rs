@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
-use dtls::{Config, Dtls, Error, Output, PskResolver, SecurityError, SrtpProfile};
-use watched::{PRIVATE_KEY, RECORD_KEYS, forget, found, leave_out, noting, watch};
+use dtls::{Config, Dtls, Error, Output, PskClient, PskResolver, SecurityError, SrtpProfile};
+use watched::{PRIVATE_KEY, RECORD_KEYS, forget, found, leave_out, note, noting, watch};
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const HANDSHAKE: u8 = 22;
@@ -492,4 +492,68 @@ fn a_private_key_goes_with_its_key_exchange() {
         });
     }
     assert!(left.is_empty(), "{left:#?}");
+}
+
+/// A client with a random seed takes a new one once the handshake is over, so nothing is left of what its keys
+/// were made of (RFC 5246, section 8.1).
+#[test]
+fn a_client_with_a_seed_has_a_new_one_after_the_handshake() {
+    const SEED: &str = "seed";
+    for suite in suites() {
+        if !format!("{suite:?}").contains("PSK") {
+            continue;
+        }
+        for has_failed in [false, true] {
+            let now = Instant::now();
+            let mut server = End::new(suite, false, false, now);
+            let config = Config::builder()
+                .with_crypto_provider(noting(Config::default().crypto_provider()))
+                .dtls12_cipher_suites(&[suite])
+                .authentication_failure_limit(LIMIT)
+                .with_psk_client(b"device".to_vec(), Arc::new(OneKey));
+            let config = Arc::new(config.build().expect("a config"));
+            forget();
+            // What is on the stack can come to the part of a session that its state does not use, and that depends
+            // on the build: the seed, which the caller gives by value, and with CBC what `End` says.
+            leave_out(SEED, size_of::<PskClient>());
+            if is_cbc(suite) {
+                leave_out(RECORD_KEYS, size_of::<PskClient>());
+            }
+
+            let seed: [u8; 32] = std::array::from_fn(|i| 0xa0 + i as u8);
+            note(SEED, &seed);
+            let mut client = watch(|| Box::new(PskClient::with_random_seed(config, seed, now)));
+            watch(|| client.handle_timeout(now)).expect("a start");
+            let has = |secret| found().iter().any(|one| one.secret == secret);
+            let mut buffer = vec![0; 2048];
+            let mut is_connected = false;
+            let mut result = Ok(());
+            while !is_connected && result.is_ok() {
+                assert!(has(SEED), "{suite:?}");
+                loop {
+                    match watch(|| client.poll_output(&mut buffer)) {
+                        Output::Packet(packet) => server.give(packet).expect("a flight"),
+                        Output::Timeout(_) => break,
+                        _ => {}
+                    }
+                }
+                let mut records = split(std::mem::take(&mut server.packets));
+                assert!(!records.is_empty(), "{suite:?}");
+                if records.iter().any(|record| record[0] == CHANGE_CIPHER_SPEC) {
+                    if has_failed {
+                        records.pop();
+                        records.push(too_many());
+                    }
+                    is_connected = !has_failed;
+                }
+                result = watch(|| client.handle_packet(&records.concat()));
+            }
+            assert_eq!(result.is_err(), has_failed, "{suite:?}");
+            assert!(!has(SEED) && !has(PRIVATE_KEY), "{suite:?}: {:?}", found());
+            if has_failed {
+                assert_eq!(found(), [], "{suite:?}");
+            }
+            forget();
+        }
+    }
 }

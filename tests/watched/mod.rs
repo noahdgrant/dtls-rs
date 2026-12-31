@@ -161,7 +161,8 @@ pub fn forget() {
     });
 }
 
-fn note(name: &str, secret: &[u8]) {
+/// Look for this from now on.
+pub fn note(name: &str, secret: &[u8]) {
     unwatched(|| {
         let Some(end) = secret.last_chunk::<PART>() else {
             return;
@@ -206,6 +207,33 @@ fn has(data: &[u8], label: &[u8]) -> bool {
     data.windows(label.len()).any(|part| part == label)
 }
 
+/// With CBC the keys of the MAC come first, and each is as long as the output of HMAC-SHA256. Only what
+/// SHA-256 makes of them is kept (RFC 2104, section 4).
+#[cfg(feature = "cbc")]
+fn note_mac_states(output: &[u8]) {
+    let Ok(key) = <[u8; 32]>::try_from(output) else {
+        return;
+    };
+    for pad in [0x36, 0x5c] {
+        let mut block = [pad; 64];
+        block.iter_mut().zip(key).for_each(|(b, k)| *b ^= k);
+        // The first state of SHA-256 (FIPS 180-4, section 5.3.3).
+        let mut state = [
+            0x6a09_e667_u32,
+            0xbb67_ae85,
+            0x3c6e_f372,
+            0xa54f_f53a,
+            0x510e_527f,
+            0x9b05_688c,
+            0x1f83_d9ab,
+            0x5be0_cd19,
+        ];
+        sha2::block_api::compress256(&mut state, &[block]);
+        let state: Vec<u8> = state.iter().flat_map(|word| word.to_ne_bytes()).collect();
+        note(RECORD_KEYS, &state);
+    }
+}
+
 /// A provider that notes each secret it is given.
 pub fn noting(provider: &CryptoProvider) -> CryptoProvider {
     let suites_12 = provider.cipher_suites.iter().map(|suite| {
@@ -247,6 +275,10 @@ impl HmacProvider for Noting<&'static dyn HmacProvider> {
         if let Some((_, name)) = output {
             for part in out[..len].chunks(PART) {
                 note(name, part);
+            }
+            #[cfg(feature = "cbc")]
+            if *name == RECORD_KEYS {
+                unwatched(|| note_mac_states(&out[..len]));
             }
         }
         Ok(len)

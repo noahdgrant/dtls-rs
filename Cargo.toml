@@ -35,7 +35,7 @@ aws-lc-rs = ["dep:aws-lc-rs", "_crypto-common", "std"]
 
 # Pure Rust crypto provider
 rust-crypto = [
-            "dep:aes-gcm", "dep:chacha20poly1305", "dep:chacha20", "dep:p256",
+            "dep:aes-gcm", "dep:chacha20poly1305", "dep:p256",
             "dep:p384", "dep:x25519-dalek", "dep:sha2", "dep:hmac", "dep:hkdf",
             "dep:ecdsa", "dep:ml-kem",
             "dep:ccm", "dep:aes",
@@ -58,6 +58,8 @@ rcgen = ["dep:rcgen", "dep:time", "std"]
 log = "0.4.29"
 nom = { version = "8", default-features = false, features = ["alloc"] }
 rand = { version = "0.10", default-features = false, features = ["alloc", "std_rng", "sys_rng"] }
+# The generator of `rand` is of this crate, and is wiped when dropped only with this feature.
+chacha20 = { version = "0.10", default-features = false, features = ["zeroize"] }
 time = { version = "0.3", features = ["formatting"], optional = true }
 arrayvec = { version = "0.7.6", default-features = false }
 subtle = { version = "2.6", default-features = false }
@@ -85,7 +87,6 @@ hmac = { version = "0.13", default-features = false, optional = true }
 hkdf = { version = "0.13", default-features = false, optional = true }
 ecdsa = { version = "0.17", default-features = false, features = ["algorithm", "pkcs8", "alloc"], optional = true }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"], optional = true }
-chacha20 = { version = "0.10", default-features = false, optional = true }
 ccm = { version = "0.6", default-features = false, optional = true }
 aes = { version = "0.9", default-features = false, features = ["zeroize"], optional = true }
 x25519-dalek = { version = "3", default-features = false, features = ["getrandom", "static_secrets", "zeroize"], optional = true }
