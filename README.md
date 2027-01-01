@@ -108,6 +108,8 @@ The oldest Rust that it builds with is 1.89.
 
 `scripts/check.sh` runs what CI runs on a pull request. It needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny). On main, CI also runs the tests with both crypto providers built in. [AGENTS.md](AGENTS.md) has the rules for the code, [mcu](mcu/README.md) measures what a session takes on a microcontroller, and [fuzz](fuzz/README.md) has the targets for random input.
 
+Report a weakness in private: [SECURITY.md](SECURITY.md) says how.
+
 ## License
 
 [MIT](LICENSE-MIT.txt) or [Apache-2.0](LICENSE-APACHE.txt), as you prefer, the same as dimpl.
