@@ -565,14 +565,25 @@ pub struct CertificateState {
 }
 
 pub enum CertificateStep {
-    /// The certificate of the server, of the types that it has selected, and whether only its fingerprint comes
-    Certificate(SelectedTypes, bool),
+    /// The certificate of the server
+    Certificate(Agreed),
     /// Its share, signed with the key of the certificate
     KeyShare(Accepted),
     /// Whether it asks for our certificate
     Request(Trusted, Exchanged),
     /// The end of its flight
     Done(Trusted, Exchanged, Asked),
+}
+
+/// What a server has answered about certificates.
+#[derive(Clone, Copy)]
+pub struct Agreed {
+    /// The types that it has selected
+    types: SelectedTypes,
+    /// Whether only the fingerprint of its certificate comes
+    is_cached: bool,
+    /// Whether it takes a URL in place of our certificate
+    takes_url: bool,
 }
 
 /// What the share of the server has given us.
@@ -857,6 +868,16 @@ impl AwaitHello {
             return Err(Error::UnexpectedMessage(error).into());
         }
 
+        // RFC 6066, section 5
+        let mut with_url = extensions.iter();
+        let with_url =
+            with_url.find(|ext| ext.extension_type == ExtensionType::ClientCertificateUrl);
+        if with_url.is_some_and(|ext| !ext.extension_data_range.is_empty()) {
+            let error = UnexpectedMessageError::MalformedHandshake;
+            return Err(Error::UnexpectedMessage(error).into());
+        }
+        let takes_url = with_url.is_some();
+
         // RFC 5077, section 3.2
         let mut with_ticket = extensions.iter();
         let with_ticket =
@@ -934,7 +955,11 @@ impl AwaitHello {
             client.engine.run_transcript([]);
             State::AwaitKeyShare(hs)
         } else {
-            let step = CertificateStep::Certificate(server_hello.certificate_types(), is_cached);
+            let step = CertificateStep::Certificate(Agreed {
+                types: server_hello.certificate_types(),
+                is_cached,
+                takes_url,
+            });
             State::Certificates(CertificateState { hs, step })
         }))
     }
@@ -979,9 +1004,7 @@ pub(super) fn certificate_states(
 ) -> Result<Step, Failure> {
     let CertificateState { hs, step } = state;
     match step {
-        CertificateStep::Certificate(types, is_cached) => {
-            take_certificate(hs, types, is_cached, client)
-        }
+        CertificateStep::Certificate(agreed) => take_certificate(hs, agreed, client),
         CertificateStep::KeyShare(server) => take_signed_key_share(hs, server, client),
         CertificateStep::Request(server, exchanged) => take_request(hs, server, exchanged, client),
         CertificateStep::Done(server, exchanged, asked) => {
@@ -1008,30 +1031,26 @@ impl CertificateStep {
     }
 }
 
-fn take_certificate(
-    hs: Hs,
-    types: SelectedTypes,
-    is_cached: bool,
-    client: &mut Client,
-) -> Result<Step, Failure> {
+fn take_certificate(hs: Hs, agreed: Agreed, client: &mut Client) -> Result<Step, Failure> {
     // The type that the server selected says how to read its Certificate message.
     if let Some(auth) = client.engine.crypto_context_mut().certificate_auth_mut()
         && auth.peer_type().is_none()
-        && let Err(refusal) = auth.take_server_choice(types)
     {
-        return Err(refusal.error.into());
+        let taken = auth.take_server_choice(agreed.types);
+        taken.map_err(|refusal| refusal.error)?;
+        auth.set_takes_url(agreed.takes_url);
     }
     // Only now it is known which key signs for us.
     let crypto = client.engine.crypto_context();
     let signed = crypto.private_key_supported_hash_algorithms();
     client.engine.run_transcript(signed);
 
-    let has_come = match is_cached {
+    let has_come = match agreed.is_cached {
         true => take_cached_chain(client)?,
         false => take_chain(client)?,
     };
     if !has_come {
-        return Ok(CertificateStep::Certificate(types, is_cached).waiting(hs));
+        return Ok(CertificateStep::Certificate(agreed).waiting(hs));
     }
 
     // Ask whether to trust the server. That it has the private key is checked next.
@@ -1197,7 +1216,13 @@ fn answer_with_certificate(
         // If nothing that we have fits, the list is empty, and the server decides what that means (RFC 5246,
         // section 7.4.6).
         let is_empty = asked == Asked::NothingFits;
-        engine.create_handshake(MessageType::Certificate, |body, engine| {
+        let auth = engine.crypto_context().certificate_auth();
+        let url = auth.and_then(|auth| auth.certificate_url(engine.config()));
+        let kind = match url.is_some() && !is_empty {
+            true => MessageType::CertificateUrl,
+            false => MessageType::Certificate,
+        };
+        engine.create_handshake(kind, |body, engine| {
             handshake_create_certificate(body, engine, is_empty)
         })?;
     }
@@ -1572,6 +1597,12 @@ fn handshake_create_certificate(
         return Ok(());
     }
     let crypto = engine.crypto_context();
+    let auth = crypto.certificate_auth();
+    // RFC 6066, section 5
+    if let Some(url) = auth.and_then(|auth| auth.certificate_url(engine.config())) {
+        url.serialize(body);
+        return Ok(());
+    }
     crypto
         .serialize_certificate(body)
         .map_err(Error::CryptoError)

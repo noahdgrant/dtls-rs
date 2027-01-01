@@ -20,7 +20,7 @@ This crate comes from **dimpl, by Martin Algesten and contributors**. It started
 | With the `cbc` feature, for old peers | `ECDHE_ECDSA_AES128_CBC_SHA256`, `PSK_AES128_CBC_SHA256`, with encrypt-then-MAC (RFC 7366) if the peer has it |
 | Key exchange | P-256, P-384, X25519. A server takes a cipher suite with ECDHE before one without it |
 | For servers | The cookie of a client is checked before anything is kept for it. Until then a server waits on after a ClientHello that it refuses, and tells the application. What a peer can make a session keep has limits |
-| Also | Extended master secret (RFC 7627), Server Name Indication and a maximum fragment length (RFC 6066), ALPN (RFC 7301), a hash in place of a server certificate that the client knows (RFC 7924), keys for SRTP (RFC 5764) for who asks for them. Session resumption by session ID or by ticket (RFC 5077), if both ends turn it on |
+| Also | Extended master secret (RFC 7627), Server Name Indication and a maximum fragment length (RFC 6066), ALPN (RFC 7301), a hash in place of a server certificate that the client knows (RFC 7924), a URL in place of the certificate of a client (RFC 6066, clients only), keys for SRTP (RFC 5764) for who asks for them. Session resumption by session ID or by ticket (RFC 5077), if both ends turn it on |
 
 `PskClient` is a client with only pre-shared keys, for devices with little flash.
 

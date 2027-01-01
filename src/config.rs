@@ -8,6 +8,7 @@ use core::time::Duration;
 use crate::CryptoProviderValidationError;
 use crate::alpn;
 use crate::cached_info::{self, CachedCertificate};
+use crate::certificate_url::ClientCertificateUrl;
 use crate::chain::ChainAlgorithms;
 use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
@@ -146,6 +147,7 @@ pub struct Config {
     max_fragment_length: Option<MaxFragmentLength>,
     alpn_protocols: Vec<Vec<u8>>,
     cached_certificates: Vec<CachedCertificate>,
+    client_certificate_url: Option<ClientCertificateUrl>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
     session_ticket_keys: Vec<WeakKey>,
@@ -184,6 +186,7 @@ impl Config {
             max_fragment_length: None,
             alpn_protocols: Vec::new(),
             cached_certificates: Vec::new(),
+            client_certificate_url: None,
             keep_session: false,
             session_store: None,
             session_ticket_keys: Vec::new(),
@@ -367,6 +370,13 @@ impl Config {
     /// See [`ConfigBuilder::cached_certificates`].
     pub fn cached_certificates(&self) -> &[CachedCertificate] {
         &self.cached_certificates
+    }
+
+    /// Where a server can get the certificate of a DTLS 1.2 client, if the client says so.
+    ///
+    /// See [`ConfigBuilder::client_certificate_url`].
+    pub fn client_certificate_url(&self) -> Option<&ClientCertificateUrl> {
+        self.client_certificate_url.as_ref()
     }
 
     /// Whether a client of DTLS 1.2 keeps its session for another connection.
@@ -569,6 +579,7 @@ pub struct ConfigBuilder {
     max_fragment_length: Option<MaxFragmentLength>,
     alpn_protocols: Vec<Vec<u8>>,
     cached_certificates: Vec<CachedCertificate>,
+    client_certificate_url: Option<ClientCertificateUrl>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
     session_ticket_keys: Vec<WeakKey>,
@@ -1127,6 +1138,39 @@ impl ConfigBuilder {
         self
     }
 
+    /// Where a server can get the certificate of this client, so that the client need not send it
+    /// (`client_certificate_url`, RFC 6066, section 5). There is none by default.
+    ///
+    /// The client then asks each server whether it takes a URL. One that does, and asks for a certificate, gets the
+    /// URL and the hash, and the client signs as with its certificate. One that does not gets the certificate. So the
+    /// client still needs the certificate with its key, and nothing checks here that the hash is that of the
+    /// certificate. A client without a certificate does not ask, and neither does it send a URL in place of a raw
+    /// public key.
+    ///
+    /// The server gets the certificate over HTTP before the handshake goes on. So only use this with a server that
+    /// has room for that (RFC 7925, section 4.4.5), and with a URL that gives the certificate without a redirect, as
+    /// the server must not follow one.
+    ///
+    /// If the server does not get the certificate, it sends the alert
+    /// [`CERTIFICATE_UNOBTAINABLE`](crate::ReceivedAlert::CERTIFICATE_UNOBTAINABLE), and if that has another hash
+    /// [`BAD_CERTIFICATE_HASH_VALUE`](crate::ReceivedAlert::BAD_CERTIFICATE_HASH_VALUE). Look for them with
+    /// [`Dtls::poll_alert`](crate::Dtls::poll_alert). They are not protected, so a fatal one only ends the handshake
+    /// at once if [`Self::ignore_unprotected_alerts`] is false. Another handshake without the URL can then do
+    /// better. After a warning the handshake goes on.
+    ///
+    /// **Anybody on the way can read the URL**, as they can the certificate. So it has no user or password, which is
+    /// an error here, nor anything else that is secret.
+    ///
+    /// Each URL is an absolute one of HTTP or HTTPS, in ASCII and with up to 255 bytes, and there are up to 32.
+    /// Otherwise [`Self::build`] returns [`ConfigError::InvalidClientCertificateUrl`].
+    ///
+    /// Only a client of DTLS 1.2 has this, and not one of both versions, as of [`Dtls::new_auto`](crate::Dtls::new_auto).
+    /// A server ignores this setting, and does not take the URL of a client.
+    pub fn client_certificate_url(mut self, url: ClientCertificateUrl) -> Self {
+        self.client_certificate_url = Some(url);
+        self
+    }
+
     /// Keep the session of a DTLS 1.2 client, so that the application can take it from
     /// [`Dtls::session`](crate::Dtls::session) and the next client can go on with it. Defaults to `false`.
     ///
@@ -1370,6 +1414,9 @@ impl ConfigBuilder {
 
         alpn::check(&self.alpn_protocols)?;
         cached_info::check(&self.cached_certificates)?;
+        if let Some(url) = &self.client_certificate_url {
+            url.check()?;
+        }
 
         // Before anything is moved out of the builder, as each way out after that has code of its own.
         let chain_algorithms = self.chain_algorithms?;
@@ -1515,6 +1562,7 @@ impl ConfigBuilder {
             max_fragment_length: self.max_fragment_length,
             alpn_protocols: self.alpn_protocols,
             cached_certificates: self.cached_certificates,
+            client_certificate_url: self.client_certificate_url,
             keep_session: self.keep_session,
             session_store: self.session_store,
             session_ticket_keys: self.session_ticket_keys,
@@ -1606,6 +1654,7 @@ impl fmt::Debug for Config {
             .field("max_fragment_length", &self.max_fragment_length)
             .field("alpn_protocols", &self.alpn_protocols)
             .field("cached_certificates", &self.cached_certificates)
+            .field("client_certificate_url", &self.client_certificate_url)
             .field("keep_session", &self.keep_session)
             .field("session_store", &self.session_store.is_some())
             .field("session_ticket_keys", &self.session_ticket_keys)
@@ -1653,6 +1702,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("max_fragment_length", &self.max_fragment_length)
             .field("alpn_protocols", &self.alpn_protocols)
             .field("cached_certificates", &self.cached_certificates)
+            .field("client_certificate_url", &self.client_certificate_url)
             .field("keep_session", &self.keep_session)
             .field("session_store", &self.session_store.is_some())
             .field("session_ticket_keys", &self.session_ticket_keys)

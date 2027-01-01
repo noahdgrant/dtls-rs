@@ -2376,6 +2376,142 @@ file = "src/cached_info.rs"
 code = 'cached.len() <= MAX_CACHED'
 broken = 'true'
 
+# DTLS 1.2: the URL of a client's certificate
+
+[[check]]
+name = "12-url-asked"
+what = "A client sends a URL only to a server that takes one"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::a_client_sends_its_certificate_to_a_server_that_takes_no_url"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'self.takes_url && self.shows_certificate()'
+broken = 'self.shows_certificate()'
+
+[[check]]
+name = "12-url-asked/certificate"
+what = "There is no URL in place of a raw public key"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::a_client_sends_no_url_for_a_raw_public_key"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'self.takes_url && self.shows_certificate()'
+broken = 'self.takes_url'
+
+[[check]]
+name = "12-url-empty"
+what = "A client without what the server asks for sends no URL"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::a_client_with_nothing_that_fits_sends_an_empty_certificate"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'url.is_some() && !is_empty'
+broken = 'url.is_some()'
+
+[[check]]
+name = "12-url-offer"
+what = "A client without a certificate does not ask for a URL"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::only_a_client_with_a_certificate_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'has_certificate.then(|| (ExtensionType::ClientCertificateUrl, Vec::new()))'
+broken = 'Some((ExtensionType::ClientCertificateUrl, Vec::new()))'
+
+[[check]]
+name = "12-url-answer"
+what = "The answer of a server is empty"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::a_client_refuses_an_answer_that_is_not_empty"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'with_url.is_some_and(|ext| !ext.extension_data_range.is_empty())'
+broken = 'false'
+
+[[check]]
+name = "12-url-padding"
+what = "The padding byte is 1"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::a_client_sends_its_url_in_place_of_its_certificate"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = 'out.push(PADDING)'
+broken = 'out.push(0)'
+
+[[check]]
+name = "12-url-type"
+what = "A PkiPath says that it is one"
+rfc = "RFC 6066, section 5"
+tests = ["refusals::dtls12::certificate_url::a_client_sends_its_url_in_place_of_its_certificate"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = 'PKI_PATH'
+after = 'pub fn pki_path('
+broken = 'INDIVIDUAL_CERTS'
+
+[[check]]
+name = "12-url-length"
+what = "A URL has up to 255 bytes"
+rfc = "RFC 6066, section 5"
+tests = ["lib::certificate_url::tests::a_url_is_absolute_and_of_http"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = 'url.len() <= MAX_URL_LEN'
+broken = 'true'
+
+[[check]]
+name = "12-url-scheme"
+what = "A URL is one of HTTP"
+rfc = "RFC 6066, section 5"
+tests = ["lib::certificate_url::tests::a_url_is_absolute_and_of_http"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = 'scheme.eq_ignore_ascii_case(known)'
+broken = 'true'
+
+[[check]]
+name = "12-url-bytes"
+what = "A URL has only the characters that it can have"
+rfc = "RFC 6066, section 5"
+tests = ["lib::certificate_url::tests::a_url_is_absolute_and_of_http"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = 'has_right_bytes'
+after = 'url.len() <= MAX_URL_LEN'
+broken = 'true'
+
+[[check]]
+name = "12-url-user"
+what = "A URL has no user or password"
+rfc = "RFC 6066, section 5"
+tests = ["lib::certificate_url::tests::a_url_is_absolute_and_of_http"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = "!host.contains('@')"
+broken = 'true'
+
+[[check]]
+name = "12-url-host"
+what = "A URL has a host"
+rfc = "RFC 6066, section 5"
+tests = ["lib::certificate_url::tests::a_url_is_absolute_and_of_http"]
+
+[[check.places]]
+file = "src/certificate_url.rs"
+code = '!host.is_empty()'
+broken = 'true'
+
 # DTLS 1.2: cookies
 
 [[check]]

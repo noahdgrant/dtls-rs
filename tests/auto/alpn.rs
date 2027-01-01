@@ -7,7 +7,10 @@ use std::time::Instant;
 use std::sync::Arc;
 
 use dtls::crypto::SignatureScheme;
-use dtls::{CachedCertificate, CertificateType, Config, Credentials, Dtls, DtlsCertificate};
+use dtls::{
+    CachedCertificate, CertificateType, ClientCertificateUrl, Config, Credentials, Dtls,
+    DtlsCertificate,
+};
 use dtls::{MaxFragmentLength, PeerRejected, PeerVerifier, ProtocolVersion, SrtpProfile};
 
 use crate::server_name::{New, connect, endpoint};
@@ -107,6 +110,8 @@ fn a_client_can_ask_for_everything_at_once() {
             let now = Instant::now();
             let known = CachedCertificate::x509(&[b"a certificate"]);
             let ours = with_all().cached_certificates(&vec![known; 4]);
+            let url = ClientCertificateUrl::pki_path("http://example.com", [0; 20]);
+            let ours = ours.client_certificate_url(url);
             let ours = ours.with_server_name("example.com");
             let theirs = with_all().use_server_cookie(has_cookie);
             let mut client = endpoint(new_client, ours, true, now);

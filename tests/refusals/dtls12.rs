@@ -21,6 +21,7 @@ mod alerts;
 mod alpn;
 mod cached_info;
 mod certificate_events;
+mod certificate_url;
 mod fragment_length;
 mod new_handshake;
 mod own_curve;

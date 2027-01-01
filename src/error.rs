@@ -2,6 +2,7 @@
 
 use core::fmt;
 
+use crate::ReceivedAlert;
 use crate::SrtpProfile;
 use crate::credentials::PeerRejected;
 use crate::dtls12::message::Dtls12CipherSuite;
@@ -551,7 +552,7 @@ pub enum SecurityError {
     ClientFinishedVerificationFailed,
     /// A fatal DTLS alert was received.
     FatalAlert {
-        /// The DTLS alert description.
+        /// The DTLS alert description. [`ReceivedAlert`](crate::ReceivedAlert) has names for some.
         description: u8,
     },
 }
@@ -610,6 +611,9 @@ pub enum ConfigError {
     /// There are more than four cached certificates, or one that no server can show: it is empty, or its chain has
     /// more than 32.
     InvalidCachedCertificates,
+    /// A URL for the certificate of a client is not an absolute one of HTTP or HTTPS, or is longer than 255 bytes, or
+    /// there are none or more than 32.
+    InvalidClientCertificateUrl,
     /// The lifetime of a session is zero or longer than 24 hours.
     InvalidSessionLifetime,
     /// The SRTP profile list contains duplicates.
@@ -1348,7 +1352,16 @@ impl fmt::Display for SecurityError {
                 write!(f, "client Finished verification failed")
             }
             Self::FatalAlert { description } => {
-                write!(f, "received fatal alert: description={description}")
+                write!(f, "received fatal alert: description={description}")?;
+                match *description {
+                    ReceivedAlert::CERTIFICATE_UNOBTAINABLE => {
+                        write!(f, " (certificate_unobtainable)")
+                    }
+                    ReceivedAlert::BAD_CERTIFICATE_HASH_VALUE => {
+                        write!(f, " (bad_certificate_hash_value)")
+                    }
+                    _ => Ok(()),
+                }
             }
         }
     }
@@ -1411,6 +1424,12 @@ impl fmt::Display for ConfigError {
                 write!(
                     f,
                     "cached_certificates has too many, or one that is empty or too long"
+                )
+            }
+            Self::InvalidClientCertificateUrl => {
+                write!(
+                    f,
+                    "client_certificate_url must have absolute HTTP or HTTPS URLs of up to 255 bytes"
                 )
             }
             Self::InvalidSrtpProfiles => {
