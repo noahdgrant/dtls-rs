@@ -414,6 +414,45 @@ fn a_client_sends_its_last_flight_again_for_four_minutes() {
     }
 }
 
+/// RFC 6347, section 4.2.4: for four minutes, whoever sent the last flight answers the Finished of the peer with it.
+/// Data does not say that the peer has it: one that does not wait for our Finished can send data before (RFC 7918).
+#[test]
+fn the_last_flight_goes_again_after_data() {
+    for is_client in [false, true] {
+        for (after, is_there) in [(0, true), (230, true), (241, false)] {
+            let ours = Ours::new(config);
+            let mut session = match is_client {
+                true => ours.resume(true, PSK, |_| {}),
+                false => ours.serve(honest_psk()),
+            };
+            assert!(session.subject.connected);
+            // It gets lost.
+            session.subject.take();
+            session.give(APPLICATION_DATA, 1, b"early");
+            assert_eq!(session.subject.data, [b"early"]);
+            session.subject.pass(std::time::Duration::from_secs(after));
+
+            let finished = session.finished_again();
+            let mut answers = 0;
+            // Each is a record of its own. Only the time lets another answer go.
+            for is_late in [false, false, true] {
+                if is_late {
+                    session.subject.wait();
+                }
+                session.give(HANDSHAKE, 1, &finished);
+                session.give(APPLICATION_DATA, 1, b"more");
+                let sent = records(&session.subject.take());
+                let count = |kind: u8| sent.iter().filter(|record| record[0] == kind).count();
+                assert_eq!(count(CHANGE_CIPHER_SPEC), count(HANDSHAKE));
+                answers += count(HANDSHAKE);
+            }
+            let why = format!("client: {is_client}, after {after} s");
+            assert_eq!(answers, if is_there { 2 } else { 0 }, "{why}");
+            assert_eq!(session.subject.error, None, "{why}");
+        }
+    }
+}
+
 /// The server waits for the Finished of the client, and sends its own flight again until that comes (RFC 6347,
 /// section 4.2.4).
 #[test]

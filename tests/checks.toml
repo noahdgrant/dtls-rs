@@ -9425,16 +9425,18 @@ code = 'self.has_only_alerts && record[0] != ContentType::Alert.as_u8()'
 broken = 'false'
 
 [[check]]
-name = "12-last-flight/confirmed"
-what = "It is sent again though the peer has shown that it has it"
+name = "12-last-flight/after-data"
+what = "Data says that the peer has it"
 rfc = "RFC 6347, section 4.2.4"
-tests = ["dtls12::retransmit::dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed"]
+tests = [
+    "refusals::dtls12::resumption::the_last_flight_goes_again_after_data",
+    "dtls12::retransmit::dtls12_only_a_repeated_finished_asks_for_the_last_flight_after_data",
+]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = 'if self.release_app_data {'
-code = 'self.end_last_flight();'
-broken = '{}'
+code = 'self.app_data.len() < self.config.max_queue_rx()'
+broken = '{ if self.release_app_data { self.end_last_flight(); } self.app_data.len() < self.config.max_queue_rx() }'
 
 [[check]]
 name = "12-last-flight/for-good"

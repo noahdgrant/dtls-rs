@@ -420,11 +420,7 @@ impl Engine {
                 self.limit_waiting();
             }
             ContentType::ApplicationData => {
-                // The peer only sends data once it has our last flight.
-                if self.release_app_data {
-                    self.end_last_flight();
-                }
-
+                // It does not say that the peer has our last flight (RFC 6347, section 4.2.4).
                 let has_room = self.app_data.len() < self.config.max_queue_rx();
                 if has_room && !self.close_notify_received {
                     let mut data = self.pop_buffer();
@@ -946,7 +942,7 @@ impl Engine {
         }
     }
 
-    /// The peer has our last flight, as it has sent what comes after it, or it had the time to ask.
+    /// Nobody asks for our flight any more: it was not the last, the peer had the time to ask, or the session is over.
     fn end_last_flight(&mut self) {
         self.flight.clear();
         self.flight_dupe_timeout = Timeout::Disabled;
