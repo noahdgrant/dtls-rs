@@ -965,12 +965,7 @@ impl Engine {
         self.timers.begin_flight(&mut self.rng);
         self.flight.clear();
         self.flight_no = flight_no;
-        // Hellos are not cut smaller: see `flight_resend`.
-        let resends = match flight_no {
-            ..=LAST_HELLO_FLIGHT => 0,
-            _ => self.timers.resends(),
-        };
-        self.queue_tx.begin_flight(resends, &self.config);
+        self.queue_tx.begin_flight();
         self.flight_dupe_timeout = Timeout::Disabled;
         // A server that awaits the Finished only gets to its next flight with the right one, and no record
         // after that can be a wrong one.
@@ -990,8 +985,6 @@ impl Engine {
     pub fn flight_stop_resend_timers(&mut self, sent_last: bool, now: Instant) {
         debug!("Stop connect and flight timeouts");
         self.timers.stop();
-        // The last flight only goes when the peer asks for it, and what was lost before says nothing of when.
-        self.timers.forget_loss();
         if sent_last {
             self.last_flight_ends = Timeout::Armed(deadline(now, LAST_FLIGHT_TIME));
         } else {
@@ -1869,36 +1862,6 @@ mod tests {
                 assert_eq!(sizes.max(), Some(largest), "{flight_no}");
                 engine.flight_resend("test").expect("send it again");
             }
-        }
-    }
-
-    /// RFC 6347, section 4.2.4.1, has the wait go on from one flight to the next, and with it goes what is known of
-    /// the path.
-    #[test]
-    fn a_flight_after_hellos_without_an_answer_is_cut_smaller() {
-        const WHOLE: usize = 13 + 12 + 900;
-        for (flight_no, resends, largest) in [
-            (5, 0, WHOLE),
-            (5, 2, WHOLE),
-            (5, 3, 508),
-            (5, 4, 508),
-            (3, 4, WHOLE),
-        ] {
-            let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
-            let mut now = Instant::now();
-            engine.flight_begin(1);
-            engine.flight.push(0, 1, 0, &[7; 900]);
-            engine.send_flight().expect("send it");
-            for _ in 0..resends {
-                now = poll_packets(&mut engine, now).1;
-                assert_eq!(engine.handle_timeout(now), Ok(true));
-            }
-            poll_packets(&mut engine, now);
-            engine.flight_begin(flight_no);
-            engine.flight.push(0, 1, 1, &[7; 900]);
-            engine.send_flight().expect("send the next one");
-            let sizes = engine.queue_tx.iter().map(|datagram| datagram.len());
-            assert_eq!(sizes.max(), Some(largest), "{flight_no}, {resends}");
         }
     }
 

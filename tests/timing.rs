@@ -1396,11 +1396,8 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
             next_client = output.1;
         }
         assert!(!cookie_hello.is_empty());
-        // The first hello went twice. DTLS 1.2 keeps the longer wait then (RFC 6347, section 4.2.4.1).
-        let is_12 = [client_version, server_version].contains(&Version::Dtls12);
-        let nominal = if is_12 { rto * 2 } else { rto };
-        assert!(next_client >= now + nominal);
-        assert!(next_client <= now + nominal.mul_f64(1.25));
+        assert!(next_client >= now + rto);
+        assert!(next_client <= now + rto.mul_f64(1.25));
         for packet in cookie_packets {
             client
                 .handle_packet(&packet)
@@ -1421,9 +1418,8 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
             next_server = output.1;
         }
         assert!(!server_flight.is_empty());
-        let nominal = rto;
-        assert!(next_server >= now + nominal);
-        assert!(next_server <= now + nominal.mul_f64(1.25));
+        assert!(next_server >= now + rto);
+        assert!(next_server <= now + rto.mul_f64(1.25));
         assert_expires_at(&mut client, base + BUDGET);
         // The client has shown its cookie now, so it has all of the time from here.
         assert_expires_at(&mut server, now + BUDGET);

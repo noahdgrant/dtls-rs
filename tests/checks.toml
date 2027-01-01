@@ -9750,17 +9750,6 @@ code = 'self.flight_no > LAST_HELLO_FLIGHT'
 broken = 'true'
 
 [[check]]
-name = "12-smaller-datagrams/next-flight"
-what = "The next flight knows nothing of what was lost before"
-rfc = "RFC 6347, section 4.1.1.1"
-tests = ["lib::dtls12::engine::tests::a_flight_after_hellos_without_an_answer_is_cut_smaller"]
-
-[[check.places]]
-file = "src/queue.rs"
-code = 'resends > RESENDS_WITH_MTU && config.mtu() > SMALL_DATAGRAM'
-broken = 'false'
-
-[[check]]
 name = "12-new-mtu"
 what = "A flight goes again at once if the path takes less"
 rfc = "RFC 6347, section 4.1.1.1"
@@ -9858,7 +9847,7 @@ tests = ["lib::dtls13::engine::tests::every_flight_is_cut_smaller_after_two_rese
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-code = 'self.queue_tx.begin_flight(0, &self.config);'
+code = 'self.queue_tx.begin_flight();'
 broken = '{}'
 
 [[check]]
@@ -9990,17 +9979,6 @@ tests = ["lib::timer::test::a_wait_doubles_up_to_a_minute_or_the_first_one"]
 file = "src/timer.rs"
 code = 'LONGEST_RTO.max(self.start_rto)'
 broken = 'Duration::MAX'
-
-[[check]]
-name = "back-off/kept"
-what = "A flight after one that was lost waits as at first"
-rfc = "RFC 6347, section 4.2.4.1"
-tests = ["lib::timer::test::the_wait_stays_until_a_flight_went_only_once"]
-
-[[check.places]]
-file = "src/timer.rs"
-code = '!self.had_loss'
-broken = 'true'
 
 [[check]]
 name = "12-answer-to-repeat"
@@ -10487,7 +10465,7 @@ tests = ["lib::dtls13::engine::tests::the_rest_after_an_ack_keeps_its_size"]
 
 [[check.places]]
 file = "src/dtls13/engine.rs"
-after = 'self.queue_tx.begin_flight(0, &self.config);'
+after = 'self.queue_tx.begin_flight();'
 code = 'self.has_sent_rest = false;'
 broken = '{}'
 

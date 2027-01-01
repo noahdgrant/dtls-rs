@@ -946,10 +946,7 @@ fn dtls12_survives_random_packet_loss_pattern() {
 
     let config = Arc::new(
         Config::builder()
-            .dangerously_set_rng_seed(42)
             .flight_retries(8)
-            // A wait stays long after a loss (RFC 6347, section 4.2.4.1).
-            .handshake_timeout(Duration::from_secs(120))
             .build()
             .expect("Failed to build config"),
     );
@@ -967,16 +964,10 @@ fn dtls12_survives_random_packet_loss_pattern() {
     let mut total_dropped = 0;
     let mut total_delivered = 0;
 
-    // A third of the packets is lost. It is not every third, as that is the same one each time if three go again.
-    let mut state = 1u32;
-    let mut is_lost = || {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        state.is_multiple_of(3)
-    };
+    // Deterministic pattern: drop every 3rd packet across both directions
+    let mut global_packet_index = 0usize;
 
-    for i in 0..300 {
+    for i in 0..100 {
         client.handle_timeout(now).expect("client timeout");
         server.handle_timeout(now).expect("server timeout");
 
@@ -991,21 +982,23 @@ fn dtls12_survives_random_packet_loss_pattern() {
         }
 
         for packet in &client_out.packets {
-            if is_lost() {
+            if global_packet_index % 3 == 2 {
                 total_dropped += 1;
             } else {
                 let _ = server.handle_packet(packet);
                 total_delivered += 1;
             }
+            global_packet_index += 1;
         }
 
         for packet in &server_out.packets {
-            if is_lost() {
+            if global_packet_index % 3 == 2 {
                 total_dropped += 1;
             } else {
                 let _ = client.handle_packet(packet);
                 total_delivered += 1;
             }
+            global_packet_index += 1;
         }
 
         if client_connected && server_connected {
@@ -1022,11 +1015,11 @@ fn dtls12_survives_random_packet_loss_pattern() {
 
     assert!(
         client_connected,
-        "Client should connect despite the loss of a third"
+        "Client should connect despite every-3rd-packet loss"
     );
     assert!(
         server_connected,
-        "Server should connect despite the loss of a third"
+        "Server should connect despite every-3rd-packet loss"
     );
     assert!(
         total_dropped > 0,

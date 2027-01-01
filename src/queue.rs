@@ -78,11 +78,10 @@ impl QueueTx {
         }
     }
 
-    /// The next flight is another one. Those before it have gone again this often since the last that went only once:
-    /// the path is the same, so these count as if they were of this one.
-    pub fn begin_flight(&mut self, resends: u32, config: &Config) {
-        self.resends = resends;
-        self.is_small = resends > RESENDS_WITH_MTU && config.mtu() > SMALL_DATAGRAM;
+    /// The next flight is another one.
+    pub fn begin_flight(&mut self) {
+        self.resends = 0;
+        self.is_small = false;
     }
 
     /// A flight goes again as it got no answer, from the third time on in smaller datagrams.

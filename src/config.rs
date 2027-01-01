@@ -816,9 +816,8 @@ impl ConfigBuilder {
     ///
     /// Each flight starts its timer when its first packet is emitted. The base
     /// interval doubles after every retry, up to one minute, or to this if it
-    /// is longer. Up to a quarter of it is added at random. In DTLS 1.2 a
-    /// flight after one that had to go again begins with the interval of that
-    /// one (RFC 6347, section 4.2.4.1). Also governs DTLS 1.3 KeyUpdate flights.
+    /// is longer. Up to a quarter of it is added at random. The next flight
+    /// begins with this again. Also governs DTLS 1.3 KeyUpdate flights.
     ///
     /// Defaults to 1 second. Must be nonzero and at most ten years (3650 days).
     pub fn flight_start_rto(mut self, rto: Duration) -> Self {

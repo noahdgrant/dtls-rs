@@ -1552,8 +1552,7 @@ fn chains_get_through_a_link_for_small_datagrams() {
         packet.len() > 508
     });
     assert!(outcome.is_connected(), "{outcome:?}");
-    // The client can know by then that only small ones come through, as its ClientHello had no answer so often.
-    assert!(lost[1] > 0, "{lost:?}");
+    assert!(lost[0] > 0 && lost[1] > 0, "{lost:?}");
     // The size of what comes after the handshake is not changed.
     let long = [b'x'; 1000];
     server_end.send_application_data(&long).expect("send");
