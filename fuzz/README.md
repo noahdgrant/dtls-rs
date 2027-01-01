@@ -2,7 +2,7 @@
 
 Random input to what reads the network. Each target says in its first lines what it does.
 
-Run them on your own machine, and not in CI, where anybody can read the logs and the files of a run. An input that ends a target in an error can be of use against a program that is in use. So do not put it in an issue or a pull request. Ask in an issue for a private way to report it, and say there only that you have something to report.
+Run them on your own machine, and not in CI, where anybody can read the logs and the files of a run. An input that ends a target in an error can be of use against a program that is in use. So do not put it in an issue or a pull request, but [report it in private](../SECURITY.md).
 
 It takes [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) and a nightly toolchain:
 
