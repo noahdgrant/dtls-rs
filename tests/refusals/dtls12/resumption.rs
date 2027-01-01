@@ -587,6 +587,38 @@ fn a_session_outlives_its_connection() {
     assert!(session.subject.dtls.session().is_some());
 }
 
+/// RFC 5246, sections 7.2 and 7.2.1: an alert that is fatal takes the session with it, whatever it says. A
+/// close_notify is still answered, and ends the connection without an error.
+#[test]
+fn a_session_goes_with_a_close_notify_that_is_fatal() {
+    const FATAL: [u8; 2] = [2, 0];
+    for we_close_first in [false, true] {
+        let ours = Ours::new(config);
+        let mut session = ours.serve(honest_psk());
+        let id = session.kept.0.clone();
+        if we_close_first {
+            session.subject.dtls.close().expect("to close");
+        }
+        session.give(ALERT, 0, &FATAL);
+        assert!(ours.has(&id));
+        session.give(ALERT, 1, &FATAL);
+        assert!(session.subject.close_notify && session.subject.error.is_none());
+        assert!(session.subject.dtls.is_closed());
+        assert!(!ours.has(&id));
+
+        let (peer, kept) = ours.known_server(PSK, honest_psk());
+        let mut session = ours.connect(peer, Some(&kept));
+        if we_close_first {
+            session.subject.dtls.close().expect("to close");
+        }
+        session.give(ALERT, 1, &FATAL);
+        assert!(session.subject.close_notify && session.subject.error.is_none());
+        assert!(session.subject.dtls.is_closed());
+        assert!(session.subject.dtls.session().is_none());
+        assert!(!ours.dtls(&honest_psk(), true).resume(&kept));
+    }
+}
+
 /// Anybody can ask for an ID that went over the network. That takes nothing from the client that it is of.
 #[test]
 fn a_session_stays_when_somebody_else_asks_for_it() {

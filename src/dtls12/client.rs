@@ -216,6 +216,7 @@ impl Client {
         if self.engine.has_ended() {
             self.end();
         }
+        self.drop_failed_session();
         result
     }
 
@@ -227,10 +228,15 @@ impl Client {
         };
         if self.engine.has_ended() {
             self.local_events.retain(LocalEvent::outlives_failure);
-            // RFC 5246, section 7.2.2. Only the server that the session is of can have such keys.
-            if let Some(session) = self.session.take_if(|_| self.engine.has_opened()) {
-                session.fail();
-            }
+        }
+        self.drop_failed_session();
+    }
+
+    /// Nobody goes on with a session that has failed.
+    fn drop_failed_session(&mut self) {
+        let has_failed = self.engine.session_has_failed();
+        if let Some(session) = self.session.take_if(|_| has_failed) {
+            session.fail();
         }
     }
 
