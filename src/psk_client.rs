@@ -107,6 +107,13 @@ impl PskClient {
         self.client.max_fragment_length()
     }
 
+    /// The protocol that the two have agreed to speak over this session.
+    ///
+    /// See [`Dtls::alpn_protocol`](crate::Dtls::alpn_protocol).
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        self.client.alpn_protocol()
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     ///
     /// See [`Dtls::close`](crate::Dtls::close).

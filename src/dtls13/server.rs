@@ -35,6 +35,7 @@ use subtle::ConstantTimeEq;
 
 use crate::Instant;
 use crate::alert::ReceivedAlert;
+use crate::alpn;
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
 use crate::client_hello::{compute_cookie, verify_cookie, verify_request};
@@ -88,6 +89,9 @@ pub struct Server {
 
     /// Storage for extension data.
     extension_data: Buf,
+
+    /// Which of our protocols the two speak (RFC 7301).
+    protocol: Option<usize>,
 
     /// The negotiated SRTP profile (if any).
     negotiated_srtp_profile: Option<SrtpProfile>,
@@ -213,6 +217,7 @@ impl Server {
             random: None,
             client_session_id: None,
             extension_data,
+            protocol: None,
             negotiated_srtp_profile: None,
             client_certificates: Vec::with_capacity(3),
             defragment_buffer,
@@ -390,6 +395,12 @@ impl Server {
             self.random = Some(self.engine.random()?);
         }
         Ok(())
+    }
+
+    /// The protocol that the two have agreed on (RFC 7301).
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        let chosen = self.protocol?;
+        Some(&self.engine.config().alpn_protocols()[chosen])
     }
 
     /// Send application data when the server is connected.
@@ -671,6 +682,17 @@ impl State {
             None => None,
         };
 
+        // RFC 7301, section 3.2
+        let protocols = server.engine.config().alpn_protocols();
+        let offered = client_hello
+            .extensions
+            .iter()
+            .find(|ext| ext.extension_type == ExtensionType::ApplicationLayerProtocolNegotiation)
+            .filter(|_| !protocols.is_empty())
+            .map(|ext| ext.extension_data(&server.defragment_buffer));
+        let protocol = offered.map(|data| alpn::choose(protocols, data));
+        let protocol = protocol.transpose().map_err(Error::SecurityError)?;
+
         // Select cipher suite: first from client's list that is in our provider
         let selected_cipher_suite = client_hello
             .cipher_suites
@@ -804,6 +826,7 @@ impl State {
         server.active_key_exchange = None;
 
         server.server_name = server_name;
+        server.protocol = protocol;
 
         // Save the session ID, the selected cipher suite and key data for SendServerHello
         server.client_session_id = Some(client_hello.legacy_session_id);
@@ -909,11 +932,13 @@ impl State {
         debug!("Sending EncryptedExtensions");
 
         let negotiated_srtp = server.negotiated_srtp_profile;
+        let protocol = server.alpn_protocol();
+        let protocol = protocol.map(|name| alpn::serialize(core::iter::once(name)));
 
         server
             .engine
             .create_handshake(MessageType::EncryptedExtensions, |body, _engine| {
-                handshake_create_encrypted_extensions(body, negotiated_srtp)
+                handshake_create_encrypted_extensions(body, negotiated_srtp, protocol.as_deref())
             })?;
 
         if server.engine.config().require_client_certificate() {
@@ -1424,6 +1449,7 @@ fn handshake_create_server_hello(
 fn handshake_create_encrypted_extensions(
     body: &mut Buf,
     negotiated_srtp: Option<SrtpProfile>,
+    protocol: Option<&[u8]>,
 ) -> Result<(), Error> {
     let mut ext_buf = Buf::new();
     let mut extensions: ArrayVec<Extension, 5> = ArrayVec::new();
@@ -1437,6 +1463,16 @@ fn handshake_create_encrypted_extensions(
         extensions.push(Extension {
             extension_type: ExtensionType::UseSrtp,
             extension_data_range: srtp_start..srtp_end,
+        });
+    }
+
+    // application_layer_protocol_negotiation extension, with the protocol that we have chosen
+    if let Some(data) = protocol {
+        let start = ext_buf.len();
+        ext_buf.extend_from_slice(data);
+        extensions.push(Extension {
+            extension_type: ExtensionType::ApplicationLayerProtocolNegotiation,
+            extension_data_range: start..ext_buf.len(),
         });
     }
 

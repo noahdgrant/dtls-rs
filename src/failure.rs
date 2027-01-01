@@ -17,6 +17,7 @@ pub const INTERNAL_ERROR: u8 = 80;
 const MISSING_EXTENSION: u8 = 109;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 const CERTIFICATE_REQUIRED: u8 = 116;
+const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 /// The alert for an error. `None` if there is nothing to tell, as the peer has ended the session itself or
 /// is silent, or if nothing can go any more.
@@ -176,6 +177,8 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         | RenegotiationInfoNotEmpty => HANDSHAKE_FAILURE,
         UncompressedPointFormatMissing => ILLEGAL_PARAMETER, // RFC 8422, section 5.1.2
         WrongMaxFragmentLength(_) => ILLEGAL_PARAMETER,      // RFC 6066, section 4
+        NoCommonProtocol => NO_APPLICATION_PROTOCOL,         // RFC 7301, section 3.2
+        ProtocolNotOffered => ILLEGAL_PARAMETER,             // RFC 9325, section 3.8, names none
         // RFC 8446, sections 4.1.2 to 4.1.4, 4.2, 4.2.8 and 4.4.3, RFC 9147, sections 5.1 and 5.3, and RFC 5764,
         // sections 4.1.1 and 4.1.3
         Downgrade
@@ -207,7 +210,7 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         | SignatureAlgorithmMismatch { .. }
         | SignatureSchemeCertificateCurveMismatch { .. } => ILLEGAL_PARAMETER,
         // RFC 8446, section 6: whether it can be read
-        MalformedServerName => DECODE_ERROR,
+        MalformedServerName | MalformedProtocolNames => DECODE_ERROR,
         ServerNameNotPermitted => ILLEGAL_PARAMETER,
         // RFC 8446, sections 4.4.3 and 4.4.4. None of ours is too large to be right.
         ServerFinishedVerificationFailed | ClientFinishedVerificationFailed | SignatureTooLarge => {

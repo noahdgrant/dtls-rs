@@ -444,6 +444,13 @@ pub enum SecurityError {
     /// The `max_fragment_length` of the peer has this value, which is none of the four that there are, or not
     /// the one that the client asked for (RFC 6066, section 4).
     WrongMaxFragmentLength(u8),
+    /// The list of the peer in `application_layer_protocol_negotiation` is empty or cannot be read, or the
+    /// server has chosen more than one protocol (RFC 7301, section 3.1).
+    MalformedProtocolNames,
+    /// The client has none of the protocols of the server (RFC 7301, section 3.2).
+    NoCommonProtocol,
+    /// The server has chosen a protocol that the client did not send (RFC 9325, section 3.8).
+    ProtocolNotOffered,
     /// The peer answered with an extension of this type, which was not asked for (RFC 5246, section 7.4.1.4,
     /// and RFC 8446, section 4.2).
     UnaskedExtension(u16),
@@ -591,6 +598,9 @@ pub enum ConfigError {
     InvalidChainSignatureAlgorithms,
     /// The server name is not a DNS name, or it is an IP address.
     InvalidServerName,
+    /// A name in the list for ALPN is empty, longer than 255 bytes or there twice, or the list is longer than 1024
+    /// bytes.
+    InvalidAlpnProtocols,
     /// The SRTP profile list contains duplicates.
     InvalidSrtpProfiles,
     /// Cipher-suite filtering removed every available suite.
@@ -1201,6 +1211,15 @@ impl fmt::Display for SecurityError {
             Self::WrongMaxFragmentLength(value) => {
                 write!(f, "the peer sent a wrong max_fragment_length: {value}")
             }
+            Self::MalformedProtocolNames => {
+                write!(f, "malformed names of application protocols")
+            }
+            Self::NoCommonProtocol => {
+                write!(f, "no application protocol in common")
+            }
+            Self::ProtocolNotOffered => {
+                write!(f, "the server chose a protocol that was not offered")
+            }
             Self::UnaskedExtension(extension) => {
                 write!(
                     f,
@@ -1361,6 +1380,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidServerName => {
                 write!(f, "server_name must be a DNS name without a dot at its end")
+            }
+            Self::InvalidAlpnProtocols => {
+                write!(f, "alpn_protocols has a wrong name, one twice, or too many")
             }
             Self::InvalidSrtpProfiles => {
                 write!(f, "srtp_profiles must contain no duplicates")

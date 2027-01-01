@@ -21,6 +21,7 @@ use arrayvec::ArrayVec;
 
 use crate::Instant;
 use crate::alert::ReceivedAlert;
+use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::{Buf, ToBuf};
 use crate::crypto::SrtpProfile;
@@ -65,6 +66,9 @@ pub struct Client {
 
     /// Storage for extension data
     extension_data: Buf,
+
+    /// Which of our protocols the two speak (RFC 7301).
+    protocol: Option<usize>,
 
     /// Server certificates, or its raw public key
     server_certificates: Vec<Buf>,
@@ -114,6 +118,7 @@ impl Client {
             engine,
             random: None,
             extension_data,
+            protocol: None,
             server_certificates: Vec::with_capacity(3),
             defragment_buffer: Buf::new(),
             last_now: now,
@@ -301,6 +306,12 @@ impl Client {
     /// The size of records that the two have agreed on (RFC 6066, section 4).
     pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
         self.engine.max_fragment_length()
+    }
+
+    /// The protocol that the two have agreed on (RFC 7301).
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        let chosen = self.protocol?;
+        Some(&self.engine.config().alpn_protocols()[chosen])
     }
 
     /// Send application data when the client is in the Running state
@@ -708,6 +719,15 @@ impl AwaitHello {
             let size = size.ok_or(SecurityError::WrongMaxFragmentLength(value))?;
             client.engine.agree_on(size);
         }
+
+        // RFC 7301, section 3.1, and RFC 9325, section 3.8
+        let chosen = extensions
+            .iter()
+            .find(|ext| ext.extension_type == ExtensionType::ApplicationLayerProtocolNegotiation)
+            .map(|ext| ext.extension_data(&client.defragment_buffer));
+        let protocols = client.engine.config().alpn_protocols();
+        let chosen = chosen.map(|data| alpn::chosen(protocols, data));
+        client.protocol = chosen.transpose()?;
 
         let has_info = has_renegotiation_info(extensions, &client.defragment_buffer)?;
         if !has_info && client.engine.config().require_renegotiation_info() {

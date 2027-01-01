@@ -21,6 +21,7 @@ use arrayvec::ArrayVec;
 
 use crate::Instant;
 use crate::alert::ReceivedAlert;
+use crate::alpn;
 use crate::buffer::{Buf, ToBuf};
 use crate::client_hello::{VerifiedClientHello, compute_cookie, verify_cookie};
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
@@ -68,6 +69,9 @@ pub struct Server {
 
     /// Storage for extension data
     extension_data: Buf,
+
+    /// Which of our protocols the two speak (RFC 7301).
+    protocol: Option<usize>,
 
     /// The name of the server that the client wants, if it said so
     server_name: Option<String>,
@@ -235,6 +239,7 @@ impl Server {
             }),
             engine,
             extension_data,
+            protocol: None,
             client_random: None,
             server_name: None,
             client_certificates: Vec::with_capacity(3),
@@ -438,6 +443,12 @@ impl Server {
     /// The size of records that the two have agreed on (RFC 6066, section 4).
     pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
         self.engine.max_fragment_length()
+    }
+
+    /// The protocol that the two have agreed on (RFC 7301).
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        let chosen = self.protocol?;
+        Some(&self.engine.config().alpn_protocols()[chosen])
     }
 
     /// Send application data when the server is in the Running state
@@ -794,6 +805,19 @@ impl AwaitHello {
             None => None,
         };
 
+        // RFC 7301, section 3.2
+        let protocols = server.engine.config().alpn_protocols();
+        let offered = ch
+            .extensions
+            .iter()
+            .find(|ext| ext.extension_type == ExtensionType::ApplicationLayerProtocolNegotiation)
+            .filter(|_| !protocols.is_empty())
+            .map(|ext| ext.extension_data(&server.defragment_buffer));
+        let protocol = offered.map(|data| alpn::choose(protocols, data));
+        server.protocol = protocol.transpose()?;
+        let protocol = server.alpn_protocol();
+        let protocol = protocol.map(|name| alpn::serialize(core::iter::once(name)));
+
         // If the client has to sign, it does so with one of the algorithms that we list.
         let asks = !cs.is_psk() && server.engine.config().require_client_certificate();
         let requested = asks.then(|| {
@@ -818,6 +842,7 @@ impl AwaitHello {
                 renegotiation_info,
                 point_formats,
                 max_fragment_length,
+                protocol,
             },
             groups: ch.supported_groups().cloned(),
             signature,

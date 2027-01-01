@@ -22,6 +22,7 @@ use arrayvec::ArrayVec;
 
 use crate::Instant;
 use crate::alert::{AlertQueue, ReceivedAlert};
+use crate::alpn;
 use crate::buffer::Buf;
 use crate::crypto::ActiveKeyExchange;
 use crate::dtls12::message::ServerHello as Dtls12ServerHello;
@@ -46,6 +47,7 @@ use crate::{SecurityError, UnexpectedMessageError};
 // Extension type constants
 const EXT_SERVER_NAME: u16 = 0x0000;
 const EXT_MAX_FRAGMENT_LENGTH: u16 = 0x0001;
+const EXT_ALPN: u16 = 0x0010;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
 const EXT_EC_POINT_FORMATS: u16 = 0x000B;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
@@ -208,7 +210,16 @@ impl HybridClientHello {
             ext_entries.push((EXT_MAX_FRAGMENT_LENGTH, start, ext_buf.len()));
         }
 
-        // 11. signature_algorithms_cert
+        // 11. application_layer_protocol_negotiation (RFC 7301)
+        let protocols = config.alpn_protocols();
+        if !protocols.is_empty() {
+            let start = ext_buf.len();
+            let names = protocols.iter().map(Vec::as_slice);
+            ext_buf.extend_from_slice(&alpn::serialize(names));
+            ext_entries.push((EXT_ALPN, start, ext_buf.len()));
+        }
+
+        // 12. signature_algorithms_cert
         if let Some(listed) = chain.signature_algorithms_cert(&ours) {
             let start = ext_buf.len();
             ext_buf.extend_from_slice(&listed);
