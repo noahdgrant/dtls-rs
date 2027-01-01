@@ -71,7 +71,7 @@ pub(super) struct End {
     psk_identity: &'static [u8],
     key: Arc<Key>,
     trust: Arc<Trust>,
-    identity: Identity,
+    pub(super) identity: Identity,
 }
 
 impl End {
@@ -662,6 +662,89 @@ fn a_lost_flight_goes_again() {
             assert!(client.connected && server.connected);
             assert!(client.dtls.is_resumed() && server.dtls.is_resumed());
             assert_eq!((&client.error, &server.error), (&None, &None));
+        }
+    }
+}
+
+/// Two ends with the same clock, where this datagram is lost. Gives how many they have sent.
+fn lose(
+    mut connection: Connection,
+    lost: usize,
+    is_reversed: bool,
+    is_resumed: bool,
+    why: &str,
+) -> usize {
+    let Connection { client, server, .. } = &mut connection;
+    let mut sent = 0;
+    // Each end has given up after a minute.
+    let mut left = Duration::from_secs(60);
+    loop {
+        for is_client in [true, false] {
+            let (from, to) = match is_client {
+                true => (&mut *client, &mut *server),
+                false => (&mut *server, &mut *client),
+            };
+            let mut packets = from.take();
+            if is_reversed {
+                packets.reverse();
+            }
+            for packet in packets {
+                if sent != lost {
+                    to.give(&packet);
+                }
+                sent += 1;
+            }
+        }
+        let errors = (&client.error, &server.error);
+        assert_eq!(errors, (&None, &None), "{why}, without {lost}");
+        if client.has_sent() || server.has_sent() {
+            continue;
+        }
+        if client.connected && server.connected {
+            assert_eq!(connection.is_resumed(), is_resumed, "{why}, without {lost}");
+            return sent;
+        }
+        let time = client.rests_for().min(server.rests_for());
+        left = left.checked_sub(time).unwrap_or_else(|| {
+            let ends = (client.connected, server.connected);
+            panic!("{why}, without {lost}: {ends:?}")
+        });
+        client.pass(time);
+        server.pass(time);
+    }
+}
+
+/// RFC 6347, section 4.2.4: whichever datagram is lost, its flight goes again until both ends are there.
+#[test]
+fn a_handshake_gets_along_without_any_one_datagram() {
+    let cases = [
+        (Kind::Psk, 200, false),
+        (Kind::Psk, 1150, true),
+        (Kind::Verified, 400, true),
+        (Kind::Verified, 1150, false),
+    ];
+    for (way, new_pair) in WAYS.into_iter().enumerate() {
+        for (kind, mtu, has_cookie) in cases {
+            let mut pair = new_pair(kind);
+            pair.server.change(move |c| c.use_server_cookie(has_cookie));
+            let session = pair.session();
+            for end in [&mut pair.client, &mut pair.server] {
+                end.change(move |c| c.mtu(mtu));
+            }
+            // A full handshake comes last, as the store then has its session in place of this one. A ticket only fits
+            // in a long datagram.
+            let has_room = way == 0 || mtu == 1150;
+            for (session, is_resumed) in [(Some(&session), has_room), (None, false)] {
+                // With long datagrams a flight mostly has only one.
+                for is_reversed in [false, true].into_iter().take(1 + usize::from(mtu < 1150)) {
+                    let why = format!("{kind:?}, {mtu}, way {way}, {is_resumed}, {is_reversed}");
+                    let begin = || pair.begin(session, Duration::ZERO);
+                    let mut lost = 0;
+                    while lose(begin(), lost, is_reversed, is_resumed, &why) > lost {
+                        lost += 1;
+                    }
+                }
+            }
         }
     }
 }

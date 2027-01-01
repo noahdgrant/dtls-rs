@@ -9,6 +9,7 @@ use arrayvec::ArrayVec;
 use zeroize::Zeroizing;
 
 use crate::buffer::Buf;
+use crate::cached_info;
 use crate::chain::ChainAlgorithms;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
 use crate::credentials::{PeerRejected, PeerVerifier};
@@ -136,8 +137,10 @@ impl CertificateAuth {
         };
         let accepted = CertificateTypes::from_iter([CertificateType::X509]);
         let chain_algorithms = config.chain_algorithms().clone();
+        let mut client_hello_extensions = chain_extensions(&chain_algorithms, &accepted, config);
+        client_hello_extensions.extend(cached_info(&accepted, config));
         CertificateAuth {
-            client_hello_extensions: chain_extensions(&chain_algorithms, &accepted, config),
+            client_hello_extensions,
             server_name: None,
             chain_algorithms,
             identities: ArrayVec::from_iter([identity]),
@@ -191,6 +194,7 @@ impl CertificateAuth {
             None => config.chain_algorithms().clone(),
         };
         client_hello_extensions.extend(chain_extensions(&chain_algorithms, &accepted, config));
+        client_hello_extensions.extend(cached_info(&accepted, config));
         if let Some(name) = &credentials.server_name {
             if !is_host_name(name) {
                 return Err(ConfigError::InvalidServerName.into());
@@ -232,6 +236,21 @@ impl CertificateAuth {
     /// without certificates contains of it.
     pub fn client_hello_extensions(&self) -> &[ExtraExtension] {
         &self.client_hello_extensions
+    }
+
+    /// How many bytes that takes in its hello
+    pub fn cached_info_len(&self) -> usize {
+        let mut extensions = self.client_hello_extensions.iter();
+        let cached = extensions.find(|(kind, _)| *kind == ExtensionType::CachedInfo);
+        cached.map_or(0, |(_, data)| 4 + data.len())
+    }
+
+    /// Say nothing of what a client knows of its server (RFC 7924). Gives whether it has said anything.
+    pub fn leave_out_cached_info(&mut self) -> bool {
+        let extensions = &mut self.client_hello_extensions;
+        let before = extensions.len();
+        extensions.retain(|(kind, _)| *kind != ExtensionType::CachedInfo);
+        extensions.len() < before
     }
 
     /// The name in them, of the server that a client wants.
@@ -519,6 +538,13 @@ fn chain_extensions(
         ],
         _ => Vec::new(),
     }
+}
+
+/// The extension of RFC 7924 for a client that knows what its server may show.
+fn cached_info(accepted: &CertificateTypes, config: &Config) -> Option<ExtraExtension> {
+    let cached = config.cached_certificates();
+    let data = cached_info::offer(cached, accepted, config.crypto_provider())?;
+    Some((ExtensionType::CachedInfo, data))
 }
 
 /// The type a server chose, given what we offered it.

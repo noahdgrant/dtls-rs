@@ -7,6 +7,7 @@ use core::time::Duration;
 #[cfg(feature = "cbc")]
 use crate::CryptoProviderValidationError;
 use crate::alpn;
+use crate::cached_info::{self, CachedCertificate};
 use crate::chain::ChainAlgorithms;
 use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
@@ -144,6 +145,7 @@ pub struct Config {
     server_name: Option<String>,
     max_fragment_length: Option<MaxFragmentLength>,
     alpn_protocols: Vec<Vec<u8>>,
+    cached_certificates: Vec<CachedCertificate>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
     session_ticket_keys: Vec<WeakKey>,
@@ -181,6 +183,7 @@ impl Config {
             server_name: None,
             max_fragment_length: None,
             alpn_protocols: Vec::new(),
+            cached_certificates: Vec::new(),
             keep_session: false,
             session_store: None,
             session_ticket_keys: Vec::new(),
@@ -357,6 +360,13 @@ impl Config {
     /// See [`ConfigBuilder::alpn_protocols`].
     pub fn alpn_protocols(&self) -> &[Vec<u8>] {
         &self.alpn_protocols
+    }
+
+    /// What a client of DTLS 1.2 knows of its server.
+    ///
+    /// See [`ConfigBuilder::cached_certificates`].
+    pub fn cached_certificates(&self) -> &[CachedCertificate] {
+        &self.cached_certificates
     }
 
     /// Whether a client of DTLS 1.2 keeps its session for another connection.
@@ -558,6 +568,7 @@ pub struct ConfigBuilder {
     server_name: Option<String>,
     max_fragment_length: Option<MaxFragmentLength>,
     alpn_protocols: Vec<Vec<u8>>,
+    cached_certificates: Vec<CachedCertificate>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
     session_ticket_keys: Vec<WeakKey>,
@@ -1083,6 +1094,39 @@ impl ConfigBuilder {
         self
     }
 
+    /// The certificates and raw public keys that a client can expect of its server, so that the server need not send
+    /// what the client has (`cached_info`, RFC 7924). They are public, and can come from flash. They have to come
+    /// from a source that is trusted: one that only says where the server is, such as the DNS, is not enough.
+    ///
+    /// The client sends a hash of each. A server that shows one of them answers with its hash alone, which saves the
+    /// bytes of its whole chain. The client then does with its own copy all that it does with one that has just come:
+    /// the [`PeerVerifier`](crate::PeerVerifier) decides on it, the server has to prove that it has the private key,
+    /// and the events are the same. So an entry here never stands for the decision to trust the server. A server that
+    /// shows something else, or does not have the extension, sends that in full.
+    ///
+    /// So compare what the events of the handshake have with what is here:
+    /// [`Output::Intermediate`](crate::Output::Intermediate) and [`Output::PeerCert`](crate::Output::PeerCert), or
+    /// [`Output::PeerRawPublicKey`](crate::Output::PeerRawPublicKey). If anything in it is another, the server has
+    /// changed it. Put the new one in place of the old once [`Output::Connected`](crate::Output::Connected) has
+    /// come and the application has accepted it: without a verifier the handshake ends well with any certificate. Only
+    /// store what came from a handshake that ended so, or from who set the device up (section 7).
+    ///
+    /// Anybody on the way can see the hashes, and so which of the servers that it knows the client has been to. Give a
+    /// client only those of the server that it connects to.
+    ///
+    /// There are four at most, and none by default. A chain has 32 certificates at most, and none is empty. Otherwise
+    /// [`Self::build`] returns [`ConfigError::InvalidCachedCertificates`]. Those of a type that the client does not
+    /// take are not sent. None is sent if the ClientHello does not fit in one datagram of the [`mtu`](Self::mtu) with
+    /// them, and the server then sends all that it has.
+    ///
+    /// Only a client of DTLS 1.2 has this, and not one of both versions, as of [`Dtls::new_auto`](crate::Dtls::new_auto).
+    /// A server of DTLS 1.2 ignores this setting. It answers a client if it shows its certificate or raw public key and
+    /// one of the hashes is that of its message. Otherwise it sends all of it.
+    pub fn cached_certificates(mut self, cached: &[CachedCertificate]) -> Self {
+        self.cached_certificates = cached.to_vec();
+        self
+    }
+
     /// Keep the session of a DTLS 1.2 client, so that the application can take it from
     /// [`Dtls::session`](crate::Dtls::session) and the next client can go on with it. Defaults to `false`.
     ///
@@ -1325,6 +1369,7 @@ impl ConfigBuilder {
         }
 
         alpn::check(&self.alpn_protocols)?;
+        cached_info::check(&self.cached_certificates)?;
 
         // Before anything is moved out of the builder, as each way out after that has code of its own.
         let chain_algorithms = self.chain_algorithms?;
@@ -1469,6 +1514,7 @@ impl ConfigBuilder {
             server_name: self.server_name,
             max_fragment_length: self.max_fragment_length,
             alpn_protocols: self.alpn_protocols,
+            cached_certificates: self.cached_certificates,
             keep_session: self.keep_session,
             session_store: self.session_store,
             session_ticket_keys: self.session_ticket_keys,
@@ -1559,6 +1605,7 @@ impl fmt::Debug for Config {
             .field("server_name", &self.server_name)
             .field("max_fragment_length", &self.max_fragment_length)
             .field("alpn_protocols", &self.alpn_protocols)
+            .field("cached_certificates", &self.cached_certificates)
             .field("keep_session", &self.keep_session)
             .field("session_store", &self.session_store.is_some())
             .field("session_ticket_keys", &self.session_ticket_keys)
@@ -1605,6 +1652,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("server_name", &self.server_name)
             .field("max_fragment_length", &self.max_fragment_length)
             .field("alpn_protocols", &self.alpn_protocols)
+            .field("cached_certificates", &self.cached_certificates)
             .field("keep_session", &self.keep_session)
             .field("session_store", &self.session_store.is_some())
             .field("session_ticket_keys", &self.session_ticket_keys)

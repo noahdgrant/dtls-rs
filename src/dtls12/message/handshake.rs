@@ -4,6 +4,7 @@ use nom::IResult;
 use nom::error::{Error, ErrorKind};
 use nom::number::complete::{be_u8, be_u16, be_u24};
 
+use super::CachedCertificateMessage;
 use super::KeyExchangeAlgorithm;
 use super::{Certificate, CertificateRequest, CertificateVerify, ClientHello, ClientKeyExchange};
 use super::{Dtls12CipherSuite, Finished, NewSessionTicket, ServerHello, ServerKeyExchange};
@@ -199,6 +200,14 @@ impl Message for Certificate {
             true => Certificate::parse_raw_public_key(body, 0),
             false => Certificate::parse(body, 0),
         }
+    }
+}
+
+impl Message for CachedCertificateMessage {
+    const TYPE: MessageType = MessageType::Certificate;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        CachedCertificateMessage::parse(body)
     }
 }
 

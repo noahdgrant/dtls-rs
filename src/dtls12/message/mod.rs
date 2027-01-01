@@ -24,7 +24,7 @@ use core::fmt;
 
 pub use crate::id::{Cookie, SessionId};
 use arrayvec::ArrayVec;
-pub use certificate::Certificate;
+pub use certificate::{CachedCertificateMessage, Certificate};
 pub use certificate_request::CertificateRequest;
 pub use certificate_verify::CertificateVerify;
 pub use client_hello::ClientHello;

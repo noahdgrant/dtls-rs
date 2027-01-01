@@ -161,6 +161,24 @@ pub struct Session {
     pub is_resumed: bool,
 }
 
+/// The fingerprint of a Certificate message with this body (RFC 7924, section 5).
+pub fn fingerprint(body: &[u8]) -> Vec<u8> {
+    let message = [&[CERTIFICATE], &with_len::<3>(body)[..]].concat();
+    openssl::sha::sha256(&message).to_vec()
+}
+
+/// A Certificate message with one certificate.
+fn one_certificate(der: &[u8]) -> Vec<u8> {
+    with_len::<3>(&with_len::<3>(der))
+}
+
+/// The objects of a client in `cached_info`, each with its type.
+pub fn cached_info(objects: &[(u8, &[u8])]) -> Vec<u8> {
+    let objects = objects.iter();
+    let objects = objects.map(|(kind, hash)| [&[*kind], &with_len::<1>(hash)[..]].concat());
+    with_len::<2>(&objects.collect::<Vec<_>>().concat())
+}
+
 /// An honest peer. Its cipher suite says whether it has a certificate or a pre-shared key.
 pub fn peer(suite: u16, psk: Option<(&[u8], &[u8])>) -> Peer {
     let mut peer = Peer::new(suite);
@@ -212,6 +230,7 @@ impl Session {
         let mut certificate = Vec::new();
         let mut their_share = Vec::new();
         let mut is_asked = false;
+        let mut is_cached = false;
         loop {
             let (kind, body) = self.next()?;
             let mut rest = &body[..];
@@ -228,12 +247,22 @@ impl Session {
                 HELLO_VERIFY_REQUEST => return None,
                 SERVER_HELLO => {
                     let hello = Hello::parse(rest, false);
+                    is_cached = hello.extension(CACHED_INFO).is_some();
                     their_random = hello.random;
                     self.kept.0 = hello.session_id;
                     let session = self.peer.session.take();
                     if let Some(session) = session.filter(|(id, _)| *id == self.kept.0) {
                         return self.go_on_with(session, &their_random);
                     }
+                }
+                CERTIFICATE if is_cached => {
+                    certificate = self
+                        .peer
+                        .known
+                        .clone()
+                        .expect("a certificate that it knows");
+                    let hash = fingerprint(&one_certificate(&certificate));
+                    assert_eq!(body, with_len::<1>(&hash));
                 }
                 CERTIFICATE => {
                     let mut list = take_with_len::<3>(&mut rest);
@@ -260,8 +289,10 @@ impl Session {
         }
 
         if is_asked {
-            let certificate = with_len::<3>(&self.peer.identity.certificate);
-            self.send(CERTIFICATE, with_len::<3>(&certificate));
+            self.send(
+                CERTIFICATE,
+                one_certificate(&self.peer.identity.certificate),
+            );
         }
         let mut body = match &self.peer.psk {
             Some((identity, _)) => with_len::<2>(identity),
@@ -297,6 +328,10 @@ impl Session {
         ];
         if !peer.ticket.is_empty() {
             usual.push((SESSION_TICKET, peer.ticket.clone()));
+        }
+        if let Some(known) = &peer.known {
+            let hash = fingerprint(&one_certificate(known));
+            usual.push((CACHED_INFO, cached_info(&[(1, &hash)])));
         }
         let extensions = peer.extensions(&usual);
         let mut hello = peer.version.to_be_bytes().to_vec();
@@ -339,6 +374,14 @@ impl Session {
         if peer.new_ticket.is_some() {
             usual.push((SESSION_TICKET, vec![]));
         }
+        let mut certificate = one_certificate(&peer.identity.certificate);
+        let hash = fingerprint(&certificate);
+        let known = hello.extension(CACHED_INFO).unwrap_or_default();
+        let is_known = known.windows(hash.len()).any(|known| known == hash);
+        if peer.sends_fingerprint && is_known && peer.psk.is_none() && session.is_none() {
+            usual.push((CACHED_INFO, with_len::<2>(&[1])));
+            certificate = with_len::<1>(&hash);
+        }
         let extensions = peer.extensions(&usual);
         let mut body = peer.version.to_be_bytes().to_vec();
         body.extend(peer.random);
@@ -356,8 +399,7 @@ impl Session {
         params.extend(SECP256R1.to_be_bytes());
         params.extend(with_len::<1>(&ours.public()));
         if self.peer.psk.is_none() {
-            let certificate = with_len::<3>(&self.peer.identity.certificate);
-            self.send(CERTIFICATE, with_len::<3>(&certificate));
+            self.send(CERTIFICATE, certificate);
             let signed = [&hello.random, &self.peer.random[..], &params].concat();
             params.extend(self.peer.sign(signed));
             self.send(SERVER_KEY_EXCHANGE, params);

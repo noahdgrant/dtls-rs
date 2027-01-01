@@ -28,17 +28,18 @@ use crate::Instant;
 use crate::alert::ReceivedAlert;
 use crate::alpn;
 use crate::buffer::{Buf, ToBuf};
+use crate::cached_info;
 use crate::client_hello::{VerifiedClientHello, compute_cookie, verify_cookie};
-use crate::crypto::{ActiveKeyExchange, SrtpProfile};
+use crate::crypto::{ActiveKeyExchange, Digest, SrtpProfile};
 use crate::dtls12::Client;
 use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::client::LocalEvent;
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::engine::Engine;
-use crate::dtls12::message::NewSessionTicket;
 use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
 use crate::dtls12::message::{Answer, SelectedTypes, ServerHello, SessionId};
+use crate::dtls12::message::{CachedCertificateMessage, NewSessionTicket};
 use crate::dtls12::message::{
     Certificate, CertificateRequest, CertificateTypeVec, ClientHello, ClientKeyExchange,
     Dtls12CipherSuite,
@@ -145,6 +146,8 @@ struct Chosen {
     groups: Option<NamedGroupVec>,
     /// What we sign our key share with, if the suite has a certificate or key
     signature: Option<SignatureAndHashAlgorithm>,
+    /// The fingerprint of our Certificate message, if the client has that already
+    cached: Option<Digest>,
     /// Those that our CertificateRequest lists, if we ask for a certificate
     requested: Option<SignatureAndHashAlgorithmVec>,
     /// The session that the two go on with, and who the client is if it has its secret
@@ -802,6 +805,25 @@ impl AwaitHello {
         let protocol = server.alpn_protocol();
         let protocol = protocol.map(|name| alpn::serialize(core::iter::once(name)));
 
+        // RFC 7924, section 4.1: a client that has our Certificate message gets only its fingerprint. We do not answer
+        // one that has another, nor where there is no such message.
+        let fingerprints = ch
+            .extensions
+            .iter()
+            .find(|ext| ext.extension_type == ExtensionType::CachedInfo)
+            .map(|ext| ext.extension_data(&server.defragment_buffer));
+        let known_len = fingerprints.map_or(0, |data| 4 + data.len());
+        let cached = match fingerprints {
+            Some(data) => {
+                let crypto = server.engine.crypto_context();
+                let shows = !cs.is_psk() && resumed.is_none();
+                let own = shows.then(|| crypto.certificate_fingerprint()).flatten();
+                let has = cached_info::has(data, own.as_ref().map_or(&[], |own| own.as_ref()))?;
+                own.filter(|_| has)
+            }
+            None => None,
+        };
+
         // If the client has to sign, it does so with one of the algorithms that we list.
         let asks = !cs.is_psk()
             && resumed.is_none()
@@ -825,7 +847,11 @@ impl AwaitHello {
         let ticket = ticket.filter(|_| of_session.is_none() && can_go_on && has_key());
         let ticket_room = ticket.map(|ticket| {
             let others = ch.session_id.len() + ch.cookie.len() + ticket.len();
-            ticket::room(server.engine.config().mtu(), hello_bytes - others)
+            // The next hello can do without what the client knows.
+            ticket::room(
+                server.engine.config().mtu(),
+                hello_bytes - others - known_len,
+            )
         });
 
         // A session that is not in the store has no name. One that is has a name that nobody can guess, and that
@@ -860,10 +886,12 @@ impl AwaitHello {
                 point_formats,
                 max_fragment_length,
                 protocol,
+                cached_info: cached.is_some(),
                 session_ticket: ticket_room.is_some(),
             },
             groups: ch.supported_groups().cloned(),
             signature,
+            cached,
             requested,
             resumed,
         }))
@@ -1037,9 +1065,16 @@ impl Chosen {
             }
             _ => {
                 trace!("Sending Certificate");
+                let cached = self.cached.as_ref();
                 server
                     .engine
-                    .create_handshake(MessageType::Certificate, handshake_create_certificate)?;
+                    .create_handshake(MessageType::Certificate, |body, engine| match cached {
+                        Some(own) => {
+                            CachedCertificateMessage::serialize(own.as_ref(), body);
+                            Ok(())
+                        }
+                        None => handshake_create_certificate(body, engine),
+                    })?;
                 Exchange::Ecdhe(self.send_signed_key_share(server)?, None)
             }
         };

@@ -2063,7 +2063,7 @@ tests = ["refusals::dtls12::tickets::a_client_leaves_out_a_ticket_that_does_not_
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'ticket_len <= ticket::room(engine.config().mtu(), self.hello_len)'
+code = 'ticket::fits(engine.config().mtu(), self.hello_len, ticket_len)'
 broken = 'true'
 
 [[check]]
@@ -2131,6 +2131,250 @@ tests = ["refusals::dtls12::tickets::a_client_gets_a_ticket_only_as_the_server_h
 file = "src/dtls12/client.rs"
 code = 'hs.ticket_room.is_some()'
 broken = 'false'
+
+# DTLS 1.2: what a client knows of its server
+
+[[check]]
+name = "12-cached-answer"
+what = "A client checks what a server answers to cached_info"
+rfc = "RFC 7924, section 4"
+tests = ["refusals::dtls12::cached_info::a_client_refuses_an_answer_about_something_else"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'cached.map(cached_info::check_answer)'
+broken = 'cached.map(|_| Ok::<_, SecurityError>(()))'
+
+[[check]]
+name = "12-cached-answer/type"
+what = "It is only about what the client has sent"
+rfc = "RFC 7924, section 4"
+tests = ["refusals::dtls12::cached_info::a_client_refuses_an_answer_about_something_else"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'types == [CERT]'
+broken = '!types.is_empty()'
+
+[[check]]
+name = "12-cached-room"
+what = "A client says what it knows only if its hello has room for it"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::cached_info::a_client_leaves_out_what_its_hello_has_no_room_for"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'ticket::fits(engine.config().mtu(), self.hello_len, ticket_len)'
+broken = 'true'
+
+[[check]]
+name = "12-cached-room/session"
+what = "A session with a ticket goes before what the client knows"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::cached_info::a_client_leaves_out_what_its_hello_has_no_room_for"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'auth.is_some_and(CertificateAuth::leave_out_cached_info)'
+broken = '{ self.offer = None; auth.is_some_and(CertificateAuth::leave_out_cached_info) }'
+
+[[check]]
+name = "12-cached-room/ticket"
+what = "A ticket that comes has the room of what the client knows"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::cached_info::a_ticket_has_the_room_of_what_the_client_knows"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.hello_len - known_len'
+broken = 'self.hello_len'
+
+[[check]]
+name = "12-cached-room/new-ticket"
+what = "A server sends a ticket that has the room of what the client knows"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::cached_info::a_ticket_has_the_room_of_what_the_client_knows"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'hello_bytes - others - known_len'
+broken = 'hello_bytes - others'
+
+[[check]]
+name = "12-cached-place"
+what = "A client takes no answer with a pre-shared key"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_client_refuses_an_answer_where_there_is_no_certificate"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'is_cached && (offer.is_some() || cs.is_psk())'
+broken = 'is_cached && offer.is_some()'
+
+[[check]]
+name = "12-cached-place/resumed"
+what = "A client takes no answer with an old session"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_client_refuses_an_answer_where_there_is_no_certificate"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'is_cached && (offer.is_some() || cs.is_psk())'
+broken = 'is_cached && cs.is_psk()'
+
+[[check]]
+name = "12-cached-hash"
+what = "A client only takes a hash that it has sent"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_client_refuses_a_hash_that_it_did_not_send"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'own.is_some_and(|own| own.as_ref() == hash)'
+broken = 'own.is_some()'
+
+[[check]]
+name = "12-cached-type"
+what = "What a client knows is of the type that the two agreed on"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_client_refuses_a_hash_that_it_did_not_send"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'cached.certificate_type == shown'
+broken = 'true'
+
+[[check]]
+name = "12-cached-sent"
+what = "A client only sends the hashes of types that it takes"
+rfc = "RFC 7924, section 4"
+tests = ["refusals::dtls12::cached_info::a_client_sends_the_hash_of_what_it_knows"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'accepted.contains(&cached.certificate_type)'
+broken = 'true'
+
+[[check]]
+name = "12-cached-sent/raw"
+what = "A raw public key is not hashed as a list"
+rfc = "RFC 7924, section 5"
+tests = ["refusals::dtls12::cached_info::a_client_sends_the_hash_of_what_it_knows"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'fingerprint(&body[start..], provider)'
+broken = 'fingerprint(&body, provider)'
+
+[[check]]
+name = "12-cached-header"
+what = "The hash covers the header of the message"
+rfc = "RFC 7924, section 5"
+tests = ["lib::cached_info::tests::the_fingerprint_is_that_of_the_example"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'MessageType::Certificate.as_u8()'
+broken = '0'
+
+[[check]]
+name = "12-cached-known"
+what = "A server sends all to a client that knows something else"
+rfc = "RFC 7924, section 4"
+tests = ["refusals::dtls12::cached_info::a_server_sends_all_to_a_client_that_knows_something_else"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = '*kind == CERT && hash == fingerprint'
+broken = '*kind == CERT'
+
+[[check]]
+name = "12-cached-known/type"
+what = "The hash is that of a certificate"
+rfc = "RFC 7924, section 4"
+tests = ["refusals::dtls12::cached_info::a_server_sends_all_to_a_client_that_knows_something_else"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = '*kind == CERT && hash == fingerprint'
+broken = 'hash == fingerprint'
+
+[[check]]
+name = "12-cached-known/psk"
+what = "A server does not answer where it sends no certificate"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_server_does_not_answer_where_there_is_no_certificate"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!cs.is_psk() && resumed.is_none()'
+broken = 'resumed.is_none()'
+
+[[check]]
+name = "12-cached-known/resumed"
+what = "A server does not answer with an old session"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_server_does_not_answer_where_there_is_no_certificate"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!cs.is_psk() && resumed.is_none()'
+broken = '!cs.is_psk()'
+
+[[check]]
+name = "12-cached-list"
+what = "What is in cached_info has the length that it says"
+rfc = "RFC 7924, section 3"
+tests = ["refusals::dtls12::cached_info::a_server_refuses_what_it_cannot_read"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'is_whole && !list.is_empty()'
+broken = '!list.is_empty()'
+
+[[check]]
+name = "12-cached-list/empty"
+what = "There is one object at least"
+rfc = "RFC 7924, section 3"
+tests = ["refusals::dtls12::cached_info::a_server_refuses_what_it_cannot_read"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'is_whole && !list.is_empty()'
+broken = 'is_whole'
+
+[[check]]
+name = "12-cached-object"
+what = "No hash is empty"
+rfc = "RFC 7924, section 3"
+tests = ["refusals::dtls12::cached_info::a_server_refuses_what_it_cannot_read"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'hash.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-cached-object/whole"
+what = "Each object is whole"
+rfc = "RFC 7924, section 3"
+tests = ["refusals::dtls12::cached_info::a_server_refuses_what_it_cannot_read"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'rest.is_empty().then_some(has)'
+broken = 'true.then_some(has)'
+
+[[check]]
+name = "12-cached-most"
+what = "A client has four at most"
+rfc = "RFC 7924, section 4"
+tests = ["lib::cached_info::tests::what_no_server_can_show_is_refused"]
+
+[[check.places]]
+file = "src/cached_info.rs"
+code = 'cached.len() <= MAX_CACHED'
+broken = 'true'
 
 # DTLS 1.2: cookies
 

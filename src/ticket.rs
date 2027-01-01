@@ -224,6 +224,11 @@ pub(crate) fn room(mtu: usize, hello_len: usize) -> usize {
     mtu.saturating_sub(HEADERS_LEN + LATER_LEN + hello_len)
 }
 
+/// Whether the hello fits with its ID, its cookie and a ticket of this length.
+pub(crate) fn fits(mtu: usize, hello_len: usize, ticket_len: usize) -> bool {
+    HEADERS_LEN + LATER_LEN + hello_len + ticket_len <= mtu
+}
+
 const NONCE: Nonce = Nonce([0; 12]);
 
 fn no_aad() -> Aad {
