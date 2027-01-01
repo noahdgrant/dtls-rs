@@ -618,7 +618,8 @@ pub enum ConfigError {
     InvalidSessionLifetime,
     /// The SRTP profile list contains duplicates.
     InvalidSrtpProfiles,
-    /// Cipher-suite filtering removed every available suite.
+    /// Cipher-suite filtering removed every available suite. A client whose configuration has suites, but none
+    /// for its version of DTLS or for its credentials, gets this when it starts.
     NoCipherSuitesAfterFiltering,
     /// A PSK resolver is configured but no PSK cipher suite remains enabled.
     PskConfiguredWithoutPskCipherSuite,
@@ -1438,8 +1439,8 @@ impl fmt::Display for ConfigError {
             Self::NoCipherSuitesAfterFiltering => write!(
                 f,
                 concat!(
-                    "no cipher suites remain after filtering; at least one DTLS 1.2 or ",
-                    "DTLS 1.3 cipher suite must be available"
+                    "no cipher suites remain after filtering; at least one must be available ",
+                    "for a DTLS version in use"
                 )
             ),
             Self::PskConfiguredWithoutPskCipherSuite => write!(
