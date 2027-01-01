@@ -3,8 +3,31 @@ use alloc::vec::Vec;
 use super::Asn1Cert;
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
+use core::ops::Range;
 use nom::bytes::complete::take;
-use nom::{IResult, number::complete::be_u24};
+use nom::{IResult, number::complete::be_u8, number::complete::be_u24};
+
+/// The Certificate message of a server that has answered `cached_info` (RFC 7924, section 4.1).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CachedCertificateMessage {
+    /// Where the fingerprint is
+    pub hash: Range<usize>,
+}
+
+impl CachedCertificateMessage {
+    pub fn parse(input: &[u8]) -> IResult<&[u8], CachedCertificateMessage> {
+        let (rest, len) = be_u8(input)?;
+        let (rest, hash) = take(len)(rest)?;
+        let hash = 1..1 + hash.len();
+        Ok((rest, CachedCertificateMessage { hash }))
+    }
+
+    /// A fingerprint is shorter than 256 bytes.
+    pub fn serialize(hash: &[u8], output: &mut Buf) {
+        output.push(hash.len() as u8);
+        output.extend_from_slice(hash);
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Certificate {

@@ -71,7 +71,7 @@ pub(super) struct End {
     psk_identity: &'static [u8],
     key: Arc<Key>,
     trust: Arc<Trust>,
-    identity: Identity,
+    pub(super) identity: Identity,
 }
 
 impl End {

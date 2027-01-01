@@ -15,8 +15,10 @@ use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Digest, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
-use dtls::{CertificateError, CertificateType, Config, Credentials, CryptoError, Dtls};
-use dtls::{DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver};
+use dtls::{CachedCertificate, CertificateError, CertificateType, Config, Credentials};
+use dtls::{
+    CryptoError, Dtls, DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver,
+};
 use libfuzzer_sys::fuzz_target;
 
 const MAX_STEPS: usize = 60;
@@ -288,10 +290,18 @@ fuzz_target!(|data: &[u8]| {
     };
     let is_honest = std::ptr::eq(signer, known);
 
+    // Both know what the trusted peer shows, if it has no intermediates. Only a client has a use for that.
+    let cached = [
+        CachedCertificate::x509(&[&known.certificate.certificate]),
+        CachedCertificate::raw_public_key(&known.public_key),
+    ];
+    let cached = if mode & 128 != 0 { &cached[..] } else { &[] };
+
     let config = |intermediates: usize, psk: &'static [u8], provider: Option<CryptoProvider>| {
         let mut builder = Config::builder()
             .intermediates(vec![vec![1; 40]; intermediates])
             .dangerously_set_rng_seed(7)
+            .cached_certificates(cached)
             .mtu(if small_datagrams { 200 } else { 1150 });
         if with_psk {
             builder = builder.with_psk_client(b"device".to_vec(), Arc::new(FixedPsk(psk)));

@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::CryptoError;
 use crate::buffer::Buf;
+use crate::cached_info;
 use crate::credentials::CertificateType;
 use crate::crypto;
 #[cfg(feature = "cbc")]
@@ -131,6 +132,13 @@ impl CryptoContext {
             .ok_or(CryptoError::NoPrivateKeyConfigured)?;
         auth.serialize_certificate(self.config.intermediates(), output);
         Ok(())
+    }
+
+    /// The fingerprint of our Certificate message (RFC 7924, section 5), if there is one.
+    pub fn certificate_fingerprint(&self) -> Option<Digest> {
+        let mut body = Buf::new();
+        self.serialize_certificate(&mut body).ok()?;
+        cached_info::fingerprint(&body, self.provider())
     }
 
     /// Sign a digest using the private key of the type that the two ends agreed on.

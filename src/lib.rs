@@ -104,6 +104,9 @@
 //! The two can agree on the protocol that they speak (ALPN, [RFC 7301]): `ConfigBuilder::alpn_protocols` and
 //! `Dtls::alpn_protocol`. A server ends the handshake with a client that has none of its protocols.
 //!
+//! A client that knows the certificate or key of its server already can say so, and the server then sends only a hash
+//! of it ([RFC 7924]): `ConfigBuilder::cached_certificates`. A server does this by itself, in DTLS 1.2.
+//!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
 //! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.
 //!
@@ -340,6 +343,7 @@
 //! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
 //! [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
 //! [RFC 7301]: https://www.rfc-editor.org/rfc/rfc7301
+//! [RFC 7924]: https://www.rfc-editor.org/rfc/rfc7924
 //! [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 //! [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 //! [RFC 7366]: https://www.rfc-editor.org/rfc/rfc7366
@@ -409,7 +413,9 @@ pub use config::{Config, ConfigBuilder, Psk, PskResolver};
 
 mod alert;
 mod alpn;
+mod cached_info;
 pub use alert::ReceivedAlert;
+pub use cached_info::CachedCertificate;
 
 mod chain;
 mod client_hello;

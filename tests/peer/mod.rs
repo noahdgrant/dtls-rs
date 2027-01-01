@@ -58,6 +58,7 @@ pub const DTLS_1_3: u16 = 0xfefc;
 
 pub const SUPPORTED_GROUPS: u16 = 10;
 pub const EC_POINT_FORMATS: u16 = 11;
+pub const CACHED_INFO: u16 = 25;
 pub const SESSION_TICKET: u16 = 35;
 pub const SIGNATURE_ALGORITHMS: u16 = 13;
 pub const USE_SRTP: u16 = 14;
@@ -300,6 +301,11 @@ pub struct Peer {
     pub ticket: Vec<u8>,
     /// The NewSessionTicket of a server of DTLS 1.2, which then has the extension too.
     pub new_ticket: Option<Vec<u8>>,
+    /// The certificate of the server that a client of DTLS 1.2 knows already, so that it sends its fingerprint (RFC
+    /// 7924).
+    pub known: Option<Vec<u8>>,
+    /// Whether a server of DTLS 1.2 sends only the fingerprint of its certificate to a client that knows it.
+    pub sends_fingerprint: bool,
     pub alter: Alter,
 }
 
@@ -332,6 +338,8 @@ impl Peer {
             new_id: Vec::new(),
             ticket: Vec::new(),
             new_ticket: None,
+            known: None,
+            sends_fingerprint: false,
             alter: Box::new(|_, _| {}),
         }
     }

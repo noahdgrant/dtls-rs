@@ -6,6 +6,7 @@ use super::{CompressionMethod, Dtls12CipherSuite, Extension, ExtensionType};
 use super::{ProtocolVersion, Random, SessionId};
 use crate::MaxFragmentLength;
 use crate::buffer::Buf;
+use crate::cached_info;
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::ops::Range;
@@ -26,6 +27,8 @@ pub struct Answer {
     pub max_fragment_length: Option<MaxFragmentLength>,
     /// The data of the extension with the protocol that we have chosen (RFC 7301)
     pub protocol: Option<Vec<u8>>,
+    /// Our Certificate message has only its fingerprint (RFC 7924, section 4.1)
+    pub cached_info: bool,
     /// A ticket comes before our ChangeCipherSpec (RFC 5077, section 3.2)
     pub session_ticket: bool,
 }
@@ -135,6 +138,12 @@ impl ServerHello {
             buf.extend_from_slice(data);
             let kind = ExtensionType::ApplicationLayerProtocolNegotiation;
             ranges.push((kind, start, buf.len()));
+        }
+
+        if answer.cached_info {
+            let start = buf.len();
+            buf.extend_from_slice(&cached_info::ANSWER);
+            ranges.push((ExtensionType::CachedInfo, start, buf.len()));
         }
 
         if answer.session_ticket {

@@ -30,11 +30,13 @@ use crate::alert::ReceivedAlert;
 use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::{Buf, ToBuf};
+use crate::cached_info;
 use crate::crypto::SrtpProfile;
 use crate::dtls12::Server;
 use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::context::AuthMode;
 use crate::dtls12::engine::Engine;
+use crate::dtls12::message::CachedCertificateMessage;
 use crate::dtls12::message::ClientCertificateType;
 use crate::dtls12::message::MAX_CIPHER_SUITES;
 use crate::dtls12::message::has_renegotiation_info;
@@ -563,8 +565,8 @@ pub struct CertificateState {
 }
 
 pub enum CertificateStep {
-    /// The certificate of the server, of the types that it has selected
-    Certificate(SelectedTypes),
+    /// The certificate of the server, of the types that it has selected, and whether only its fingerprint comes
+    Certificate(SelectedTypes, bool),
     /// Its share, signed with the key of the certificate
     KeyShare(Accepted),
     /// Whether it asks for our certificate
@@ -620,7 +622,7 @@ impl State {
             State::AwaitHello(state) if state.is_due => "SendClientHello",
             State::AwaitHello(_) => "AwaitServerHello",
             State::Certificates(state) => match state.step {
-                CertificateStep::Certificate(_) => "AwaitCertificate",
+                CertificateStep::Certificate(..) => "AwaitCertificate",
                 CertificateStep::KeyShare(_) => "AwaitServerKeyExchange",
                 CertificateStep::Request(..) => "AwaitCertificateRequest",
                 CertificateStep::Done(..) => "AwaitServerHelloDone",
@@ -718,10 +720,17 @@ impl AwaitHello {
                 self.hello_len = body.len() - session_id.len() - cookie.len() - ticket_len;
                 // A server that keeps nothing before the cookie takes no fragments (RFC 6347, section 4.2.1). The
                 // hello can be longer than when the ticket came, or the datagrams shorter.
-                if ticket_len <= ticket::room(engine.config().mtu(), self.hello_len) {
+                if ticket::fits(engine.config().mtu(), self.hello_len, ticket_len) {
                     return Ok(());
                 }
-                self.offer = None;
+                // A session saves more than a certificate that is known. Without either, this is as short as it gets.
+                let auth = engine.crypto_context_mut().certificate_auth_mut();
+                if !auth.is_some_and(CertificateAuth::leave_out_cached_info) {
+                    if ticket_len == 0 {
+                        return Ok(());
+                    }
+                    self.offer = None;
+                }
                 body.clear();
             }
         })
@@ -856,6 +865,13 @@ impl AwaitHello {
             let error = UnexpectedMessageError::MalformedHandshake;
             return Err(Error::UnexpectedMessage(error).into());
         }
+        // RFC 7924, section 4
+        let mut cached = extensions.iter();
+        let cached = cached
+            .find(|ext| ext.extension_type == ExtensionType::CachedInfo)
+            .map(|ext| ext.extension_data(&client.defragment_buffer));
+        let is_cached = cached.map(cached_info::check_answer).transpose()?.is_some();
+
         let mtu = client.engine.config().mtu();
         let ticket_room = with_ticket.map(|_| ticket::room(mtu, self.hello_len));
 
@@ -902,7 +918,12 @@ impl AwaitHello {
         };
         // The server goes on with our session if it repeats the ID (RFC 5246, section 7.4.1.3).
         let offer = self.offer.take();
-        if let Some(offer) = offer.filter(|offer| offer.id == server_hello.session_id) {
+        let offer = offer.filter(|offer| offer.id == server_hello.session_id);
+        // RFC 7924, section 4.1: it is about the Certificate message.
+        if is_cached && (offer.is_some() || cs.is_psk()) {
+            return Err(SecurityError::WrongCachedInfo.into());
+        }
+        if let Some(offer) = offer {
             return (offer.take)(*offer, hs, client).map(Some);
         }
         // PSK suites skip Certificate; go directly to ServerKeyExchange
@@ -910,7 +931,7 @@ impl AwaitHello {
             client.engine.run_transcript([]);
             State::AwaitKeyShare(hs)
         } else {
-            let step = CertificateStep::Certificate(server_hello.certificate_types());
+            let step = CertificateStep::Certificate(server_hello.certificate_types(), is_cached);
             State::Certificates(CertificateState { hs, step })
         }))
     }
@@ -955,7 +976,9 @@ pub(super) fn certificate_states(
 ) -> Result<Step, Failure> {
     let CertificateState { hs, step } = state;
     match step {
-        CertificateStep::Certificate(types) => take_certificate(hs, types, client),
+        CertificateStep::Certificate(types, is_cached) => {
+            take_certificate(hs, types, is_cached, client)
+        }
         CertificateStep::KeyShare(server) => take_signed_key_share(hs, server, client),
         CertificateStep::Request(server, exchanged) => take_request(hs, server, exchanged, client),
         CertificateStep::Done(server, exchanged, asked) => {
@@ -982,7 +1005,12 @@ impl CertificateStep {
     }
 }
 
-fn take_certificate(hs: Hs, types: SelectedTypes, client: &mut Client) -> Result<Step, Failure> {
+fn take_certificate(
+    hs: Hs,
+    types: SelectedTypes,
+    is_cached: bool,
+    client: &mut Client,
+) -> Result<Step, Failure> {
     // The type that the server selected says how to read its Certificate message.
     if let Some(auth) = client.engine.crypto_context_mut().certificate_auth_mut()
         && auth.peer_type().is_none()
@@ -995,9 +1023,47 @@ fn take_certificate(hs: Hs, types: SelectedTypes, client: &mut Client) -> Result
     let signed = crypto.private_key_supported_hash_algorithms();
     client.engine.run_transcript(signed);
 
+    let has_come = match is_cached {
+        true => take_cached_chain(client)?,
+        false => take_chain(client)?,
+    };
+    if !has_come {
+        return Ok(CertificateStep::Certificate(types, is_cached).waiting(hs));
+    }
+
+    // Ask whether to trust the server. That it has the private key is checked next.
+    let offered = client.engine.crypto_context().signature_algorithms();
+    let server = Accepted::verify(offered, &client.server_certificates, &client.engine)?;
+    Ok(CertificateStep::KeyShare(server).ready(hs))
+}
+
+/// The Certificate message of a server that only says which of the certificates or keys that we know it has. `false`
+/// if it has not come yet.
+fn take_cached_chain(client: &mut Client) -> Result<bool, Failure> {
+    let body = &mut client.defragment_buffer;
+    let message = client
+        .engine
+        .next_handshake::<CachedCertificateMessage>(body)?;
+    let Some(CachedCertificateMessage { hash }) = message else {
+        return Ok(false);
+    };
+    let auth = client.engine.crypto_context().certificate_auth();
+    let shown = auth.and_then(CertificateAuth::peer_type);
+    let shown = shown.ok_or(SecurityError::WrongCachedInfo)?;
+    let config = client.engine.config();
+    let (cached, provider) = (config.cached_certificates(), config.crypto_provider());
+    let known = cached_info::find(cached, shown, &body[hash], provider)?;
+    debug!("The server has a certificate or key that we know");
+    let chain = known.shown().iter().cloned();
+    client.server_certificates = chain.map(Vec::to_buf).collect();
+    Ok(true)
+}
+
+/// A whole Certificate message. `false` if it has not come yet.
+fn take_chain(client: &mut Client) -> Result<bool, Failure> {
     let body = &mut client.defragment_buffer;
     let Some(certificate) = client.engine.next_handshake::<Certificate>(body)? else {
-        return Ok(CertificateStep::Certificate(types).waiting(hs));
+        return Ok(false);
     };
 
     if certificate.is_too_long {
@@ -1017,11 +1083,7 @@ fn take_certificate(hs: Hs, types: SelectedTypes, client: &mut Client) -> Result
         trace!("Certificate #{} size: {} bytes", i + 1, cert_data.len());
         client.server_certificates.push(cert_data.to_buf());
     }
-
-    // Ask whether to trust the server. That it has the private key is checked next.
-    let offered = client.engine.crypto_context().signature_algorithms();
-    let server = Accepted::verify(offered, &client.server_certificates, &client.engine)?;
-    Ok(CertificateStep::KeyShare(server).ready(hs))
+    Ok(true)
 }
 
 fn take_signed_key_share(hs: Hs, server: Accepted, client: &mut Client) -> Result<Step, Failure> {

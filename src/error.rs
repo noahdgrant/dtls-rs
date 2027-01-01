@@ -451,6 +451,12 @@ pub enum SecurityError {
     NoCommonProtocol,
     /// The server has chosen a protocol that the client did not send (RFC 9325, section 3.8).
     ProtocolNotOffered,
+    /// The `cached_info` of the peer cannot be read, or is empty (RFC 7924, section 3).
+    MalformedCachedInfo,
+    /// The server has left out something that the client does not have: its `cached_info` has a type that was not
+    /// offered, or comes where no certificate does, or its Certificate message has another fingerprint (RFC 7924,
+    /// sections 4 and 4.1).
+    WrongCachedInfo,
     /// The peer answered with an extension of this type, which was not asked for (RFC 5246, section 7.4.1.4,
     /// and RFC 8446, section 4.2).
     UnaskedExtension(u16),
@@ -601,6 +607,9 @@ pub enum ConfigError {
     /// A name in the list for ALPN is empty, longer than 255 bytes or there twice, or the list is longer than 1024
     /// bytes.
     InvalidAlpnProtocols,
+    /// There are more than four cached certificates, or one that no server can show: it is empty, or its chain has
+    /// more than 32.
+    InvalidCachedCertificates,
     /// The lifetime of a session is zero or longer than 24 hours.
     InvalidSessionLifetime,
     /// The SRTP profile list contains duplicates.
@@ -1222,6 +1231,15 @@ impl fmt::Display for SecurityError {
             Self::ProtocolNotOffered => {
                 write!(f, "the server chose a protocol that was not offered")
             }
+            Self::MalformedCachedInfo => {
+                write!(f, "malformed cached_info")
+            }
+            Self::WrongCachedInfo => {
+                write!(
+                    f,
+                    "the server left out something that the client does not have"
+                )
+            }
             Self::UnaskedExtension(extension) => {
                 write!(
                     f,
@@ -1388,6 +1406,12 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidAlpnProtocols => {
                 write!(f, "alpn_protocols has a wrong name, one twice, or too many")
+            }
+            Self::InvalidCachedCertificates => {
+                write!(
+                    f,
+                    "cached_certificates has too many, or one that is empty or too long"
+                )
             }
             Self::InvalidSrtpProfiles => {
                 write!(f, "srtp_profiles must contain no duplicates")
