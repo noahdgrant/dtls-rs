@@ -1242,11 +1242,11 @@ fn dtls12_the_last_flight_is_there_for_four_minutes() {
     }
 }
 
-/// Data of the client says that it has the last flight of the server. After that neither its Finished,
-/// though protected, nor a plaintext ClientHello asks for that flight.
+/// RFC 6347, section 4.2.4: data of the client does not say that it has the last flight of the server. After it
+/// the Finished still asks for that flight, and a plaintext ClientHello does not.
 #[test]
 #[cfg(feature = "rcgen")]
-fn dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed() {
+fn dtls12_only_a_repeated_finished_asks_for_the_last_flight_after_data() {
     let _ = env_logger::try_init();
 
     const RX_QUEUE_LIMIT: usize = 8;
@@ -1275,10 +1275,14 @@ fn dtls12_nothing_asks_for_the_last_flight_after_peer_confirmed() {
     server
         .handle_timeout(after_cooldown)
         .expect("expire previous resend cooldown");
-    for packet in repeated.iter().chain([&stale_epoch0_handshake]) {
-        server.handle_packet(packet).expect("ignore it");
-        assert!(collect_packets(&mut server).is_empty());
-    }
+    server
+        .handle_packet(&stale_epoch0_handshake)
+        .expect("ignore it");
+    assert!(collect_packets(&mut server).is_empty());
+    deliver_packets(&repeated, &mut server);
+    let has_finished = |h: &RecHdr| h.ctype == 22 && h.epoch == 1;
+    let again = collect_headers(&collect_packets(&mut server));
+    assert_eq!(again.iter().filter(|h| has_finished(h)).count(), 1);
 }
 
 #[cfg(feature = "rcgen")]

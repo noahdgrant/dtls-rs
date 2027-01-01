@@ -410,7 +410,8 @@ fn keys_for_srtp_that_nobody_has_taken_go_with_a_failed_session() {
     });
 }
 
-/// RFC 5246, section 7.2.1. The data shows a server that the client has its last flight.
+/// RFC 5246, section 7.2.1. A server may have to send its last flight for a while (RFC 6347, section 4.2.4), with
+/// data or without.
 #[test]
 fn a_session_that_both_have_closed_forgets_its_keys() {
     each(|suite, is_client| {
@@ -431,6 +432,11 @@ fn a_session_that_both_have_closed_forgets_its_keys() {
                 pair.answer();
             }
             assert!(pair.other.dtls.is_closed(), "{}", pair.why);
+            if !is_client {
+                pair.assert_only_record_keys();
+                pair.now += LONG;
+                pair.watched.wait(pair.now).expect("a timeout");
+            }
             pair.assert_forgotten();
             forget();
         }
