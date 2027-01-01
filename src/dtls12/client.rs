@@ -344,13 +344,26 @@ impl Client {
             {
                 Output::Timeout(self.last_now)
             }
+            Output::Timeout(when) => Output::Timeout(self.next_timeout(when)),
             output => output,
         }
+    }
+
+    /// When to call [`Self::handle_timeout`], if the engine wants that at this time: also when the session that we
+    /// keep is too old.
+    fn next_timeout(&self, when: Instant) -> Instant {
+        let lifetime = self.engine.config().session_lifetime();
+        let end = self.session.as_ref();
+        end.map_or(when, |session| session.ends_after(lifetime).min(when))
     }
 
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
+        // RFC 5246, appendix F.1.4. The keys of the records stay.
+        let lifetime = self.engine.config().session_lifetime();
+        self.session
+            .take_if(|session| session.is_too_old(now, lifetime));
         if self.engine.has_ended() {
             return Ok(());
         }

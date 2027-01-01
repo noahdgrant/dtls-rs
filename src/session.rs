@@ -10,6 +10,7 @@ use core::time::Duration;
 use crate::buffer::Secret;
 use crate::crypto::{Digest, Dtls12CipherSuite};
 use crate::id::SessionId;
+use crate::timer::deadline;
 use crate::types::MaxFragmentLength;
 use crate::{Arc, CryptoError, Instant};
 
@@ -126,6 +127,28 @@ impl Session {
         self.0.started_at
     }
 
+    /// When no connection can begin with it any more, by the same clock: 24 hours after the full handshake (RFC 5246,
+    /// appendix F.1.4), or when its ticket ends, if the server has said that this is sooner.
+    ///
+    /// Drop it then, as only that wipes its secret. Its own connection, if that is still open, drops it after
+    /// [`session_lifetime`](crate::ConfigBuilder::session_lifetime) in
+    /// [`handle_timeout`](crate::Dtls::handle_timeout).
+    pub fn ends_at(&self) -> Instant {
+        let end = self.ends_after(MAX_LIFETIME);
+        self.0.ticket_ends.map_or(end, |ticket| ticket.min(end))
+    }
+
+    /// When it is too old, whatever its ticket says.
+    pub(crate) fn ends_after(&self, lifetime: Duration) -> Instant {
+        deadline(self.0.started_at, lifetime)
+    }
+
+    /// Whether it is too old at this time, whatever its ticket says.
+    pub(crate) fn is_too_old(&self, now: Instant, lifetime: Duration) -> bool {
+        let age = now.checked_duration_since(self.0.started_at);
+        age.is_some_and(|age| age >= lifetime)
+    }
+
     /// Whether the peer of the other session has proved to be the same: it has the same certificate, the same
     /// raw public key, or a pre-shared key with the same identity. Never for clients that were not asked who
     /// they are.
@@ -155,9 +178,8 @@ impl Session {
 
     /// Whether no connection can begin with it at this time or later.
     pub(crate) fn is_over(&self, now: Instant, lifetime: Duration) -> bool {
-        let age = now.checked_duration_since(self.0.started_at);
         let is_ticket_over = self.0.ticket_ends.is_some_and(|end| now >= end);
-        age.is_some_and(|age| age >= lifetime)
+        self.is_too_old(now, lifetime)
             || is_ticket_over
             || self.0.has_failed.load(Ordering::Acquire)
     }
@@ -184,6 +206,8 @@ impl fmt::Debug for Session {
 /// - One client should not be able to take the place of all others. [`Session::has_peer_of`] says whether two
 ///   sessions are of the same one.
 /// - A session that is taken out should be dropped, as only that wipes its secret.
+/// - One that is too old has to go at [`Session::ends_at`], also if no client comes any more. Nothing here calls the
+///   store for that, as the crate has no clock.
 ///
 /// What a [`get`](Self::get) gives is checked: its age, whether the verifier or the
 /// [`PskResolver`](crate::PskResolver) still has the client, and that the hello asks for the same server. So a store
@@ -208,6 +232,9 @@ pub trait SessionStore: Send + Sync + UnwindSafe + RefUnwindSafe {
 /// were not asked who they are, as with
 /// [`require_client_certificate`](crate::ConfigBuilder::require_client_certificate) set to `false`, cannot be told
 /// apart, so one such client can take all the room.
+///
+/// It has no clock. So that no secret stays for longer than its session is good for, call
+/// [`remove_over`](Self::remove_over).
 #[cfg(feature = "std")]
 #[derive(Debug)]
 pub struct MemorySessionStore {
@@ -267,6 +294,19 @@ impl MemorySessionStore {
             most,
             sessions: Default::default(),
         }
+    }
+
+    /// Forget the sessions that are over by this time, and say when the next one will be (RFC 5246, appendix F.1.4).
+    ///
+    /// Call it again then. If there is no next one, call it 24 hours after the next handshake. It looks at each
+    /// session.
+    pub fn remove_over(&self, now: Instant) -> Option<Instant> {
+        let mut sessions = self.sessions();
+        let all = sessions.all.iter();
+        let over = all.filter(|(_, kept)| kept.is_over(now, MAX_LIFETIME));
+        let over: Vec<u64> = over.map(|(&number, _)| number).collect();
+        over.into_iter().for_each(|number| sessions.remove(number));
+        sessions.all.values().map(Session::ends_at).min()
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, Sessions> {

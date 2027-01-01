@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
 use dtls::{Config, Dtls, Error, Output, PskClient, PskResolver, SecurityError, SessionTicketKey};
-use dtls::{ConfigBuilder, SrtpProfile};
+use dtls::{ConfigBuilder, MemorySessionStore, SrtpProfile};
 use watched::{PRIVATE_KEY, RECORD_KEYS, TICKET_KEY};
 use watched::{forget, found, largest, leave_out, note, noting, watch};
 
@@ -68,6 +68,18 @@ impl End {
         is_watched: bool,
         now: Instant,
     ) -> Self {
+        Self::with(suite, group, is_client, is_watched, now, |config| config)
+    }
+
+    /// With this change of the configuration too.
+    fn with(
+        suite: Dtls12CipherSuite,
+        group: Option<NamedGroup>,
+        is_client: bool,
+        is_watched: bool,
+        now: Instant,
+        change: impl FnOnce(ConfigBuilder) -> ConfigBuilder,
+    ) -> Self {
         let is_psk = format!("{suite:?}").contains("PSK");
         let config = Config::builder()
             .with_crypto_provider(noting(Config::default().crypto_provider()))
@@ -85,7 +97,7 @@ impl End {
             (true, false) => config.with_psk_server(None, Arc::new(OneKey)),
             (false, _) => config,
         };
-        let config = Arc::new(config.build().expect("a config"));
+        let config = Arc::new(change(config).build().expect("a config"));
         // What a configuration is checked with is no secret.
         forget();
         let mut end = End {
@@ -555,6 +567,46 @@ fn a_connection_does_not_keep_a_key_for_tickets() {
     assert_eq!(keys().count(), 0);
     server.send(b"data").expect("an open connection");
     assert_eq!(server.packets.len(), 1);
+    forget();
+}
+
+/// RFC 5246, appendix F.1.4: the secret of a session that is too old is nowhere, neither in the store of a server nor
+/// in a connection that is still open.
+#[test]
+fn a_server_forgets_the_secret_of_a_session_that_is_too_old() {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let mut suites = suites().into_iter();
+    let suite = suites.find(|suite| format!("{suite:?}").contains("PSK") && !is_cbc(*suite));
+    let suite = suite.expect("a suite");
+    let now = Instant::now();
+    let store = Arc::new(MemorySessionStore::new(1));
+    let kept = store.clone();
+    let server = End::with(suite, None, false, true, now, |c| c.session_store(kept));
+    let mut pair = Pair {
+        watched: server,
+        other: End::new(suite, true, false, now),
+        now,
+        why: format!("{suite:?}"),
+    };
+    let last = pair.up_to_last_flight();
+    pair.watched.give(&last.concat()).expect("the last flight");
+    pair.answer();
+    assert!(pair.watched.is_connected && pair.other.is_connected);
+
+    let has_master = || {
+        let mut all = found().into_iter();
+        all.any(|one| one.secret == "master secret")
+    };
+    let moment = Duration::from_nanos(1);
+    let next = watch(|| store.remove_over((now + DAY - moment).into()));
+    assert_eq!(next, Some((now + DAY).into()));
+    pair.watched.wait(now + DAY - moment).expect("a timeout");
+    assert!(has_master());
+    assert_eq!(watch(|| store.remove_over((now + DAY).into())), None);
+    assert!(has_master(), "the connection has it");
+    pair.watched.wait(now + DAY).expect("a timeout");
+    pair.assert_only_record_keys();
+    pair.watched.send(b"data").expect("an open connection");
     forget();
 }
 
