@@ -3,16 +3,16 @@
 use std::time::Duration;
 
 use dtls::crypto::{CryptoProvider, HashAlgorithm, HmacProvider};
-use dtls::{Config, CryptoError};
+use dtls::CryptoError;
 
-use super::dtls_rs_endpoint::DtlsRs;
+use super::dtls_rs_endpoint::{DtlsRs, builder};
 use super::scenarios::{STALLED, TRIES};
 use super::{Auth, Endpoint, HANDSHAKE, RECORD_HEADER, Setup, Side};
 
 const CERTIFICATE_VERIFY: u8 = 15;
 const SERVER_KEY_EXCHANGE: u8 = 12;
 
-/// HMAC as in the default provider, but the Finished of this side is another one (RFC 5246, sections 5 and
+/// HMAC as in the provider of these tests, but the Finished of this side is another one (RFC 5246, sections 5 and
 /// 7.4.9).
 #[derive(Debug)]
 struct WrongFinished {
@@ -63,7 +63,8 @@ pub fn peer_is_told(new_peer: fn(&Setup) -> Box<dyn Endpoint>, alert: &str) {
         });
         assert!(error.contains(alert), "{dtls_rs_is:?}, signature: {error}");
 
-        let mut provider: CryptoProvider = Config::default().crypto_provider().clone();
+        let config = builder().build().expect("config");
+        let mut provider: CryptoProvider = config.crypto_provider().clone();
         provider.hmac_provider = Box::leak(Box::new(WrongFinished {
             default: provider.hmac_provider,
             side: peer_is,
