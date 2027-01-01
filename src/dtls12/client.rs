@@ -57,7 +57,9 @@ use crate::dtls12::step::{self, Failure, Hs};
 use crate::session::{NewTicket, Peer, Session};
 use crate::ticket;
 use crate::types::MaxFragmentLength;
-use crate::{Arc, CertificateError, Config, CryptoError, Error, KeyingMaterial, Output};
+use crate::{
+    Arc, CertificateError, Config, Credentials, CryptoError, Error, KeyingMaterial, Output,
+};
 use crate::{PskError, SecurityError, SeededRng, UnexpectedMessageError};
 
 type Step = step::Step<State>;
@@ -124,6 +126,19 @@ impl Client {
         let rng = SeededRng::with_secret_seed(seed, config.crypto_provider().secure_random);
         let engine = Engine::with_rng(config, AuthMode::Psk, rng);
         Self::new_with_engine(engine, now)
+    }
+
+    /// Create a client with raw public keys or certificates, and with a random source as above.
+    pub fn with_credentials_and_seed(
+        config: Arc<Config>,
+        credentials: Credentials,
+        seed: [u8; 32],
+        now: Instant,
+    ) -> Result<Client, Error> {
+        let auth = CertificateAuth::with_credentials(credentials, &config)?;
+        let rng = SeededRng::with_secret_seed(seed, config.crypto_provider().secure_random);
+        let engine = Engine::with_rng(config, AuthMode::Certificate(Box::new(auth)), rng);
+        Ok(Self::new_with_engine(engine, now))
     }
 
     pub(crate) fn new_with_engine(mut engine: Engine, now: Instant) -> Client {
@@ -572,8 +587,8 @@ struct Offer {
 struct Hybrid {
     hello: Box<HybridClientHello>,
     /// How it is written with a cookie. It is called through a pointer that only
-    /// [`Client::new_from_hybrid`] has, so that a program with only [`PskClient`](crate::PskClient) does
-    /// not contain it.
+    /// [`Client::new_from_hybrid`] has, so that a program with only
+    /// [`Dtls12Client`](crate::Dtls12Client) does not contain it.
     write: fn(&mut HybridClientHello, Cookie, &Config, &mut Buf) -> ExtensionTypes,
 }
 
@@ -1014,7 +1029,7 @@ fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failur
 /// The states that only a client with certificates or raw public keys comes to.
 ///
 /// They are called through a pointer that only [`CertificateAuth`] has. So a program that makes
-/// none, as with [`PskClient`](crate::PskClient), does not contain them.
+/// none, as with [`Dtls12Client::new`](crate::Dtls12Client::new), does not contain them.
 pub type CertificateStates = fn(CertificateState, &mut Client) -> Result<Step, Failure>;
 
 pub(super) fn certificate_states(

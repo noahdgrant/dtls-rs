@@ -22,7 +22,7 @@ This crate comes from **dimpl, by Martin Algesten and contributors**. It started
 | For servers | The cookie of a client is checked before anything is kept for it. Until then a server waits on after a ClientHello that it refuses, and tells the application. What a peer can make a session keep has limits |
 | Also | Extended master secret (RFC 7627), Server Name Indication and a maximum fragment length (RFC 6066), ALPN (RFC 7301), a hash in place of a server certificate that the client knows (RFC 7924), a URL in place of the certificate of a client (RFC 6066, clients only), keys for SRTP (RFC 5764) for who asks for them. Session resumption by session ID or by ticket (RFC 5077), if both ends turn it on |
 
-`PskClient` is a client with only pre-shared keys, for devices with little flash.
+`Dtls12Client` is only a client of DTLS 1.2, for devices with little flash. It has pre-shared keys, raw public keys or certificates, and can take its random numbers from a seed of the application.
 
 Your application decides whether to trust a certificate or a raw public key. This crate only checks that the peer has its private key.
 
