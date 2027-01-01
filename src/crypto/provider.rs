@@ -392,6 +392,12 @@ pub trait SupportedKxGroup: CryptoSafe {
 /// Signature verification against certificates.
 pub trait SignatureVerifier: CryptoSafe {
     /// Verify the signature of a digest using a DER-encoded X.509 certificate.
+    ///
+    /// A backend that only supports raw public keys refuses every certificate with
+    /// [`UnsupportedPublicKeyAlgorithm`](CryptoError::UnsupportedPublicKeyAlgorithm).
+    /// [`ConfigBuilder::build`](crate::ConfigBuilder::build) then checks that
+    /// [`verify_signature_with_public_key`](Self::verify_signature_with_public_key) works, and
+    /// otherwise that this does.
     fn verify_signature(
         &self,
         cert_der: &[u8],

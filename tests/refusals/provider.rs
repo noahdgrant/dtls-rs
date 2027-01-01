@@ -1,10 +1,12 @@
 //! What a cryptographic provider has to refuse, for each of its cipher suites, curves and groups.
 
-use dtls::Config;
+use dtls::CryptoProviderValidationError::{self, KeyExchangeMismatchedSharedSecret};
+use dtls::CryptoProviderValidationError::{KeyExchangeStartFailed, SignatureVerificationFailed};
 use dtls::crypto::{
-    Aad, Buf, Cipher, CryptoProvider, Digest, HashAlgorithm, NamedGroup, Nonce, SignatureAlgorithm,
-    TmpBuf,
+    Aad, ActiveKeyExchange, Buf, Cipher, CryptoProvider, Digest, FillRandom, HashAlgorithm,
+    NamedGroup, Nonce, SignatureAlgorithm, SignatureVerifier, SupportedKxGroup, TmpBuf,
 };
+use dtls::{Config, ConfigError, CryptoError, CryptoOperation, Error};
 use openssl::bn::BigNumContext;
 use openssl::derive::Deriver;
 use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
@@ -229,4 +231,168 @@ fn bytes_of(curve: Option<Nid>, key: &PKey<Private>) -> Vec<u8> {
     let form = PointConversionForm::UNCOMPRESSED;
     let point = key.public_key().to_bytes(key.group(), form, &mut context);
     point.expect("a point")
+}
+
+fn build_with(provider: CryptoProvider) -> Result<(), CryptoProviderValidationError> {
+    match Config::builder().with_crypto_provider(provider).build() {
+        Ok(_) => Ok(()),
+        Err(Error::ConfigError(ConfigError::CryptoProvider(error))) => Err(error),
+        Err(other) => panic!("not for its provider: {other:?}"),
+    }
+}
+
+type Verified = Result<(), CryptoError>;
+
+/// What it says of a certificate and of a raw public key, where it does not look.
+#[derive(Debug)]
+struct Says(Option<Verified>, Option<Verified>);
+
+impl SignatureVerifier for Says {
+    fn verify_signature(
+        &self,
+        certificate: &[u8],
+        digest: &Digest,
+        signature: &[u8],
+        algorithm: SignatureAlgorithm,
+    ) -> Verified {
+        let looks = || {
+            let verifier = provider().signature_verification;
+            verifier.verify_signature(certificate, digest, signature, algorithm)
+        };
+        self.0.clone().unwrap_or_else(looks)
+    }
+
+    fn verify_signature_with_public_key(
+        &self,
+        key: &[u8],
+        digest: &Digest,
+        signature: &[u8],
+        algorithm: SignatureAlgorithm,
+    ) -> Verified {
+        let looks = || {
+            let verifier = provider().signature_verification;
+            verifier.verify_signature_with_public_key(key, digest, signature, algorithm)
+        };
+        self.1.clone().unwrap_or_else(looks)
+    }
+
+    fn check_public_key(&self, key: &[u8]) -> Verified {
+        provider().signature_verification.check_public_key(key)
+    }
+}
+
+/// A provider without certificates has to verify with raw public keys, of both curves, and only that one may.
+#[test]
+fn a_provider_that_verifies_no_signature_is_refused() {
+    const NOT_THERE: CryptoError = CryptoError::UnsupportedPublicKeyAlgorithm;
+    const WRONG: CryptoError = CryptoError::InvalidSignatureFormat;
+    for (certificate, public_key, expected) in [
+        (None, None, None),
+        (None, Some(Err(NOT_THERE)), None),
+        (Some(Err(NOT_THERE)), None, None),
+        (Some(Err(NOT_THERE)), Some(Err(NOT_THERE)), Some(NOT_THERE)),
+        (Some(Err(NOT_THERE)), Some(Err(WRONG)), Some(WRONG)),
+        (Some(Err(WRONG)), None, Some(WRONG)),
+    ] {
+        let says = Says(certificate, public_key);
+        let text = format!("{says:?}");
+        let result = build_with(CryptoProvider {
+            signature_verification: Box::leak(Box::new(says)),
+            ..provider()
+        });
+        let refused = match result {
+            Ok(()) => None,
+            Err(SignatureVerificationFailed { source, .. }) => Some(source),
+            Err(other) => panic!("{text}: {other:?}"),
+        };
+        assert_eq!(refused, expected, "{text}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    None,
+    /// No exchange starts.
+    Start,
+    /// The two do not get the same secret.
+    Secret,
+}
+
+/// A group of the default provider that has no random numbers but those it is given.
+#[derive(Debug)]
+struct Group(&'static dyn SupportedKxGroup, Fault);
+
+#[derive(Debug)]
+struct Exchange(Box<dyn ActiveKeyExchange>, Fault);
+
+const NO_RANDOM: CryptoError = CryptoError::OperationFailed(CryptoOperation::FillRandom);
+
+impl SupportedKxGroup for Group {
+    fn name(&self) -> NamedGroup {
+        self.0.name()
+    }
+
+    fn start_exchange(&self, _: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        Err(NO_RANDOM)
+    }
+
+    fn start_exchange_with_rng(
+        &self,
+        buffer: Buf,
+        rng: &mut FillRandom<'_>,
+    ) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        if self.1 == Fault::Start {
+            return Err(NO_RANDOM);
+        }
+        let exchange = self.0.start_exchange_with_rng(buffer, rng)?;
+        Ok(Box::new(Exchange(exchange, self.1)))
+    }
+}
+
+impl ActiveKeyExchange for Exchange {
+    fn pub_key(&self) -> &[u8] {
+        self.0.pub_key()
+    }
+
+    fn complete(self: Box<Self>, peer: &[u8], out: &mut Buf) -> Result<(), CryptoError> {
+        let ours = self.0.pub_key().to_vec();
+        self.0.complete(peer, out)?;
+        if self.1 == Fault::Secret {
+            out.extend_from_slice(&ours);
+        }
+        Ok(())
+    }
+
+    fn group(&self) -> NamedGroup {
+        self.0.group()
+    }
+}
+
+#[test]
+fn a_provider_whose_key_exchange_does_not_work_is_refused() {
+    for group in provider().kx_groups {
+        let name = group.name();
+        // Its server makes a key in another way.
+        if name == NamedGroup::X25519MLKEM768 {
+            continue;
+        }
+        for (fault, expected) in [
+            (Fault::None, Ok(())),
+            (
+                Fault::Start,
+                Err(KeyExchangeStartFailed {
+                    group: name,
+                    source: NO_RANDOM,
+                }),
+            ),
+            (Fault::Secret, Err(KeyExchangeMismatchedSharedSecret(name))),
+        ] {
+            let group: &'static dyn SupportedKxGroup = Box::leak(Box::new(Group(*group, fault)));
+            let result = build_with(CryptoProvider {
+                kx_groups: Box::leak(Box::new([group])),
+                ..provider()
+            });
+            assert_eq!(result, expected, "{name:?}");
+        }
+    }
 }

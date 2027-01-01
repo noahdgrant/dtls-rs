@@ -32,8 +32,8 @@
 //!   incoming ClientHello determines the version (based on the
 //!   `supported_versions` extension)
 //!
-//! [`PskClient`] is a DTLS 1.2 client with only pre-shared keys, for devices with little
-//! flash: a program that uses it instead of `Dtls` leaves out the servers and DTLS 1.3.
+//! [`Dtls12Client`] is only a DTLS 1.2 client, for devices with little flash: a program that
+//! uses it instead of `Dtls` leaves out the servers and DTLS 1.3.
 //!
 //! # Cryptography surface
 //! - **Cipher suites (TLS 1.2 over DTLS)**
@@ -388,8 +388,8 @@ use dtls13::{Client as Client13, Server as Server13};
 use alert::AlertQueue;
 use auto::ClientPending;
 
-mod psk_client;
-pub use psk_client::PskClient;
+mod dtls12_client;
+pub use dtls12_client::{Dtls12Client, PskClient};
 
 mod auto;
 #[cfg(feature = "std")]
@@ -1288,8 +1288,8 @@ pub enum Output<'a> {
     PeerCert(&'a [u8]),
     /// The peer's raw public key (RFC 7250), which is a SubjectPublicKeyInfo in DER.
     ///
-    /// Only [`Dtls::new_12_with_credentials`] has these. The [`PeerVerifier`] trusts this key,
-    /// and the peer has its private key.
+    /// Only [`Dtls::new_12_with_credentials`] and [`Dtls12Client::with_credentials`] have these. The
+    /// [`PeerVerifier`] trusts this key, and the peer has its private key.
     PeerRawPublicKey(&'a [u8]),
     /// Extracted DTLS-SRTP keying material and selected SRTP profile.
     KeyingMaterial(KeyingMaterial, SrtpProfile),

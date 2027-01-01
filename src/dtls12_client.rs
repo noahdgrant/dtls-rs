@@ -1,26 +1,32 @@
 use core::fmt;
 
 use crate::dtls12::Client;
-use crate::{Arc, Config, Error, Instant, MaxFragmentLength, Output, ReceivedAlert, Session};
+use crate::{Arc, Config, Credentials, Error, Instant};
+use crate::{MaxFragmentLength, Output, ReceivedAlert, Session};
 
-/// Sans-IO DTLS 1.2 client that only uses pre-shared keys.
+/// Sans-IO DTLS 1.2 client that never becomes a server or speaks DTLS 1.3.
 ///
-/// It does what [`Dtls::new_12_psk`](crate::Dtls::new_12_psk) does after
+/// It does what [`Dtls::new_12_psk`](crate::Dtls::new_12_psk) or
+/// [`Dtls::new_12_with_credentials`](crate::Dtls::new_12_with_credentials) does after
 /// `set_active(true)`, and is driven the same way. A [`Dtls`](crate::Dtls)
 /// can become any role and version, so a program with one contains all of
 /// them. A program with only this type leaves out the servers and DTLS 1.3,
-/// which matters to a device with little flash. A
-/// [`CryptoProvider`](crate::crypto::CryptoProvider) with only the needed
+/// which matters to a device with little flash. One that never calls
+/// [`with_credentials`](Self::with_credentials) also leaves out what only certificates and raw
+/// public keys need. A [`CryptoProvider`](crate::crypto::CryptoProvider) with only the needed
 /// algorithms leaves out more.
 ///
 /// [`ConfigBuilder::max_queue_rx_bytes`](crate::ConfigBuilder::max_queue_rx_bytes)
 /// limits the memory that forged packets can take.
-pub struct PskClient {
+pub struct Dtls12Client {
     client: Client,
 }
 
-impl PskClient {
-    /// Create a new client that draws nothing from the provider's
+/// A [`Dtls12Client`] by the name for one with pre-shared keys.
+pub type PskClient = Dtls12Client;
+
+impl Dtls12Client {
+    /// Create a new client with a pre-shared key that draws nothing from the provider's
     /// [`secure_random`](crate::crypto::CryptoProvider::secure_random), which has to be a `static`.
     ///
     /// All its random values come from a generator with this seed. That goes for its part of a key
@@ -38,12 +44,31 @@ impl PskClient {
     /// has no effect on it. Otherwise it is as [`new`](Self::new).
     pub fn with_random_seed(config: Arc<Config>, seed: [u8; 32], now: impl Into<Instant>) -> Self {
         Self::check(&config);
-        PskClient {
+        Dtls12Client {
             client: Client::new_psk_with_seed(config, seed, now.into()),
         }
     }
 
-    /// Create a new client. The handshake starts with the first
+    /// Create a new client with raw public keys (RFC 7250) or certificates, and a random source of its
+    /// own. The handshake starts with the first [`handle_timeout`](Self::handle_timeout).
+    ///
+    /// The seed is as with [`with_random_seed`](Self::with_random_seed), and so is what the key
+    /// exchange draws from it. Signatures are the provider's: those of RustCrypto need no random
+    /// numbers (RFC 6979).
+    ///
+    /// The errors are those of
+    /// [`Dtls::new_12_with_credentials`](crate::Dtls::new_12_with_credentials).
+    pub fn with_credentials(
+        config: Arc<Config>,
+        credentials: Credentials,
+        seed: [u8; 32],
+        now: impl Into<Instant>,
+    ) -> Result<Self, Error> {
+        let client = Client::with_credentials_and_seed(config, credentials, seed, now.into())?;
+        Ok(Dtls12Client { client })
+    }
+
+    /// Create a new client with a pre-shared key. The handshake starts with the first
     /// [`handle_timeout`](Self::handle_timeout).
     ///
     /// Panics if `config` has no PSK identity, which
@@ -51,7 +76,7 @@ impl PskClient {
     /// sets.
     pub fn new(config: Arc<Config>, now: impl Into<Instant>) -> Self {
         Self::check(&config);
-        PskClient {
+        Dtls12Client {
             client: Client::new_psk(config, now.into()),
         }
     }
@@ -59,7 +84,7 @@ impl PskClient {
     fn check(config: &Config) {
         assert!(
             config.psk_identity().is_some(),
-            "PskClient requires a PSK client configuration; \
+            "Dtls12Client::new requires a PSK client configuration; \
              set one via ConfigBuilder::with_psk_client"
         );
     }
@@ -158,9 +183,9 @@ impl PskClient {
     }
 }
 
-impl fmt::Debug for PskClient {
+impl fmt::Debug for Dtls12Client {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PskClient")
+        f.debug_struct("Dtls12Client")
             .field("state", &self.client.state_name())
             .finish()
     }

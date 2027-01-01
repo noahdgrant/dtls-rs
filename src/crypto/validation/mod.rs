@@ -10,7 +10,7 @@ use arrayvec::ArrayVec;
 use super::{Aad, CryptoProvider, Nonce, SupportedDtls12CipherSuite, SupportedKxGroup};
 use crate::buffer::{Buf, TmpBuf};
 use crate::types::{Dtls13CipherSuite, HashAlgorithm, NamedGroup, SignatureAlgorithm};
-use crate::{ConfigError, CryptoProviderValidationError, Error};
+use crate::{ConfigError, CryptoError, CryptoProviderValidationError, Error};
 
 fn provider_error(error: CryptoProviderValidationError) -> Error {
     Error::ConfigError(ConfigError::CryptoProvider(error))
@@ -205,7 +205,8 @@ impl CryptoProvider {
         Ok(())
     }
 
-    /// Validate that signature verifier works for every supported cipher suite.
+    /// Validate that signature verifier works for every supported cipher suite, with a certificate
+    /// or else with a raw public key.
     fn validate_signature_verifier(
         &self,
         _validated_hashes: &[HashAlgorithm],
@@ -219,14 +220,16 @@ impl CryptoProvider {
                 None => continue,
             };
 
-            let (cert_der, signature, test_data) = match (hash_alg, sig_alg) {
+            let (cert_der, public_key, signature, test_data) = match (hash_alg, sig_alg) {
                 (HashAlgorithm::SHA256, SignatureAlgorithm::ECDSA) => (
                     VALIDATION_P256_CERT,
+                    VALIDATION_P256_PUBLIC_KEY,
                     VALIDATION_P256_SHA256_SIG,
                     VALIDATION_TEST_DATA,
                 ),
                 (HashAlgorithm::SHA384, SignatureAlgorithm::ECDSA) => (
                     VALIDATION_P384_CERT,
+                    VALIDATION_P384_PUBLIC_KEY,
                     VALIDATION_P384_SHA384_SIG,
                     VALIDATION_TEST_DATA,
                 ),
@@ -243,8 +246,15 @@ impl CryptoProvider {
             // Verify the signature
             self.digest(hash_alg, test_data)
                 .and_then(|digest| {
-                    self.signature_verification
-                        .verify_signature(cert_der, &digest, signature, sig_alg)
+                    let verifier = self.signature_verification;
+                    match verifier.verify_signature(cert_der, &digest, signature, sig_alg) {
+                        // It takes no certificates, so it has to take raw public keys.
+                        Err(CryptoError::UnsupportedPublicKeyAlgorithm) => verifier
+                            .verify_signature_with_public_key(
+                                public_key, &digest, signature, sig_alg,
+                            ),
+                        result => result,
+                    }
                 })
                 .map_err(|e| {
                     provider_error(CryptoProviderValidationError::SignatureVerificationFailed {
@@ -376,68 +386,51 @@ impl CryptoProvider {
     }
 
     /// Validate key exchange round-trip for each supported group.
+    ///
+    /// The groups draw from here and not from the provider's source, which a device may not have as it
+    /// gives each session a seed. These keys are for nothing else, so anybody may know them.
     fn validate_kx_exchange(&self) -> Result<(), Error> {
+        let mut last = 0_u8;
+        let mut count_up = |bytes: &mut [u8]| {
+            for byte in bytes {
+                last = last.wrapping_add(1);
+                *byte = last;
+            }
+            Ok(())
+        };
         for kx in self.supported_kx_groups() {
             let group = kx.name();
-
-            let alice = kx.start_exchange(Buf::new()).map_err(|e| {
-                provider_error(CryptoProviderValidationError::KeyExchangeStartFailed {
-                    group,
-                    source: e,
+            let mut start = || {
+                let result = kx.start_exchange_with_rng(Buf::new(), &mut count_up);
+                result.map_err(|source| {
+                    provider_error(CryptoProviderValidationError::KeyExchangeStartFailed {
+                        group,
+                        source,
+                    })
                 })
-            })?;
-            if group == NamedGroup::X25519MLKEM768 {
-                let mut bob_pub = Buf::new();
-                let mut bob_secret = Buf::new();
-                kx.complete_exchange(alice.pub_key(), &mut bob_pub, &mut bob_secret)
-                    .map_err(|e| {
-                        provider_error(CryptoProviderValidationError::KeyExchangeCompleteFailed {
-                            group,
-                            source: e,
-                        })
-                    })?;
-
-                let mut alice_secret = Buf::new();
-                alice.complete(&bob_pub, &mut alice_secret).map_err(|e| {
+            };
+            let completed = |result: Result<(), CryptoError>| {
+                result.map_err(|source| {
                     provider_error(CryptoProviderValidationError::KeyExchangeCompleteFailed {
                         group,
-                        source: e,
+                        source,
                     })
-                })?;
-
-                if alice_secret.as_ref() != bob_secret.as_ref() {
-                    return Err(provider_error(
-                        CryptoProviderValidationError::KeyExchangeMismatchedSharedSecret(group),
-                    ));
-                }
-                continue;
-            }
-
-            let bob = kx.start_exchange(Buf::new()).map_err(|e| {
-                provider_error(CryptoProviderValidationError::KeyExchangeStartFailed {
-                    group,
-                    source: e,
                 })
-            })?;
+            };
 
-            let alice_pub = alice.pub_key().to_vec();
-            let bob_pub = bob.pub_key().to_vec();
-
-            let mut alice_secret = Buf::new();
-            alice.complete(&bob_pub, &mut alice_secret).map_err(|e| {
-                provider_error(CryptoProviderValidationError::KeyExchangeCompleteFailed {
-                    group,
-                    source: e,
-                })
-            })?;
-
+            let alice = start()?;
+            let mut bob_pub = Buf::new();
             let mut bob_secret = Buf::new();
-            bob.complete(&alice_pub, &mut bob_secret).map_err(|e| {
-                provider_error(CryptoProviderValidationError::KeyExchangeCompleteFailed {
-                    group,
-                    source: e,
-                })
-            })?;
+            if group == NamedGroup::X25519MLKEM768 {
+                let peer = alice.pub_key();
+                completed(kx.complete_exchange(peer, &mut bob_pub, &mut bob_secret))?;
+            } else {
+                let bob = start()?;
+                bob_pub.extend_from_slice(bob.pub_key());
+                completed(bob.complete(alice.pub_key(), &mut bob_secret))?;
+            }
+            let mut alice_secret = Buf::new();
+            completed(alice.complete(&bob_pub, &mut alice_secret))?;
 
             if alice_secret.as_ref() != bob_secret.as_ref() {
                 return Err(provider_error(
@@ -523,8 +516,11 @@ const HMAC_SHA256_TEST_VECTOR: &[u8] = &[
 // Test certificates and signatures for signature verification validation
 const VALIDATION_TEST_DATA: &[u8] = include_bytes!("test_data.bin");
 const VALIDATION_P256_CERT: &[u8] = include_bytes!("p256_cert.der");
+/// The SubjectPublicKeyInfo in the certificate
+const VALIDATION_P256_PUBLIC_KEY: &[u8] = VALIDATION_P256_CERT.split_at(195).1.split_at(91).0;
 const VALIDATION_P256_SHA256_SIG: &[u8] = include_bytes!("p256_sha256_sig.der");
 const VALIDATION_P384_CERT: &[u8] = include_bytes!("p384_cert.der");
+const VALIDATION_P384_PUBLIC_KEY: &[u8] = VALIDATION_P384_CERT.split_at(195).1.split_at(120).0;
 const VALIDATION_P384_SHA384_SIG: &[u8] = include_bytes!("p384_sha384_sig.der");
 
 // AEAD test vectors for DTLS 1.3 cipher suites
