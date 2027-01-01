@@ -131,6 +131,28 @@ impl OsslDtlsImpl {
 }
 
 impl OsslDtlsImpl {
+    /// Another connection without SRTP, which as a client asks to go on with the session of this one. OpenSSL forgets
+    /// a session if its connection goes without a close_notify.
+    pub fn another(&self) -> Result<Self, CryptoError> {
+        let mut ssl = dtls_ssl_create(&self._context)?;
+        if self.is_active() == Some(true) {
+            let session = self.tls.ssl().session().expect("a session");
+            // SAFETY: the session is of the same context.
+            unsafe { ssl.set_session(session) }?;
+        }
+        Ok(OsslDtlsImpl {
+            _cert: None,
+            psk_hint: Arc::default(),
+            _context: self._context.clone(),
+            tls: TlsStream::new_without_srtp(ssl, IoBuffer::default()),
+        })
+    }
+
+    /// Whether this connection goes on with the session of another one.
+    pub fn is_resumed(&self) -> bool {
+        self.tls.ssl().session_reused()
+    }
+
     /// The PSK identity hint the server sent, if this PSK client received one.
     pub fn psk_hint(&self) -> Option<Vec<u8>> {
         self.psk_hint.lock().unwrap().clone()

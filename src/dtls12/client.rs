@@ -10,6 +10,9 @@
 // 5. Server sends ChangeCipherSpec, Finished
 // 6. Handshake complete, application data can flow
 //
+// If the server goes on with a session of an earlier connection, 3 is ServerHello, ChangeCipherSpec and
+// Finished, and 4 only ChangeCipherSpec and Finished. Then there is no 5.
+//
 // This implementation is a Sans-IO DTLS client.
 
 use alloc::boxed::Box;
@@ -43,8 +46,10 @@ use crate::dtls12::message::{
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
 use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master, Trusted};
-use crate::dtls12::secrets::{PreMaster, PreSharedKey, SharedSecret, start_exchange};
+use crate::dtls12::resume::{self, Asked as AskedOfServer};
+use crate::dtls12::secrets::{KeyTag, PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
+use crate::session::{Peer, Session};
 use crate::types::MaxFragmentLength;
 use crate::{Arc, CertificateError, Config, CryptoError, Error, KeyingMaterial, Output};
 use crate::{PskError, SecurityError, SeededRng, UnexpectedMessageError};
@@ -69,6 +74,12 @@ pub struct Client {
 
     /// Which of our protocols the two speak (RFC 7301).
     protocol: Option<usize>,
+
+    /// What the server and we have proved to each other, if it is kept for other connections
+    session: Option<Session>,
+
+    /// Whether this connection goes on with a session of an earlier one
+    is_resumed: bool,
 
     /// Server certificates, or its raw public key
     server_certificates: Vec<Buf>,
@@ -119,6 +130,8 @@ impl Client {
             random: None,
             extension_data,
             protocol: None,
+            session: None,
+            is_resumed: false,
             server_certificates: Vec::with_capacity(3),
             defragment_buffer: Buf::new(),
             last_now: now,
@@ -208,6 +221,10 @@ impl Client {
         };
         if self.engine.has_ended() {
             self.local_events.retain(LocalEvent::outlives_failure);
+            // RFC 5246, section 7.2.2
+            if let Some(session) = self.session.take() {
+                session.fail();
+            }
         }
     }
 
@@ -242,6 +259,39 @@ impl Client {
             State::Open(server) | State::Closed(Some(server)) => server.name(),
             _ => None,
         }
+    }
+
+    /// What another client can go on with, once the server has proved who it is.
+    pub fn session(&self) -> Option<Session> {
+        self.session.clone()
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        self.is_resumed
+    }
+
+    /// Ask the server to go on with this session, if that is possible and the handshake has not begun.
+    pub fn resume(&mut self, session: &Session) -> bool {
+        let State::AwaitHello(hello) = &mut self.state else {
+            return false;
+        };
+        if !hello.is_due || self.random.is_some() {
+            return false;
+        }
+        let config = self.engine.config();
+        let asked = AskedOfServer {
+            server_name: asked_name(&self.engine),
+            max_fragment_length: config.max_fragment_length(),
+        };
+        let claim = resume::claim(session, &asked, &self.engine, self.last_now);
+        hello.offer = claim.map(|claim| {
+            Box::new(Offer {
+                session: session.clone(),
+                claim,
+                take: go_on_with,
+            })
+        });
+        hello.offer.is_some()
     }
 
     /// It is due between two calls only before the first timeout.
@@ -373,6 +423,15 @@ impl Client {
                 State::AwaitKeyShare(hs) => hs.take_psk_key_share(self),
                 State::AwaitDone(hs, exchanged) => hs.take_done(exchanged, self),
                 State::AwaitFinished(state) => state.next(self),
+                // These two stay as they are if there is no room to send.
+                State::Finishing(state) => {
+                    if let Err(error) = self.engine.send_flight() {
+                        self.state = State::Finishing(state);
+                        return Err(error);
+                    }
+                    let server = state.complete(self);
+                    server.map(|server| Step::Ready(State::Open(server)))
+                }
                 State::Open(server) => {
                     self.state = State::Open(server);
                     return self.serve_application();
@@ -431,6 +490,7 @@ pub enum State {
     /// The end of the flight of the server, with a pre-shared key
     AwaitDone(Hs, Option<Exchanged>),
     AwaitFinished(AwaitFinished),
+    Finishing(Finishing),
     Open(Authenticated),
     /// With what is known of the server, if the handshake was complete
     Closed(Option<Authenticated>),
@@ -453,6 +513,19 @@ pub struct AwaitHello {
 
     /// The types of the extensions in our ClientHello that a server can answer
     asked_extensions: ExtensionTypes,
+
+    /// The session that we ask the server to go on with
+    offer: Option<Box<Offer>>,
+}
+
+/// What the server can go on with.
+struct Offer {
+    session: Session,
+    /// Who the server is, if it has the secret of the session
+    claim: Claim,
+    /// What comes after its hello. It is called through a pointer that only [`Client::resume`] has, so that a program
+    /// that never resumes a session does not contain it.
+    take: fn(Offer, Hs, &mut Client) -> Result<State, Failure>,
 }
 
 /// The hello of a client of both versions.
@@ -499,13 +572,23 @@ pub enum Asked {
     Sign(HashAlgorithm),
 }
 
-/// Our last flight has gone, and all that is left to come is ChangeCipherSpec and Finished.
+/// There are keys, and all that is left to come is ChangeCipherSpec and Finished.
 pub struct AwaitFinished {
     hs: Hs,
     master: Master,
     claim: Claim,
+    /// The session that the two go on with. Then our own Finished comes after that of the server, and it has
+    /// gone already otherwise
+    resumed: Option<Session>,
     /// Whether ChangeCipherSpec has come, so that only what is protected is read
     reads_protected: bool,
+}
+
+/// All of the server is right. The handshake is over once all that we have to say has gone.
+pub struct Finishing {
+    hs: Hs,
+    master: Master,
+    server: Authenticated,
 }
 
 impl State {
@@ -523,6 +606,7 @@ impl State {
             State::AwaitDone(..) => "AwaitServerHelloDone",
             State::AwaitFinished(state) if !state.reads_protected => "AwaitChangeCipherSpec",
             State::AwaitFinished(_) => "AwaitFinished",
+            State::Finishing(_) => "CompleteHandshake",
             State::Open(_) => "AwaitApplicationData",
             State::Closed(_) => "Closed",
         }
@@ -537,6 +621,7 @@ impl AwaitHello {
             newest_cookie: None,
             hybrid: None,
             asked_extensions: ArrayVec::new(),
+            offer: None,
         }
     }
 
@@ -567,6 +652,17 @@ impl AwaitHello {
         // unwrap: is ok because we set the random in handle_timeout
         let random = client.random.unwrap();
 
+        // The session can have become too old since the application gave it. Each hello after the first has the same
+        // one (RFC 6347, section 4.2.1).
+        if self.cookie.is_none() {
+            let lifetime = client.engine.config().session_lifetime();
+            let now = client.last_now;
+            self.offer
+                .take_if(|offer| !offer.session.is_alive(now, lifetime));
+        }
+        let offer = self.offer.as_ref();
+        let session_id = offer.map_or_else(SessionId::empty, |offer| offer.session.0.id);
+
         // Determine flight number: 1 for initial CH, 3 for the one with a cookie. Another cookie keeps
         // the timer and the retries that are left.
         match &self.cookie {
@@ -583,6 +679,7 @@ impl AwaitHello {
             handshake_create_client_hello(
                 body,
                 engine,
+                session_id,
                 cookie,
                 random,
                 &mut client.extension_data,
@@ -749,7 +846,16 @@ impl AwaitHello {
             client_random: client.random.unwrap(),
             server_random: server_hello.random,
             srtp_profile,
+            session_id: match client.engine.config().keep_session() && !cs.is_cbc() {
+                true => server_hello.session_id,
+                false => SessionId::empty(),
+            },
         };
+        // The server goes on with our session if it repeats the ID (RFC 5246, section 7.4.1.3).
+        let offer = self.offer.take();
+        if let Some(offer) = offer.filter(|offer| offer.session.0.id == server_hello.session_id) {
+            return (offer.take)(*offer, hs, client).map(Some);
+        }
         // PSK suites skip Certificate; go directly to ServerKeyExchange
         Ok(Some(if cs.is_psk() {
             client.engine.run_transcript([]);
@@ -759,6 +865,35 @@ impl AwaitHello {
             State::Certificates(CertificateState { hs, step })
         }))
     }
+}
+
+/// The server goes on with our session, so its ChangeCipherSpec and Finished come next.
+fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failure> {
+    let Offer { session, claim, .. } = offer;
+    // RFC 5246, section 7.4.1.3
+    if hs.suite != session.0.suite {
+        return Err(SecurityError::ServerSelectedDisallowedCipherSuite(hs.suite).into());
+    }
+    // RFC 6066: the server says nothing about the size (section 1.1), and that of the session applies (section 4).
+    // Some servers repeat it.
+    let size = session.0.max_fragment_length;
+    let told = client.engine.max_fragment_length();
+    if let Some(told) = told.filter(|told| size != Some(*told)) {
+        return Err(SecurityError::WrongMaxFragmentLength(told.as_u8()).into());
+    }
+    if let Some(size) = size {
+        client.engine.agree_on(size);
+    }
+    client.engine.run_transcript([]);
+    let master = Master::resume(&session, &hs, &mut client.engine)?;
+    debug!("The server goes on with our session");
+    Ok(State::AwaitFinished(AwaitFinished {
+        hs,
+        master,
+        claim,
+        resumed: Some(session),
+        reads_protected: false,
+    }))
 }
 
 /// The states that only a client with certificates or raw public keys comes to.
@@ -1015,8 +1150,8 @@ impl Hs {
         trace!("Received ServerHelloDone");
         let engine = &mut client.engine;
         engine.flight_begin(5);
-        let master = self.send_identity(exchanged, engine)?;
-        let state = self.send_finished(master, Claim::SharedKey, engine)?;
+        let (master, tag) = self.send_identity(exchanged, engine)?;
+        let state = self.send_finished(master, Claim::SharedKey(tag), engine)?;
         Ok(Step::Ready(state))
     }
 
@@ -1035,7 +1170,7 @@ impl Hs {
         &self,
         exchanged: Option<Exchanged>,
         engine: &mut Engine,
-    ) -> Result<Master, Error> {
+    ) -> Result<(Master, Option<KeyTag>), Error> {
         let (identity, key) = resolve_psk(engine.config())?;
         trace!("Sending ClientKeyExchange");
         engine.create_handshake(MessageType::ClientKeyExchange, |body, _| {
@@ -1047,8 +1182,10 @@ impl Hs {
             }
             Ok(())
         })?;
+        let tag = resume::tag(&key, self, engine)?;
         let shared = exchanged.map(|exchanged| exchanged.secret);
-        Master::derive(self, PreMaster::of_psk(key, shared)?, engine)
+        let master = Master::derive(self, PreMaster::of_psk(key, shared)?, engine)?;
+        Ok((master, tag))
     }
 
     /// Our flight ends with ChangeCipherSpec and Finished.
@@ -1058,19 +1195,24 @@ impl Hs {
         claim: Claim,
         engine: &mut Engine,
     ) -> Result<State, Error> {
-        trace!("Sending ChangeCipherSpec and Finished");
-        engine.create_change_cipher_spec();
-        engine.create_handshake(MessageType::Finished, |body, engine| {
-            let verify_data = master.verify_data(true /* client */, &self, engine)?;
-            body.extend_from_slice(&verify_data);
-            Ok(())
-        })?;
+        self.write_finished(&master, engine)?;
         Ok(State::AwaitFinished(AwaitFinished {
             hs: self,
             master,
             claim,
+            resumed: None,
             reads_protected: false,
         }))
+    }
+
+    fn write_finished(&self, master: &Master, engine: &mut Engine) -> Result<(), Error> {
+        trace!("Sending ChangeCipherSpec and Finished");
+        engine.create_change_cipher_spec();
+        engine.create_handshake(MessageType::Finished, |body, engine| {
+            let verify_data = master.verify_data(true /* client */, self, engine)?;
+            body.extend_from_slice(&verify_data);
+            Ok(())
+        })
     }
 }
 
@@ -1096,10 +1238,45 @@ impl AwaitFinished {
         let Some(right) = right else {
             return Ok(Step::Waiting(State::AwaitFinished(self)));
         };
+        let peer = match &self.resumed {
+            None => self.claim.peer(&client.server_certificates, &client.engine),
+            Some(_) => None,
+        };
         let server = self.claim.settle(right)?;
+        client.is_resumed = self.resumed.is_some();
+        client.session = match self.resumed {
+            Some(session) => {
+                // Our flight is the last one. The application sees what the server has shown once.
+                if let Peer::Shown { is_raw, chain } = &session.0.peer {
+                    client.server_certificates = chain.iter().cloned().map(Vec::to_buf).collect();
+                    let events = LocalEvent::of_peer(chain.len(), *is_raw);
+                    client.local_events.extend(events);
+                }
+                client.engine.flight_begin(5);
+                self.hs.write_finished(&self.master, &mut client.engine)?;
+                Some(session)
+            }
+            None => {
+                let name = asked_name(&client.engine).map(Into::into);
+                let now = client.last_now;
+                resume::keep(&self.hs, &self.master, peer, name, &client.engine, now)?
+            }
+        };
+        Ok(Step::Ready(State::Finishing(Finishing {
+            hs: self.hs,
+            master: self.master,
+            server,
+        })))
+    }
+}
 
-        // Receiving server Finished implicitly acks our Flight 5; stop resends
-        client.engine.flight_stop_resend_timers(client.last_now);
+impl Finishing {
+    #[inline(never)]
+    fn complete(self, client: &mut Client) -> Result<Authenticated, Failure> {
+        // The Finished of the server says that it has our flight, unless ours came after it.
+        client
+            .engine
+            .flight_stop_resend_timers(client.is_resumed, client.last_now);
 
         let srtp_keys = self.master.srtp_keys(&self.hs, &mut client.engine)?;
         client.local_events.push_back(LocalEvent::Connected);
@@ -1110,13 +1287,21 @@ impl AwaitFinished {
 
         client.engine.release_application_data();
         debug!("Handshake complete; ready for application data");
-        Ok(Step::Ready(State::Open(server)))
+        Ok(self.server)
     }
+}
+
+/// The server that our hello asks for.
+fn asked_name(engine: &Engine) -> Option<&str> {
+    let auth = engine.crypto_context().certificate_auth();
+    let own = auth.and_then(CertificateAuth::server_name);
+    own.or(engine.config().server_name())
 }
 
 fn handshake_create_client_hello(
     body: &mut Buf,
     engine: &mut Engine,
+    session_id: SessionId,
     cookie: Cookie,
     random: Random,
     extension_data: &mut Buf,
@@ -1155,7 +1340,7 @@ fn handshake_create_client_hello(
     let client_hello = ClientHello::new(
         client_version,
         random,
-        SessionId::empty(),
+        session_id,
         cookie,
         cipher_suites,
         compression_methods,

@@ -153,6 +153,10 @@ pub struct Session {
     pub held: Vec<u8>,
     /// What protects what we send, and what dtls-rs sends.
     keys: Option<[Protection; 2]>,
+    /// What the two can go on with in another handshake: the ID that the server gave, and the master secret.
+    pub kept: (Vec<u8>, Vec<u8>),
+    /// Whether they went on with the session of the peer.
+    pub is_resumed: bool,
 }
 
 /// An honest peer. Its cipher suite says whether it has a certificate or a pre-shared key.
@@ -176,6 +180,8 @@ impl Session {
             received: Vec::new(),
             held: Vec::new(),
             keys: None,
+            kept: Default::default(),
+            is_resumed: false,
         }
     }
 
@@ -217,7 +223,15 @@ impl Session {
                     self.send_client_hello(&cookie);
                 }
                 HELLO_VERIFY_REQUEST => return None,
-                SERVER_HELLO => their_random = Hello::parse(rest, false).random,
+                SERVER_HELLO => {
+                    let hello = Hello::parse(rest, false);
+                    their_random = hello.random;
+                    self.kept.0 = hello.session_id;
+                    let session = self.peer.session.take();
+                    if let Some(session) = session.filter(|(id, _)| *id == self.kept.0) {
+                        return self.go_on_with(session, &their_random);
+                    }
+                }
                 CERTIFICATE => {
                     let mut list = take_with_len::<3>(&mut rest);
                     certificate = take_with_len::<3>(&mut list).to_vec();
@@ -263,6 +277,7 @@ impl Session {
             self.send(CERTIFICATE_VERIFY, signature);
         }
         self.derive_keys(&master, &their_random);
+        self.kept.1.clone_from(&master);
         self.finish(&master);
         self.read_finished(&master)
     }
@@ -279,7 +294,8 @@ impl Session {
         ]);
         let mut hello = peer.version.to_be_bytes().to_vec();
         hello.extend(peer.random);
-        hello.push(0); // no session ID
+        let session = peer.session.as_ref();
+        hello.extend(with_len::<1>(session.map_or(&[], |(id, _)| id)));
         hello.extend(with_len::<1>(cookie));
         hello.extend(with_len::<2>(&peer.suite.to_be_bytes()));
         hello.extend([1, peer.compression]);
@@ -292,22 +308,31 @@ impl Session {
         assert_eq!(kind, CLIENT_HELLO);
         let hello = Hello::parse(&body, true);
         let suite = Suite::of(self.peer.suite);
+        let session = self.peer.session.take();
+        let session = session.filter(|(id, _)| *id == hello.session_id);
+        self.kept.0 = match &session {
+            Some((id, _)) => id.clone(),
+            None => self.peer.new_id.clone(),
+        };
         let peer = &self.peer;
         let mut usual = vec![
             (EXTENDED_MASTER_SECRET, vec![]),
             (RENEGOTIATION_INFO, vec![0]),
         ];
-        if hello.extension(EC_POINT_FORMATS).is_some() {
+        if hello.extension(EC_POINT_FORMATS).is_some() && session.is_none() {
             usual.push((EC_POINT_FORMATS, with_len::<1>(&[0])));
         }
         let extensions = peer.extensions(&usual);
         let mut body = peer.version.to_be_bytes().to_vec();
         body.extend(peer.random);
-        body.push(0); // no session ID
+        body.extend(with_len::<1>(&self.kept.0));
         body.extend(peer.suite.to_be_bytes());
         body.push(peer.compression);
         body.extend(extensions);
         self.send(SERVER_HELLO, body);
+        if let Some(session) = session {
+            return self.go_on_with(session, &hello.random);
+        }
 
         let ours = KeyExchange::new();
         let mut params = vec![3]; // a named curve
@@ -355,6 +380,7 @@ impl Session {
         }
         let master = self.master_secret(&secret);
         self.derive_keys(&master, &hello.random);
+        self.kept.1.clone_from(&master);
         if let Some(certificate) = certificate {
             let signed = self.transcript.clone();
             let (kind, signature) = self.next()?;
@@ -367,6 +393,22 @@ impl Session {
         }
         self.read_finished(&master)?;
         self.finish(&master);
+        Some(())
+    }
+
+    /// The abbreviated handshake, where the server has its Finished first (RFC 5246, section 7.3).
+    fn go_on_with(&mut self, session: (Vec<u8>, Vec<u8>), their_random: &[u8]) -> Option<()> {
+        let (_, master) = &session;
+        self.derive_keys(master, their_random);
+        self.is_resumed = true;
+        if self.is_client {
+            self.read_finished(master)?;
+            self.finish(master);
+        } else {
+            self.finish(master);
+            self.read_finished(master)?;
+        }
+        self.kept = session;
         Some(())
     }
 
@@ -410,6 +452,11 @@ impl Session {
         for part in self.peer.cut(&message) {
             self.give(HANDSHAKE, epoch, &part);
         }
+    }
+
+    /// Our Finished, as when it goes again. dtls-rs has it, and only looks at its number.
+    pub fn finished_again(&self) -> Vec<u8> {
+        message(FINISHED, self.message_seq - 1, &[0; VERIFY_DATA])
     }
 
     /// Give dtls-rs the next record of an epoch.
@@ -491,9 +538,9 @@ impl Session {
             let record = self.arrived.remove(at);
             if record[0] == HANDSHAKE {
                 match &self.keys {
+                    // A peer with another secret cannot read it, and gets no further.
                     Some([_, theirs]) if record[4] == 1 => {
-                        let content = theirs.open(&record).expect("a record of dtls-rs");
-                        self.messages.add(&content);
+                        self.messages.add(&theirs.open(&record).unwrap_or_default());
                     }
                     _ => self.messages.add(&record[RECORD_HEADER..]),
                 }

@@ -1,0 +1,547 @@
+//! A handshake that goes on with a session (RFC 5246, section 7.3), with a peer that may not keep to the rules.
+//! What can be resumed, and when, is in `sessions`.
+
+use dtls::SecurityError::{
+    ClientFinishedVerificationFailed, ExtendedMasterSecretNotNegotiated,
+    ServerFinishedVerificationFailed, ServerSelectedDisallowedCipherSuite, WrongMaxFragmentLength,
+};
+use dtls::{DtlsCertificate, MaxFragmentLength, MemorySessionStore, SessionStore};
+
+use super::*;
+
+const HANDSHAKE_FAILURE: u8 = 40;
+const ILLEGAL_PARAMETER: u8 = 47;
+
+const PSK: u16 = ECDHE_PSK_CHACHA20_POLY1305_SHA256;
+const SIZE: MaxFragmentLength = MaxFragmentLength::Bytes512;
+/// Its value in the extension (RFC 6066, section 4).
+const SIZE_VALUE: u8 = 1;
+
+/// Our end, with the same certificate in each connection.
+struct Ours {
+    store: Arc<MemorySessionStore>,
+    config: Box<dyn Fn() -> ConfigBuilder>,
+    certificate: DtlsCertificate,
+}
+
+impl Ours {
+    fn new(config: impl Fn() -> ConfigBuilder + 'static) -> Self {
+        Ours {
+            store: Arc::new(MemorySessionStore::new(4)),
+            config: Box::new(config),
+            certificate: generate_self_signed_certificate().expect("certificate"),
+        }
+    }
+
+    fn dtls(&self, peer: &Peer, is_client: bool) -> Dtls {
+        let now = Instant::now();
+        let config = (self.config)();
+        let config = match is_client {
+            true => config.keep_session(true),
+            false => config.session_store(self.store.clone()),
+        };
+        let mut dtls = match peer.psk {
+            Some(_) => {
+                let config = match is_client {
+                    true => config.with_psk_client(IDENTITY.to_vec(), Arc::new(Keys)),
+                    false => config.with_psk_server(None, Arc::new(Keys)),
+                };
+                Dtls::new_12_psk(Arc::new(config.build().expect("config")), now)
+            }
+            None => {
+                let config = Arc::new(config.build().expect("config"));
+                Dtls::new_12(config, self.certificate.clone(), now)
+            }
+        };
+        dtls.set_active(is_client);
+        dtls
+    }
+
+    /// Our server, with this client.
+    fn serve(&self, peer: Peer) -> Session {
+        let server = Subject::new(self.dtls(&peer, false), false, Instant::now());
+        Session::connect(peer, server)
+    }
+
+    /// Our client, with this server. It asks to go on with the session if there is one.
+    fn connect(&self, peer: Peer, session: Option<&dtls::Session>) -> Session {
+        let mut client = self.dtls(&peer, true);
+        if let Some(session) = session {
+            assert!(client.resume(session), "the client still has all of it");
+        }
+        Session::accept(peer, Subject::new(client, true, Instant::now()))
+    }
+
+    /// A client that our server knows, as `first` has connected before.
+    fn known_client(&self, suite: u16, first: Peer) -> Peer {
+        let mut first = self.serve(first);
+        assert_connected(&mut first);
+        assert!(!first.is_resumed && !first.subject.dtls.is_resumed());
+        let mut peer = honest_with(suite);
+        peer.session = Some(first.kept);
+        peer
+    }
+
+    /// A server that our client knows, and the session.
+    fn known_server(&self, suite: u16, mut first: Peer) -> (Peer, dtls::Session) {
+        first.new_id = vec![7; 32];
+        let mut first = self.connect(first, None);
+        assert_connected(&mut first);
+        assert!(!first.is_resumed && !first.subject.dtls.is_resumed());
+        let session = first.subject.dtls.session().expect("a session");
+        assert_eq!(session.id(), [7; 32]);
+        let mut peer = honest_with(suite);
+        peer.session = Some(first.kept);
+        (peer, session)
+    }
+
+    /// Both roles go on with a session of an honest peer, which then is as `change` makes it.
+    fn resume(&self, is_client: bool, suite: u16, change: impl FnOnce(&mut Peer)) -> Session {
+        if is_client {
+            let (mut peer, session) = self.known_server(suite, honest_with(suite));
+            change(&mut peer);
+            self.connect(peer, Some(&session))
+        } else {
+            let mut peer = self.known_client(suite, honest_with(suite));
+            change(&mut peer);
+            self.serve(peer)
+        }
+    }
+
+    fn has(&self, id: &[u8]) -> bool {
+        self.store.get(id).is_some()
+    }
+}
+
+/// The types of the messages that both have sent.
+fn messages(session: &Session) -> Vec<u8> {
+    let mut rest = &session.transcript[..];
+    let mut kinds = Vec::new();
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes([0, rest[1], rest[2], rest[3]]) as usize;
+        kinds.push(rest[0]);
+        rest = &rest[MESSAGE_HEADER + len..];
+    }
+    kinds
+}
+
+const ABBREVIATED: [u8; 4] = [CLIENT_HELLO, SERVER_HELLO, FINISHED, FINISHED];
+
+/// RFC 5246, section 7.3.
+#[test]
+fn both_sides_go_on_with_a_session() {
+    for suite in suites() {
+        for is_client in [true, false] {
+            let ours = Ours::new(config);
+            let mut session = ours.resume(is_client, suite, |peer| peer.random = [9; 32]);
+            let why = format!("{suite:04x}, client {is_client}");
+            assert!(session.is_resumed, "{why}");
+            assert_connected(&mut session);
+            assert!(session.subject.dtls.is_resumed(), "{why}");
+            assert_eq!(messages(&session), ABBREVIATED, "{why}");
+        }
+    }
+}
+
+/// The server asks for a cookie, which is also for the session ID (RFC 6347, section 4.2.1).
+#[test]
+fn a_server_goes_on_with_a_session_after_its_cookie() {
+    let ours = Ours::new(|| config().use_server_cookie(true));
+    let mut session = ours.resume(false, PSK, |_| {});
+    assert!(session.is_resumed);
+    assert_connected(&mut session);
+}
+
+/// RFC 5246, section 7.3: a client is ready for a full handshake, and gets the new session.
+#[test]
+fn a_client_goes_on_when_the_server_does_not_have_the_session() {
+    for suite in suites() {
+        for new_id in [vec![], vec![8; 32], vec![7; 31]] {
+            let ours = Ours::new(config);
+            let mut session = ours.resume(true, suite, |peer| {
+                peer.session = None;
+                peer.new_id.clone_from(&new_id);
+            });
+            assert!(!session.is_resumed);
+            assert_connected(&mut session);
+            assert!(!session.subject.dtls.is_resumed());
+            let kept = session.subject.dtls.session();
+            let kept = kept.map(|session| session.id().to_vec());
+            assert_eq!(kept, (!new_id.is_empty()).then_some(new_id));
+        }
+    }
+}
+
+/// RFC 5246, section 7.4.1.2: an ID that a client makes up does no harm.
+#[test]
+fn a_server_does_a_full_handshake_for_an_id_that_it_does_not_know() {
+    let ours = Ours::new(config);
+    for id in [vec![1], vec![1; 32]] {
+        let mut session = ours.resume(false, PSK, |peer| {
+            peer.session = Some((id.clone(), vec![0; 48]));
+        });
+        assert!(!session.is_resumed);
+        assert_connected(&mut session);
+        // RFC 5246, section 7.4.1.3
+        assert_ne!(session.kept.0, id);
+        assert_eq!(session.kept.0.len(), 32);
+    }
+}
+
+/// Each session has an ID of its own, which says nothing of it (RFC 5246, section 7.4.1.2).
+#[test]
+fn a_server_names_only_the_sessions_that_it_keeps() {
+    let ours = Ours::new(config);
+    let ids: Vec<Vec<u8>> = (0..3).map(|_| ours.serve(honest_psk()).kept.0).collect();
+    for (i, id) in ids.iter().enumerate() {
+        assert_eq!(id.len(), 32);
+        assert!(!ids[..i].contains(id));
+    }
+    assert!(server(honest_psk()).kept.0.is_empty());
+}
+
+/// RFC 5246, section 7.4.9: only who has the secret of the session has the right Finished.
+#[test]
+fn neither_side_goes_on_with_a_peer_that_does_not_have_the_secret() {
+    for suite in suites() {
+        for is_client in [true, false] {
+            let ours = Ours::new(config);
+            let session = ours.resume(is_client, suite, |peer| {
+                let (_, master) = peer.session.as_mut().expect("a session");
+                damage(master);
+            });
+            // What it sends cannot be decrypted, so it is as if nothing had come.
+            assert!(!session.subject.connected, "{suite:04x}");
+            assert_eq!(session.subject.error, None);
+        }
+    }
+}
+
+/// RFC 5246, section 7.4.9.
+#[test]
+fn neither_side_goes_on_after_a_wrong_finished() {
+    for suite in suites() {
+        for is_client in [true, false] {
+            for damage in DAMAGE {
+                let ours = Ours::new(config);
+                let session = ours.resume(is_client, suite, |peer| {
+                    let change = Box::new(move |part, bytes: &mut Vec<u8>| {
+                        if part == Part::Message(FINISHED) {
+                            damage(bytes);
+                        }
+                    });
+                    peer.alter = change;
+                });
+                let error = match is_client {
+                    true => ServerFinishedVerificationFailed,
+                    false => ClientFinishedVerificationFailed,
+                };
+                assert_refused_for(&session, error);
+            }
+        }
+    }
+}
+
+/// RFC 7627, section 5.3: both end the handshake, and do not do a full one.
+#[test]
+fn neither_side_resumes_without_extended_master_secret() {
+    for is_client in [true, false] {
+        let ours = Ours::new(config);
+        let mut session = ours.resume(is_client, PSK, |peer| {
+            peer.without_extensions.push(EXTENDED_MASTER_SECRET);
+        });
+        let error = ExtendedMasterSecretNotNegotiated;
+        assert_refused_with(&mut session, error, HANDSHAKE_FAILURE);
+    }
+}
+
+/// RFC 5746, sections 3.4 and 3.6, hold for these handshakes too.
+#[test]
+fn neither_side_takes_a_renegotiation_info_with_content() {
+    for is_client in [true, false] {
+        let ours = Ours::new(config);
+        let mut session = ours.resume(is_client, PSK, |peer| {
+            peer.without_extensions.push(RENEGOTIATION_INFO);
+            let with_content = (RENEGOTIATION_INFO, vec![1, 0]);
+            peer.more_extensions.push(with_content);
+        });
+        assert!(!session.subject.connected);
+        assert_eq!(session.alerts(), [(0, vec![2, HANDSHAKE_FAILURE])]);
+    }
+}
+
+/// RFC 5246, section 7.4.1.3.
+#[test]
+fn a_client_takes_only_the_suite_of_the_session() {
+    let other = ECDHE_ECDSA_CHACHA20_POLY1305_SHA256;
+    let ours = Ours::new(config);
+    let mut session = ours.resume(true, ECDHE_ECDSA_AES128_GCM_SHA256, |peer| {
+        peer.suite = other;
+    });
+    let error = ServerSelectedDisallowedCipherSuite(Dtls12CipherSuite::from_u16(other));
+    assert_refused_with(&mut session, error, ILLEGAL_PARAMETER);
+}
+
+/// RFC 5246, section 7.4.1.2: the client has to offer the suite of the session.
+#[test]
+fn a_server_goes_on_only_with_a_suite_that_the_client_offers() {
+    let ours = Ours::new(config);
+    let mut session = ours.resume(false, ECDHE_ECDSA_AES128_GCM_SHA256, |peer| {
+        peer.suite = ECDHE_ECDSA_CHACHA20_POLY1305_SHA256;
+    });
+    assert!(!session.is_resumed);
+    assert_connected(&mut session);
+}
+
+/// RFC 6066, section 1.1, and RFC 8422, section 4. Only renegotiation_info and extended_master_secret are of each
+/// handshake (RFC 5746, section 3.6, and RFC 7627, section 5.3).
+#[test]
+fn a_server_ignores_the_extensions_of_a_first_handshake() {
+    let ours = Ours::new(config);
+    let extensions = [
+        (MAX_FRAGMENT_LENGTH, vec![SIZE_VALUE]),
+        (
+            SERVER_NAME,
+            with_len::<2>(&[&[0], &with_len::<2>(b"a")[..]].concat()),
+        ),
+        // Without the uncompressed one, a server refuses a first handshake.
+        (EC_POINT_FORMATS, vec![1, 1]),
+    ];
+    let mut first = honest_psk();
+    first.more_extensions = extensions[..2].to_vec();
+    let mut peer = ours.known_client(PSK, first);
+    peer.more_extensions = extensions.to_vec();
+    let mut session = ours.serve(peer);
+    assert!(session.is_resumed);
+    for (kind, _) in &extensions {
+        assert_eq!(session.extension_of_hello(*kind), None);
+    }
+    for kind in [RENEGOTIATION_INFO, EXTENDED_MASTER_SECRET] {
+        assert!(session.extension_of_hello(kind).is_some());
+    }
+    assert_connected(&mut session);
+    // The size still holds (RFC 6066, section 4).
+    assert_eq!(session.subject.dtls.max_fragment_length(), Some(SIZE));
+    assert_eq!(session.subject.dtls.server_name(), Some("a"));
+}
+
+/// RFC 6066, sections 1.1 and 4: a server says nothing of it, and the size of the session holds. Some repeat it.
+#[test]
+fn a_client_goes_on_with_the_size_of_the_session() {
+    let asks = || config().max_fragment_length(SIZE);
+    let answer = |value: u8| (MAX_FRAGMENT_LENGTH, vec![value]);
+    let first = |agrees: bool| {
+        let mut first = honest_psk();
+        first
+            .more_extensions
+            .extend(agrees.then(|| answer(SIZE_VALUE)));
+        first
+    };
+    for agrees in [true, false] {
+        for (told, is_right) in [
+            (None, true),
+            (Some(SIZE_VALUE), agrees),
+            (Some(SIZE_VALUE + 1), false),
+        ] {
+            let ours = Ours::new(asks);
+            let (mut peer, session) = ours.known_server(PSK, first(agrees));
+            peer.more_extensions.extend(told.map(answer));
+            let mut session = ours.connect(peer, Some(&session));
+            let why = format!("agrees {agrees}, told {told:?}");
+            if is_right {
+                assert_connected(&mut session);
+                let size = session.subject.dtls.max_fragment_length();
+                assert_eq!(size, agrees.then_some(SIZE), "{why}");
+            } else {
+                let error = WrongMaxFragmentLength(told.expect("a value"));
+                assert_refused_with(&mut session, error, ILLEGAL_PARAMETER);
+            }
+        }
+    }
+}
+
+/// RFC 7301, section 3.1: what the two spoke before does not count.
+#[test]
+fn a_server_chooses_the_protocol_anew() {
+    let list = |name: &[u8]| {
+        let data = with_len::<2>(&with_len::<1>(name));
+        (APPLICATION_LAYER_PROTOCOL_NEGOTIATION, data)
+    };
+    let ours = Ours::new(|| config().alpn_protocols(&[b"a", b"b"]));
+    let mut first = honest_psk();
+    first.more_extensions.push(list(b"a"));
+    let mut peer = ours.known_client(PSK, first);
+    peer.more_extensions.push(list(b"b"));
+    let mut session = ours.serve(peer);
+    assert!(session.is_resumed);
+    assert_connected(&mut session);
+    assert_eq!(session.subject.dtls.alpn_protocol(), Some(&b"b"[..]));
+}
+
+/// RFC 6347, section 4.2.4: in this handshake the client has the last flight, so it has to send it again when that
+/// of the server comes again.
+#[test]
+fn a_client_sends_its_last_flight_again_for_four_minutes() {
+    for (after, is_there) in [(0, true), (239, true), (241, false)] {
+        let ours = Ours::new(config);
+        let mut session = ours.resume(true, PSK, |_| {});
+        assert!(session.subject.connected);
+        session.subject.take();
+        session.subject.pass(std::time::Duration::from_secs(after));
+        let finished = session.finished_again();
+        session.give(HANDSHAKE, 1, &finished);
+        let sent = records(&session.subject.take());
+        let kinds: Vec<u8> = sent.iter().map(|record| record[0]).collect();
+        let expected = [CHANGE_CIPHER_SPEC, HANDSHAKE];
+        assert_eq!(kinds, if is_there { &expected[..] } else { &[] });
+        assert_eq!(session.subject.error, None);
+    }
+}
+
+/// The server waits for the Finished of the client, and sends its own flight again until that comes (RFC 6347,
+/// section 4.2.4).
+#[test]
+fn a_server_sends_its_flight_again_until_the_client_has_finished() {
+    let ours = Ours::new(config);
+    let mut session = ours.resume(false, PSK, |peer| peer.held_back = Some(FINISHED));
+    assert!(!session.subject.connected);
+    session.subject.take();
+    session.subject.wait();
+    let sent = records(&session.subject.take());
+    let kinds: Vec<u8> = sent.iter().map(|record| record[0]).collect();
+    assert_eq!(kinds, [HANDSHAKE, CHANGE_CIPHER_SPEC, HANDSHAKE]);
+
+    let held = session.held.clone();
+    session.subject.give(&held);
+    assert!(session.subject.connected);
+    // Then nothing goes again.
+    session.subject.take();
+    session.subject.wait();
+    assert!(session.subject.take().is_empty());
+    assert_eq!(session.subject.error, None);
+}
+
+/// RFC 5246, section 7.4.1.2: an ID is valid once the handshake that it is from has completed.
+#[test]
+fn a_server_keeps_a_session_once_the_client_has_finished() {
+    let ours = Ours::new(config);
+    for damaged in [PSK, ECDHE_ECDSA_AES128_GCM_SHA256] {
+        let mut peer = honest_with(damaged).alter(Part::Message(FINISHED), damage);
+        peer.requested = vec![];
+        let session = ours.serve(peer);
+        assert!(session.subject.error.is_some());
+        assert!(!ours.has(&session.kept.0));
+    }
+    let mut peer = honest_psk();
+    peer.held_back = Some(FINISHED);
+    let mut session = ours.serve(peer);
+    assert!(!ours.has(&session.kept.0));
+    let held = session.held.clone();
+    session.subject.give(&held);
+    assert!(ours.has(&session.kept.0));
+}
+
+/// RFC 5246, section 7.2.2: a session whose connection has failed is not resumed. Only an alert that the peer has
+/// protected says that it has failed.
+#[test]
+fn a_session_goes_with_a_fatal_alert_of_its_peer() {
+    const FATAL: [u8; 2] = [2, HANDSHAKE_FAILURE];
+    for is_resumed in [false, true] {
+        let ours = Ours::new(|| config().ignore_unprotected_alerts(false));
+        let mut peer = honest_psk();
+        if is_resumed {
+            peer = ours.known_client(PSK, peer);
+        }
+        let mut session = ours.serve(peer);
+        assert_eq!(session.is_resumed, is_resumed);
+        let id = session.kept.0.clone();
+        // A warning and a plaintext alert change nothing, and neither does the end of a connection.
+        session.give(ALERT, 0, &FATAL);
+        session.give(ALERT, 1, &[1, 90]);
+        assert!(ours.has(&id));
+        session.give(ALERT, 1, &FATAL);
+        assert!(session.subject.error.is_some());
+        assert!(!ours.has(&id));
+
+        let (peer, kept) = ours.known_server(PSK, honest_psk());
+        let mut session = ours.connect(peer, Some(&kept));
+        session.give(ALERT, 0, &FATAL);
+        assert!(session.subject.dtls.session().is_some());
+        let mut client = ours.dtls(&honest_psk(), true);
+        assert!(client.resume(&kept));
+        session.give(ALERT, 1, &FATAL);
+        assert!(session.subject.dtls.session().is_none());
+        // Neither is one that the application has taken before.
+        assert!(!client.resume(&kept));
+    }
+}
+
+/// A session stays when a connection of it is closed (RFC 5246, section 7.2.1).
+#[test]
+fn a_session_outlives_its_connection() {
+    let ours = Ours::new(config);
+    let mut session = ours.serve(honest_psk());
+    session.give(ALERT, 1, &[1, 0]);
+    assert!(session.subject.close_notify);
+    assert!(ours.has(&session.kept.0));
+
+    let (peer, kept) = ours.known_server(PSK, honest_psk());
+    let mut session = ours.connect(peer, Some(&kept));
+    session.give(ALERT, 1, &[1, 0]);
+    assert!(session.subject.dtls.is_closed());
+    assert!(session.subject.dtls.session().is_some());
+}
+
+/// Anybody can ask for an ID that went over the network. That takes nothing from the client that it is of.
+#[test]
+fn a_session_stays_when_somebody_else_asks_for_it() {
+    for ignores in [true, false] {
+        let ours = Ours::new(move || config().ignore_unprotected_alerts(ignores));
+        let (id, master) = ours.known_client(PSK, honest_psk()).session.expect("one");
+        let asking = || {
+            let mut peer = honest_psk();
+            peer.session = Some((id.clone(), vec![0; 48]));
+            peer
+        };
+        // It has no right Finished, it stops with an alert, or its hello is refused.
+        for (alert, without) in [
+            (false, None),
+            (true, None),
+            (false, Some(EXTENDED_MASTER_SECRET)),
+        ] {
+            let mut peer = asking();
+            peer.without_extensions.extend(without);
+            let mut session = ours.serve(peer);
+            if alert {
+                session.give(ALERT, 0, &[2, HANDSHAKE_FAILURE]);
+            }
+            for _ in 0..8 {
+                session.subject.wait();
+            }
+            assert!(!session.subject.connected);
+            assert!(session.subject.error.is_some());
+            assert!(ours.has(&id));
+        }
+        let mut peer = asking();
+        peer.session = Some((id.clone(), master));
+        let mut session = ours.serve(peer);
+        assert!(session.is_resumed);
+        assert_connected(&mut session);
+    }
+}
+
+/// It is not told that its key is wrong (RFC 7925, section 6), as it has not named one.
+#[test]
+fn a_server_ends_a_handshake_that_goes_on_with_no_secret() {
+    let ours = Ours::new(config);
+    let mut session = ours.resume(false, PSK, |peer| {
+        let (_, master) = peer.session.as_mut().expect("a session");
+        damage(master);
+    });
+    for _ in 0..8 {
+        session.subject.wait();
+    }
+    assert!(matches!(session.subject.error, Some(Error::Timeout(_))));
+    let alerts = session.received.iter().filter(|record| record[0] == ALERT);
+    assert_eq!(alerts.count(), 0);
+}

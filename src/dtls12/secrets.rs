@@ -3,14 +3,17 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use crate::CryptoError;
 use crate::buffer::{Buf, Secret};
 use crate::crypto::ActiveKeyExchange;
 use crate::dtls12::engine::Engine;
-use crate::dtls12::message::NamedGroup;
+use crate::dtls12::message::{NamedGroup, SessionId};
+use crate::{Config, CryptoError};
 
 /// The longest secret that a group gives, which is that of secp521r1 (RFC 8422, section 5.10).
 const MAX_SHARED_LEN: usize = 66;
+
+/// See [`PreSharedKey::tag`].
+pub type KeyTag = [u8; 32];
 
 /// A pre-shared key, which has at least one byte.
 pub struct PreSharedKey(Secret);
@@ -19,6 +22,12 @@ impl PreSharedKey {
     /// `None` if it is empty.
     pub fn new(key: Vec<u8>) -> Option<Self> {
         (!key.is_empty()).then(|| PreSharedKey(key.into()))
+    }
+
+    /// What tells whether the key of a session is still the same, without the key itself.
+    pub fn tag(&self, session: &SessionId, config: &Config) -> Result<KeyTag, CryptoError> {
+        let hmac = config.crypto_provider().hmac_provider;
+        hmac.hmac_sha256(&self.0, session)
     }
 }
 

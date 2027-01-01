@@ -33,8 +33,8 @@ const NO_RENEGOTIATION: u8 = 100;
 /// The last flight with a ClientHello.
 const LAST_HELLO_FLIGHT: u8 = 3;
 
-/// How long a server answers a Finished that comes again: twice the maximum segment lifetime of TCP
-/// (RFC 6347, section 4.2.4), which is 2 minutes (RFC 793, section 3.3).
+/// How long whoever has sent the last flight answers a Finished that comes again: twice the maximum segment
+/// lifetime of TCP (RFC 6347, section 4.2.4), which is 2 minutes (RFC 793, section 3.3).
 const LAST_FLIGHT_TIME: Duration = Duration::from_secs(2 * 2 * 60);
 
 // Using debug_ignore_primary since CryptoContext doesn't implement Debug
@@ -109,7 +109,7 @@ pub struct Engine {
     /// Our last flight, to send it again.
     flight: Flight,
 
-    /// When the last flight of a server goes. This wakes nobody.
+    /// When our last flight goes, if it is the last of the handshake. This wakes nobody.
     last_flight_ends: Timeout,
 
     timers: HandshakeTimers,
@@ -518,7 +518,7 @@ impl Engine {
     /// Forget the keys that nothing needs any more. Of a session that has failed that is all of them (RFC 5246,
     /// section 7.2.2).
     ///
-    /// After our close_notify a server may have to send its last flight again (RFC 6347, section 4.2.4). The
+    /// After our close_notify we may have to send the last flight again (RFC 6347, section 4.2.4). The
     /// peer is read until it closes too.
     fn forget_keys(&mut self) {
         let may_send = !self.has_closed || !self.flight.is_empty();
@@ -916,15 +916,15 @@ impl Engine {
 
     /// The handshake is over, so nothing goes again by itself.
     ///
-    /// The last flight is that of the server. A client has got it, so it does not need its own any more.
-    /// A server does not know whether the client has it.
-    pub fn flight_stop_resend_timers(&mut self, now: Instant) {
+    /// Whoever has got the last flight does not need its own any more. Whoever has sent it does not know whether
+    /// the peer has it. That is the server, or the client if it goes on with a session (RFC 6347, section 4.2.4).
+    pub fn flight_stop_resend_timers(&mut self, sent_last: bool, now: Instant) {
         debug!("Stop connect and flight timeouts");
         self.timers.stop();
-        if self.is_client {
-            self.end_last_flight();
-        } else {
+        if sent_last {
             self.last_flight_ends = Timeout::Armed(deadline(now, LAST_FLIGHT_TIME));
+        } else {
+            self.end_last_flight();
         }
     }
 
@@ -1580,7 +1580,7 @@ mod tests {
     fn final_flight_duplicates_back_off_without_periodic_retransmissions() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
-        engine.flight_stop_resend_timers(now);
+        engine.flight_stop_resend_timers(true, now);
         engine.release_application_data();
         poll_packets(&mut engine, now);
 
@@ -1613,7 +1613,7 @@ mod tests {
     fn only_a_protected_finished_asks_for_the_last_flight() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
-        engine.flight_stop_resend_timers(now);
+        engine.flight_stop_resend_timers(true, now);
         engine.release_application_data();
         let finished = message(MessageType::Finished, 2, &[0; 12]);
         give(&mut engine, &record(ContentType::Handshake, &finished));
@@ -1784,7 +1784,7 @@ mod tests {
     fn duplicate_cooldown_starts_when_resend_is_emitted() {
         let now = Instant::now();
         let mut engine = resend_engine(now);
-        engine.flight_stop_resend_timers(now);
+        engine.flight_stop_resend_timers(true, now);
         engine.release_application_data();
         repeat_finished(&mut engine);
         assert!(matches!(

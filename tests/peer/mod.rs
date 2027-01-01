@@ -17,7 +17,7 @@ pub mod dtls13;
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use dtls::{Dtls, Error, Output, SecurityError};
+use dtls::{Dtls, Error, Output, SecurityError, SrtpProfile};
 use openssl::asn1::Asn1Time;
 use openssl::bn::BigNumContext;
 use openssl::cipher::CipherRef;
@@ -101,6 +101,8 @@ pub struct Subject {
     pub refused: Vec<SecurityError>,
     /// How often it said that a new handshake is due.
     pub new_handshakes_due: usize,
+    /// The keys for SRTP, and the profile that they are for.
+    pub srtp: Option<(Vec<u8>, SrtpProfile)>,
     packets: Vec<Vec<u8>>,
     /// When it wants to be called next.
     timeout: dtls::Instant,
@@ -120,6 +122,7 @@ impl Subject {
             errors: 0,
             refused: Vec::new(),
             new_handshakes_due: 0,
+            srtp: None,
             packets: Vec::new(),
             timeout: now.into(),
         };
@@ -191,6 +194,9 @@ impl Subject {
                 Output::Intermediate(der) => self.show(Shown::Intermediate(der.to_vec())),
                 Output::PeerCert(der) => self.show(Shown::Certificate(der.to_vec())),
                 Output::PeerRawPublicKey(der) => self.show(Shown::RawPublicKey(der.to_vec())),
+                Output::KeyingMaterial(keys, profile) => {
+                    self.srtp = Some((keys.to_vec(), profile));
+                }
                 Output::CloseNotify => self.close_notify = true,
                 Output::HelloRefused(error) => self.refused.push(error),
                 Output::NewHandshakeDue => {
@@ -284,6 +290,11 @@ pub struct Peer {
     pub forged: Vec<(Part, Vec<u8>)>,
     /// Whether it closes the session with its Finished, in DTLS 1.2.
     pub close: Option<Close>,
+    /// The session of DTLS 1.2 that it goes on with, by its ID and its master secret: a client asks for it, and a
+    /// server takes it from a client that asks for it.
+    pub session: Option<(Vec<u8>, Vec<u8>)>,
+    /// What a server of DTLS 1.2 calls a new session.
+    pub new_id: Vec<u8>,
     pub alter: Alter,
 }
 
@@ -312,6 +323,8 @@ impl Peer {
             data_before_finished: None,
             forged: Vec::new(),
             close: None,
+            session: None,
+            new_id: Vec::new(),
             alter: Box::new(|_, _| {}),
         }
     }
