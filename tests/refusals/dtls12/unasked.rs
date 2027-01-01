@@ -10,7 +10,6 @@ const DECODE_ERROR: u8 = 50;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 
 const SERVER_CERTIFICATE_TYPE: u16 = 20;
-const SESSION_TICKET: u16 = 35;
 const KEY_SHARE: u16 = 51;
 /// It is for private use.
 const UNKNOWN: u16 = 0xff77;
@@ -151,7 +150,7 @@ fn the_newest_hello_of_a_client_of_both_versions_counts() {
 }
 
 /// RFC 5077, section 3.3: a server sends it only if both have the extension for it in their hellos. This
-/// client never does. One in plaintext can be of somebody else, and is forgotten.
+/// client does not ask for one. One in plaintext can be of somebody else, and is forgotten.
 #[test]
 fn a_client_refuses_a_session_ticket() {
     for suite in suites() {

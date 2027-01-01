@@ -13,6 +13,7 @@ use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
 use crate::session::{MAX_LIFETIME, SessionStore};
 use crate::sync::Arc;
+use crate::ticket::SessionTicketKey;
 use crate::types::{Dtls13CipherSuite, MaxFragmentLength, NamedGroup};
 use crate::{ConfigError, Error, SecurityError, SrtpProfile};
 
@@ -145,6 +146,7 @@ pub struct Config {
     alpn_protocols: Vec<Vec<u8>>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
+    session_ticket_keys: Vec<SessionTicketKey>,
     session_lifetime: Duration,
     chain_algorithms: ChainAlgorithms,
     sends_chain_not_listed: bool,
@@ -181,6 +183,7 @@ impl Config {
             alpn_protocols: Vec::new(),
             keep_session: false,
             session_store: None,
+            session_ticket_keys: Vec::new(),
             session_lifetime: MAX_LIFETIME,
             chain_algorithms: Ok(ChainAlgorithms::default()),
             sends_chain_not_listed: false,
@@ -370,6 +373,13 @@ impl Config {
         self.session_store.as_deref()
     }
 
+    /// What a server of DTLS 1.2 seals its session tickets with.
+    ///
+    /// See [`ConfigBuilder::session_ticket_keys`].
+    pub fn session_ticket_keys(&self) -> &[SessionTicketKey] {
+        &self.session_ticket_keys
+    }
+
     /// For how long another connection can go on with a session.
     ///
     /// See [`ConfigBuilder::session_lifetime`].
@@ -550,6 +560,7 @@ pub struct ConfigBuilder {
     alpn_protocols: Vec<Vec<u8>>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
+    session_ticket_keys: Vec<SessionTicketKey>,
     session_lifetime: Duration,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
     sends_chain_not_listed: bool,
@@ -1078,8 +1089,11 @@ impl ConfigBuilder {
     /// The secret of a session then stays in memory for as long as the application has it. Whoever gets that secret
     /// can read all connections of this session, also those with forward secrecy.
     ///
+    /// The server can give the client a ticket in place of a session ID (RFC 5077). One is kept with the session if the
+    /// next ClientHello still fits in one datagram of the [`mtu`](Self::mtu) with it.
+    ///
     /// It is not for a session with a CBC suite. A server ignores this setting, and has
-    /// [`session_store`](Self::session_store).
+    /// [`session_store`](Self::session_store) and [`session_ticket_keys`](Self::session_ticket_keys).
     pub fn keep_session(mut self, keep: bool) -> Self {
         self.keep_session = keep;
         self
@@ -1099,6 +1113,45 @@ impl ConfigBuilder {
     /// It is not for a session with a CBC suite, and a client ignores it.
     pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
         self.session_store = Some(store);
+        self
+    }
+
+    /// Let the clients of a DTLS 1.2 server keep its sessions, as tickets that only the server can read (RFC 5077).
+    /// It then keeps nothing for them. Without a key, which is the default, there are no tickets.
+    ///
+    /// The first key makes the tickets, and all of them open those that they have made. A key makes tickets for 24
+    /// hours and opens them for another 24. So put a new one in front each day, and leave only the last one behind
+    /// it, in the configuration of the servers that come then:
+    ///
+    /// ```
+    /// # #[cfg(feature = "rust-crypto")]
+    /// # {
+    /// use dtls::{Config, Instant, SessionTicketKey};
+    /// use dtls::crypto::rust_crypto::default_provider;
+    ///
+    /// let provider = default_provider();
+    /// let last = SessionTicketKey::new(&provider, Instant::from_micros(0))?;
+    /// let now = Instant::from_micros(24 * 60 * 60 * 1_000_000);
+    /// let newest = SessionTicketKey::new(&provider, now)?;
+    /// let builder = Config::builder()
+    ///     .with_crypto_provider(provider)
+    ///     .session_ticket_keys(&[newest, last]);
+    /// # }
+    /// # Ok::<(), dtls::CryptoError>(())
+    /// ```
+    ///
+    /// A ticket has the certificates of the client in it, if it has shown any. As with a store, such a client only gets
+    /// one if a [`PeerVerifier`](crate::PeerVerifier) has accepted it. A ticket is only sent if the next
+    /// ClientHello still fits in one datagram of the [`mtu`](Self::mtu) with it. A client without a ticket can go on
+    /// with its session if there is a [`session_store`](Self::session_store) too, which only gets those sessions.
+    ///
+    /// A server cannot take a ticket back. So a session of one that has failed can go on in another connection, for
+    /// as long as its [lifetime](Self::session_lifetime) (RFC 5077, section 5.1). All that a full handshake would ask
+    /// is asked again all the same.
+    ///
+    /// It is not for a session with a CBC suite, and a client ignores it.
+    pub fn session_ticket_keys(mut self, keys: &[SessionTicketKey]) -> Self {
+        self.session_ticket_keys = keys.to_vec();
         self
     }
 
@@ -1402,6 +1455,7 @@ impl ConfigBuilder {
             alpn_protocols: self.alpn_protocols,
             keep_session: self.keep_session,
             session_store: self.session_store,
+            session_ticket_keys: self.session_ticket_keys,
             session_lifetime: self.session_lifetime,
             chain_algorithms,
             sends_chain_not_listed: self.sends_chain_not_listed,
@@ -1491,6 +1545,7 @@ impl fmt::Debug for Config {
             .field("alpn_protocols", &self.alpn_protocols)
             .field("keep_session", &self.keep_session)
             .field("session_store", &self.session_store.is_some())
+            .field("session_ticket_keys", &self.session_ticket_keys)
             .field("session_lifetime", &self.session_lifetime)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
@@ -1536,6 +1591,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("alpn_protocols", &self.alpn_protocols)
             .field("keep_session", &self.keep_session)
             .field("session_store", &self.session_store.is_some())
+            .field("session_ticket_keys", &self.session_ticket_keys)
             .field("session_lifetime", &self.session_lifetime)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)

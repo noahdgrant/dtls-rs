@@ -26,6 +26,8 @@ pub struct Answer {
     pub max_fragment_length: Option<MaxFragmentLength>,
     /// The data of the extension with the protocol that we have chosen (RFC 7301)
     pub protocol: Option<Vec<u8>>,
+    /// A ticket comes before our ChangeCipherSpec (RFC 5077, section 3.2)
+    pub session_ticket: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -133,6 +135,11 @@ impl ServerHello {
             buf.extend_from_slice(data);
             let kind = ExtensionType::ApplicationLayerProtocolNegotiation;
             ranges.push((kind, start, buf.len()));
+        }
+
+        if answer.session_ticket {
+            let start = buf.len();
+            ranges.push((ExtensionType::SessionTicket, start, start));
         }
 
         for (extension_type, value) in [

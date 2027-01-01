@@ -12,7 +12,7 @@ use dtls::crypto::{CryptoProvider, Digest, Dtls12CipherSuite};
 use dtls::crypto::{SignatureAlgorithm, SignatureScheme, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
 use dtls::{CryptoError, Dtls, DtlsCertificate, Error, MaxFragmentLength, NamedGroup};
-use dtls::{MemorySessionStore, PeerRejected, PeerVerifier, Session};
+use dtls::{MemorySessionStore, PeerRejected, PeerVerifier, Session, SessionTicketKey};
 use openssl::ssl::SslOptions;
 
 use CertificateType::{RawPublicKey, X509};
@@ -1316,31 +1316,40 @@ fn openssl_agrees_with_us_on_the_size_of_records() {
 }
 
 /// RFC 5246, section 7.3: each of the two goes on with the session of the other, and what it knows of the peer
-/// stays. A session of OpenSSL has a ticket unless that is off, and then only has an ID.
+/// stays. That is with an ID, and with a ticket (RFC 5077).
 #[test]
 fn openssl_goes_on_with_a_session_and_so_do_we() {
     let us = Identity::new();
     for active in [true, false] {
-        for kind in [Some(X509), Some(RawPublicKey), None] {
-            let what = format!("client {active}, {kind:?}");
+        let kinds = [Some(X509), Some(RawPublicKey), None];
+        for (kind, has_ticket) in kinds
+            .iter()
+            .flat_map(|kind| [(*kind, false), (*kind, true)])
+        {
+            let what = format!("client {active}, {kind:?}, ticket {has_ticket}");
+            let options = match has_ticket {
+                true => SslOptions::empty(),
+                false => SslOptions::NO_TICKET,
+            };
             let (peer, cert) = ossl_identity();
             let mut ossl = match kind {
                 Some(kind) => OsslDtlsImpl::new_configured(cert, OSSL_SUITE, |ctx| {
                     let number = if kind == X509 { 0 } else { 2 };
                     set_certificate_types(ctx, CertificateTypes::OfClient, &[number]);
                     set_certificate_types(ctx, CertificateTypes::OfServer, &[number]);
-                    ctx.set_options(SslOptions::NO_TICKET);
+                    ctx.set_options(options);
                     ctx.set_session_id_context(b"dtls-rs").expect("context");
                 }),
                 None => {
                     let list = "ECDHE-PSK-CHACHA20-POLY1305";
                     let (identity, key) = (b"device", b"0123456789abcdef");
-                    let options = SslOptions::NO_TICKET;
                     OsslDtlsImpl::new_psk_with_options(list, identity, key, options)
                 }
             }
             .expect("OpenSSL endpoint");
             let store = Arc::new(MemorySessionStore::new(1));
+            let provider = one_suite().build().unwrap().crypto_provider().clone();
+            let key = SessionTicketKey::new(&provider, Instant::now()).expect("a key");
             let connect = |ossl: &mut OsslDtlsImpl, session: Option<&Session>| {
                 let config = match (kind, active) {
                     (Some(_), _) => one_suite(),
@@ -1351,6 +1360,7 @@ fn openssl_goes_on_with_a_session_and_so_do_we() {
                 };
                 let config = match active {
                     true => config.keep_session(true),
+                    false if has_ticket => config.session_ticket_keys(std::slice::from_ref(&key)),
                     false => config.session_store(store.clone()),
                 };
                 let mut dtls_rs = match kind {
@@ -1381,7 +1391,8 @@ fn openssl_goes_on_with_a_session_and_so_do_we() {
             let first = connect(&mut ossl, None);
             assert!(!first.is_resumed() && !ossl.is_resumed(), "{what}");
             let session = first.session();
-            assert_eq!(session.is_some(), active, "{what}");
+            let has_id = session.as_ref().map(|session| !session.id().is_empty());
+            assert_eq!(has_id, active.then_some(!has_ticket), "{what}");
             let mut another = ossl.another().expect("OpenSSL endpoint");
             let second = connect(&mut another, session.as_ref());
             assert!(second.is_resumed() && another.is_resumed(), "{what}");
