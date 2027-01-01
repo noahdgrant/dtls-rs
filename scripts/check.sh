@@ -57,7 +57,7 @@ for features in default forged lwm2m qemu,all-crypto nrf52833,psk-only; do
 done
 cd ..
 
-# The fuzz targets, so that they go on building. .github/workflows/fuzz.yml runs them.
+# The fuzz targets, so that they go on building. fuzz/README.md says how to run them.
 run cargo fmt --manifest-path fuzz/Cargo.toml --check
 run cargo clippy --locked --manifest-path fuzz/Cargo.toml -- -D warnings
 
