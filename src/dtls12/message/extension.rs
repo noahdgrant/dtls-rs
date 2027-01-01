@@ -125,7 +125,7 @@ impl ExtensionType {
     }
 
     /// Supported extension types that this implementation handles.
-    pub const fn supported() -> &'static [ExtensionType; 16] {
+    pub const fn supported() -> &'static [ExtensionType; 17] {
         &[
             ExtensionType::SupportedGroups,
             ExtensionType::EcPointFormats,
@@ -141,6 +141,7 @@ impl ExtensionType {
             ExtensionType::MaxFragmentLength,
             ExtensionType::ApplicationLayerProtocolNegotiation,
             ExtensionType::CachedInfo,
+            ExtensionType::ClientCertificateUrl,
             ExtensionType::SignatureAlgorithmsCert,
             ExtensionType::SupportedVersions,
         ]

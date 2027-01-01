@@ -85,6 +85,7 @@ impl MessageType {
     pub const CertificateVerify: Self = Self(15);
     pub const ClientKeyExchange: Self = Self(16);
     pub const Finished: Self = Self(20);
+    pub const CertificateUrl: Self = Self(21);
 
     pub const fn from_u8(value: u8) -> Self {
         Self(value)
@@ -95,7 +96,7 @@ impl MessageType {
     }
 
     const fn is_unknown(&self) -> bool {
-        !matches!(*self, Self(0..=4 | 11..=16 | 20))
+        !matches!(*self, Self(0..=4 | 11..=16 | 20..=21))
     }
 
     pub fn parse(input: &[u8]) -> IResult<&[u8], MessageType> {
@@ -128,6 +129,7 @@ impl fmt::Debug for MessageType {
             MessageType::ClientKeyExchange => "ClientKeyExchange",
             MessageType::NewSessionTicket => "NewSessionTicket",
             MessageType::Finished => "Finished",
+            MessageType::CertificateUrl => "CertificateUrl",
             _ => unreachable!("known DTLS 1.2 handshake message type missing Debug label"),
         };
 
@@ -384,6 +386,7 @@ mod tests {
             MessageType::CertificateVerify,
             MessageType::ClientKeyExchange,
             MessageType::Finished,
+            MessageType::CertificateUrl,
         ] {
             assert_eq!(MessageType::from_u8(message_type.as_u8()), message_type);
             assert!(!message_type.is_unknown());

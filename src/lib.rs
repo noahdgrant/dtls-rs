@@ -107,6 +107,10 @@
 //! A client that knows the certificate or key of its server already can say so, and the server then sends only a hash
 //! of it ([RFC 7924]): `ConfigBuilder::cached_certificates`. A server does this by itself, in DTLS 1.2.
 //!
+//! A client of DTLS 1.2 can send a server the URL of its certificate in place of the certificate, if the server takes
+//! that (RFC 6066, section 5): `ConfigBuilder::client_certificate_url`. A server of dtls-rs does not, as it has no way
+//! to get anything from there.
+//!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
 //! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.
 //!
@@ -414,8 +418,10 @@ pub use config::{Config, ConfigBuilder, Psk, PskResolver};
 mod alert;
 mod alpn;
 mod cached_info;
+mod certificate_url;
 pub use alert::ReceivedAlert;
 pub use cached_info::CachedCertificate;
+pub use certificate_url::ClientCertificateUrl;
 
 mod chain;
 mod client_hello;

@@ -43,6 +43,8 @@ pub const ENCRYPTED_EXTENSIONS: u8 = 8;
 /// The extension of RFC 6066, section 3
 pub const SERVER_NAME: u16 = 0;
 pub const MAX_FRAGMENT_LENGTH: u16 = 1;
+/// The extension of RFC 6066, section 5
+pub const CLIENT_CERTIFICATE_URL: u16 = 2;
 pub const APPLICATION_LAYER_PROTOCOL_NEGOTIATION: u16 = 16;
 pub const CERTIFICATE: u8 = 11;
 pub const SERVER_KEY_EXCHANGE: u8 = 12;
@@ -51,6 +53,7 @@ pub const SERVER_HELLO_DONE: u8 = 14;
 pub const CERTIFICATE_VERIFY: u8 = 15;
 pub const CLIENT_KEY_EXCHANGE: u8 = 16;
 pub const FINISHED: u8 = 20;
+pub const CERTIFICATE_URL: u8 = 21;
 pub const KEY_UPDATE: u8 = 24;
 
 pub const DTLS_1_2: u16 = 0xfefd;
@@ -311,6 +314,9 @@ pub struct Peer {
     pub known: Option<Vec<u8>>,
     /// Whether a server of DTLS 1.2 sends only the fingerprint of its certificate to a client that knows it.
     pub sends_fingerprint: bool,
+    /// The certificate that a server of DTLS 1.2 gets from the URL of a client. It takes one if this is there (RFC
+    /// 6066, section 5).
+    pub fetched: Option<Vec<u8>>,
     pub alter: Alter,
 }
 
@@ -345,6 +351,7 @@ impl Peer {
             new_ticket: None,
             known: None,
             sends_fingerprint: false,
+            fetched: None,
             alter: Box::new(|_, _| {}),
         }
     }
@@ -540,11 +547,14 @@ fn digest_of(scheme: u16) -> MessageDigest {
     }
 }
 
-/// Whether a signature, with its algorithm and length in front, is that of a certificate.
+/// Whether a signature, with its algorithm and length in front, is that of a certificate or raw public key.
 fn is_signed(certificate: &[u8], content: &[u8], signature: &[u8]) -> bool {
     let digest = digest_of(u16::from_be_bytes([signature[0], signature[1]]));
-    let certificate = X509::from_der(certificate).expect("a certificate");
-    let key = certificate.public_key().expect("its key");
+    let key = match X509::from_der(certificate) {
+        Ok(certificate) => certificate.public_key(),
+        Err(_) => PKey::public_key_from_der(certificate),
+    };
+    let key = key.expect("its key");
     let mut verifier = Verifier::new(digest, &key).expect("verifier");
     verifier
         .verify_oneshot(&signature[4..], content)

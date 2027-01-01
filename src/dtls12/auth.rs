@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 
 use crate::buffer::Buf;
 use crate::cached_info;
+use crate::certificate_url::ClientCertificateUrl;
 use crate::chain::ChainAlgorithms;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
 use crate::credentials::{PeerRejected, PeerVerifier};
@@ -46,6 +47,8 @@ pub struct CertificateAuth {
     selected: Option<usize>,
     /// The type that the peer shows, once the two ends agreed.
     peer_type: Option<CertificateType>,
+    /// Whether the server takes a URL in place of our certificate
+    takes_url: bool,
     /// What only a client with certificates does. It is only reached from here, so that a program
     /// that never makes a `CertificateAuth` does not contain it.
     pub(super) client_states: CertificateStates,
@@ -135,20 +138,23 @@ impl CertificateAuth {
             shown: certificate.certificate,
             private_key,
         };
+        let identities = ArrayVec::from_iter([identity]);
         let accepted = CertificateTypes::from_iter([CertificateType::X509]);
         let chain_algorithms = config.chain_algorithms().clone();
         let mut client_hello_extensions = chain_extensions(&chain_algorithms, &accepted, config);
         client_hello_extensions.extend(cached_info(&accepted, config));
+        client_hello_extensions.extend(certificate_url(&identities, config));
         CertificateAuth {
             client_hello_extensions,
             server_name: None,
             chain_algorithms,
-            identities: ArrayVec::from_iter([identity]),
+            identities,
             accepted,
             verifier: None,
             takes_psk: false,
             selected: None,
             peer_type: None,
+            takes_url: false,
             client_states: certificate_states,
         }
     }
@@ -195,6 +201,7 @@ impl CertificateAuth {
         };
         client_hello_extensions.extend(chain_extensions(&chain_algorithms, &accepted, config));
         client_hello_extensions.extend(cached_info(&accepted, config));
+        client_hello_extensions.extend(certificate_url(&identities, config));
         if let Some(name) = &credentials.server_name {
             if !is_host_name(name) {
                 return Err(ConfigError::InvalidServerName.into());
@@ -211,6 +218,7 @@ impl CertificateAuth {
             takes_psk: true,
             selected: None,
             peer_type: None,
+            takes_url: false,
             client_states: certificate_states,
         })
     }
@@ -295,6 +303,17 @@ impl CertificateAuth {
     /// Whether the certificate is what the two ends agreed on for us.
     pub fn shows_certificate(&self) -> bool {
         self.selected.is_some() && self.selected == self.identity(CertificateType::X509)
+    }
+
+    /// For a client: whether the server has answered that it takes a URL in place of our certificate.
+    pub fn set_takes_url(&mut self, takes_url: bool) {
+        self.takes_url = takes_url;
+    }
+
+    /// What goes in place of our certificate, if that is what we show and the server takes a URL.
+    pub fn certificate_url<'a>(&self, config: &'a Config) -> Option<&'a ClientCertificateUrl> {
+        let url = config.client_certificate_url();
+        url.filter(|_| self.takes_url && self.shows_certificate())
     }
 
     /// For a server: choose the types, in the client's order. The answer has the types that
@@ -547,6 +566,14 @@ fn cached_info(accepted: &CertificateTypes, config: &Config) -> Option<ExtraExte
     Some((ExtensionType::CachedInfo, data))
 }
 
+/// The extension of RFC 6066, section 5, for a client that has a certificate and a URL for it. It is empty.
+fn certificate_url(identities: &[LoadedIdentity], config: &Config) -> Option<ExtraExtension> {
+    let is_x509 = |own: &LoadedIdentity| own.certificate_type == CertificateType::X509;
+    config.client_certificate_url()?;
+    let has_certificate = identities.iter().any(is_x509);
+    has_certificate.then(|| (ExtensionType::ClientCertificateUrl, Vec::new()))
+}
+
 /// The type a server chose, given what we offered it.
 fn server_choice(
     offered: &CertificateTypes,
@@ -617,6 +644,7 @@ mod tests {
             takes_psk: false,
             selected: None,
             peer_type: None,
+            takes_url: false,
             client_states: certificate_states,
             client_hello_extensions: Vec::new(),
             server_name: None,

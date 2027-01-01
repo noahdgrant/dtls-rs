@@ -157,6 +157,8 @@ pub struct Session {
     pub kept: (Vec<u8>, Vec<u8>),
     /// The NewSessionTicket of dtls-rs.
     pub new_ticket: Option<Vec<u8>>,
+    /// The CertificateURL of dtls-rs.
+    pub certificate_url: Option<Vec<u8>>,
     /// Whether they went on with the session of the peer.
     pub is_resumed: bool,
 }
@@ -202,6 +204,7 @@ impl Session {
             keys: None,
             kept: Default::default(),
             new_ticket: None,
+            certificate_url: None,
             is_resumed: false,
         }
     }
@@ -371,6 +374,10 @@ impl Session {
         if hello.extension(EC_POINT_FORMATS).is_some() && session.is_none() {
             usual.push((EC_POINT_FORMATS, with_len::<1>(&[0])));
         }
+        let asks_for_url = hello.extension(CLIENT_CERTIFICATE_URL) == Some(&[]);
+        if peer.fetched.is_some() && asks_for_url {
+            usual.push((CLIENT_CERTIFICATE_URL, vec![]));
+        }
         if peer.new_ticket.is_some() {
             usual.push((SESSION_TICKET, vec![]));
         }
@@ -421,9 +428,16 @@ impl Session {
                 CERTIFICATE => {
                     // It is empty if the client has none that fits.
                     let mut list = take_with_len::<3>(&mut &body[..]);
-                    if !list.is_empty() {
+                    if list.starts_with(&[0x30]) {
+                        // A raw public key is not in a list (RFC 7250, section 3).
+                        certificate = Some(list.to_vec());
+                    } else if !list.is_empty() {
                         certificate = Some(take_with_len::<3>(&mut list).to_vec());
                     }
+                }
+                CERTIFICATE_URL => {
+                    certificate = self.peer.fetched.clone();
+                    self.certificate_url = Some(body);
                 }
                 CLIENT_KEY_EXCHANGE => break body,
                 _ => panic!("message {kind} from a client"),

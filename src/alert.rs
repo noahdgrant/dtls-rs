@@ -15,6 +15,13 @@ pub struct ReceivedAlert {
 }
 
 impl ReceivedAlert {
+    /// The description `certificate_unobtainable`: the server did not get the certificate from the URL of the client
+    /// (RFC 6066, section 5). As a warning it ends nothing.
+    pub const CERTIFICATE_UNOBTAINABLE: u8 = 111;
+    /// The description `bad_certificate_hash_value`: what the server got from the URL of the client does not have the
+    /// hash that the client sent (RFC 6066, section 5). It is always fatal.
+    pub const BAD_CERTIFICATE_HASH_VALUE: u8 = 114;
+
     pub(crate) fn new(level: u8, description: u8, is_protected: bool) -> Self {
         ReceivedAlert {
             level,
