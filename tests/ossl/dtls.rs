@@ -365,6 +365,23 @@ pub fn set_certificate_types(ctx: &mut SslContextBuilder, whose: CertificateType
     assert_eq!(done, 1, "certificate types {types:?}");
 }
 
+/// Let a client ask for records with up to 512 bytes (RFC 6066, section 4).
+pub fn ask_for_512_bytes(ctx: &mut SslContextBuilder) {
+    use std::ffi::{c_int, c_void};
+
+    const TLSEXT_MAX_FRAGMENT_LENGTH_512: u8 = 1;
+
+    unsafe extern "C" {
+        fn SSL_CTX_set_tlsext_max_fragment_length(ctx: *mut c_void, mode: u8) -> c_int;
+    }
+
+    let context = ctx.as_ptr().cast();
+    // SAFETY: the context is valid for as long as its builder.
+    let done =
+        unsafe { SSL_CTX_set_tlsext_max_fragment_length(context, TLSEXT_MAX_FRAGMENT_LENGTH_512) };
+    assert_eq!(done, 1);
+}
+
 fn openssl_name(profile: &SrtpProfile) -> &'static str {
     match profile {
         SrtpProfile::AES128_CM_SHA1_80 => "SRTP_AES128_CM_SHA1_80",

@@ -34,7 +34,7 @@ mod stream;
 
 mod dtls;
 pub use self::dtls::{CertificateTypes, NO_ENCRYPT_THEN_MAC, OsslDtlsImpl};
-pub use self::dtls::{dtls_ssl_create, set_certificate_types};
+pub use self::dtls::{ask_for_512_bytes, dtls_ssl_create, set_certificate_types};
 use ::dtls::SrtpProfile;
 
 pub use io_buf::DatagramSend;

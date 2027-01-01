@@ -18,6 +18,38 @@ use crate::crypto::CryptoProvider;
 use crate::time_tricks::InstantExt;
 use crate::{CryptoError, SeededRng};
 
+/// A size that a client can ask for, as the most content that a record may have (RFC 6066, section 4).
+///
+/// See [`ConfigBuilder::max_fragment_length`](crate::ConfigBuilder::max_fragment_length).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MaxFragmentLength {
+    /// 2^9 bytes
+    Bytes512 = 1,
+    /// 2^10 bytes
+    Bytes1024 = 2,
+    /// 2^11 bytes
+    Bytes2048 = 3,
+    /// 2^12 bytes
+    Bytes4096 = 4,
+}
+
+impl MaxFragmentLength {
+    /// The size in bytes.
+    pub const fn bytes(self) -> usize {
+        256 << self as usize
+    }
+
+    pub(crate) const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub(crate) fn from_u8(value: u8) -> Option<Self> {
+        use MaxFragmentLength::{Bytes512, Bytes1024, Bytes2048, Bytes4096};
+        let all = [Bytes512, Bytes1024, Bytes2048, Bytes4096];
+        all.into_iter().find(|size| size.as_u8() == value)
+    }
+}
+
 pub type NamedGroupVec = ArrayVec<NamedGroup, { NamedGroup::supported().len() }>;
 
 // ============================================================================

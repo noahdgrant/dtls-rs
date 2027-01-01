@@ -14,7 +14,7 @@ use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
 use super::OfferedTypes;
-use super::extension::{ExtensionVec, has_renegotiation_info};
+use super::extension::{ExtensionVec, has_renegotiation_info, parse_max_fragment_length};
 use super::extensions::certificate_type::parse_offered;
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use super::extensions::server_name::serialize_host_name;
@@ -51,6 +51,7 @@ struct ParsedExtensions {
     signature_algorithms: Option<SignatureAndHashAlgorithmVec>,
     srtp_profiles: Option<SrtpProfileVec>,
     certificate_types: OfferedTypes,
+    max_fragment_length: Option<u8>,
     /// What supported_versions has in place of DTLS 1.2, if it leaves that out
     other_version: Option<ProtocolVersion>,
 }
@@ -173,6 +174,12 @@ impl ClientHello {
             let start_pos = buf.len();
             buf.extend_from_slice(&serialize_host_name(name));
             ranges.push((ExtensionType::ServerName, start_pos, buf.len()));
+        }
+
+        if let Some(size) = config.max_fragment_length() {
+            let start_pos = buf.len();
+            buf.push(size.as_u8());
+            ranges.push((ExtensionType::MaxFragmentLength, start_pos, buf.len()));
         }
 
         // Now create all extensions using ranges
@@ -326,6 +333,9 @@ impl ClientHello {
                     ExtensionType::ServerCertificateType => {
                         parsed.certificate_types.server = Some(parse_offered(data)?.1);
                     }
+                    ExtensionType::MaxFragmentLength => {
+                        parsed.max_fragment_length = Some(parse_max_fragment_length(data)?.1);
+                    }
                     // RFC 7366, section 2: it is empty. If it is not, going on without it would
                     // be the weaker choice for a suite with CBC.
                     ExtensionType::EncryptThenMac if cfg!(feature = "cbc") && !data.is_empty() => {
@@ -395,6 +405,11 @@ impl ClientHello {
 
     pub fn srtp_profiles(&self) -> Option<&SrtpProfileVec> {
         self.parsed_extensions.srtp_profiles.as_ref()
+    }
+
+    /// The value of max_fragment_length, which can be one that there is not (RFC 6066, section 4).
+    pub fn max_fragment_length(&self) -> Option<u8> {
+        self.parsed_extensions.max_fragment_length
     }
 
     /// The certificate types of RFC 7250 that the client offers.

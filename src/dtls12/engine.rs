@@ -23,7 +23,7 @@ use crate::records::{Datagram, HEADER_LEN, Next, Protection, Records, RecvEpoch,
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
-use crate::types::Sequence;
+use crate::types::{MaxFragmentLength, Sequence};
 use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
 
 /// Of RFC 5246, section 7.2.
@@ -1221,12 +1221,35 @@ impl Engine {
         !self.queue_tx.is_empty() || self.close_notify_pending()
     }
 
+    /// The two have agreed on a size for the records (RFC 6066, section 4).
+    pub fn agree_on(&mut self, size: MaxFragmentLength) {
+        self.records.agree_on(size);
+    }
+
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.records.agreed_size()
+    }
+
+    /// The most data of the application for a record. A client keeps to the size that it asks for from the start,
+    /// as it does not know yet whether the server agrees.
+    pub fn most_data(&self) -> usize {
+        let asked = self.config.max_fragment_length();
+        let asked = asked.filter(|_| self.is_client);
+        asked.map_or(self.records.most_content(), MaxFragmentLength::bytes)
+    }
+
     /// Send what the application gave us before the end of the handshake, in its order. What has no room
-    /// stays, which is the error [`Error::TransmitQueueFull`].
+    /// stays, which is the error [`Error::TransmitQueueFull`]. What is too large for the client, which a server
+    /// did not know before its hello, is left out.
     pub fn send_queued_data(&mut self, queued: &mut Vec<Buf>) -> Result<(), Error> {
         let mut count = 0;
         let mut result = Ok(());
         for data in queued.iter() {
+            if data.len() > self.most_data() {
+                warn!("Leaving out data that is too large for the records of this session");
+                count += 1;
+                continue;
+            }
             result = self.send_data(data);
             if result.is_err() {
                 break;

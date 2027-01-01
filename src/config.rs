@@ -11,7 +11,7 @@ use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite}
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
 use crate::sync::Arc;
-use crate::types::{Dtls13CipherSuite, NamedGroup};
+use crate::types::{Dtls13CipherSuite, MaxFragmentLength, NamedGroup};
 use crate::{ConfigError, Error, SecurityError, SrtpProfile};
 
 const MAX_TIMING_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
@@ -139,6 +139,7 @@ pub struct Config {
     srtp_profiles: Vec<SrtpProfile>,
     psk: Option<Psk>,
     server_name: Option<String>,
+    max_fragment_length: Option<MaxFragmentLength>,
     chain_algorithms: ChainAlgorithms,
     sends_chain_not_listed: bool,
 }
@@ -170,6 +171,7 @@ impl Config {
             srtp_profiles: Vec::new(),
             psk: None,
             server_name: None,
+            max_fragment_length: None,
             chain_algorithms: Ok(ChainAlgorithms::default()),
             sends_chain_not_listed: false,
         }
@@ -337,6 +339,13 @@ impl Config {
         self.server_name.as_deref()
     }
 
+    /// The size of records that a client asks for, if it does.
+    ///
+    /// See [`ConfigBuilder::max_fragment_length`].
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.max_fragment_length
+    }
+
     /// The signature algorithms that the application can check in the chain of the peer, if it has listed them.
     ///
     /// See [`ConfigBuilder::with_chain_signature_algorithms`].
@@ -499,6 +508,7 @@ pub struct ConfigBuilder {
     srtp_profiles: Vec<SrtpProfile>,
     psk: Option<Psk>,
     server_name: Option<String>,
+    max_fragment_length: Option<MaxFragmentLength>,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
     sends_chain_not_listed: bool,
 }
@@ -998,6 +1008,24 @@ impl ConfigBuilder {
         self
     }
 
+    /// The most content that a record may have in either direction, which a client asks the server for at the
+    /// start of the handshake (RFC 6066, section 4).
+    ///
+    /// It is for a client that has little memory for what it receives. If the server agrees, each of the two
+    /// sends longer handshake messages in more records, and drops a record with more content. A server
+    /// does not have to agree: [`Dtls::max_fragment_length`](crate::Dtls::max_fragment_length) says whether it
+    /// has. Either way, this client takes no more than that from the application for a record.
+    ///
+    /// The size is that before protection, so what goes over the network is larger, and a datagram can have
+    /// several records. [`mtu`](Self::mtu) is for the size of the datagrams that we send.
+    ///
+    /// A server ignores this setting. In DTLS 1.2 it agrees to what its client asks for. In DTLS 1.3 it
+    /// does not answer.
+    pub fn max_fragment_length(mut self, size: MaxFragmentLength) -> Self {
+        self.max_fragment_length = Some(size);
+        self
+    }
+
     /// The signature algorithms that the application can check in the certificates of the peer, the preferred
     /// one first (RFC 8446, section 4.2.3).
     ///
@@ -1259,6 +1287,7 @@ impl ConfigBuilder {
             srtp_profiles: self.srtp_profiles,
             psk: self.psk,
             server_name: self.server_name,
+            max_fragment_length: self.max_fragment_length,
             chain_algorithms,
             sends_chain_not_listed: self.sends_chain_not_listed,
         })
@@ -1343,6 +1372,7 @@ impl fmt::Debug for Config {
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
+            .field("max_fragment_length", &self.max_fragment_length)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()
@@ -1383,6 +1413,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("srtp_profiles", &self.srtp_profiles)
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
+            .field("max_fragment_length", &self.max_fragment_length)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()

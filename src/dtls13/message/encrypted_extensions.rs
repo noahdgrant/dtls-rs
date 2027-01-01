@@ -3,10 +3,11 @@ use super::{Extension, ExtensionType, SrtpProfileId, UseSrtpExtension};
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
 use nom::Err;
-use nom::IResult;
 use nom::bytes::complete::take;
+use nom::combinator::all_consuming;
 use nom::error::{Error, ErrorKind};
-use nom::number::complete::be_u16;
+use nom::number::complete::{be_u8, be_u16};
+use nom::{IResult, Parser};
 
 /// EncryptedExtensions message (RFC 8446 Section 4.3.1).
 #[derive(Debug, PartialEq, Eq)]
@@ -14,6 +15,7 @@ pub struct EncryptedExtensions {
     pub extensions: ArrayVec<Extension, 5>,
     // Receive-side values; outbound serialization uses the raw extensions above.
     srtp_profile: Option<Option<SrtpProfileId>>,
+    max_fragment_length: Option<u8>,
     misplaced: Option<ExtensionType>,
 }
 
@@ -21,6 +23,7 @@ impl EncryptedExtensions {
     pub fn parse(input: &[u8], base_offset: usize) -> IResult<&[u8], EncryptedExtensions> {
         let original_input = input;
         let mut srtp_profile = None;
+        let mut max_fragment_length = None;
         let mut misplaced = None;
         let (input, extensions_len) = be_u16(input)?;
         let (input, extensions_data) = take(extensions_len)(input)?;
@@ -39,7 +42,10 @@ impl EncryptedExtensions {
 
             if !matches!(
                 ext.extension_type,
-                ExtensionType::SupportedGroups | ExtensionType::UseSrtp | ExtensionType::ServerName
+                ExtensionType::SupportedGroups
+                    | ExtensionType::UseSrtp
+                    | ExtensionType::ServerName
+                    | ExtensionType::MaxFragmentLength
             ) {
                 misplaced.get_or_insert(ext.extension_type);
             }
@@ -56,6 +62,12 @@ impl EncryptedExtensions {
                     let (_, listed) = UseSrtpExtension::parse(data)?;
                     let is_one = data.starts_with(&[0, 2]);
                     srtp_profile = Some(listed.profiles.first().copied().filter(|_| is_one));
+                }
+                // RFC 6066, section 4: it has one byte.
+                if ext.extension_type == ExtensionType::MaxFragmentLength {
+                    let range = &ext.extension_data_range;
+                    let data = &original_input[range.start - base_offset..range.end - base_offset];
+                    max_fragment_length = Some(all_consuming(be_u8).parse(data)?.1);
                 }
                 // RFC 6066, section 3: it says that the server has used the name, and no more.
                 if ext.extension_type == ExtensionType::ServerName
@@ -75,6 +87,7 @@ impl EncryptedExtensions {
             EncryptedExtensions {
                 extensions,
                 srtp_profile,
+                max_fragment_length,
                 misplaced,
             },
         ))
@@ -85,6 +98,7 @@ impl EncryptedExtensions {
         Self {
             extensions,
             srtp_profile: None,
+            max_fragment_length: None,
             misplaced: None,
         }
     }
@@ -93,6 +107,11 @@ impl EncryptedExtensions {
     /// profile, or has one that we do not know (RFC 5764, section 4.1.1).
     pub fn srtp_profile(&self) -> Option<Option<SrtpProfileId>> {
         self.srtp_profile
+    }
+
+    /// The value of max_fragment_length, which can be another than the client sent (RFC 6066, section 4).
+    pub fn max_fragment_length(&self) -> Option<u8> {
+        self.max_fragment_length
     }
 
     /// Whether the server says that it has used the name that the client gave it.
@@ -179,6 +198,7 @@ mod tests {
                 ExtensionType::UseSrtp => &[0, 2, 0, 1, 0],
                 ExtensionType::Cookie => &[0, 1, 7],
                 ExtensionType::ServerName => &[],
+                ExtensionType::MaxFragmentLength => &[1],
                 _ => unreachable!(),
             };
             extensions.extend_from_slice(&extension_type.as_u16().to_be_bytes());

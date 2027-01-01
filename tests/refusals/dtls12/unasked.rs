@@ -44,6 +44,7 @@ fn assert_unasked(mut session: Session, extension: u16) {
 fn a_client_refuses_an_extension_that_it_did_not_ask_for() {
     for (extension, data) in [
         (SERVER_NAME, &[][..]),
+        (MAX_FRAGMENT_LENGTH, &[1]),
         (APPLICATION_LAYER_PROTOCOL_NEGOTIATION, &[0, 2, 1, b'x']),
         (SERVER_CERTIFICATE_TYPE, &[0]),
         (SESSION_TICKET, &[]),

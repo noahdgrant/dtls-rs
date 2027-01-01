@@ -306,6 +306,7 @@ mod test {
                 ExtensionType::UseSrtp => &[0, 2, 0, 1, 0],
                 ExtensionType::Cookie => &[0, 1, 7],
                 ExtensionType::ServerName => &[],
+                ExtensionType::MaxFragmentLength => &[1],
                 _ => unreachable!(),
             };
             extensions.extend_from_slice(&extension_type.as_u16().to_be_bytes());

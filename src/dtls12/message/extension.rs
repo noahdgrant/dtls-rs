@@ -2,7 +2,9 @@ use crate::buffer::Buf;
 use crate::{Error, SecurityError};
 use arrayvec::ArrayVec;
 use core::{fmt, ops::Range};
-use nom::{IResult, bytes::complete::take, number::complete::be_u16};
+use nom::combinator::all_consuming;
+use nom::number::complete::{be_u8, be_u16};
+use nom::{IResult, Parser, bytes::complete::take};
 
 pub type ExtensionVec = ArrayVec<Extension, { ExtensionType::supported().len() }>;
 
@@ -123,7 +125,7 @@ impl ExtensionType {
     }
 
     /// Supported extension types that this implementation handles.
-    pub const fn supported() -> &'static [ExtensionType; 13] {
+    pub const fn supported() -> &'static [ExtensionType; 14] {
         &[
             ExtensionType::SupportedGroups,
             ExtensionType::EcPointFormats,
@@ -136,6 +138,7 @@ impl ExtensionType {
             ExtensionType::ClientCertificateType,
             ExtensionType::ServerCertificateType,
             ExtensionType::ServerName,
+            ExtensionType::MaxFragmentLength,
             ExtensionType::SignatureAlgorithmsCert,
             ExtensionType::SupportedVersions,
         ]
@@ -194,6 +197,11 @@ impl fmt::Debug for ExtensionType {
 
         f.write_str(name)
     }
+}
+
+/// The one byte of a max_fragment_length (RFC 6066, section 4), which can have any value.
+pub fn parse_max_fragment_length(data: &[u8]) -> IResult<&[u8], u8> {
+    all_consuming(be_u8).parse(data)
 }
 
 /// Whether a hello has `renegotiation_info`. `body` is what the hello was read from.

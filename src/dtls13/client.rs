@@ -60,7 +60,7 @@ use crate::dtls13::message::SupportedVersionsClientHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::failure::ILLEGAL_PARAMETER;
 use crate::own_chain::{self, Rule};
-use crate::records::MAX_CONTENT;
+use crate::types::MaxFragmentLength;
 use crate::{Error, InternalError, KeyingMaterial, Output, SecurityError};
 
 /// DTLS 1.3 client
@@ -325,13 +325,18 @@ impl Client {
         }
     }
 
+    /// The size of records that the two have agreed on (RFC 6066, section 4).
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.engine.max_fragment_length()
+    }
+
     /// Send application data when the client is connected.
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if self.state == State::Closed || self.state == State::HalfClosedLocal {
             return Err(Error::ConnectionClosed);
         }
 
-        if data.len() > MAX_CONTENT {
+        if data.len() > self.engine.most_data() {
             return Err(Error::RecordTooLarge);
         }
 
@@ -780,6 +785,23 @@ impl State {
         if ee.has_server_name() && client.engine.config().server_name().is_none() {
             let error = SecurityError::UnaskedExtension(ExtensionType::ServerName.as_u16());
             return Err(Error::SecurityError(error).into());
+        }
+        // RFC 6066, section 4: the server repeats the value, or leaves the extension out.
+        if let Some(value) = ee.max_fragment_length() {
+            let error = match client.engine.config().max_fragment_length() {
+                Some(size) if size.as_u8() == value => {
+                    client.engine.agree_on(size);
+                    None
+                }
+                Some(_) => Some(SecurityError::WrongMaxFragmentLength(value)),
+                None => {
+                    let kind = ExtensionType::MaxFragmentLength.as_u16();
+                    Some(SecurityError::UnaskedExtension(kind))
+                }
+            };
+            if let Some(error) = error {
+                return Err(Error::SecurityError(error).into());
+            }
         }
         let selected = ee.srtp_profile();
         let config = client.engine.config();
@@ -1257,7 +1279,7 @@ fn handshake_create_client_hello(
     compression_methods.push(CompressionMethod::Null);
 
     // Build extensions
-    let mut extensions: ArrayVec<Extension, 8> = ArrayVec::new();
+    let mut extensions: ArrayVec<Extension, 9> = ArrayVec::new();
     let mut ext_buf = Buf::new();
 
     // 1. supported_versions extension (DTLS 1.3)
@@ -1332,7 +1354,17 @@ fn handshake_create_client_hello(
         });
     }
 
-    // 7. signature_algorithms_cert extension
+    // 7. max_fragment_length extension (RFC 6066, section 4)
+    if let Some(size) = engine.config().max_fragment_length() {
+        let start = ext_buf.len();
+        ext_buf.push(size.as_u8());
+        extensions.push(Extension {
+            extension_type: ExtensionType::MaxFragmentLength,
+            extension_data_range: start..ext_buf.len(),
+        });
+    }
+
+    // 8. signature_algorithms_cert extension
     if let Some(listed) = chain.signature_algorithms_cert(&ours) {
         let start = ext_buf.len();
         ext_buf.extend_from_slice(&listed);
@@ -1342,7 +1374,7 @@ fn handshake_create_client_hello(
         });
     }
 
-    // 8. cookie extension (echo from HRR if present)
+    // 9. cookie extension (echo from HRR if present)
     if let Some(cookie_range) = cookie_range {
         let cookie_start = ext_buf.len();
         // Cookie data already includes the u16 length prefix from the HRR

@@ -5,6 +5,7 @@ mod common;
 mod cross_matrix;
 #[cfg(feature = "rcgen")]
 mod first_hello;
+mod fragment_length;
 #[cfg(feature = "rcgen")]
 mod handshake;
 mod send;

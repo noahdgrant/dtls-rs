@@ -33,7 +33,7 @@ use crate::records::{
 use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
-use crate::types::{HashAlgorithm, Random, SignatureAlgorithm, SignatureScheme};
+use crate::types::{HashAlgorithm, MaxFragmentLength, Random, SignatureAlgorithm, SignatureScheme};
 use crate::{
     Config, CryptoError, DtlsCertificate, Error, InvalidStateError, Output, SecurityError,
     SeededRng, TimeoutError, UnexpectedMessageError,
@@ -1378,6 +1378,23 @@ impl Engine {
     /// Whether both ends have closed, and nothing of ours goes again.
     pub fn is_over(&self) -> bool {
         self.has_closed && self.close_notify_received() && !self.timers.has_flight()
+    }
+
+    /// The two have agreed on a size for the records (RFC 6066, section 4).
+    pub fn agree_on(&mut self, size: MaxFragmentLength) {
+        self.records.agree_on(size);
+    }
+
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.records.agreed_size()
+    }
+
+    /// The most data of the application for a record. A client keeps to the size that it asks for from the start,
+    /// as it does not know yet whether the server agrees.
+    pub fn most_data(&self) -> usize {
+        let asked = self.config.max_fragment_length();
+        let asked = asked.filter(|_| self.is_client);
+        asked.map_or(self.records.most_content(), MaxFragmentLength::bytes)
     }
 
     /// Send what the application gave us before the end of the handshake, in its order. What has no room
