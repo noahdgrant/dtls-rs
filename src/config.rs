@@ -1095,21 +1095,21 @@ impl ConfigBuilder {
     }
 
     /// The certificates and raw public keys that a client can expect of its server, so that the server need not send
-    /// what the client has (`cached_info`, RFC 7924). They are public, and can come from flash or with the address
-    /// of the server.
+    /// what the client has (`cached_info`, RFC 7924). They are public, and can come from flash. They have to come
+    /// from a source that is trusted: one that only says where the server is, such as the DNS, is not enough.
     ///
     /// The client sends a hash of each. A server that shows one of them answers with its hash alone, which saves the
     /// bytes of its whole chain. The client then does with its own copy all that it does with one that has just come:
     /// the [`PeerVerifier`](crate::PeerVerifier) decides on it, the server has to prove that it has the private key,
-    /// and the events are the same. A server that shows something else, or does not have the extension, sends that in
-    /// full.
+    /// and the events are the same. So an entry here never stands for the decision to trust the server. A server that
+    /// shows something else, or does not have the extension, sends that in full.
     ///
     /// So compare what the events of the handshake have with what is here:
     /// [`Output::Intermediate`](crate::Output::Intermediate) and [`Output::PeerCert`](crate::Output::PeerCert), or
     /// [`Output::PeerRawPublicKey`](crate::Output::PeerRawPublicKey). If anything in it is another, the server has
-    /// changed it: once [`Output::Connected`](crate::Output::Connected) has come, put the new one in
-    /// place of the old. Only store what came from a handshake that ended so, or from who set the device up
-    /// (section 7).
+    /// changed it. Put the new one in place of the old once [`Output::Connected`](crate::Output::Connected) has
+    /// come and the application has accepted it: without a verifier the handshake ends well with any certificate. Only
+    /// store what came from a handshake that ended so, or from who set the device up (section 7).
     ///
     /// Anybody on the way can see the hashes, and so which of the servers that it knows the client has been to. Give a
     /// client only those of the server that it connects to.
@@ -1120,7 +1120,8 @@ impl ConfigBuilder {
     /// them, and the server then sends all that it has.
     ///
     /// Only a client of DTLS 1.2 has this, and not one of both versions, as of [`Dtls::new_auto`](crate::Dtls::new_auto).
-    /// A server of DTLS 1.2 ignores this setting, and always answers a client that has the extension.
+    /// A server of DTLS 1.2 ignores this setting. It answers a client if it shows its certificate or raw public key and
+    /// one of the hashes is that of its message. Otherwise it sends all of it.
     pub fn cached_certificates(mut self, cached: &[CachedCertificate]) -> Self {
         self.cached_certificates = cached.to_vec();
         self

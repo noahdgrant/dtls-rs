@@ -873,7 +873,10 @@ impl AwaitHello {
         let is_cached = cached.map(cached_info::check_answer).transpose()?.is_some();
 
         let mtu = client.engine.config().mtu();
-        let ticket_room = with_ticket.map(|_| ticket::room(mtu, self.hello_len));
+        // The next hello leaves out what we know if the ticket has no room beside it.
+        let auth = client.engine.crypto_context().certificate_auth();
+        let known_len = auth.map_or(0, CertificateAuth::cached_info_len);
+        let ticket_room = with_ticket.map(|_| ticket::room(mtu, self.hello_len - known_len));
 
         // RFC 6066, section 4: the server repeats the value, or leaves the extension out.
         if let Some(value) = server_hello.max_fragment_length() {

@@ -156,6 +156,41 @@ fn a_client_leaves_out_what_its_hello_has_no_room_for() {
     assert!(connection.is_resumed());
 }
 
+/// The next hello can leave out what the client knows, so a ticket can be as long as without it.
+#[test]
+fn a_ticket_has_the_room_of_what_the_client_knows() {
+    let first = |mtu: usize, known: &[CachedCertificate], pair: &mut Pair| {
+        let known = known.to_vec();
+        pair.client
+            .change(move |c| c.cached_certificates(&known).mtu(mtu));
+        pair.server.change(move |c| c.mtu(mtu));
+        let connection = pair.connect(None);
+        assert!(connection.is_connected());
+        connection.client.dtls.session()
+    };
+    let mut pair = Pair::with_tickets(Kind::Verified);
+    // The least that gives a session to a client that knows nothing
+    let (mut without, mut with) = (200, 1150);
+    while with - without > 1 {
+        let mtu = (without + with) / 2;
+        match first(mtu, &[], &mut pair) {
+            Some(_) => with = mtu,
+            None => without = mtu,
+        }
+    }
+    let known = [0, 1, 2, 3].map(|i| x509(&[i]));
+    let session = first(with, &known, &mut pair).expect("a session");
+    // The first hello has all of it, and the next one only the ticket.
+    let hello = |session| {
+        let hello = pair.begin(session, Default::default()).client.take();
+        assert_eq!(hello.len(), 1);
+        let hello = &hello[0][RECORD_HEADER + MESSAGE_HEADER..];
+        Hello::parse(hello, true).extension(CACHED_INFO).is_some()
+    };
+    assert!(hello(None) && !hello(Some(&session)));
+    assert!(pair.connect(Some(&session)).is_resumed());
+}
+
 /// A client of both versions has no such extension, and neither has one with only a pre-shared key.
 #[test]
 fn another_client_does_not_send_it() {
@@ -222,6 +257,41 @@ fn a_client_checks_the_signature_with_what_it_knows() {
     }
 }
 
+/// RFC 7924, section 5: of several that it knows, the hash says which one the server has to have the key of.
+#[test]
+fn a_client_checks_the_signature_with_the_certificate_of_the_hash() {
+    for suite in suites_with_certificate() {
+        let peer = short_server(suite);
+        let other = Identity::new().certificate;
+        let known = [x509(&peer.identity.certificate), x509(&other)];
+        let hash = fingerprint(&with_len::<3>(&with_len::<3>(&other)));
+        let change = move |body: &mut Vec<u8>| *body = with_len::<1>(&hash);
+        let peer = peer.alter(Part::Message(CERTIFICATE), change);
+        let client = with_certificate(knowing(&known), true);
+        let mut session = Session::accept(peer, client);
+        assert_refused(&session);
+        assert_eq!(session.alerts(), [(0, vec![2, DECRYPT_ERROR])]);
+        assert_eq!(session.subject.shown, []);
+    }
+}
+
+/// RFC 5246, section 7.4.1.4: there is no extension twice.
+#[test]
+fn a_client_refuses_two_answers() {
+    let peer = short_server(ECDHE_ECDSA_AES128_GCM_SHA256);
+    let known = known_by(&peer);
+    let peer = answering(answering(peer, &[0, 1, CERT]), &[0, 1, CERT]);
+    let client = with_certificate(knowing(&known), true);
+    let session = Session::accept(peer, client);
+    assert!(!session.subject.connected);
+    assert_eq!(session.subject.shown, []);
+}
+
+/// What a client knows that knows the certificate of this server
+fn known_by(peer: &Peer) -> [CachedCertificate; 1] {
+    [x509(&peer.identity.certificate)]
+}
+
 /// RFC 7924, section 4, and RFC 5246, section 7.4.1.4.
 #[test]
 fn a_client_refuses_an_answer_about_something_else() {
@@ -232,6 +302,14 @@ fn a_client_refuses_an_answer_about_something_else() {
         let error = UnaskedExtension(CACHED_INFO);
         assert_refused_with(&mut session, error, 110);
     }
+    // It knows the certificate, and had no room to say so.
+    let known = known_by(&peer());
+    let len = |config| with_certificate(config, true).take().concat().len();
+    let mtu = len(config()) + 64;
+    assert_eq!(len(knowing(&known).mtu(mtu)), len(config()));
+    let client = with_certificate(knowing(&known).mtu(mtu), true);
+    let mut session = Session::accept(answering(peer(), &[0, 1, CERT]), client);
+    assert_refused_with(&mut session, UnaskedExtension(CACHED_INFO), 110);
     for (data, error, alert) in [
         (&[0, 1, CERT_REQ][..], WrongCachedInfo, ILLEGAL_PARAMETER),
         (&[0, 1, 0], WrongCachedInfo, ILLEGAL_PARAMETER),
@@ -482,22 +560,30 @@ fn a_server_does_not_answer_where_there_is_no_certificate() {
     let now = Instant::now();
     let config = config().session_store(Arc::new(MemorySessionStore::new(4)));
     let config = Arc::new(config.require_client_certificate(false).build().unwrap());
-    let connect = |session| {
-        let peer = Peer {
+    let connect = |session, hash: Option<Vec<u8>>| {
+        let mut peer = Peer {
             known: Some(identity.certificate.clone()),
             session,
             ..honest()
         };
+        if let Some(hash) = hash {
+            peer.known = None;
+            let data = cached_info(&[(CERT, &hash)]);
+            peer.more_extensions.push((CACHED_INFO, data));
+        }
         let server = Dtls::new_12(config.clone(), certificate.clone(), now);
         let mut session = Session::connect(peer, Subject::new(server, false, now));
         assert_connected(&mut session);
         session
     };
-    let first = connect(None);
+    let first = connect(None, None);
     assert!(first.extension_of_hello(CACHED_INFO).is_some());
-    let again = connect(Some(first.kept));
-    assert!(again.is_resumed);
-    assert_eq!(again.extension_of_hello(CACHED_INFO), None);
+    // Nor is it about a message with no certificate in it.
+    for hash in [None, Some(fingerprint(&[0, 0, 0]).to_vec())] {
+        let again = connect(Some(first.kept.clone()), hash);
+        assert!(again.is_resumed);
+        assert_eq!(again.extension_of_hello(CACHED_INFO), None);
+    }
 }
 
 const SHOWN: [Kind; 3] = [Kind::Certificate, Kind::Verified, Kind::RawPublicKey];

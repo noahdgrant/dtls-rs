@@ -812,6 +812,7 @@ impl AwaitHello {
             .iter()
             .find(|ext| ext.extension_type == ExtensionType::CachedInfo)
             .map(|ext| ext.extension_data(&server.defragment_buffer));
+        let known_len = fingerprints.map_or(0, |data| 4 + data.len());
         let cached = match fingerprints {
             Some(data) => {
                 let crypto = server.engine.crypto_context();
@@ -846,7 +847,11 @@ impl AwaitHello {
         let ticket = ticket.filter(|_| of_session.is_none() && can_go_on && has_key());
         let ticket_room = ticket.map(|ticket| {
             let others = ch.session_id.len() + ch.cookie.len() + ticket.len();
-            ticket::room(server.engine.config().mtu(), hello_bytes - others)
+            // The next hello can do without what the client knows.
+            ticket::room(
+                server.engine.config().mtu(),
+                hello_bytes - others - known_len,
+            )
         });
 
         // A session that is not in the store has no name. One that is has a name that nobody can guess, and that

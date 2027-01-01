@@ -152,6 +152,11 @@ impl Subject {
         std::mem::take(&mut self.packets)
     }
 
+    /// Whether there is something to take.
+    pub fn has_sent(&self) -> bool {
+        !self.packets.is_empty()
+    }
+
     pub fn send(&mut self, data: &[u8]) {
         self.dtls.send_application_data(data).expect("send data");
         self.poll();

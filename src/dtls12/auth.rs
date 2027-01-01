@@ -238,6 +238,13 @@ impl CertificateAuth {
         &self.client_hello_extensions
     }
 
+    /// How many bytes that takes in its hello
+    pub fn cached_info_len(&self) -> usize {
+        let mut extensions = self.client_hello_extensions.iter();
+        let cached = extensions.find(|(kind, _)| *kind == ExtensionType::CachedInfo);
+        cached.map_or(0, |(_, data)| 4 + data.len())
+    }
+
     /// Say nothing of what a client knows of its server (RFC 7924). Gives whether it has said anything.
     pub fn leave_out_cached_info(&mut self) -> bool {
         let extensions = &mut self.client_hello_extensions;

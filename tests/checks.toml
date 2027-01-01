@@ -2179,6 +2179,28 @@ code = 'auth.is_some_and(CertificateAuth::leave_out_cached_info)'
 broken = '{ self.offer = None; auth.is_some_and(CertificateAuth::leave_out_cached_info) }'
 
 [[check]]
+name = "12-cached-room/ticket"
+what = "A ticket that comes has the room of what the client knows"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::cached_info::a_ticket_has_the_room_of_what_the_client_knows"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.hello_len - known_len'
+broken = 'self.hello_len'
+
+[[check]]
+name = "12-cached-room/new-ticket"
+what = "A server sends a ticket that has the room of what the client knows"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::cached_info::a_ticket_has_the_room_of_what_the_client_knows"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'hello_bytes - others - known_len'
+broken = 'hello_bytes - others'
+
+[[check]]
 name = "12-cached-place"
 what = "A client takes no answer with a pre-shared key"
 rfc = "RFC 7924, section 4.1"
@@ -2287,6 +2309,17 @@ tests = ["refusals::dtls12::cached_info::a_server_does_not_answer_where_there_is
 file = "src/dtls12/server.rs"
 code = '!cs.is_psk() && resumed.is_none()'
 broken = 'resumed.is_none()'
+
+[[check]]
+name = "12-cached-known/resumed"
+what = "A server does not answer with an old session"
+rfc = "RFC 7924, section 4.1"
+tests = ["refusals::dtls12::cached_info::a_server_does_not_answer_where_there_is_no_certificate"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!cs.is_psk() && resumed.is_none()'
+broken = '!cs.is_psk()'
 
 [[check]]
 name = "12-cached-list"
