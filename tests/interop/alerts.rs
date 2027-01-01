@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use dtls::crypto::{CryptoProvider, HashAlgorithm, HmacProvider};
 use dtls::CryptoError;
+use dtls::crypto::{CryptoProvider, HashAlgorithm, HmacProvider};
 
 use super::dtls_rs_endpoint::{DtlsRs, builder};
 use super::scenarios::{STALLED, TRIES};
