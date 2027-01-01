@@ -28,6 +28,7 @@ use subtle::ConstantTimeEq;
 
 use crate::Instant;
 use crate::alert::ReceivedAlert;
+use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
@@ -79,6 +80,9 @@ pub struct Client {
 
     /// Storage for extension data
     extension_data: Buf,
+
+    /// Which of our protocols the two speak (RFC 7301).
+    protocol: Option<usize>,
 
     /// The negotiated SRTP profile (if any)
     negotiated_srtp_profile: Option<SrtpProfile>,
@@ -148,6 +152,7 @@ impl Client {
             random: None,
             hybrid: None,
             extension_data,
+            protocol: None,
             negotiated_srtp_profile: None,
             server_certificates: Vec::with_capacity(3),
             defragment_buffer,
@@ -200,6 +205,7 @@ impl Client {
             random: Some(hybrid.random),
             hybrid: Some(hybrid),
             extension_data,
+            protocol: None,
             negotiated_srtp_profile: None,
             server_certificates: Vec::with_capacity(3),
             defragment_buffer,
@@ -328,6 +334,12 @@ impl Client {
     /// The size of records that the two have agreed on (RFC 6066, section 4).
     pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
         self.engine.max_fragment_length()
+    }
+
+    /// The protocol that the two have agreed on (RFC 7301).
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        let chosen = self.protocol?;
+        Some(&self.engine.config().alpn_protocols()[chosen])
     }
 
     /// Send application data when the client is connected.
@@ -613,6 +625,12 @@ impl State {
             return Err(Error::SecurityError(SecurityError::ServerHelloSessionIdNotEchoed).into());
         }
         if let Some(kind) = server_hello.misplaced() {
+            // RFC 8446, section 4.2: the one alert is for what we have asked for, and the other for what we have not.
+            let is_alpn = kind == ExtensionType::ApplicationLayerProtocolNegotiation;
+            if is_alpn && client.engine.config().alpn_protocols().is_empty() {
+                let error = SecurityError::UnaskedExtension(kind.as_u16());
+                return Err(Error::SecurityError(error).into());
+            }
             return Err(Error::SecurityError(kind.refuse()).into());
         }
 
@@ -802,6 +820,18 @@ impl State {
             if let Some(error) = error {
                 return Err(Error::SecurityError(error).into());
             }
+        }
+        // RFC 7301, section 3.1, and RFC 9325, section 3.8
+        let kind = ExtensionType::ApplicationLayerProtocolNegotiation;
+        let mut chosen = ee.extensions.iter();
+        if let Some(chosen) = chosen.find(|ext| ext.extension_type == kind) {
+            let protocols = client.engine.config().alpn_protocols();
+            let data = chosen.extension_data(&client.defragment_buffer);
+            let chosen = match protocols.is_empty() {
+                true => Err(SecurityError::UnaskedExtension(kind.as_u16())),
+                false => alpn::chosen(protocols, data),
+            };
+            client.protocol = Some(chosen.map_err(Error::SecurityError)?);
         }
         let selected = ee.srtp_profile();
         let config = client.engine.config();
@@ -1279,7 +1309,7 @@ fn handshake_create_client_hello(
     compression_methods.push(CompressionMethod::Null);
 
     // Build extensions
-    let mut extensions: ArrayVec<Extension, 9> = ArrayVec::new();
+    let mut extensions: ArrayVec<Extension, 10> = ArrayVec::new();
     let mut ext_buf = Buf::new();
 
     // 1. supported_versions extension (DTLS 1.3)
@@ -1364,7 +1394,18 @@ fn handshake_create_client_hello(
         });
     }
 
-    // 8. signature_algorithms_cert extension
+    // 8. application_layer_protocol_negotiation extension (RFC 7301)
+    let protocols = engine.config().alpn_protocols();
+    if !protocols.is_empty() {
+        let start = ext_buf.len();
+        ext_buf.extend_from_slice(&alpn::serialize(protocols.iter().map(Vec::as_slice)));
+        extensions.push(Extension {
+            extension_type: ExtensionType::ApplicationLayerProtocolNegotiation,
+            extension_data_range: start..ext_buf.len(),
+        });
+    }
+
+    // 9. signature_algorithms_cert extension
     if let Some(listed) = chain.signature_algorithms_cert(&ours) {
         let start = ext_buf.len();
         ext_buf.extend_from_slice(&listed);
@@ -1374,7 +1415,7 @@ fn handshake_create_client_hello(
         });
     }
 
-    // 9. cookie extension (echo from HRR if present)
+    // 10. cookie extension (echo from HRR if present)
     if let Some(cookie_range) = cookie_range {
         let cookie_start = ext_buf.len();
         // Cookie data already includes the u16 length prefix from the HRR

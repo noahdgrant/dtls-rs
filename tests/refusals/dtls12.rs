@@ -18,6 +18,7 @@ use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
 mod alerts;
+mod alpn;
 mod certificate_events;
 mod fragment_length;
 mod new_handshake;

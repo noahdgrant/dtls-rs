@@ -23,6 +23,7 @@ const INTERNAL_ERROR: u8 = 80;
 const MISSING_EXTENSION: u8 = 109;
 const UNSUPPORTED_EXTENSION: u8 = 110;
 const CERTIFICATE_REQUIRED: u8 = 116;
+const NO_APPLICATION_PROTOCOL: u8 = 120;
 
 const PLAINTEXT: u16 = 0;
 
@@ -575,6 +576,55 @@ fn a_server_may_only_say_that_it_used_the_name_it_was_given() {
     peer.more_extensions = vec![(SERVER_NAME, Vec::new())];
     let session = client_with(named(), peer);
     assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "in ServerHello");
+}
+
+/// RFC 7301, sections 3.1 and 3.2, and RFC 9325, section 3.8.
+#[test]
+fn both_ends_agree_on_a_protocol_or_say_why_not() {
+    let answer = |data: &'static [u8]| {
+        let kind = APPLICATION_LAYER_PROTOCOL_NEGOTIATION.to_be_bytes();
+        let extensions = with_len::<2>(&[&kind[..], &with_len::<2>(data)].concat());
+        honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), move |body| {
+            body.clone_from(&extensions);
+        })
+    };
+    let speaking = || config().alpn_protocols(&[b"a", b"bc"]);
+
+    let session = client_with(speaking(), answer(b"\0\x03\x02bc"));
+    assert!(session.subject.connected, "{:?}", session.subject.error);
+    assert_eq!(session.subject.dtls.alpn_protocol(), Some(&b"bc"[..]));
+    let session = client_with(speaking(), honest());
+    assert!(session.subject.connected, "{:?}", session.subject.error);
+    assert_eq!(session.subject.dtls.alpn_protocol(), None);
+    for (config, data, alert) in [
+        (speaking(), &b"\0\x02\x01b"[..], ILLEGAL_PARAMETER),
+        (speaking(), b"\0\x05\x01a\x02bc", DECODE_ERROR),
+        (speaking(), b"", DECODE_ERROR),
+        (config(), b"\0\x02\x01a", UNSUPPORTED_EXTENSION),
+    ] {
+        let session = client_with(config, answer(data));
+        assert_told(session, HANDSHAKE_EPOCH, alert, &format!("{data:?}"));
+    }
+
+    let offer = |data: &[u8]| {
+        let mut peer = honest();
+        peer.more_extensions = vec![(APPLICATION_LAYER_PROTOCOL_NEGOTIATION, data.to_vec())];
+        peer
+    };
+    // In another message than EncryptedExtensions
+    let session = client_with(speaking(), offer(b"\0\x02\x01a"));
+    assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "in ServerHello");
+
+    let session = server_with(speaking(), offer(b"\0\x05\x02bc\x01a"));
+    assert!(session.subject.connected, "{:?}", session.subject.error);
+    assert_eq!(session.subject.dtls.alpn_protocol(), Some(&b"a"[..]));
+    for (data, alert) in [
+        (&b"\0\x02\x01b"[..], NO_APPLICATION_PROTOCOL),
+        (b"\0\0", DECODE_ERROR),
+    ] {
+        let session = server_with(speaking(), offer(data));
+        assert_told(session, PLAINTEXT, alert, &format!("{data:?}"));
+    }
 }
 
 /// RFC 6066, section 4, and RFC 8446, section 4.2.

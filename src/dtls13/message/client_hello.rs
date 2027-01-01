@@ -23,7 +23,7 @@ pub struct ClientHello {
     pub cipher_suites: ArrayVec<Dtls13CipherSuite, 3>,
     /// Of the peer only the first two, which is enough to see whether there is just one.
     pub legacy_compression_methods: ArrayVec<CompressionMethod, 2>,
-    pub extensions: ArrayVec<Extension, 9>,
+    pub extensions: ArrayVec<Extension, 10>,
     // Receive-side values; outbound serialization uses the raw extensions above.
     parsed_extensions: ParsedExtensions,
 }
@@ -108,7 +108,7 @@ impl ClientHello {
         input: &'a [u8],
         base_offset: usize,
         parsed: &mut ParsedExtensions,
-    ) -> IResult<&'a [u8], ArrayVec<Extension, 9>> {
+    ) -> IResult<&'a [u8], ArrayVec<Extension, 10>> {
         let mut extensions = ArrayVec::new();
 
         if input.is_empty() {

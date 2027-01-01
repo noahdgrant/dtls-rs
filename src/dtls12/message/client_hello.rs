@@ -18,6 +18,7 @@ use super::extension::{ExtensionVec, has_renegotiation_info, parse_max_fragment_
 use super::extensions::certificate_type::parse_offered;
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use super::extensions::server_name::serialize_host_name;
+use crate::alpn;
 use crate::buffer::Buf;
 use crate::own_chain::Listed;
 use crate::util::many0;
@@ -180,6 +181,15 @@ impl ClientHello {
             let start_pos = buf.len();
             buf.push(size.as_u8());
             ranges.push((ExtensionType::MaxFragmentLength, start_pos, buf.len()));
+        }
+
+        let protocols = config.alpn_protocols();
+        if !protocols.is_empty() {
+            let start_pos = buf.len();
+            let names = protocols.iter().map(Vec::as_slice);
+            buf.extend_from_slice(&alpn::serialize(names));
+            let kind = ExtensionType::ApplicationLayerProtocolNegotiation;
+            ranges.push((kind, start_pos, buf.len()));
         }
 
         // Now create all extensions using ranges

@@ -1,5 +1,6 @@
 #![cfg(any(feature = "aws-lc-rs", feature = "rust-crypto"))]
 
+mod alpn;
 mod chain_algorithms;
 mod common;
 mod cross_matrix;

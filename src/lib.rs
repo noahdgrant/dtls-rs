@@ -101,6 +101,9 @@
 //! A client with little memory can ask for smaller records: `ConfigBuilder::max_fragment_length`, of the same RFC.
 //! In DTLS 1.2 a server agrees to it.
 //!
+//! The two can agree on the protocol that they speak (ALPN, [RFC 7301]): `ConfigBuilder::alpn_protocols` and
+//! `Dtls::alpn_protocol`. A server ends the handshake with a client that has none of its protocols.
+//!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
 //! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.
 //!
@@ -327,6 +330,7 @@
 //! [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 //! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
 //! [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
+//! [RFC 7301]: https://www.rfc-editor.org/rfc/rfc7301
 //! [RFC 7250]: https://www.rfc-editor.org/rfc/rfc7250
 //! [RFC 7627]: https://www.rfc-editor.org/rfc/rfc7627
 //! [RFC 7366]: https://www.rfc-editor.org/rfc/rfc7366
@@ -395,6 +399,7 @@ mod config;
 pub use config::{Config, ConfigBuilder, Psk, PskResolver};
 
 mod alert;
+mod alpn;
 pub use alert::ReceivedAlert;
 
 mod chain;
@@ -698,6 +703,21 @@ impl Dtls {
             Inner::Server12(server) => server.max_fragment_length(),
             Inner::Client13(client) => client.max_fragment_length(),
             _ => None,
+        }
+    }
+
+    /// The protocol that the two have agreed to speak over this session, by its name (RFC 7301).
+    ///
+    /// It is there once the hello of the peer was taken, if both ends have
+    /// [`ConfigBuilder::alpn_protocols`]. It is only sure at [`Output::Connected`]. It is `None` if the peer does
+    /// not have the extension: whether to go on then is up to the application.
+    pub fn alpn_protocol(&self) -> Option<&[u8]> {
+        match self.inner.as_ref()? {
+            Inner::Client12(client) => client.alpn_protocol(),
+            Inner::Server12(server) => server.alpn_protocol(),
+            Inner::Client13(client) => client.alpn_protocol(),
+            Inner::Server13(server) => server.alpn_protocol(),
+            Inner::ClientPending(_) => None,
         }
     }
 

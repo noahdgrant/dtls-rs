@@ -1260,6 +1260,31 @@ fn openssl_reads_our_server_name_and_we_read_its_own() {
     }
 }
 
+/// RFC 7301.
+#[test]
+fn openssl_agrees_with_us_on_a_protocol() {
+    const THEIRS: &[u8] = b"\x01x\x04coap";
+    let us = Identity::new();
+    for active in [true, false] {
+        let (peer, cert) = ossl_identity();
+        let mut ossl = OsslDtlsImpl::new_configured(cert, OSSL_SUITE, |ctx| {
+            ctx.set_alpn_protos(THEIRS).expect("protocols");
+            ctx.set_alpn_select_callback(|_, offered| {
+                let chosen = openssl::ssl::select_next_proto(THEIRS, offered);
+                chosen.ok_or(openssl::ssl::AlpnError::ALERT_FATAL)
+            });
+        })
+        .expect("OpenSSL endpoint");
+        let config = one_suite().alpn_protocols(&[b"y", b"coap"]);
+        let (credentials, _) = us.credentials(&[X509], &peer);
+        let mut dtls_rs = endpoint_with(config, credentials, active);
+
+        let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
+        assert!(passed, "client {active}: {outputs:?}");
+        assert_eq!(dtls_rs.alpn_protocol(), Some(&b"coap"[..]));
+    }
+}
+
 /// RFC 6066, section 4: OpenSSL takes our answer and our size, and we take its own.
 #[test]
 fn openssl_agrees_with_us_on_the_size_of_records() {

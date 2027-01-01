@@ -43,6 +43,7 @@ pub const ENCRYPTED_EXTENSIONS: u8 = 8;
 /// The extension of RFC 6066, section 3
 pub const SERVER_NAME: u16 = 0;
 pub const MAX_FRAGMENT_LENGTH: u16 = 1;
+pub const APPLICATION_LAYER_PROTOCOL_NEGOTIATION: u16 = 16;
 pub const CERTIFICATE: u8 = 11;
 pub const SERVER_KEY_EXCHANGE: u8 = 12;
 pub const CERTIFICATE_REQUEST: u8 = 13;

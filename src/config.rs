@@ -6,6 +6,7 @@ use core::time::Duration;
 
 #[cfg(feature = "cbc")]
 use crate::CryptoProviderValidationError;
+use crate::alpn;
 use crate::chain::ChainAlgorithms;
 use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
@@ -140,6 +141,7 @@ pub struct Config {
     psk: Option<Psk>,
     server_name: Option<String>,
     max_fragment_length: Option<MaxFragmentLength>,
+    alpn_protocols: Vec<Vec<u8>>,
     chain_algorithms: ChainAlgorithms,
     sends_chain_not_listed: bool,
 }
@@ -172,6 +174,7 @@ impl Config {
             psk: None,
             server_name: None,
             max_fragment_length: None,
+            alpn_protocols: Vec::new(),
             chain_algorithms: Ok(ChainAlgorithms::default()),
             sends_chain_not_listed: false,
         }
@@ -337,6 +340,13 @@ impl Config {
     /// See [`ConfigBuilder::with_server_name`].
     pub fn server_name(&self) -> Option<&str> {
         self.server_name.as_deref()
+    }
+
+    /// The names of the protocols that the application speaks, the preferred one first.
+    ///
+    /// See [`ConfigBuilder::alpn_protocols`].
+    pub fn alpn_protocols(&self) -> &[Vec<u8>] {
+        &self.alpn_protocols
     }
 
     /// The size of records that a client asks for, if it does.
@@ -509,6 +519,7 @@ pub struct ConfigBuilder {
     psk: Option<Psk>,
     server_name: Option<String>,
     max_fragment_length: Option<MaxFragmentLength>,
+    alpn_protocols: Vec<Vec<u8>>,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
     sends_chain_not_listed: bool,
 }
@@ -1008,6 +1019,28 @@ impl ConfigBuilder {
         self
     }
 
+    /// The names of the protocols that the application speaks over a session, the preferred one first (ALPN,
+    /// RFC 7301). They are as [IANA] lists them, such as `b"coap"` for CoAP over DTLS.
+    ///
+    /// A client sends them. A server takes the first of its own that the client has too. If there is none, it
+    /// ends the handshake with the alert `no_application_protocol`, so a client for another protocol does not
+    /// get through to it. A client ends the handshake if the server has chosen one that it did not send.
+    ///
+    /// If the other end does not have the extension, the handshake goes on, and
+    /// [`Dtls::alpn_protocol`](crate::Dtls::alpn_protocol) is `None`. Without any names, which is the default, a
+    /// client does not send the extension, and a server passes over it.
+    ///
+    /// Each name has 1 to 255 bytes and comes once, and all together have up to 1024 with one more for each
+    /// name. Otherwise [`Self::build`] returns [`ConfigError::InvalidAlpnProtocols`].
+    ///
+    /// Anybody on the way can read them.
+    ///
+    /// [IANA]: https://www.iana.org/assignments/tls-extensiontype-values/tls-extensiontype-values.xhtml#alpn-protocol-ids
+    pub fn alpn_protocols(mut self, names: &[&[u8]]) -> Self {
+        self.alpn_protocols = names.iter().map(|name| name.to_vec()).collect();
+        self
+    }
+
     /// The most content that a record may have in either direction, which a client asks the server for at the
     /// start of the handshake (RFC 6066, section 4).
     ///
@@ -1145,6 +1178,8 @@ impl ConfigBuilder {
         if (0..profiles.len()).any(|i| profiles[..i].contains(&profiles[i])) {
             return Err(ConfigError::InvalidSrtpProfiles.into());
         }
+
+        alpn::check(&self.alpn_protocols)?;
 
         // Before anything is moved out of the builder, as each way out after that has code of its own.
         let chain_algorithms = self.chain_algorithms?;
@@ -1288,6 +1323,7 @@ impl ConfigBuilder {
             psk: self.psk,
             server_name: self.server_name,
             max_fragment_length: self.max_fragment_length,
+            alpn_protocols: self.alpn_protocols,
             chain_algorithms,
             sends_chain_not_listed: self.sends_chain_not_listed,
         })
@@ -1373,6 +1409,7 @@ impl fmt::Debug for Config {
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
             .field("max_fragment_length", &self.max_fragment_length)
+            .field("alpn_protocols", &self.alpn_protocols)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()
@@ -1414,6 +1451,7 @@ impl fmt::Debug for ConfigBuilder {
             .field("psk", &self.psk)
             .field("server_name", &self.server_name)
             .field("max_fragment_length", &self.max_fragment_length)
+            .field("alpn_protocols", &self.alpn_protocols)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()

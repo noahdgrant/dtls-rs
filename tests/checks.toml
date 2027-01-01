@@ -10825,3 +10825,137 @@ tests = ["refusals::dtls13::alerts::a_server_may_only_agree_to_the_size_it_was_a
 file = "src/dtls13/client.rs"
 code = 'client.engine.agree_on(size)'
 broken = '{}'
+
+[[check]]
+name = "12-protocol"
+what = "A client lists its protocols"
+rfc = "RFC 7301, section 3.1"
+tests = ["refusals::dtls12::alpn::a_client_lists_its_protocols_in_their_order"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = '!protocols.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-protocol/hybrid"
+what = "So does one of both versions"
+rfc = "RFC 7301, section 3.1"
+tests = ["refusals::dtls12::alpn::a_client_lists_its_protocols_in_their_order"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = '!protocols.is_empty()'
+broken = 'false'
+
+[[check]]
+name = "12-protocol/in-common"
+what = "A server refuses a client without a protocol in common"
+rfc = "RFC 7301, section 3.2"
+tests = ["refusals::dtls12::alpn::a_server_refuses_a_client_without_a_protocol_in_common"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'protocol.transpose()?'
+broken = 'protocol.and_then(Result::ok)'
+
+[[check]]
+name = "12-protocol/alert"
+what = "It tells the client so with no_application_protocol"
+rfc = "RFC 7301, section 3.2"
+tests = ["refusals::dtls12::alpn::a_server_refuses_a_client_without_a_protocol_in_common"]
+
+[[check.places]]
+file = "src/failure.rs"
+after = 'NoCommonProtocol =>'
+code = 'NO_APPLICATION_PROTOCOL'
+broken = 'HANDSHAKE_FAILURE'
+
+[[check]]
+name = "12-protocol/order"
+what = "The order of the server counts"
+rfc = "RFC 7301, section 3.2"
+tests = ["refusals::dtls12::alpn::a_server_takes_the_first_of_its_protocols_that_the_client_has"]
+
+[[check.places]]
+file = "src/alpn.rs"
+code = 'ours.iter().position(is_offered)'
+broken = 'names(list).find_map(|name| ours.iter().position(|ours| name == ours && is_offered(ours)))'
+
+[[check]]
+name = "12-protocol/answer"
+what = "A server says which protocol it has chosen"
+rfc = "RFC 7301, section 3.1"
+tests = ["refusals::dtls12::alpn::a_server_takes_the_first_of_its_protocols_that_the_client_has"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = '&answer.protocol'
+broken = '&None::<Vec<u8>>'
+
+[[check]]
+name = "12-protocol/not-offered"
+what = "A client refuses a protocol that it did not offer"
+rfc = "RFC 9325, section 3.8"
+tests = ["refusals::dtls12::alpn::a_client_refuses_a_protocol_that_it_did_not_offer"]
+
+[[check.places]]
+file = "src/alpn.rs"
+code = 'chosen.ok_or(ProtocolNotOffered)'
+broken = 'Ok(chosen.unwrap_or(0))'
+
+[[check]]
+name = "12-protocol/one"
+what = "A server chooses one protocol, and not several"
+rfc = "RFC 7301, section 3.1"
+tests = ["refusals::dtls12::alpn::a_client_refuses_a_protocol_that_it_did_not_offer"]
+
+[[check.places]]
+file = "src/alpn.rs"
+code = '(listed.next(), listed.next())'
+broken = '(listed.next(), None::<&[u8]>)'
+
+[[check]]
+name = "12-protocol/list"
+what = "The list has the length that it says"
+rfc = "RFC 7301, section 3.1"
+tests = ["refusals::dtls12::alpn::neither_side_takes_a_list_that_it_cannot_read"]
+
+[[check.places]]
+file = "src/alpn.rs"
+code = '!is_whole || list.is_empty()'
+broken = 'list.is_empty()'
+
+[[check]]
+name = "12-protocol/empty-name"
+what = "No name is empty"
+rfc = "RFC 7301, section 3.1"
+tests = ["refusals::dtls12::alpn::neither_side_takes_a_list_that_it_cannot_read"]
+
+[[check.places]]
+file = "src/alpn.rs"
+code = '!name.is_empty()'
+broken = 'name.len() < 256'
+
+[[check]]
+name = "13-protocol"
+what = "A client takes only a protocol that it offered"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::both_ends_agree_on_a_protocol_or_say_why_not"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'protocols.is_empty()'
+after = 'let chosen = match'
+broken = 'false'
+
+[[check]]
+name = "13-protocol/in-common"
+what = "A server refuses a client without a protocol in common"
+rfc = "RFC 7301, section 3.2"
+tests = ["refusals::dtls13::alerts::both_ends_agree_on_a_protocol_or_say_why_not"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'protocol.transpose().map_err(Error::SecurityError)?'
+broken = 'protocol.and_then(Result::ok)'

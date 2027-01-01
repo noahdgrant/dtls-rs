@@ -6,6 +6,7 @@ use super::{CompressionMethod, Dtls12CipherSuite, Extension, ExtensionType};
 use super::{ProtocolVersion, Random, SessionId};
 use crate::MaxFragmentLength;
 use crate::buffer::Buf;
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::ops::Range;
 use nom::Err;
@@ -23,6 +24,8 @@ pub struct Answer {
     pub point_formats: bool,
     /// The value that the client has sent (RFC 6066, section 4)
     pub max_fragment_length: Option<MaxFragmentLength>,
+    /// The data of the extension with the protocol that we have chosen (RFC 7301)
+    pub protocol: Option<Vec<u8>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -123,6 +126,13 @@ impl ServerHello {
             let start = buf.len();
             buf.push(size.as_u8());
             ranges.push((ExtensionType::MaxFragmentLength, start, buf.len()));
+        }
+
+        if let Some(data) = &answer.protocol {
+            let start = buf.len();
+            buf.extend_from_slice(data);
+            let kind = ExtensionType::ApplicationLayerProtocolNegotiation;
+            ranges.push((kind, start, buf.len()));
         }
 
         for (extension_type, value) in [

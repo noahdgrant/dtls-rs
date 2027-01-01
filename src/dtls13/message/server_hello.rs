@@ -307,6 +307,7 @@ mod test {
                 ExtensionType::Cookie => &[0, 1, 7],
                 ExtensionType::ServerName => &[],
                 ExtensionType::MaxFragmentLength => &[1],
+                ExtensionType::ApplicationLayerProtocolNegotiation => b"\0\x02\x01a",
                 _ => unreachable!(),
             };
             extensions.extend_from_slice(&extension_type.as_u16().to_be_bytes());
