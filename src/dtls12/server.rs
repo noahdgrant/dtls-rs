@@ -775,8 +775,8 @@ impl AwaitHello {
             }
         }
 
-        // RFC 6066, section 3: we do not answer, as the name has no part in what we do. Only the
-        // application gets to know it.
+        // RFC 6066, section 3: we do not answer, as we cannot tell whether the name made a difference. The
+        // application gets to know it, and it guides the choice of a pre-shared key (RFC 7925, section 4.2).
         let server_name = ch
             .extensions
             .iter()
@@ -1072,7 +1072,8 @@ impl NeedsPsk {
         trace!("PSK identity ({} bytes)", identity.len());
         let resolver = server.engine.config().psk_resolver();
         let resolver = resolver.ok_or(Error::PskError(crate::PskError::NoPskResolverConfigured))?;
-        Ok(resolver.resolve(identity).and_then(PreSharedKey::new))
+        let key = resolver.resolve_for_server(identity, server.server_name.as_deref());
+        Ok(key.and_then(PreSharedKey::new))
     }
 
     /// Go on with the key, or without one.

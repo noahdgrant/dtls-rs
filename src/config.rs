@@ -43,6 +43,22 @@ pub trait PskResolver: Send + Sync + UnwindSafe + RefUnwindSafe {
     /// known and an unknown identity: the caller does nothing else meanwhile, and how long it then takes
     /// to answer something else can show the difference.
     fn resolve(&self, identity: &[u8]) -> Option<Vec<u8>>;
+
+    /// Look up a pre-shared key for a server, by the identity of the client and the name of the server that it
+    /// asks for (RFC 7925, section 4.2).
+    ///
+    /// Only a server calls this. Unless it is implemented, the name does not count, and
+    /// [`resolve`](Self::resolve) gets the identity. A server with several names at one address implements it, so
+    /// that a client can have another key for each of them.
+    ///
+    /// The name is the one of `server_name` (RFC 6066, section 3), and `None` if the client sent none. It is a DNS
+    /// name as the client wrote it: compare it without regard to upper and lower case. Anybody can have sent it.
+    /// All that [`resolve`](Self::resolve) says of an unknown identity goes for one that has no key with this
+    /// server too.
+    fn resolve_for_server(&self, identity: &[u8], server_name: Option<&str>) -> Option<Vec<u8>> {
+        let _ = server_name;
+        self.resolve(identity)
+    }
 }
 
 /// PSK configuration for a DTLS endpoint.
@@ -1056,7 +1072,8 @@ impl ConfigBuilder {
     /// Configure PSK for a server endpoint.
     ///
     /// The optional `hint` is sent to the client in ServerKeyExchange.
-    /// The `resolver` looks up the shared secret by client identity.
+    /// The `resolver` looks up the shared secret by client identity, and by the name of the server that the client
+    /// asks for if it implements [`resolve_for_server`](PskResolver::resolve_for_server).
     ///
     /// A client with another key, or with an identity that the resolver does not know, first shows as a
     /// handshake that does not go on. Once its time is over

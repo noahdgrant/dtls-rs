@@ -96,7 +96,7 @@
 //!
 //! A client can say which server it wants, by its DNS name (Server Name Indication, [RFC 6066]):
 //! `ConfigBuilder::with_server_name`, or `Credentials::with_server_name` for one of these endpoints.
-//! The server gets it from `Dtls::server_name`.
+//! The server gets it from `Dtls::server_name`, and `PskResolver::resolve_for_server` gets it to look up a key.
 //!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
 //! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.

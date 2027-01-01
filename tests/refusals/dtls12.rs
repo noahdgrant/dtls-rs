@@ -24,6 +24,7 @@ mod own_curve;
 mod point_formats;
 mod renegotiation;
 mod repeated;
+mod server_name;
 mod shared_secret;
 mod signatures;
 mod srtp;
