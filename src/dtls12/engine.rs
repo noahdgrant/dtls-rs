@@ -146,6 +146,9 @@ pub struct Engine {
     /// Whether the peer has asked for a renegotiation, and has not been told that there is none.
     owes_no_renegotiation: bool,
 
+    /// Whether a protected record of the peer was right, which only the other end of this handshake can send.
+    has_opened: bool,
+
     /// Whether the session is over. Nothing is read or sent by itself then.
     has_ended: bool,
 
@@ -259,6 +262,7 @@ impl Engine {
             has_changed_cipher_spec: false,
             has_closed: false,
             owes_no_renegotiation: false,
+            has_opened: false,
             has_ended: false,
             alerts: AlertQueue::default(),
             psk_finished: PskFinished::NotExpected,
@@ -391,6 +395,7 @@ impl Engine {
         };
         let number = record.number;
         let epoch = number.epoch;
+        self.has_opened |= epoch != 0;
         let content = record.content;
         match record.kind {
             ContentType::ChangeCipherSpec => {
@@ -502,6 +507,11 @@ impl Engine {
         // Only now, as the alert needs the keys.
         self.end();
         error
+    }
+
+    /// Whether the peer has shown that it has the keys.
+    pub fn has_opened(&self) -> bool {
+        self.has_opened
     }
 
     /// Whether the session is over, as [`Self::abort`] or an error has ended it.

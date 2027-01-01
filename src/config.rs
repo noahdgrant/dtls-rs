@@ -1092,6 +1092,10 @@ impl ConfigBuilder {
     /// server would take it again: see [`SessionStore`](crate::SessionStore). The same applies to the secret as for
     /// [`keep_session`](Self::keep_session).
     ///
+    /// A session with a client that shows a certificate or a raw public key is only kept if a
+    /// [`PeerVerifier`](crate::PeerVerifier) has accepted that. So a server without one, as of
+    /// [`Dtls::new_12`](crate::Dtls::new_12), does a full handshake with these clients each time.
+    ///
     /// It is not for a session with a CBC suite, and a client ignores it.
     pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
         self.session_store = Some(store);

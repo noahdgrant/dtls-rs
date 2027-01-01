@@ -374,6 +374,10 @@ impl CertificateAuth {
         }
     }
 
+    pub fn has_verifier(&self) -> bool {
+        self.verifier.is_some()
+    }
+
     /// Ask the verifier about what the peer sent. An application without one looks at the
     /// certificate itself, and gets no raw public key, as those are not accepted then.
     ///

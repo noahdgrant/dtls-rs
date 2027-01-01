@@ -112,6 +112,10 @@ pub fn claim(session: &Session, asked: &Asked, engine: &Engine, now: Instant) ->
         }
         Peer::Shown { is_raw, chain } => {
             let auth = crypto.certificate_auth()?;
+            // A server only has the sessions of clients that a verifier has accepted, and asks it again.
+            if !is_client && !auth.has_verifier() {
+                return None;
+            }
             if !auth.has_own(kept.own.as_ref(), config) {
                 return None;
             }

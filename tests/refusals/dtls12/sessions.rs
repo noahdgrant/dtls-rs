@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use dtls::{CertificateError, Credentials, DtlsCertificate, MaxFragmentLength};
+use dtls::{CertificateError, CertificateType, Credentials, DtlsCertificate, MaxFragmentLength};
 use dtls::{MemorySessionStore, PeerRejected, PeerVerifier, PskClient, Session as Kept};
 use dtls::{SessionStore, SrtpProfile};
 
@@ -17,7 +17,7 @@ const NAME: &str = "server.example.org";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
     Psk,
-    /// The application looks at the certificates.
+    /// The application of the client looks at the certificate of the server.
     Certificate,
     /// A verifier does.
     Verified,
@@ -114,8 +114,8 @@ impl End {
         let credentials = Credentials::new(self.trust.clone());
         let mut dtls = match kind {
             Kind::Psk => Dtls::new_12_psk(config, now),
-            Kind::Certificate => Dtls::new_12(config, self.certificate(), now),
-            Kind::Verified => {
+            Kind::Certificate if is_client => Dtls::new_12(config, self.certificate(), now),
+            Kind::Certificate | Kind::Verified => {
                 let credentials = credentials.with_certificate(self.certificate());
                 Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
             }
@@ -262,11 +262,12 @@ fn two_ends_go_on_with_a_session() {
                 assert_eq!(session.started_at(), before.started_at());
             }
             // Each end asks each time.
-            let asked = match kind {
-                Kind::Psk | Kind::Certificate => 0,
-                Kind::Verified | Kind::RawPublicKey => 3,
+            let [client, server] = match kind {
+                Kind::Psk => [0, 0],
+                Kind::Certificate => [0, 3],
+                Kind::Verified | Kind::RawPublicKey => [3, 3],
             };
-            for end in [&pair.client, &pair.server] {
+            for (end, asked) in [(&pair.client, client), (&pair.server, server)] {
                 assert_eq!(end.trust.1.load(Ordering::Relaxed), asked, "{kind:?}");
             }
         }
@@ -680,10 +681,11 @@ fn a_psk_client_goes_on_with_a_session() {
     }
 }
 
-/// A server of both versions has them in DTLS 1.2.
+/// A server of both versions has them in DTLS 1.2. It has no verifier.
 #[test]
 fn a_server_of_both_versions_goes_on_with_a_session() {
-    let pair = Pair::new(Kind::Certificate);
+    let mut pair = Pair::new(Kind::Certificate);
+    pair.server.change(|c| c.require_client_certificate(false));
     let config = Arc::new(pair.server.config().build().expect("config"));
     let mut session = None;
     for is_resumed in [false, true] {
@@ -720,6 +722,9 @@ fn a_store_has_a_limit() {
     // The same client again takes only its own place.
     let b2 = connect(None, Duration::ZERO);
     assert!(has(&a) && !has(&b) && has(&b2));
+    let b = b2;
+    let b2 = connect(None, Duration::ZERO);
+    assert!(has(&a) && !has(&b) && has(&b2));
     let c = connect(Some(Identity::new()), Duration::ZERO);
     assert!(!has(&a) && has(&b2) && has(&c));
     store.remove(&b2);
@@ -727,6 +732,11 @@ fn a_store_has_a_limit() {
     // One that nobody can use any more does not stay.
     let d = connect(Some(Identity::new()), DAY);
     assert!(!has(&c) && has(&d));
+
+    // The same one again is still one.
+    let again = store.get(&d).expect("a session");
+    store.insert(again);
+    assert!(has(&d));
 
     let none = MemorySessionStore::new(0);
     none.insert(store.get(&d).expect("a session"));
@@ -743,6 +753,154 @@ fn a_server_forgets_a_session_that_is_too_old() {
     let hello = connection.client.take();
     hello.iter().for_each(|hello| connection.server.give(hello));
     assert!(pair.store.get(session.id()).is_none());
+}
+
+/// A server whose clock is behind that of another with the same store cannot say how old a session is.
+#[test]
+fn a_session_of_a_later_time_stays_in_the_store() {
+    let pair = Pair::new(Kind::Psk);
+    let session = pair.connect_at(None, HOUR).session();
+    let hello = pair.begin(Some(&session), HOUR).client.take().concat();
+    let now = pair.start;
+    let mut server = Subject::new(pair.server.dtls(Kind::Psk, false, now), false, now);
+    server.give(&hello);
+    let kinds: Vec<u8> = records(&server.take())
+        .iter()
+        .map(|record| record[0])
+        .collect();
+    // It is a full handshake, without ChangeCipherSpec for now.
+    assert!(!kinds.is_empty() && !kinds.contains(&CHANGE_CIPHER_SPEC));
+    assert!(pair.store.get(session.id()).is_some());
+    assert!(pair.connect_at(Some(&session), HOUR).is_resumed());
+}
+
+/// Whoever shows a certificate has a session if a verifier has accepted that, and who was not asked has one too.
+#[test]
+fn a_server_keeps_the_sessions_of_clients_that_its_verifier_accepts() {
+    for asks in [true, false] {
+        let mut pair = Pair::new(Kind::Certificate);
+        pair.server
+            .change(move |c| c.require_client_certificate(asks));
+        let session = pair.session();
+        let without_verifier = || {
+            let now = pair.start;
+            let config = Arc::new(pair.server.config().build().expect("config"));
+            let server = Dtls::new_12(config, pair.server.certificate(), now);
+            Subject::new(server, false, now)
+        };
+        for session in [None, Some(&session)] {
+            let mut connection = Connection {
+                server: without_verifier(),
+                ..pair.begin(session, Duration::ZERO)
+            };
+            exchange(&mut connection.client, &mut connection.server);
+            let is_resumed = session.is_some() && !asks;
+            assert_eq!(connection.is_resumed(), is_resumed);
+            let has_session = connection.client.dtls.session().is_some();
+            assert_eq!(has_session, !asks);
+        }
+        assert!(pair.store.get(session.id()).is_some());
+    }
+}
+
+/// RFC 7250, section 4.2: what an end accepts counts for a session too.
+#[test]
+fn neither_end_goes_on_with_a_type_that_it_accepts_no_longer() {
+    use CertificateType::{RawPublicKey, X509};
+    let pair = Pair::new(Kind::RawPublicKey);
+    let connect = |types: [&[CertificateType]; 2], session: Option<&Kept>| {
+        let now = pair.start;
+        let [mut client, server] =
+            [(&pair.client, types[0]), (&pair.server, types[1])].map(|(end, types)| {
+                let config = Arc::new(end.config().build().expect("config"));
+                let key = end.identity.private_key.clone();
+                let credentials = Credentials::new(end.trust.clone())
+                    .with_raw_public_key(end.identity.public_key(), key)
+                    .with_certificate(end.certificate())
+                    .accept(types);
+                Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
+            });
+        client.set_active(true);
+        let is_asked = session.is_some_and(|session| client.resume(session));
+        let mut connection = Connection {
+            is_asked,
+            client: Subject::new(client, true, now),
+            server: Subject::new(server, false, now),
+        };
+        exchange(&mut connection.client, &mut connection.server);
+        connection
+    };
+    let raw: &[CertificateType] = &[RawPublicKey];
+    let both: &[CertificateType] = &[X509, RawPublicKey];
+    let session = connect([raw, raw], None).session();
+    for (types, is_asked, is_resumed) in [
+        ([both, both], true, true),
+        ([both, &[X509]], true, false),
+        ([&[X509], both], false, false),
+    ] {
+        let mut again = connect(types, Some(&session));
+        assert_eq!(again.is_asked, is_asked, "{types:?}");
+        assert_eq!(again.is_resumed(), is_resumed, "{types:?}");
+    }
+}
+
+/// A client that was not asked still trusts the certificate that it has seen, and no other.
+#[test]
+fn a_server_with_another_certificate_begins_anew_with_who_was_not_asked() {
+    let mut pair = Pair::new(Kind::Verified);
+    pair.server.change(|c| c.require_client_certificate(false));
+    let session = pair.session();
+    assert!(pair.connect(Some(&session)).is_resumed());
+    pair.server.identity = Identity::new();
+    let mut again = pair.connect(Some(&session));
+    assert!(again.is_asked && !again.is_resumed());
+}
+
+/// A store that gives the same session for each ID, and how often it was asked.
+struct OneForAll(Kept, AtomicUsize);
+
+impl SessionStore for OneForAll {
+    fn insert(&self, _: Kept) {}
+
+    fn get(&self, _: &[u8]) -> Option<Kept> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Some(self.0.clone())
+    }
+
+    fn remove(&self, _: &[u8]) {}
+}
+
+#[test]
+fn a_server_goes_on_only_with_the_session_that_the_client_has_named() {
+    let mut pair = Pair::new(Kind::Psk);
+    let first = pair.session();
+    let of_server = pair.store.get(first.id()).expect("a session");
+    let second = pair.session();
+    let store = Arc::new(OneForAll(of_server, AtomicUsize::new(0)));
+    pair.server.change(move |c| c.session_store(store.clone()));
+    assert!(pair.connect(Some(&first)).is_resumed());
+    let mut again = pair.connect(Some(&second));
+    assert!(again.is_asked && !again.is_resumed());
+}
+
+/// Before it has its cookie back, a server does nothing for a client (RFC 6347, section 4.2.1).
+#[test]
+fn a_server_looks_for_a_session_after_its_cookie() {
+    let mut pair = Pair::new(Kind::Psk);
+    pair.server.change(|c| c.use_server_cookie(true));
+    let session = pair.session();
+    let of_server = pair.store.get(session.id()).expect("a session");
+    let store = Arc::new(OneForAll(of_server, AtomicUsize::new(0)));
+    let kept = store.clone();
+    pair.server.change(move |c| c.session_store(kept.clone()));
+    let mut connection = pair.begin(Some(&session), Duration::ZERO);
+    let hello = connection.client.take().concat();
+    connection.server.give(&hello);
+    assert_eq!(store.1.load(Ordering::Relaxed), 0);
+    connection.client.give(&connection.server.take().concat());
+    exchange(&mut connection.client, &mut connection.server);
+    assert!(connection.is_resumed());
+    assert_eq!(store.1.load(Ordering::Relaxed), 1);
 }
 
 #[test]

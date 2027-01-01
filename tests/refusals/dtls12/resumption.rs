@@ -1,11 +1,15 @@
 //! A handshake that goes on with a session (RFC 5246, section 7.3), with a peer that may not keep to the rules.
 //! What can be resumed, and when, is in `sessions`.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use dtls::SecurityError::{
     ClientFinishedVerificationFailed, ExtendedMasterSecretNotNegotiated,
     ServerFinishedVerificationFailed, ServerSelectedDisallowedCipherSuite, WrongMaxFragmentLength,
 };
-use dtls::{DtlsCertificate, MaxFragmentLength, MemorySessionStore, SessionStore};
+use dtls::crypto::{HashAlgorithm, HmacProvider};
+use dtls::{Credentials, DtlsCertificate, MaxFragmentLength, MemorySessionStore};
+use dtls::{PeerRejected, PeerVerifier, SessionStore};
 
 use super::*;
 
@@ -16,6 +20,15 @@ const PSK: u16 = ECDHE_PSK_CHACHA20_POLY1305_SHA256;
 const SIZE: MaxFragmentLength = MaxFragmentLength::Bytes512;
 /// Its value in the extension (RFC 6066, section 4).
 const SIZE_VALUE: u8 = 1;
+
+/// Trusts each client.
+struct Everybody;
+
+impl PeerVerifier for Everybody {
+    fn verify_certificate(&self, _: &[&[u8]]) -> Result<Option<String>, PeerRejected> {
+        Ok(None)
+    }
+}
 
 /// Our end, with the same certificate in each connection.
 struct Ours {
@@ -50,7 +63,9 @@ impl Ours {
             }
             None => {
                 let config = Arc::new(config.build().expect("config"));
-                Dtls::new_12(config, self.certificate.clone(), now)
+                let credentials = Credentials::new(Arc::new(Everybody));
+                let credentials = credentials.with_certificate(self.certificate.clone());
+                Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
             }
         };
         dtls.set_active(is_client);
@@ -237,6 +252,7 @@ fn neither_side_goes_on_after_a_wrong_finished() {
                     false => ClientFinishedVerificationFailed,
                 };
                 assert_refused_for(&session, error);
+                assert!(!ours.has(&session.kept.0));
             }
         }
     }
@@ -418,6 +434,10 @@ fn a_server_sends_its_flight_again_until_the_client_has_finished() {
     session.subject.take();
     session.subject.wait();
     assert!(session.subject.take().is_empty());
+    // The last flight is that of the client, and it can come again.
+    let finished = session.finished_again();
+    session.give(HANDSHAKE, 1, &finished);
+    assert!(session.subject.take().is_empty());
     assert_eq!(session.subject.error, None);
 }
 
@@ -473,6 +493,81 @@ fn a_session_goes_with_a_fatal_alert_of_its_peer() {
         assert!(session.subject.dtls.session().is_none());
         // Neither is one that the application has taken before.
         assert!(!client.resume(&kept));
+    }
+}
+
+/// RFC 5246, section 7.2.2: the same before Finished, as nobody but the peer of the session has the keys.
+#[test]
+fn a_session_goes_with_a_protected_alert_before_finished() {
+    const FATAL: [u8; 2] = [2, HANDSHAKE_FAILURE];
+    for is_client in [true, false] {
+        let ours = Ours::new(|| config().ignore_unprotected_alerts(false));
+        let first = honest_psk();
+        let (mut peer, kept) = if is_client {
+            let (peer, kept) = ours.known_server(PSK, first);
+            (peer, Some(kept))
+        } else {
+            (ours.known_client(PSK, first), None)
+        };
+        let id = peer.session.as_ref().expect("a session").0.clone();
+        peer.held_back = Some(FINISHED);
+        let mut session = match &kept {
+            Some(kept) => ours.connect(peer, Some(kept)),
+            None => ours.serve(peer),
+        };
+        assert!(session.is_resumed && !session.subject.connected);
+        let is_there = || match &kept {
+            Some(kept) => ours.dtls(&honest_psk(), true).resume(kept),
+            None => ours.has(&id),
+        };
+        session.give(ALERT, 0, &FATAL);
+        assert!(session.subject.dtls.session().is_none());
+        assert!(is_there() && session.subject.error.is_none());
+        session.give(ALERT, 1, &FATAL);
+        assert!(!is_there() && session.subject.error.is_some());
+        assert!(session.subject.dtls.session().is_none());
+    }
+}
+
+/// Counts what the default provider does.
+#[derive(Debug)]
+struct CountingHmac(&'static dyn HmacProvider, AtomicUsize);
+
+impl HmacProvider for CountingHmac {
+    fn hmac(
+        &self,
+        hash: HashAlgorithm,
+        key: &[u8],
+        data: &[u8],
+        out: &mut [u8],
+    ) -> Result<usize, CryptoError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.hmac(hash, key, data, out)
+    }
+}
+
+/// RFC 4279, section 2, and RFC 7925, section 6: a server with a store does the same for both.
+#[test]
+fn a_server_does_as_much_for_an_unknown_identity_as_for_a_wrong_key() {
+    for suite in PSK_SUITES
+        .into_iter()
+        .filter(|suite| suites().any(|s| s == *suite))
+    {
+        let counts = [IDENTITY, b"nobody"].map(|identity| {
+            let default = Config::default().crypto_provider().clone();
+            let counting = CountingHmac(default.hmac_provider, AtomicUsize::new(0));
+            let counting: &'static CountingHmac = Box::leak(Box::new(counting));
+            let ours = Ours::new(move || {
+                config().with_crypto_provider(CryptoProvider {
+                    hmac_provider: counting,
+                    ..default.clone()
+                })
+            });
+            let session = ours.serve(peer(suite, Some((identity, b"another key"))));
+            assert!(!session.subject.connected);
+            counting.1.load(Ordering::Relaxed)
+        });
+        assert_eq!(counts[0], counts[1], "{suite:04x}");
     }
 }
 

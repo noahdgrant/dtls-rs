@@ -221,8 +221,8 @@ impl Client {
         };
         if self.engine.has_ended() {
             self.local_events.retain(LocalEvent::outlives_failure);
-            // RFC 5246, section 7.2.2
-            if let Some(session) = self.session.take() {
+            // RFC 5246, section 7.2.2. Only the server that the session is of can have such keys.
+            if let Some(session) = self.session.take_if(|_| self.engine.has_opened()) {
                 session.fail();
             }
         }
@@ -263,7 +263,8 @@ impl Client {
 
     /// What another client can go on with, once the server has proved who it is.
     pub fn session(&self) -> Option<Session> {
-        self.session.clone()
+        let has_finished = matches!(self.state, State::Open(_) | State::Closed(Some(_)));
+        self.session.clone().filter(|_| has_finished)
     }
 
     pub fn is_resumed(&self) -> bool {
@@ -886,6 +887,7 @@ fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failur
     }
     client.engine.run_transcript([]);
     let master = Master::resume(&session, &hs, &mut client.engine)?;
+    client.session = Some(session.clone());
     debug!("The server goes on with our session");
     Ok(State::AwaitFinished(AwaitFinished {
         hs,

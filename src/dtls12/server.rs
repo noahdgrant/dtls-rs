@@ -81,7 +81,7 @@ pub struct Server {
     /// The name of the server that the client wants, if it said so
     server_name: Option<String>,
 
-    /// What the client and we have proved to each other, if it is in the store for other connections
+    /// What is in the store for other connections, if this one goes on with it or has made it
     session: Option<Session>,
 
     /// Whether this connection goes on with a session of an earlier one
@@ -387,9 +387,9 @@ impl Server {
         };
         if self.engine.has_ended() {
             self.local_events.retain(LocalEvent::outlives_failure);
-            // RFC 5246, section 7.2.2. It is only there once the client has proved who it is, so nobody else can take
-            // a session out of the store.
-            if let Some(session) = self.session.take() {
+            // RFC 5246, section 7.2.2. Only the client that the session is of can have such keys, so nobody else can
+            // take it out of the store.
+            if let Some(session) = self.session.take_if(|_| self.engine.has_opened()) {
                 session.fail();
                 if let Some(store) = self.engine.config().session_store() {
                     store.remove(session.id());
@@ -809,9 +809,13 @@ impl AwaitHello {
         let signed = requested.as_deref().unwrap_or_default();
         server.engine.run_transcript(signed.iter().map(|a| a.hash));
 
+        // That of a client is only kept if a verifier has accepted what the client shows.
+        let auth = server.engine.crypto_context().certificate_auth();
+        let is_judged = !asks || auth.is_some_and(CertificateAuth::has_verifier);
         // A session that is not kept has no name. One that is has a name that nobody can guess, and that says
         // nothing (RFC 5246, section 7.4.1.2).
-        let is_kept = server.engine.config().session_store().is_some() && !cs.is_cbc();
+        let has_store = server.engine.config().session_store().is_some();
+        let is_kept = has_store && is_judged && !cs.is_cbc();
         let session_id = match of_session {
             Some(session) => session.id,
             None if is_kept => {
@@ -861,7 +865,7 @@ fn find_session(ch: &ClientHello, server: &mut Server) -> Option<(Session, Claim
     if kept.id != ch.session_id || !ch.cipher_suites.contains(&kept.suite) {
         return None;
     }
-    if !session.is_alive(server.last_now, config.session_lifetime()) {
+    if session.is_over(server.last_now, config.session_lifetime()) {
         store.remove(&ch.session_id);
         return None;
     }
@@ -1063,6 +1067,7 @@ impl Chosen {
 fn go_on_with(session: Session, claim: Claim, hs: Hs, server: &mut Server) -> Result<State, Error> {
     debug!("Going on with a session of the client");
     let master = Master::resume(&session, &hs, &mut server.engine)?;
+    server.session = Some(session.clone());
     write_finished(&hs, &master, server)?;
     Ok(State::AwaitFinished(AwaitFinished {
         resumed: Some(session),
@@ -1252,17 +1257,18 @@ impl NeedsPsk {
         key: Option<PreSharedKey>,
         server: &mut Server,
     ) -> Result<AwaitFinished, Failure> {
-        let identity = &server.defragment_buffer[self.identity];
-        let tag = match &key {
-            Some(key) => resume::tag(key, &self.hs, &server.engine)?,
-            None => None,
-        };
-        let (key, claim) = match key {
-            Some(key) => (key, Claim::Psk(identity.to_vec(), tag)),
+        let (key, is_known) = match key {
+            Some(key) => (key, true),
             None => {
                 let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;
-                (PreSharedKey::from(dummy), Claim::UnknownPsk)
+                (PreSharedKey::from(dummy), false)
             }
+        };
+        let identity = server.defragment_buffer[self.identity].to_vec();
+        let tag = resume::tag(&key, &self.hs, &server.engine)?;
+        let claim = match is_known {
+            true => Claim::Psk(identity, tag),
+            false => Claim::UnknownPsk,
         };
 
         let shared = match self.shares {

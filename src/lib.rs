@@ -740,6 +740,8 @@ impl Dtls {
     /// It is there from [`Output::Connected`] on, if [`ConfigBuilder::keep_session`] is set and the server keeps
     /// it too. It stays after the connection has ended, unless that has failed: then the session is not good for
     /// another one any more, and neither is a clone of it (RFC 5246, section 7.2.2).
+    ///
+    /// Without a [`PeerVerifier`], take it only if the certificates of [`Output::PeerCert`] are right.
     pub fn session(&self) -> Option<Session> {
         match self.inner.as_ref()? {
             Inner::Client12(client) => client.session(),
@@ -1155,8 +1157,9 @@ impl Dtls {
     /// peer has not acknowledged the last flight of the handshake, the two go again together: call
     /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
     ///
-    /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only a server that got no data from
-    /// the client keeps them, as its last flight may have to go again. It forgets them at the first
+    /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only the side that has sent the last
+    /// flight of the handshake keeps them if it got no data from the other, as that flight may have to go again:
+    /// the server, or the client if the two went on with an earlier session. It forgets them at the first
     /// [`handle_timeout`](Self::handle_timeout) after 4 minutes, for which [`poll_output`](Self::poll_output)
     /// does not ask, or when it is dropped.
     pub fn close(&mut self) -> Result<(), Error> {

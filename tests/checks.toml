@@ -1368,8 +1368,8 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
-broken = '(PreSharedKey::from(dummy), if self.shares.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
+code = 'Claim::UnknownPsk'
+broken = 'if self.shares.is_none() { Claim::NotAsked } else { Claim::UnknownPsk }'
 
 [[check]]
 name = "12-psk-random-stand-in"
@@ -1385,8 +1385,8 @@ broken = '[0; DUMMY_PSK_LEN]'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
-broken = '(PreSharedKey::from(dummy), Claim::NotAsked)'
+code = 'Claim::UnknownPsk'
+broken = 'Claim::NotAsked'
 
 [[check]]
 name = "12-psk-random-stand-in/without-ecdhe"
@@ -1402,8 +1402,8 @@ broken = 'if self.shares.is_none() { [0; DUMMY_PSK_LEN] } else { server.engine.r
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
-broken = '(PreSharedKey::from(dummy), if self.shares.is_none() { Claim::NotAsked } else { Claim::UnknownPsk })'
+code = 'Claim::UnknownPsk'
+broken = 'if self.shares.is_none() { Claim::NotAsked } else { Claim::UnknownPsk }'
 
 [[check]]
 name = "12-psk-in-secret"
@@ -1449,8 +1449,8 @@ tests = ["refusals::dtls12::a_server_refuses_an_unknown_identity_even_from_who_k
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = '(PreSharedKey::from(dummy), Claim::UnknownPsk)'
-broken = '{ let is_known = server.engine.config().psk_resolver().is_some_and(|keys| keys.resolve(identity).is_some()); (PreSharedKey::from(dummy), if is_known { Claim::Psk(identity.to_vec(), None) } else { Claim::UnknownPsk }) }'
+code = 'Claim::UnknownPsk'
+broken = '{ let is_known = server.engine.config().psk_resolver().is_some_and(|keys| keys.resolve(&identity).is_some()); if is_known { Claim::Psk(identity, None) } else { Claim::UnknownPsk } }'
 
 [[check]]
 name = "12-client-after-close"
@@ -1477,8 +1477,8 @@ tests = [
 
 [[check.places]]
 file = "src/session.rs"
-code = 'age.is_some_and(|age| age < lifetime)'
-broken = 'age.is_some()'
+code = 'age.is_some_and(|age| age >= lifetime)'
+broken = 'false'
 
 [[check]]
 name = "12-session-age/at-the-limit"
@@ -1488,8 +1488,8 @@ tests = ["refusals::dtls12::sessions::a_session_is_good_for_a_day_after_its_full
 
 [[check.places]]
 file = "src/session.rs"
-code = 'age.is_some_and(|age| age < lifetime)'
-broken = 'age.is_some_and(|age| age <= lifetime)'
+code = 'age.is_some_and(|age| age >= lifetime)'
+broken = 'age.is_some_and(|age| age > lifetime)'
 
 [[check]]
 name = "12-session-age/config"
@@ -1521,8 +1521,8 @@ tests = ["refusals::dtls12::resumption::a_session_goes_with_a_fatal_alert_of_its
 
 [[check.places]]
 file = "src/session.rs"
-code = '!self.0.has_failed.load(Ordering::Acquire)'
-broken = 'true'
+code = 'self.0.has_failed.load(Ordering::Acquire)'
+broken = 'false'
 
 [[check]]
 name = "12-session-failed/store"
@@ -1690,8 +1690,8 @@ tests = ["refusals::dtls12::sessions::a_session_with_cbc_is_not_kept"]
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.config().session_store().is_some() && !cs.is_cbc()'
-broken = 'server.engine.config().session_store().is_some()'
+code = 'has_store && is_judged && !cs.is_cbc()'
+broken = 'has_store && is_judged'
 
 [[check.places]]
 file = "src/dtls12/client.rs"
@@ -1721,8 +1721,8 @@ tests = ["refusals::dtls12::sessions::a_store_has_a_limit"]
 
 [[check.places]]
 file = "src/session.rs"
-code = 'sessions.len() > self.most'
-broken = 'false'
+code = 'sessions.all.len() <= self.most'
+broken = 'true'
 
 [[check]]
 name = "12-session-store/one-for-each"
@@ -1732,8 +1732,8 @@ tests = ["refusals::dtls12::sessions::a_store_has_a_limit"]
 
 [[check.places]]
 file = "src/session.rs"
-code = '!old.has_peer_of(&session) && !is_over(old)'
-broken = '!is_over(old)'
+code = 'who.and_then(|who| self.clients.insert(who, number))'
+broken = 'None'
 
 [[check]]
 name = "12-session-store/too-old"
@@ -1743,8 +1743,148 @@ tests = ["refusals::dtls12::sessions::a_store_has_a_limit"]
 
 [[check.places]]
 file = "src/session.rs"
-code = '!old.has_peer_of(&session) && !is_over(old)'
-broken = '!old.has_peer_of(&session)'
+code = 'session.is_over(now, MAX_LIFETIME)'
+broken = 'false'
+
+[[check]]
+name = "12-session-judged"
+what = "A server keeps the session of a client that its verifier has accepted"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["refusals::dtls12::sessions::a_server_keeps_the_sessions_of_clients_that_its_verifier_accepts"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!asks || auth.is_some_and(CertificateAuth::has_verifier)'
+broken = 'true'
+
+[[check]]
+name = "12-session-judged/again"
+what = "A server goes on with such a session if it has a verifier"
+rfc = "RFC 5246, section 7.4.6"
+tests = ["refusals::dtls12::sessions::a_server_keeps_the_sessions_of_clients_that_its_verifier_accepts"]
+
+[[check.places]]
+file = "src/dtls12/resume.rs"
+code = '!is_client && !auth.has_verifier()'
+broken = 'false'
+
+[[check]]
+name = "12-session-type"
+what = "Each end goes on only with a type that it still accepts"
+rfc = "RFC 7250, section 4.2"
+tests = ["refusals::dtls12::sessions::neither_end_goes_on_with_a_type_that_it_accepts_no_longer"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'Some(kind).filter(|kind| self.accepted.contains(kind))'
+broken = 'Some(kind)'
+
+[[check]]
+name = "12-session-own/not-asked"
+what = "A session ends with the certificate of the server for a client that was not asked too"
+rfc = "RFC 5246, appendix F.1.4"
+tests = ["refusals::dtls12::sessions::a_server_with_another_certificate_begins_anew_with_who_was_not_asked"]
+
+[[check.places]]
+file = "src/dtls12/resume.rs"
+code = 'is_enough && auth.has_own(kept.own.as_ref(), config)'
+broken = 'is_enough'
+
+[[check]]
+name = "12-session-last-flight/server"
+what = "A server that goes on with a session does not have the last flight"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["refusals::dtls12::resumption::a_server_sends_its_flight_again_until_the_client_has_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '!server.is_resumed'
+after = '.flight_stop_resend_timers('
+broken = 'true'
+
+[[check]]
+name = "12-session-named"
+what = "A server goes on only with the session that the client has named"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["refusals::dtls12::sessions::a_server_goes_on_only_with_the_session_that_the_client_has_named"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'kept.id != ch.session_id || !ch.cipher_suites.contains(&kept.suite)'
+broken = '!ch.cipher_suites.contains(&kept.suite)'
+
+[[check]]
+name = "12-session-cookie"
+what = "A server looks for a session after its cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::sessions::a_server_looks_for_a_session_after_its_cookie"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.send_verify_request(cookie)?'
+broken = '{ find_session(&ch, server); server.engine.send_verify_request(cookie)? }'
+
+[[check]]
+name = "12-session-later"
+what = "A session of a later time stays"
+rfc = "RFC 5246, appendix F.1.4"
+tests = ["refusals::dtls12::sessions::a_session_of_a_later_time_stays_in_the_store"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'session.is_over(server.last_now, config.session_lifetime())'
+broken = '!session.is_alive(server.last_now, config.session_lifetime())'
+
+[[check]]
+name = "12-session-later/used"
+what = "A session of a later time is not good yet"
+rfc = "RFC 5246, appendix F.1.4"
+tests = ["refusals::dtls12::sessions::a_session_of_a_later_time_stays_in_the_store"]
+
+[[check.places]]
+file = "src/dtls12/resume.rs"
+code = '!session.is_alive(now, config.session_lifetime())'
+broken = 'session.is_over(now, config.session_lifetime())'
+
+[[check]]
+name = "12-session-failed/early"
+what = "A session goes with a protected alert before Finished too"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::resumption::a_session_goes_with_a_protected_alert_before_finished"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'Some(session.clone())'
+after = 'let master = Master::resume(&session, &hs, &mut server.engine)?;'
+broken = 'None'
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'Some(session.clone())'
+after = 'let master = Master::resume(&session, &hs, &mut client.engine)?;'
+broken = 'None'
+
+[[check]]
+name = "12-session-failed/unproven"
+what = "A session goes only with who has its secret"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::resumption::a_session_stays_when_somebody_else_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'self.session.take_if(|_| self.engine.has_opened())'
+broken = 'self.session.take()'
+
+[[check]]
+name = "12-psk-same-work"
+what = "A server does as much for an unknown identity as for a known one"
+rfc = "RFC 4279, section 2"
+tests = ["refusals::dtls12::resumption::a_server_does_as_much_for_an_unknown_identity_as_for_a_wrong_key"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'resume::tag(&key, &self.hs, &server.engine)?'
+broken = 'if is_known { resume::tag(&key, &self.hs, &server.engine)? } else { None }'
 
 # DTLS 1.2: cookies
 
