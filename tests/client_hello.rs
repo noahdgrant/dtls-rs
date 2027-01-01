@@ -42,7 +42,11 @@ fn new_with(config: Arc<Config>, now: Instant) -> Dtls {
 }
 
 fn new_client(now: Instant) -> Dtls {
-    let config = Config::builder().with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+    new_client_with(Config::builder(), now)
+}
+
+fn new_client_with(config: ConfigBuilder, now: Instant) -> Dtls {
+    let config = config.with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
     let mut client = new(config, now);
     client.set_active(true);
     client.handle_timeout(now).expect("start");
@@ -356,10 +360,13 @@ fn a_server_without_a_number_for_its_last_flight_does_not_connect() {
 #[cfg(feature = "rust-crypto")]
 fn before_the_last_finished(now: Instant) -> (Dtls, Dtls) {
     let suites = [Dtls12CipherSuite::PSK_AES128_CCM_8];
-    let config = server_config().dtls12_cipher_suites(&suites);
+    // aws-lc-rs, which a config takes where both are there, does not have this suite.
+    let provider = dtls::crypto::rust_crypto::default_provider();
+    let config = server_config().with_crypto_provider(provider.clone());
+    let config = config.dtls12_cipher_suites(&suites);
     let config = config.mtu(64).max_queue_tx(1).use_server_cookie(false);
     let mut server = new(config, now);
-    let mut client = new_client(now);
+    let mut client = new_client_with(Config::builder().with_crypto_provider(provider), now);
     for packet in drain(&mut client).0 {
         // There is more than one datagram in this flight too.
         let full = server.handle_packet(&packet);

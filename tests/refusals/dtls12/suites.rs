@@ -57,8 +57,9 @@ fn a_client_offers_pre_shared_keys_with_forward_secrecy_first() {
             let has_cbc = cfg!(feature = "cbc") && named.is_some();
             let mut offered = offered(new, config);
             offered.retain(|suite| suite.is_psk());
-            // Only the RustCrypto provider has CCM.
-            let without = usize::from(cfg!(feature = "rust-crypto")) + usize::from(has_cbc);
+            // Only the RustCrypto provider has CCM, and a config takes aws-lc-rs where both are there.
+            let has_ccm = cfg!(all(feature = "rust-crypto", not(feature = "aws-lc-rs")));
+            let without = usize::from(has_ccm) + usize::from(has_cbc);
             let (first, others) = offered.split_at(offered.len() - without);
             assert!(!first.is_empty());
             assert!(first.iter().all(Dtls12CipherSuite::has_ecc), "{offered:?}");

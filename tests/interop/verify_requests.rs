@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use dtls::{Config, HelloVerdict, verify_client_hello};
 
-use super::dtls_rs_endpoint::DtlsRs;
+use super::dtls_rs_endpoint::{DtlsRs, builder};
 use super::{Auth, Endpoint, Faults, Link, Setup, Side};
 
 /// So long are the secrets of `Verifying` good, in seconds, as with mbedTLS.
@@ -116,7 +116,7 @@ impl Verifying {
 impl Endpoint for Verifying {
     fn handle_datagram(&mut self, now: Duration, datagram: &[u8]) -> Result<(), String> {
         // The checks of a provider take their time.
-        static CONFIG: LazyLock<Config> = LazyLock::new(Config::default);
+        static CONFIG: LazyLock<Config> = LazyLock::new(|| builder().build().expect("config"));
         if let Some(session) = &mut self.session {
             return session.handle_datagram(now, datagram);
         }

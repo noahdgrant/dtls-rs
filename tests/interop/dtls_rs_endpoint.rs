@@ -52,10 +52,18 @@ impl PeerVerifier for Trusted {
     }
 }
 
+/// With the provider that has CCM, which the endpoints of DTLS 1.2 here want, also where aws-lc-rs is there too.
+pub fn builder() -> ConfigBuilder {
+    let config = Config::builder();
+    #[cfg(feature = "rust-crypto")]
+    let config = config.with_crypto_provider(dtls::crypto::rust_crypto::default_provider());
+    config
+}
+
 impl DtlsRs {
     pub fn new(setup: &Setup) -> Self {
         // It does not give up before the link is good again.
-        let config = Config::builder()
+        let config = builder()
             .flight_retries(12)
             .handshake_timeout(Duration::from_secs(500));
         Self::with(config, setup)
@@ -67,13 +75,13 @@ impl DtlsRs {
 
     /// It waits as long as it does by default.
     pub fn with_usual_patience(setup: &Setup) -> Self {
-        Self::with(Config::builder(), setup)
+        Self::with(builder(), setup)
     }
 
     /// A client that offers both versions, though the server has the one of `setup`. It asks for SRTP too, which
     /// makes its hello longer.
     pub fn of_both_versions(setup: &Setup) -> Self {
-        let config = Config::builder()
+        let config = builder()
             .flight_retries(12)
             .srtp_profiles(dtls::SrtpProfile::ALL);
         Self::with_constructor(config, setup, Some(Dtls::new_auto))
