@@ -152,6 +152,9 @@ pub struct Engine {
     /// Whether the session is over. Nothing is read or sent by itself then.
     has_ended: bool,
 
+    /// Whether the peer has closed with a close_notify that is fatal.
+    closed_as_fatal: bool,
+
     /// Alerts of the peer that the application has not taken.
     alerts: AlertQueue,
 
@@ -264,6 +267,7 @@ impl Engine {
             owes_no_renegotiation: false,
             has_opened: false,
             has_ended: false,
+            closed_as_fatal: false,
             alerts: AlertQueue::default(),
             psk_finished: PskFinished::NotExpected,
         }
@@ -509,14 +513,16 @@ impl Engine {
         error
     }
 
-    /// Whether the peer has shown that it has the keys.
-    pub fn has_opened(&self) -> bool {
-        self.has_opened
-    }
-
     /// Whether the session is over, as [`Self::abort`] or an error has ended it.
     pub fn has_ended(&self) -> bool {
         self.has_ended
+    }
+
+    /// Whether nothing can go on with this session any more, as it has failed or its peer has sent a fatal alert
+    /// (RFC 5246, sections 7.2 and 7.2.2). Only the peer that the session is of can have keys that open a record,
+    /// so nobody else can bring this about.
+    pub fn session_has_failed(&self) -> bool {
+        self.has_opened && (self.has_ended || self.closed_as_fatal)
     }
 
     /// Our close_notify is the last that we send.
@@ -546,6 +552,7 @@ impl Engine {
         let [level, description, ..] = *content else {
             return Ok(());
         };
+        let is_fatal = level == 2;
         let is_protected = epoch != 0;
         if is_protected && self.have_both_closed() {
             // What comes after the closure alerts is ignored (RFC 5246, section 7.2.1).
@@ -556,6 +563,7 @@ impl Engine {
 
         if is_protected && description == 0 {
             self.close_notify_received = true;
+            self.closed_as_fatal = is_fatal;
             self.forget_keys();
             return Ok(());
         }
@@ -563,7 +571,7 @@ impl Engine {
         // the application can want the same.
         let counts = is_protected
             || !self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts();
-        if counts && level == 2 {
+        if counts && is_fatal {
             let alert = SecurityError::FatalAlert { description };
             return Err(alert.into());
         }

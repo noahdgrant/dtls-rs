@@ -1575,6 +1575,17 @@ code = 'self.0.has_failed.load(Ordering::Acquire)'
 broken = 'false'
 
 [[check]]
+name = "12-session-failed/close-notify"
+what = "A session is not good after a close_notify that is fatal"
+rfc = "RFC 5246, section 7.2"
+tests = ["refusals::dtls12::resumption::a_session_goes_with_a_close_notify_that_is_fatal"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'self.closed_as_fatal = is_fatal'
+broken = '{}'
+
+[[check]]
 name = "12-session-failed/store"
 what = "A session leaves the store with a fatal alert"
 rfc = "RFC 5246, section 7.2.2"
@@ -1943,9 +1954,9 @@ rfc = "RFC 5246, section 7.2.2"
 tests = ["refusals::dtls12::resumption::a_session_stays_when_somebody_else_asks_for_it"]
 
 [[check.places]]
-file = "src/dtls12/server.rs"
-code = 'self.session.take_if(|_| self.engine.has_opened())'
-broken = 'self.session.take()'
+file = "src/dtls12/engine.rs"
+code = 'self.has_opened && (self.has_ended || self.closed_as_fatal)'
+broken = 'self.has_ended || self.closed_as_fatal'
 
 [[check]]
 name = "12-psk-same-work"
@@ -4153,7 +4164,7 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-code = 'level == 2'
+code = 'counts && is_fatal'
 broken = 'false'
 
 [[check]]
