@@ -58,6 +58,7 @@ pub const DTLS_1_3: u16 = 0xfefc;
 
 pub const SUPPORTED_GROUPS: u16 = 10;
 pub const EC_POINT_FORMATS: u16 = 11;
+pub const SESSION_TICKET: u16 = 35;
 pub const SIGNATURE_ALGORITHMS: u16 = 13;
 pub const USE_SRTP: u16 = 14;
 pub const EXTENDED_MASTER_SECRET: u16 = 23;
@@ -172,7 +173,7 @@ impl Subject {
         self.poll();
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) {
         let result = self.dtls.handle_timeout(self.now);
         self.note(result);
         self.take_output();
@@ -295,6 +296,10 @@ pub struct Peer {
     pub session: Option<(Vec<u8>, Vec<u8>)>,
     /// What a server of DTLS 1.2 calls a new session.
     pub new_id: Vec<u8>,
+    /// The ticket of `session`. A server takes it from a client whatever the ID is, and a client has it in its hello.
+    pub ticket: Vec<u8>,
+    /// The NewSessionTicket of a server of DTLS 1.2, which then has the extension too.
+    pub new_ticket: Option<Vec<u8>>,
     pub alter: Alter,
 }
 
@@ -325,6 +330,8 @@ impl Peer {
             close: None,
             session: None,
             new_id: Vec::new(),
+            ticket: Vec::new(),
+            new_ticket: None,
             alter: Box::new(|_, _| {}),
         }
     }
@@ -672,7 +679,7 @@ pub fn with_len<const N: usize>(data: &[u8]) -> Vec<u8> {
 }
 
 /// Take data with its length in front, which has `N` bytes.
-fn take_with_len<'a, const N: usize>(input: &mut &'a [u8]) -> &'a [u8] {
+pub fn take_with_len<'a, const N: usize>(input: &mut &'a [u8]) -> &'a [u8] {
     let len = take_number::<N>(input);
     take(input, len)
 }

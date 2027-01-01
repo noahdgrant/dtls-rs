@@ -60,7 +60,7 @@ impl SeededRng {
         }
     }
 
-    /// Random bytes for a private key: never from a seed that is for tests.
+    /// Random bytes for a private key, and for what else has to differ each time: never from a seed that is for tests.
     pub fn fill_secret(&mut self, bytes: &mut [u8]) -> Result<(), CryptoError> {
         match &mut self.seeded {
             Some(rng) if self.is_secret => {
@@ -69,6 +69,13 @@ impl SeededRng {
             }
             _ => self.source.fill(bytes),
         }
+    }
+
+    /// `N` random bytes that nobody can guess and that never come again, as [`Self::fill_secret`] gives them.
+    pub fn secret<const N: usize>(&mut self) -> Result<[u8; N], CryptoError> {
+        let mut out = [0; N];
+        self.fill_secret(&mut out)?;
+        Ok(out)
     }
 
     /// Take a new seed from its own output. What it holds then says nothing about what it gave before.

@@ -79,12 +79,14 @@ impl ClientHello {
         }
     }
 
-    /// Add all required extensions for DTLS handshake, and the `extra` ones.
+    /// Add all required extensions for DTLS handshake, and the `extra` ones. `ticket` is there for a client that
+    /// takes session tickets.
     pub fn with_extensions(
         mut self,
         buf: &mut Buf,
         config: &Config,
         extra: &[(ExtensionType, Vec<u8>)],
+        ticket: Option<&[u8]>,
     ) -> Self {
         // Clear the extension data buffer
         buf.clear();
@@ -134,10 +136,12 @@ impl ClientHello {
             ranges.push((ExtensionType::UseSrtp, start_pos, buf.len()));
         }
 
-        // // Add session_ticket extension (empty)
-        // let start_pos = buf.len();
-        // buf.extend_from_slice(&[0x00]); // Empty extension data
-        // ranges.push((ExtensionType::SessionTicket, start_pos, buf.len()));
+        // It is empty if there is none to go on with (RFC 5077, section 3.2).
+        if let Some(ticket) = ticket {
+            let start_pos = buf.len();
+            buf.extend_from_slice(ticket);
+            ranges.push((ExtensionType::SessionTicket, start_pos, buf.len()));
+        }
 
         let need_etm = self
             .cipher_suites

@@ -155,6 +155,8 @@ pub struct Session {
     keys: Option<[Protection; 2]>,
     /// What the two can go on with in another handshake: the ID that the server gave, and the master secret.
     pub kept: (Vec<u8>, Vec<u8>),
+    /// The NewSessionTicket of dtls-rs.
+    pub new_ticket: Option<Vec<u8>>,
     /// Whether they went on with the session of the peer.
     pub is_resumed: bool,
 }
@@ -181,6 +183,7 @@ impl Session {
             held: Vec::new(),
             keys: None,
             kept: Default::default(),
+            new_ticket: None,
             is_resumed: false,
         }
     }
@@ -286,12 +289,16 @@ impl Session {
         let peer = &self.peer;
         // The second one is for the key of the server.
         let groups = [SECP256R1, SECP384R1].map(u16::to_be_bytes).concat();
-        let extensions = peer.extensions(&[
+        let mut usual = vec![
             (EXTENDED_MASTER_SECRET, vec![]),
             (RENEGOTIATION_INFO, vec![0]),
             (SUPPORTED_GROUPS, with_len::<2>(&groups)),
             (SIGNATURE_ALGORITHMS, list(&peer.listed)),
-        ]);
+        ];
+        if !peer.ticket.is_empty() {
+            usual.push((SESSION_TICKET, peer.ticket.clone()));
+        }
+        let extensions = peer.extensions(&usual);
         let mut hello = peer.version.to_be_bytes().to_vec();
         hello.extend(peer.random);
         let session = peer.session.as_ref();
@@ -309,7 +316,14 @@ impl Session {
         let hello = Hello::parse(&body, true);
         let suite = Suite::of(self.peer.suite);
         let session = self.peer.session.take();
-        let session = session.filter(|(id, _)| *id == hello.session_id);
+        let ticket = hello.extension(SESSION_TICKET).unwrap_or_default();
+        let session = match self.peer.ticket.is_empty() {
+            true => session.filter(|(id, _)| *id == hello.session_id),
+            // RFC 5077, section 3.4: the answer has the ID of the client.
+            false => session
+                .filter(|_| ticket == self.peer.ticket)
+                .map(|(_, master)| (hello.session_id.clone(), master)),
+        };
         self.kept.0 = match &session {
             Some((id, _)) => id.clone(),
             None => self.peer.new_id.clone(),
@@ -321,6 +335,9 @@ impl Session {
         ];
         if hello.extension(EC_POINT_FORMATS).is_some() && session.is_none() {
             usual.push((EC_POINT_FORMATS, with_len::<1>(&[0])));
+        }
+        if peer.new_ticket.is_some() {
+            usual.push((SESSION_TICKET, vec![]));
         }
         let extensions = peer.extensions(&usual);
         let mut body = peer.version.to_be_bytes().to_vec();
@@ -392,8 +409,16 @@ impl Session {
             assert!(self.peer.requested.contains(&scheme));
         }
         self.read_finished(&master)?;
+        self.send_ticket();
         self.finish(&master);
         Some(())
+    }
+
+    /// Before ChangeCipherSpec (RFC 5077, section 3.3).
+    fn send_ticket(&mut self) {
+        if let Some(ticket) = self.peer.new_ticket.clone() {
+            self.send(NEW_SESSION_TICKET, ticket);
+        }
     }
 
     /// The abbreviated handshake, where the server has its Finished first (RFC 5246, section 7.3).
@@ -405,6 +430,7 @@ impl Session {
             self.read_finished(master)?;
             self.finish(master);
         } else {
+            self.send_ticket();
             self.finish(master);
             self.read_finished(master)?;
         }
@@ -417,8 +443,14 @@ impl Session {
             true => SERVER_FINISHED,
             false => CLIENT_FINISHED,
         };
-        let verify_data = self.verify_data(master, label);
-        assert_eq!(self.next()?, (FINISHED, verify_data));
+        let mut verify_data = self.verify_data(master, label);
+        let mut message = self.next()?;
+        if self.is_client && message.0 == NEW_SESSION_TICKET {
+            self.new_ticket = Some(message.1);
+            verify_data = self.verify_data(master, label);
+            message = self.next()?;
+        }
+        assert_eq!(message, (FINISHED, verify_data));
         Some(())
     }
 

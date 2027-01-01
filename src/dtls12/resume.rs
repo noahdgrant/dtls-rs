@@ -2,7 +2,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicBool;
 
 use subtle::ConstantTimeEq;
 
@@ -12,7 +11,7 @@ use crate::dtls12::secrets::{KeyTag, PreSharedKey};
 use crate::dtls12::step::Hs;
 use crate::session::{Kept, Peer, Session};
 use crate::types::MaxFragmentLength;
-use crate::{Arc, Error, Instant};
+use crate::{Error, Instant};
 
 /// What the hello of the client says that has to be as it was.
 pub struct Asked<'a> {
@@ -22,13 +21,13 @@ pub struct Asked<'a> {
 
 /// What a session keeps of a pre-shared key, if there will be one.
 pub fn tag(key: &PreSharedKey, hs: &Hs, engine: &Engine) -> Result<Option<KeyTag>, Error> {
-    if hs.session_id.is_empty() {
+    if !hs.is_kept {
         return Ok(None);
     }
-    Ok(Some(key.tag(&hs.session_id, engine.config())?))
+    Ok(Some(key.tag(engine.config())?))
 }
 
-/// Keep what a full handshake has settled, if the two ends have a name for it.
+/// What to keep of a full handshake, if anything.
 pub fn keep(
     hs: &Hs,
     master: &Master,
@@ -36,8 +35,8 @@ pub fn keep(
     server_name: Option<String>,
     engine: &Engine,
     now: Instant,
-) -> Result<Option<Session>, Error> {
-    let Some(peer) = peer.filter(|_| !hs.session_id.is_empty()) else {
+) -> Result<Option<Kept>, Error> {
+    let Some(peer) = peer.filter(|_| hs.is_kept) else {
         return Ok(None);
     };
     let config = engine.config();
@@ -47,19 +46,15 @@ pub fn keep(
         (Some(auth), Peer::Shown { .. } | Peer::Unknown) => auth.own_digest(config)?,
         _ => None,
     };
-    Ok(Some(Session(Arc::new(Kept {
+    Ok(Some(Kept {
         id: hs.session_id,
-        is_client,
         started_at: now,
-        suite: hs.suite,
-        master: master.copy()?,
         server_name,
         max_fragment_length: engine.max_fragment_length(),
         asked_max_fragment_length: config.max_fragment_length().filter(|_| is_client),
         own,
-        peer,
-        has_failed: AtomicBool::new(false),
-    }))))
+        ..Kept::new(is_client, hs.suite, master.copy()?, peer)
+    }))
 }
 
 /// Whether this end can go on with the session now, and who the peer is then.
@@ -104,7 +99,7 @@ pub fn claim(session: &Session, asked: &Asked, engine: &Engine, now: Instant) ->
                 false => resolver.resolve_for_server(identity, asked.server_name),
             };
             let key = PreSharedKey::new(key?)?;
-            let is_same: bool = key.tag(&kept.id, config).ok()?.ct_eq(tag).into();
+            let is_same: bool = key.tag(config).ok()?.ct_eq(tag).into();
             is_same.then(|| match is_client {
                 true => Claim::SharedKey(None),
                 false => Claim::Psk(identity.clone(), None),

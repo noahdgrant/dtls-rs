@@ -111,8 +111,8 @@
 //! In DTLS 1.2 a client can go on with the session of an earlier connection ([RFC 5246], section 7.3). That takes
 //! fewer and smaller messages, and no public-key cryptography. Both ends have to turn it on: a client with
 //! `ConfigBuilder::keep_session`, `Dtls::session` and `Dtls::resume`, and a server with
-//! `ConfigBuilder::session_store`. Sessions are in memory only, and for a day at most. There are no session
-//! tickets ([RFC 5077]).
+//! `ConfigBuilder::session_store`, which keeps the sessions itself, or `ConfigBuilder::session_ticket_keys`, with
+//! which each client keeps its own as a ticket ([RFC 5077]). Sessions are in memory only, and for a day at most.
 //!
 //! ## CBC cipher suites
 //! Some endpoints must have a suite with CBC for old peers, as the servers of LwM2M do. The `cbc` feature adds
@@ -328,7 +328,7 @@
 //! Rust 1.89.0
 //!
 //! ### Status
-//! - Session resumption is only for DTLS 1.2, and there are no session tickets ([RFC 5077]).
+//! - Session resumption is only for DTLS 1.2.
 //! - Connection ID ([RFC 9146]) is not implemented.
 //! - Renegotiation is not implemented. A DTLS 1.2 peer that asks for one is told so, and the session goes on.
 //!
@@ -420,9 +420,11 @@ mod credentials;
 pub use credentials::{CertificateType, Credentials, PeerRejected, PeerVerifier};
 
 mod session;
+mod ticket;
 #[cfg(feature = "std")]
 pub use session::MemorySessionStore;
 pub use session::{Session, SessionStore};
+pub use ticket::SessionTicketKey;
 
 #[cfg(feature = "rcgen")]
 pub mod certificate;
@@ -762,6 +764,9 @@ impl Dtls {
     /// [`max_fragment_length`](ConfigBuilder::max_fragment_length). The [`PskResolver`] has the same key, or
     /// the [`PeerVerifier`] still trusts the server. Without a verifier the certificates come again as
     /// [`Output::PeerCert`], for the application to look at.
+    ///
+    /// A session with a ticket is left out, and the handshake is a full one, if the ClientHello does not fit in one
+    /// datagram of the [`mtu`](ConfigBuilder::mtu) with it.
     ///
     /// If the handshake fails, begin the next one without a session.
     pub fn resume(&mut self, session: &Session) -> bool {

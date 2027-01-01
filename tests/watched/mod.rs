@@ -191,6 +191,7 @@ const LABELS: &[(&[u8], &str)] = &[
     (b"extended master secret", PRE_MASTER),
     (b"key expansion", "master secret"),
     (b"EXTRACTOR-dtls_srtp", "master secret"),
+    (b"dtls-rs session ticket", TICKET_KEY),
 ];
 
 /// The outputs that are secret, by their label.
@@ -201,6 +202,9 @@ const OUTPUTS: &[(&[u8], &str)] = &[
 
 /// Only these are still needed once the handshake is over.
 pub const RECORD_KEYS: &str = "keys of the records";
+
+/// What the keys of session tickets are made of.
+pub const TICKET_KEY: &str = "key for tickets";
 
 /// Our own, for one key exchange.
 pub const PRIVATE_KEY: &str = "private key";

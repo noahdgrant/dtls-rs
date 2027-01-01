@@ -6,7 +6,7 @@ use nom::number::complete::{be_u8, be_u16, be_u24};
 
 use super::KeyExchangeAlgorithm;
 use super::{Certificate, CertificateRequest, CertificateVerify, ClientHello, ClientKeyExchange};
-use super::{Dtls12CipherSuite, Finished, ServerHello, ServerKeyExchange};
+use super::{Dtls12CipherSuite, Finished, NewSessionTicket, ServerHello, ServerKeyExchange};
 
 /// In front of each fragment of a handshake message (RFC 6347, section 4.2.2).
 #[derive(Debug, PartialEq, Eq, Default, Clone, Copy)]
@@ -103,11 +103,8 @@ impl MessageType {
     }
 
     pub fn epoch(&self) -> u16 {
-        if matches!(*self, MessageType::NewSessionTicket | MessageType::Finished) {
-            1
-        } else {
-            0
-        }
+        // A ticket comes before ChangeCipherSpec (RFC 5077, section 3.3).
+        u16::from(*self == MessageType::Finished)
     }
 }
 
@@ -246,6 +243,14 @@ impl Message for ClientKeyExchange {
 
     fn read(body: &[u8], form: Form) -> IResult<&[u8], Self> {
         ClientKeyExchange::parse(body, 0, form.key_exchange(body)?)
+    }
+}
+
+impl Message for NewSessionTicket {
+    const TYPE: MessageType = MessageType::NewSessionTicket;
+
+    fn read(body: &[u8], _: Form) -> IResult<&[u8], Self> {
+        NewSessionTicket::parse(body)
     }
 }
 

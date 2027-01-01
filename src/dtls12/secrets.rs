@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::buffer::{Buf, Secret};
 use crate::crypto::ActiveKeyExchange;
 use crate::dtls12::engine::Engine;
-use crate::dtls12::message::{NamedGroup, SessionId};
+use crate::dtls12::message::NamedGroup;
 use crate::{Config, CryptoError};
 
 /// The longest secret that a group gives, which is that of secp521r1 (RFC 8422, section 5.10).
@@ -25,9 +25,9 @@ impl PreSharedKey {
     }
 
     /// What tells whether the key of a session is still the same, without the key itself.
-    pub fn tag(&self, session: &SessionId, config: &Config) -> Result<KeyTag, CryptoError> {
+    pub fn tag(&self, config: &Config) -> Result<KeyTag, CryptoError> {
         let hmac = config.crypto_provider().hmac_provider;
-        hmac.hmac_sha256(&self.0, session)
+        hmac.hmac_sha256(&self.0, b"dtls-rs session")
     }
 }
 

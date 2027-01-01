@@ -64,7 +64,9 @@ fn a_client_can_ask_for_everything_at_once() {
         let config = Config::builder().alpn_protocols(&[b"coap"]);
         let config = config.max_fragment_length(MaxFragmentLength::Bytes1024);
         let config = config.srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM]);
-        config.with_chain_signature_algorithms(&listed)
+        config
+            .with_chain_signature_algorithms(&listed)
+            .keep_session(true)
     };
     let pairs: [(New, New); 4] = [
         (Dtls::new_12, Dtls::new_12),

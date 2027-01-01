@@ -12,6 +12,8 @@
 //
 // If the client can go on with a session that we have, 3 is ServerHello, ChangeCipherSpec and Finished, and 4 only
 // ChangeCipherSpec and Finished. Then there is no 5.
+//
+// A client can get a ticket: then 5 begins with NewSessionTicket.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -33,6 +35,7 @@ use crate::dtls12::auth::CertificateAuth;
 use crate::dtls12::client::LocalEvent;
 use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::engine::Engine;
+use crate::dtls12::message::NewSessionTicket;
 use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
 use crate::dtls12::message::{Answer, SelectedTypes, ServerHello, SessionId};
@@ -50,8 +53,9 @@ use crate::dtls12::resume::{self, Asked};
 use crate::dtls12::secrets::{PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
 use crate::failure::HANDSHAKE_FAILURE;
-use crate::session::{Peer, Session};
+use crate::session::{Kept, Peer, Session};
 use crate::sync::Arc;
+use crate::ticket::{self, SessionTicketKey};
 use crate::timer::Timeout;
 use crate::types::MaxFragmentLength;
 use crate::{Config, Credentials, Error, Output, SecurityError, SeededRng};
@@ -812,14 +816,26 @@ impl AwaitHello {
         // That of a client is only kept if a verifier has accepted what the client shows.
         let auth = server.engine.crypto_context().certificate_auth();
         let is_judged = !asks || auth.is_some_and(CertificateAuth::has_verifier);
-        // A session that is not kept has no name. One that is has a name that nobody can guess, and that says
-        // nothing (RFC 5246, section 7.4.1.2).
-        let has_store = server.engine.config().session_store().is_some();
-        let is_kept = has_store && is_judged && !cs.is_cbc();
+        let can_go_on = is_judged && !cs.is_cbc();
+
+        // A client that can keep a ticket gets one, if it still has to be made and there is a key for it (RFC 5077,
+        // section 3.2).
+        let has_key = || sealing_key(server).is_some();
+        let ticket = session_ticket(&ch, &server.defragment_buffer);
+        let ticket = ticket.filter(|_| of_session.is_none() && can_go_on && has_key());
+        let ticket_room = ticket.map(|ticket| {
+            let others = ch.session_id.len() + ch.cookie.len() + ticket.len();
+            ticket::room(server.engine.config().mtu(), hello_bytes - others)
+        });
+
+        // A session that is not in the store has no name. One that is has a name that nobody can guess, and that
+        // says nothing (RFC 5246, section 7.4.1.2). That goes before the ticket, which can still turn out too long.
+        let has_store = server.engine.config().session_store().is_some() && can_go_on;
         let session_id = match of_session {
-            Some(session) => session.id,
-            None if is_kept => {
-                let id: [u8; 32] = server.engine.rng.random()?;
+            // RFC 5077, section 3.4: with a ticket this is the client's own.
+            Some(_) => ch.session_id,
+            None if has_store => {
+                let id: [u8; 32] = server.engine.rng.secret()?;
                 SessionId::try_new(&id).unwrap_or_else(|_| SessionId::empty())
             }
             None => SessionId::empty(),
@@ -833,7 +849,9 @@ impl AwaitHello {
                 // unwrap: both packet and timeout handling initialize the random before advancing
                 server_random: self.random.unwrap(),
                 srtp_profile,
+                is_kept: has_store || ticket_room.is_some(),
                 session_id,
+                ticket_room,
             },
             answer: Answer {
                 certificate_types,
@@ -842,6 +860,7 @@ impl AwaitHello {
                 point_formats,
                 max_fragment_length,
                 protocol,
+                session_ticket: ticket_room.is_some(),
             },
             groups: ch.supported_groups().cloned(),
             signature,
@@ -854,19 +873,19 @@ impl AwaitHello {
 /// The session that the client wants to go on with, if we have it and it would get it again. If not, the handshake is
 /// a full one, and the client is not told why.
 fn find_session(ch: &ClientHello, server: &mut Server) -> Option<(Session, Claim)> {
-    if ch.session_id.is_empty() {
-        return None;
-    }
     let config = server.engine.config();
-    let store = config.session_store()?;
-    let session = store.get(&ch.session_id)?;
-    let kept = &*session.0;
+    let now = server.last_now;
+    let ticket = session_ticket(ch, &server.defragment_buffer);
+    let session = match ticket.filter(|ticket| !ticket.is_empty()) {
+        // RFC 5077, section 3.4: the ID is not one of ours then.
+        Some(ticket) => {
+            let mut keys = config.session_ticket_keys();
+            Session(Arc::new(keys.find_map(|key| key.open(ticket, now))?))
+        }
+        None => find_stored(&ch.session_id, server)?,
+    };
     // RFC 5246, section 7.4.1.2: the client still offers the suite.
-    if kept.id != ch.session_id || !ch.cipher_suites.contains(&kept.suite) {
-        return None;
-    }
-    if session.is_over(server.last_now, config.session_lifetime()) {
-        store.remove(&ch.session_id);
+    if !ch.cipher_suites.contains(&session.0.suite) {
         return None;
     }
     // What is malformed ends the full handshake.
@@ -883,8 +902,33 @@ fn find_session(ch: &ClientHello, server: &mut Server) -> Option<(Session, Claim
             None => None,
         },
     };
-    let claim = resume::claim(&session, &asked, &server.engine, server.last_now)?;
+    let claim = resume::claim(&session, &asked, &server.engine, now)?;
     Some((session, claim))
+}
+
+/// The session of the store with this ID.
+fn find_stored(id: &SessionId, server: &Server) -> Option<Session> {
+    let config = server.engine.config();
+    let store = config.session_store().filter(|_| !id.is_empty())?;
+    let session = store.get(id).filter(|session| session.0.id == *id)?;
+    if session.is_over(server.last_now, config.session_lifetime()) {
+        store.remove(id);
+        return None;
+    }
+    Some(session)
+}
+
+/// The ticket of a client that knows of tickets. It is empty if it has none.
+fn session_ticket<'a>(ch: &ClientHello, body: &'a [u8]) -> Option<&'a [u8]> {
+    let mut extensions = ch.extensions.iter();
+    let ticket = extensions.find(|ext| ext.extension_type == ExtensionType::SessionTicket);
+    ticket.map(|ext| ext.extension_data(body))
+}
+
+/// The key for a new ticket, if there is one that still makes any.
+fn sealing_key(server: &Server) -> Option<SessionTicketKey> {
+    let key = server.engine.config().session_ticket_keys().next();
+    key.filter(|key| key.can_seal(server.last_now))
 }
 
 /// Choose the cipher suite of a full handshake, and what it needs of the client.
@@ -1067,7 +1111,9 @@ impl Chosen {
 fn go_on_with(session: Session, claim: Claim, hs: Hs, server: &mut Server) -> Result<State, Error> {
     debug!("Going on with a session of the client");
     let master = Master::resume(&session, &hs, &mut server.engine)?;
-    server.session = Some(session.clone());
+    // That of a ticket is not in the store.
+    let is_stored = !session.0.id.is_empty();
+    server.session = is_stored.then(|| session.clone());
     write_finished(&hs, &master, server)?;
     Ok(State::AwaitFinished(AwaitFinished {
         resumed: Some(session),
@@ -1353,16 +1399,23 @@ impl AwaitFinished {
                     let events = LocalEvent::of_peer(chain.len(), *is_raw);
                     server.local_events.extend(events);
                 }
-                Some(session)
+                server.session.take()
             }
             None => {
                 let name = server.server_name.clone();
                 let now = server.last_now;
                 let engine = &server.engine;
-                let session = resume::keep(&self.hs, &self.master, peer, name, engine, now)?;
-                // Flight 6 is ChangeCipherSpec and Finished.
+                let mut kept = resume::keep(&self.hs, &self.master, peer, name, engine, now)?;
+                // Flight 6 is ChangeCipherSpec and Finished, with a ticket in front if we have said so.
                 server.engine.flight_begin(6);
+                if let Some(room) = self.hs.ticket_room
+                    && send_ticket(kept.as_ref(), room, server)?
+                {
+                    kept = None;
+                }
                 write_finished(&self.hs, &self.master, server)?;
+                let session = kept.filter(|kept| !kept.id.is_empty());
+                let session = session.map(|kept| Session(Arc::new(kept)));
                 if let (Some(session), Some(store)) =
                     (&session, server.engine.config().session_store())
                 {
@@ -1378,6 +1431,28 @@ impl AwaitFinished {
         };
         Ok(Step::Ready(State::Finishing(state)))
     }
+}
+
+/// Send a ticket for the session, which is empty if it would have more than `room` bytes (RFC 5077, section 3.3).
+/// Gives whether the client has got one.
+fn send_ticket(kept: Option<&Kept>, room: usize, server: &mut Server) -> Result<bool, Error> {
+    let salt = server.engine.rng.secret()?;
+    let ticket = match (kept, sealing_key(server)) {
+        (Some(kept), Some(key)) => key.seal(kept, salt, room)?,
+        _ => None,
+    };
+    let lifetime = server.engine.config().session_lifetime().as_secs();
+    // Zero would say nothing.
+    let hint = u32::try_from(lifetime).unwrap_or(u32::MAX).max(1);
+    trace!("Sending NewSessionTicket");
+    let bytes = ticket.as_deref().unwrap_or(&[]);
+    server
+        .engine
+        .create_handshake(MessageType::NewSessionTicket, |body, _| {
+            NewSessionTicket::serialize(hint, bytes, body);
+            Ok(())
+        })?;
+    Ok(ticket.is_some())
 }
 
 fn write_finished(hs: &Hs, master: &Master, server: &mut Server) -> Result<(), Error> {

@@ -27,8 +27,12 @@ pub struct Hs {
     pub client_random: Random,
     pub server_random: Random,
     pub srtp_profile: Option<SrtpProfile>,
-    /// What the hellos call the session. Empty if we do not keep it
+    /// Whether we keep the session for other connections, if it gets a name
+    pub is_kept: bool,
+    /// What the ServerHello calls the session, if it does
     pub session_id: SessionId,
+    /// How long the ticket may be that the server sends before its ChangeCipherSpec. `None` if it sends none
+    pub ticket_room: Option<usize>,
 }
 
 impl<E: Into<Error>> From<E> for Failure {

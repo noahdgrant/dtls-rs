@@ -11,7 +11,7 @@ use crate::buffer::Secret;
 use crate::crypto::{Digest, Dtls12CipherSuite};
 use crate::id::SessionId;
 use crate::types::MaxFragmentLength;
-use crate::{Arc, Instant};
+use crate::{Arc, CryptoError, Instant};
 
 /// The longest that a session goes on after its full handshake (RFC 5246, appendix F.1.4).
 pub(crate) const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
@@ -23,7 +23,8 @@ pub(crate) const MAX_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// that goes on with it: forward secrecy only begins again with the next full handshake.
 ///
 /// A client gets it from [`Dtls::session`](crate::Dtls::session) and gives it to
-/// [`Dtls::resume`](crate::Dtls::resume). A server has it in its [`SessionStore`]. Those of a client and of a
+/// [`Dtls::resume`](crate::Dtls::resume). A server has it in its [`SessionStore`], or gives the client a ticket
+/// and keeps nothing ([`SessionTicketKey`](crate::SessionTicketKey)). Those of a client and of a
 /// server are not the same: neither end can use the other's.
 ///
 /// A clone is the same session. The secret is wiped when the last one is dropped. It cannot be written anywhere:
@@ -49,11 +50,16 @@ pub(crate) struct Kept {
     /// The hash of our certificate or raw public key, if the suite is for these and we have chosen one
     pub own: Option<Digest>,
     pub peer: Peer,
-    /// Whether a connection of this session has failed
-    pub has_failed: AtomicBool,
+    /// What the server has made of its own, for a client to give back (RFC 5077). Then there is no ID
+    pub ticket: Vec<u8>,
+    /// When the client should forget the ticket, if the server has said so
+    pub ticket_ends: Option<Instant>,
+    /// Whether a connection of this session has failed, with whichever ticket
+    pub has_failed: Arc<AtomicBool>,
 }
 
 /// Who the other end is.
+#[derive(Clone)]
 pub(crate) enum Peer {
     /// The identity of the key that both have, and what tells this key from another
     Psk { identity: Vec<u8>, tag: [u8; 32] },
@@ -63,8 +69,54 @@ pub(crate) enum Peer {
     Unknown,
 }
 
+impl Kept {
+    pub fn new(is_client: bool, suite: Dtls12CipherSuite, master: Secret, peer: Peer) -> Self {
+        Kept {
+            id: SessionId::empty(),
+            is_client,
+            started_at: Instant::from_nanos(0),
+            suite,
+            master,
+            server_name: None,
+            max_fragment_length: None,
+            asked_max_fragment_length: None,
+            own: None,
+            peer,
+            ticket: Vec::new(),
+            ticket_ends: None,
+            has_failed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// A ticket that a client has got.
+pub(crate) struct NewTicket {
+    pub ticket: Vec<u8>,
+    pub ends: Option<Instant>,
+}
+
 impl Session {
-    /// What the hellos call it. Anybody on the way can read it.
+    /// The same one with another ticket. It is not younger than before.
+    pub(crate) fn renew(&self, new: NewTicket) -> Result<Self, CryptoError> {
+        let kept = &*self.0;
+        let master = Secret::new(kept.master.len(), |out| {
+            out.extend_from_slice(&kept.master);
+            Ok(())
+        });
+        Ok(Session(Arc::new(Kept {
+            started_at: kept.started_at,
+            server_name: kept.server_name.clone(),
+            max_fragment_length: kept.max_fragment_length,
+            asked_max_fragment_length: kept.asked_max_fragment_length,
+            own: kept.own.clone(),
+            ticket: new.ticket,
+            ticket_ends: new.ends,
+            has_failed: kept.has_failed.clone(),
+            ..Kept::new(kept.is_client, kept.suite, master?, kept.peer.clone())
+        })))
+    }
+
+    /// What the hellos call it. Anybody on the way can read it. It is empty for a session with a ticket.
     pub fn id(&self) -> &[u8] {
         &self.0.id
     }
@@ -104,7 +156,10 @@ impl Session {
     /// Whether no connection can begin with it at this time or later.
     pub(crate) fn is_over(&self, now: Instant, lifetime: Duration) -> bool {
         let age = now.checked_duration_since(self.0.started_at);
-        age.is_some_and(|age| age >= lifetime) || self.0.has_failed.load(Ordering::Acquire)
+        let is_ticket_over = self.0.ticket_ends.is_some_and(|end| now >= end);
+        age.is_some_and(|age| age >= lifetime)
+            || is_ticket_over
+            || self.0.has_failed.load(Ordering::Acquire)
     }
 }
 

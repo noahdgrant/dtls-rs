@@ -1510,7 +1510,7 @@ tests = ["refusals::dtls12::sessions::a_server_forgets_a_session_that_is_too_old
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'store.remove(&ch.session_id)'
+code = 'store.remove(id)'
 broken = '{}'
 
 [[check]]
@@ -1565,8 +1565,8 @@ tests = ["refusals::dtls12::resumption::a_server_goes_on_only_with_a_suite_that_
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'kept.id != ch.session_id || !ch.cipher_suites.contains(&kept.suite)'
-broken = 'kept.id != ch.session_id'
+code = '!ch.cipher_suites.contains(&session.0.suite)'
+broken = 'false'
 
 [[check]]
 name = "12-session-suite/selected"
@@ -1623,7 +1623,7 @@ tests = [
 
 [[check.places]]
 file = "src/dtls12/resume.rs"
-code = 'key.tag(&kept.id, config).ok()?.ct_eq(tag).into()'
+code = 'key.tag(config).ok()?.ct_eq(tag).into()'
 broken = 'true'
 
 [[check]]
@@ -1678,9 +1678,21 @@ tests = ["refusals::dtls12::resumption::a_server_names_only_the_sessions_that_it
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.rng.random()?'
+code = 'server.engine.rng.secret()?'
 after = 'let id: [u8; 32] ='
 broken = '[7; 32]'
+
+[[check]]
+name = "12-session-id/seed"
+what = "An ID does not come from a seed for tests"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["refusals::dtls12::tickets::a_server_with_a_seed_for_tests_makes_different_tickets_and_ids"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.secret()?'
+after = 'let id: [u8; 32] ='
+broken = 'server.engine.rng.random()?'
 
 [[check]]
 name = "12-session-cbc"
@@ -1690,13 +1702,24 @@ tests = ["refusals::dtls12::sessions::a_session_with_cbc_is_not_kept"]
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'has_store && is_judged && !cs.is_cbc()'
-broken = 'has_store && is_judged'
+code = 'is_judged && !cs.is_cbc()'
+broken = 'is_judged'
 
 [[check.places]]
 file = "src/dtls12/client.rs"
 code = 'client.engine.config().keep_session() && !cs.is_cbc()'
 broken = 'client.engine.config().keep_session()'
+
+[[check]]
+name = "12-session-cbc/server"
+what = "A server keeps no session with CBC"
+rfc = "RFC 9325, section 3.4"
+tests = ["cbc::a_server_keeps_no_session_with_cbc_and_sends_no_ticket_for_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'is_judged && !cs.is_cbc()'
+broken = 'is_judged'
 
 [[check]]
 name = "12-session-last-flight"
@@ -1810,8 +1833,8 @@ tests = ["refusals::dtls12::sessions::a_server_goes_on_only_with_the_session_tha
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'kept.id != ch.session_id || !ch.cipher_suites.contains(&kept.suite)'
-broken = '!ch.cipher_suites.contains(&kept.suite)'
+code = 'session.0.id == *id'
+broken = 'true'
 
 [[check]]
 name = "12-session-cookie"
@@ -1854,8 +1877,7 @@ tests = ["refusals::dtls12::resumption::a_session_goes_with_a_protected_alert_be
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'Some(session.clone())'
-after = 'let master = Master::resume(&session, &hs, &mut server.engine)?;'
+code = 'is_stored.then(|| session.clone())'
 broken = 'None'
 
 [[check.places]]
@@ -1885,6 +1907,230 @@ tests = ["refusals::dtls12::resumption::a_server_does_as_much_for_an_unknown_ide
 file = "src/dtls12/server.rs"
 code = 'resume::tag(&key, &self.hs, &server.engine)?'
 broken = 'if is_known { resume::tag(&key, &self.hs, &server.engine)? } else { None }'
+
+# DTLS 1.2: session tickets
+
+[[check]]
+name = "12-ticket-key"
+what = "A key makes tickets for a day"
+rfc = "RFC 9325, section 3.4"
+tests = ["refusals::dtls12::tickets::a_ticket_outlives_the_day_of_its_key"]
+
+[[check.places]]
+file = "src/ticket.rs"
+code = 'self.age(now).is_some_and(|age| age < KEY_TIME)'
+broken = 'self.age(now).is_some()'
+
+[[check]]
+name = "12-ticket-key/at-the-limit"
+what = "A key makes tickets at the end of its day too"
+rfc = "RFC 9325, section 3.4"
+tests = ["refusals::dtls12::tickets::a_ticket_outlives_the_day_of_its_key"]
+
+[[check.places]]
+file = "src/ticket.rs"
+code = 'self.age(now).is_some_and(|age| age < KEY_TIME)'
+broken = 'self.age(now).is_some_and(|age| age <= KEY_TIME)'
+
+[[check]]
+name = "12-ticket-key/opens"
+what = "A key opens its tickets for two days"
+rfc = "RFC 9325, section 3.4"
+tests = ["lib::ticket::tests::a_key_opens_its_tickets_for_two_days"]
+
+[[check.places]]
+file = "src/ticket.rs"
+code = 'self.age(now).is_some_and(|age| age < 2 * KEY_TIME)'
+broken = 'self.age(now).is_some()'
+
+[[check]]
+name = "12-ticket-key/dropped"
+what = "A key is destroyed when the application drops it"
+rfc = "RFC 9325, section 3.4"
+tests = ["forgotten_keys::a_connection_does_not_keep_a_key_for_tickets"]
+
+[[check.places]]
+file = "src/config.rs"
+code = 'key.downgrade()'
+broken = '{ core::mem::forget(key.clone()); key.downgrade() }'
+
+[[check]]
+name = "12-ticket-salt"
+what = "Each ticket has a key of its own"
+rfc = "RFC 9325, section 3.4"
+tests = ["refusals::dtls12::tickets::a_ticket_that_does_not_open_is_as_good_as_none"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.secret()?'
+after = 'let salt ='
+broken = '[7; 32]'
+
+[[check]]
+name = "12-ticket-salt/seed"
+what = "The key of a ticket does not come from a seed for tests"
+rfc = "RFC 9325, section 3.4"
+tests = ["refusals::dtls12::tickets::a_server_with_a_seed_for_tests_makes_different_tickets_and_ids"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.secret()?'
+after = 'let salt ='
+broken = 'server.engine.rng.random()?'
+
+[[check]]
+name = "12-ticket-salt/used"
+what = "The key of a ticket is made of its random bytes"
+rfc = "RFC 9325, section 3.4"
+tests = ["refusals::dtls12::tickets::a_ticket_that_does_not_open_is_as_good_as_none"]
+
+[[check.places]]
+file = "src/ticket.rs"
+code = '[b"dtls-rs session ticket", salt].concat()'
+broken = '[b"dtls-rs session ticket", &[][..]].concat()'
+
+[[check]]
+name = "12-ticket-asked"
+what = "A server has a ticket only for who asks for one"
+rfc = "RFC 5077, section 3.2"
+tests = ["refusals::dtls12::tickets::a_server_sends_a_ticket_only_to_who_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'session_ticket(&ch, &server.defragment_buffer)'
+broken = 'session_ticket(&ch, &server.defragment_buffer).or(Some(&[]))'
+
+[[check]]
+name = "12-ticket-id"
+what = "A server does not look for the ID beside a ticket"
+rfc = "RFC 5077, section 3.4"
+tests = ["refusals::dtls12::tickets::a_server_does_not_look_for_the_id_beside_a_ticket"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'ticket.filter(|ticket| !ticket.is_empty())'
+broken = 'ticket.filter(|ticket| ticket.len() > 1)'
+
+[[check]]
+name = "12-ticket-id/client"
+what = "The ID beside a ticket is new each time"
+rfc = "RFC 5077, section 3.4"
+tests = ["refusals::dtls12::tickets::a_client_goes_on_with_its_ticket"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'id.ok().and_then(|id| SessionId::try_new(&id).ok())'
+broken = 'id.ok().and_then(|_| SessionId::try_new(&[7; 32]).ok())'
+
+[[check]]
+name = "12-ticket-room"
+what = "A server sends no ticket that is too long for the next hello"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_ticket_that_is_too_long_is_not_sent"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'send_ticket(kept.as_ref(), room, server)?'
+broken = 'send_ticket(kept.as_ref(), room + 4096, server)?'
+
+[[check]]
+name = "12-ticket-room/client"
+what = "A client keeps no ticket that is too long for its next hello"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_client_keeps_a_ticket_that_fits_in_its_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '(1..=room).contains(&new.ticket.len())'
+broken = '(1..=room + 1).contains(&new.ticket.len())'
+
+[[check]]
+name = "12-ticket-room/empty"
+what = "An empty ticket is none"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_client_gets_along_with_an_empty_ticket"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = '(1..=room).contains(&new.ticket.len())'
+broken = '(0..=room).contains(&new.ticket.len())'
+
+[[check]]
+name = "12-ticket-room/hello"
+what = "A client leaves out a ticket that does not fit in its hello"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::tickets::a_client_leaves_out_a_ticket_that_does_not_fit_in_its_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'ticket_len <= ticket::room(engine.config().mtu(), self.hello_len)'
+broken = 'true'
+
+[[check]]
+name = "12-ticket-room/store"
+what = "A store gets no session that has a ticket"
+rfc = "RFC 5077, section 3.1"
+tests = ["refusals::dtls12::tickets::a_store_gets_only_the_sessions_without_a_ticket"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'send_ticket(kept.as_ref(), room, server)?'
+broken = 'send_ticket(kept.as_ref(), room, server)? && false'
+
+[[check]]
+name = "12-ticket-lifetime"
+what = "A client forgets a ticket when the server says so"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_client_forgets_a_ticket_in_time"]
+
+[[check.places]]
+file = "src/session.rs"
+code = 'self.0.ticket_ends.is_some_and(|end| now >= end)'
+broken = 'false'
+
+[[check]]
+name = "12-ticket-lifetime/least"
+what = "A server says it when a ticket is good for less than a second"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_server_sends_a_ticket_only_to_who_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'u32::try_from(lifetime).unwrap_or(u32::MAX).max(1)'
+broken = 'u32::try_from(lifetime).unwrap_or(u32::MAX)'
+
+[[check]]
+name = "12-ticket-failed"
+what = "A session that has failed is over with each of its tickets"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::tickets::a_client_forgets_all_tickets_of_a_session_that_has_failed"]
+
+[[check.places]]
+file = "src/session.rs"
+code = 'kept.has_failed.clone()'
+broken = 'Arc::new(AtomicBool::new(false))'
+
+[[check]]
+name = "12-ticket-answer"
+what = "The extension of a server is empty"
+rfc = "RFC 5077, section 3.2"
+tests = ["refusals::dtls12::tickets::a_client_gets_a_ticket_only_as_the_server_has_said"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'with_ticket.is_some_and(|ext| !ext.extension_data_range.is_empty())'
+broken = 'false'
+
+[[check]]
+name = "12-ticket-awaited"
+what = "A ticket comes if the server has said so"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_client_gets_a_ticket_only_as_the_server_has_said"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'hs.ticket_room.is_some()'
+broken = 'false'
 
 # DTLS 1.2: cookies
 

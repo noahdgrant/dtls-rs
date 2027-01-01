@@ -13,12 +13,15 @@
 // If the server goes on with a session of an earlier connection, 3 is ServerHello, ChangeCipherSpec and
 // Finished, and 4 only ChangeCipherSpec and Finished. Then there is no 5.
 //
+// If the server has a ticket for the client, NewSessionTicket comes before its ChangeCipherSpec.
+//
 // This implementation is a Sans-IO DTLS client.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem;
+use core::time::Duration;
 
 use arrayvec::ArrayVec;
 
@@ -44,12 +47,13 @@ use crate::dtls12::message::{
     EcdhParams, HashAlgorithm, SelectedTypes, ServerHello, ServerHelloDone, ServerKeyExchange,
 };
 use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
-use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm};
+use crate::dtls12::message::{NewSessionTicket, Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master, Trusted};
 use crate::dtls12::resume::{self, Asked as AskedOfServer};
 use crate::dtls12::secrets::{KeyTag, PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
-use crate::session::{Peer, Session};
+use crate::session::{NewTicket, Peer, Session};
+use crate::ticket;
 use crate::types::MaxFragmentLength;
 use crate::{Arc, CertificateError, Config, CryptoError, Error, KeyingMaterial, Output};
 use crate::{PskError, SecurityError, SeededRng, UnexpectedMessageError};
@@ -285,9 +289,18 @@ impl Client {
             max_fragment_length: config.max_fragment_length(),
         };
         let claim = resume::claim(session, &asked, &self.engine, self.last_now);
-        hello.offer = claim.map(|claim| {
+        // With a ticket the ID is new and random, and only tells whether the server goes on (RFC 5077, section 3.4).
+        let id = match session.0.ticket.is_empty() {
+            true => Some(session.0.id),
+            false => {
+                let id = self.engine.rng.random::<32>();
+                id.ok().and_then(|id| SessionId::try_new(&id).ok())
+            }
+        };
+        hello.offer = claim.zip(id).map(|(claim, id)| {
             Box::new(Offer {
                 session: session.clone(),
+                id,
                 claim,
                 take: go_on_with,
             })
@@ -517,11 +530,16 @@ pub struct AwaitHello {
 
     /// The session that we ask the server to go on with
     offer: Option<Box<Offer>>,
+
+    /// How many bytes our hello has without its ID, its cookie and its ticket
+    hello_len: usize,
 }
 
 /// What the server can go on with.
 struct Offer {
     session: Session,
+    /// What our hello calls it, and the answer of a server that goes on with it
+    id: SessionId,
     /// Who the server is, if it has the secret of the session
     claim: Claim,
     /// What comes after its hello. It is called through a pointer that only [`Client::resume`] has, so that a program
@@ -581,6 +599,10 @@ pub struct AwaitFinished {
     /// The session that the two go on with. Then our own Finished comes after that of the server, and it has
     /// gone already otherwise
     resumed: Option<Session>,
+    /// Whether a ticket comes before ChangeCipherSpec
+    awaits_ticket: bool,
+    /// That ticket, if it is of use
+    ticket: Option<NewTicket>,
     /// Whether ChangeCipherSpec has come, so that only what is protected is read
     reads_protected: bool,
 }
@@ -623,6 +645,7 @@ impl AwaitHello {
             hybrid: None,
             asked_extensions: ArrayVec::new(),
             offer: None,
+            hello_len: 0,
         }
     }
 
@@ -661,9 +684,6 @@ impl AwaitHello {
             self.offer
                 .take_if(|offer| !offer.session.is_alive(now, lifetime));
         }
-        let offer = self.offer.as_ref();
-        let session_id = offer.map_or_else(SessionId::empty, |offer| offer.session.0.id);
-
         // Determine flight number: 1 for initial CH, 3 for the one with a cookie. Another cookie keeps
         // the timer and the retries that are left.
         match &self.cookie {
@@ -677,15 +697,33 @@ impl AwaitHello {
                 self.asked_extensions = write(hello, cookie, engine.config(), body);
                 return Ok(());
             }
-            handshake_create_client_hello(
-                body,
-                engine,
-                session_id,
-                cookie,
-                random,
-                &mut client.extension_data,
-                &mut self.asked_extensions,
-            )
+            loop {
+                let offer = self.offer.as_ref();
+                let session_id = offer.map_or_else(SessionId::empty, |offer| offer.id);
+                // RFC 5077, section 3.2: it is empty if we have none and would take one.
+                let keeps = engine.config().keep_session();
+                let ticket = offer.map(|offer| &offer.session.0.ticket[..]);
+                let ticket = ticket.filter(|ticket| !ticket.is_empty());
+                let ticket = ticket.or(keeps.then_some(&[]));
+                let ticket_len = ticket.map_or(0, <[u8]>::len);
+                handshake_create_client_hello(
+                    body,
+                    engine,
+                    (session_id, ticket),
+                    cookie,
+                    random,
+                    &mut client.extension_data,
+                    &mut self.asked_extensions,
+                )?;
+                self.hello_len = body.len() - session_id.len() - cookie.len() - ticket_len;
+                // A server that keeps nothing before the cookie takes no fragments (RFC 6347, section 4.2.1). The
+                // hello can be longer than when the ticket came, or the datagrams shorter.
+                if ticket_len <= ticket::room(engine.config().mtu(), self.hello_len) {
+                    return Ok(());
+                }
+                self.offer = None;
+                body.clear();
+            }
         })
     }
 
@@ -810,6 +848,17 @@ impl AwaitHello {
             return Err(Error::UnexpectedMessage(error).into());
         }
 
+        // RFC 5077, section 3.2
+        let mut with_ticket = extensions.iter();
+        let with_ticket =
+            with_ticket.find(|ext| ext.extension_type == ExtensionType::SessionTicket);
+        if with_ticket.is_some_and(|ext| !ext.extension_data_range.is_empty()) {
+            let error = UnexpectedMessageError::MalformedHandshake;
+            return Err(Error::UnexpectedMessage(error).into());
+        }
+        let mtu = client.engine.config().mtu();
+        let ticket_room = with_ticket.map(|_| ticket::room(mtu, self.hello_len));
+
         // RFC 6066, section 4: the server repeats the value, or leaves the extension out.
         if let Some(value) = server_hello.max_fragment_length() {
             let asked = client.engine.config().max_fragment_length();
@@ -847,14 +896,13 @@ impl AwaitHello {
             client_random: client.random.unwrap(),
             server_random: server_hello.random,
             srtp_profile,
-            session_id: match client.engine.config().keep_session() && !cs.is_cbc() {
-                true => server_hello.session_id,
-                false => SessionId::empty(),
-            },
+            is_kept: client.engine.config().keep_session() && !cs.is_cbc(),
+            session_id: server_hello.session_id,
+            ticket_room,
         };
         // The server goes on with our session if it repeats the ID (RFC 5246, section 7.4.1.3).
         let offer = self.offer.take();
-        if let Some(offer) = offer.filter(|offer| offer.session.0.id == server_hello.session_id) {
+        if let Some(offer) = offer.filter(|offer| offer.id == server_hello.session_id) {
             return (offer.take)(*offer, hs, client).map(Some);
         }
         // PSK suites skip Certificate; go directly to ServerKeyExchange
@@ -890,11 +938,8 @@ fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failur
     client.session = Some(session.clone());
     debug!("The server goes on with our session");
     Ok(State::AwaitFinished(AwaitFinished {
-        hs,
-        master,
-        claim,
         resumed: Some(session),
-        reads_protected: false,
+        ..AwaitFinished::new(hs, master, claim)
     }))
 }
 
@@ -1198,13 +1243,9 @@ impl Hs {
         engine: &mut Engine,
     ) -> Result<State, Error> {
         self.write_finished(&master, engine)?;
-        Ok(State::AwaitFinished(AwaitFinished {
-            hs: self,
-            master,
-            claim,
-            resumed: None,
-            reads_protected: false,
-        }))
+        Ok(State::AwaitFinished(AwaitFinished::new(
+            self, master, claim,
+        )))
     }
 
     fn write_finished(&self, master: &Master, engine: &mut Engine) -> Result<(), Error> {
@@ -1219,8 +1260,39 @@ impl Hs {
 }
 
 impl AwaitFinished {
+    fn new(hs: Hs, master: Master, claim: Claim) -> Self {
+        AwaitFinished {
+            awaits_ticket: hs.ticket_room.is_some(),
+            ticket: None,
+            hs,
+            master,
+            claim,
+            resumed: None,
+            reads_protected: false,
+        }
+    }
+
     #[inline(never)]
     fn next(mut self, client: &mut Client) -> Result<Step, Failure> {
+        if self.awaits_ticket {
+            let body = &mut client.defragment_buffer;
+            let Some(new) = client.engine.next_handshake::<NewSessionTicket>(body)? else {
+                return Ok(Step::Waiting(State::AwaitFinished(self)));
+            };
+            self.awaits_ticket = false;
+            // A longer one could not go to the server in one datagram.
+            let room = self.hs.ticket_room.unwrap_or(0);
+            if (1..=room).contains(&new.ticket.len()) {
+                let lifetime = Duration::from_secs(new.lifetime_hint.into());
+                self.ticket = Some(NewTicket {
+                    ticket: body[new.ticket].to_vec(),
+                    ends: match lifetime.is_zero() {
+                        true => None,
+                        false => client.last_now.checked_add(lifetime),
+                    },
+                });
+            }
+        }
         if !self.reads_protected {
             if !client.engine.has_change_cipher_spec() {
                 return Ok(Step::Waiting(State::AwaitFinished(self)));
@@ -1230,9 +1302,9 @@ impl AwaitFinished {
             client.engine.enable_peer_encryption()?;
             self.reads_protected = true;
         }
-        // Finished comes next, as we never ask for a NewSessionTicket (RFC 5077, section 3.3). One in plaintext
-        // was forgotten just now: anybody can send that, and one datagram must not end the handshake (RFC 6347,
-        // section 4.1.2.7). A protected one is of the server, and is refused.
+        // Finished comes next. A ticket that comes now is wrong (RFC 5077, section 3.3). One in plaintext was
+        // forgotten just now: anybody can send that, and one datagram must not end the handshake (RFC 6347, section
+        // 4.1.2.7). A protected one is of the server, and is refused.
         let body = &mut client.defragment_buffer;
         let right = self
             .master
@@ -1256,12 +1328,27 @@ impl AwaitFinished {
                 }
                 client.engine.flight_begin(5);
                 self.hs.write_finished(&self.master, &mut client.engine)?;
-                Some(session)
+                // The new ticket takes the place of the one that we have sent (RFC 5077, section 3.3).
+                Some(match self.ticket {
+                    Some(new) => session.renew(new)?,
+                    None => session,
+                })
             }
             None => {
                 let name = asked_name(&client.engine).map(Into::into);
                 let now = client.last_now;
-                resume::keep(&self.hs, &self.master, peer, name, &client.engine, now)?
+                let kept = resume::keep(&self.hs, &self.master, peer, name, &client.engine, now)?;
+                match (kept, self.ticket) {
+                    // RFC 5077, section 3.4: there is no ID then.
+                    (Some(mut kept), Some(new)) => {
+                        kept.id = SessionId::empty();
+                        kept.ticket = new.ticket;
+                        kept.ticket_ends = new.ends;
+                        Some(Session(Arc::new(kept)))
+                    }
+                    (Some(kept), None) if !kept.id.is_empty() => Some(Session(Arc::new(kept))),
+                    _ => None,
+                }
             }
         };
         Ok(Step::Ready(State::Finishing(Finishing {
@@ -1303,7 +1390,7 @@ fn asked_name(engine: &Engine) -> Option<&str> {
 fn handshake_create_client_hello(
     body: &mut Buf,
     engine: &mut Engine,
-    session_id: SessionId,
+    (session_id, ticket): (SessionId, Option<&[u8]>),
     cookie: Cookie,
     random: Random,
     extension_data: &mut Buf,
@@ -1347,7 +1434,7 @@ fn handshake_create_client_hello(
         cipher_suites,
         compression_methods,
     )
-    .with_extensions(extension_data, engine.config(), extra);
+    .with_extensions(extension_data, engine.config(), extra, ticket);
 
     client_hello.serialize(extension_data, body);
     let extensions = client_hello.extensions.iter();

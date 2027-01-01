@@ -9,8 +9,10 @@ use std::time::{Duration, Instant};
 
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
-use dtls::{Config, Dtls, Error, Output, PskClient, PskResolver, SecurityError, SrtpProfile};
-use watched::{PRIVATE_KEY, RECORD_KEYS, forget, found, largest, leave_out, note, noting, watch};
+use dtls::{Config, Dtls, Error, Output, PskClient, PskResolver, SecurityError, SessionTicketKey};
+use dtls::{ConfigBuilder, SrtpProfile};
+use watched::{PRIVATE_KEY, RECORD_KEYS, TICKET_KEY};
+use watched::{forget, found, largest, leave_out, note, noting, watch};
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const HANDSHAKE: u8 = 22;
@@ -494,6 +496,66 @@ fn a_private_key_goes_with_its_key_exchange() {
         });
     }
     assert!(left.is_empty(), "{left:#?}");
+}
+
+/// RFC 9325, section 3.4: a key for tickets is destroyed when the application drops it, also while a connection whose
+/// configuration has it is open.
+#[test]
+fn a_connection_does_not_keep_a_key_for_tickets() {
+    let mut suites = suites().into_iter();
+    let suite = suites.find(|suite| format!("{suite:?}").contains("PSK") && !is_cbc(*suite));
+    let suite = suite.expect("a suite");
+    let now = Instant::now();
+    let provider = noting(Config::default().crypto_provider());
+    let builder = || {
+        let builder = Config::builder().with_crypto_provider(provider.clone());
+        let builder = builder.dtls12_cipher_suites(&[suite]);
+        builder.use_server_cookie(false)
+    };
+    let end = |config: ConfigBuilder, is_client: bool| {
+        let config = Arc::new(config.build().expect("a config"));
+        let mut end = End {
+            dtls: call(!is_client, || Box::new(Dtls::new_12_psk(config, now))),
+            is_watched: !is_client,
+            packets: Vec::new(),
+            is_connected: false,
+            has_srtp_keys: false,
+        };
+        end.dtls.set_active(is_client);
+        end
+    };
+    // What a configuration is checked with is no secret.
+    let client = builder().keep_session(true);
+    let client = client.with_psk_client(b"device".to_vec(), Arc::new(OneKey));
+    let mut client = end(client, true);
+    forget();
+
+    let key = watch(|| SessionTicketKey::new(&provider, now)).expect("a key");
+    let another = key.clone();
+    let server = builder().session_ticket_keys(&[key]);
+    let server = server.with_psk_server(None, Arc::new(OneKey));
+    let mut server = end(server, false);
+    client.wait(now).expect("a start");
+    server.wait(now).expect("a start");
+    while !(client.is_connected && server.is_connected) {
+        let hello = std::mem::take(&mut client.packets);
+        assert!(!hello.is_empty());
+        hello.iter().for_each(|p| server.give(p).expect("a flight"));
+        let answer = std::mem::take(&mut server.packets);
+        answer
+            .iter()
+            .for_each(|p| client.give(p).expect("a flight"));
+    }
+    assert!(client.dtls.session().is_some());
+    let keys = || found().into_iter().filter(|one| one.secret == TICKET_KEY);
+    let is_used: Vec<_> = keys().map(|one| !one.is_freed).collect();
+    assert_eq!(is_used, [true]);
+
+    watch(|| drop(another));
+    assert_eq!(keys().count(), 0);
+    server.send(b"data").expect("an open connection");
+    assert_eq!(server.packets.len(), 1);
+    forget();
 }
 
 /// A client with a random seed takes a new one once the handshake is over, so nothing is left of what its keys

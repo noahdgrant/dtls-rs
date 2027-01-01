@@ -18,6 +18,7 @@ mod hello_verify;
 mod named_group;
 mod server_hello;
 mod server_key_exchange;
+mod session_ticket;
 
 use core::fmt;
 
@@ -50,6 +51,8 @@ pub use crate::types::{
 pub use crate::wrapped::{Asn1Cert, DistinguishedName};
 pub use server_hello::{Answer, ServerHello};
 pub use server_key_exchange::{EcdhParams, PskParams, ServerKeyExchange, ServerKeyExchangeParams};
+
+pub use session_ticket::NewSessionTicket;
 
 use crate::crypto::CryptoProvider;
 use nom::IResult;
