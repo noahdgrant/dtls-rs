@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::dtls12::Client;
-use crate::{Arc, Config, Error, Instant, MaxFragmentLength, Output, ReceivedAlert};
+use crate::{Arc, Config, Error, Instant, MaxFragmentLength, Output, ReceivedAlert, Session};
 
 /// Sans-IO DTLS 1.2 client that only uses pre-shared keys.
 ///
@@ -112,6 +112,28 @@ impl PskClient {
     /// See [`Dtls::alpn_protocol`](crate::Dtls::alpn_protocol).
     pub fn alpn_protocol(&self) -> Option<&[u8]> {
         self.client.alpn_protocol()
+    }
+
+    /// The session, for [`resume`](Self::resume) of the next client.
+    ///
+    /// See [`Dtls::session`](crate::Dtls::session).
+    pub fn session(&self) -> Option<Session> {
+        self.client.session()
+    }
+
+    /// Ask the server to go on with this session, in place of a full handshake. To be called before the first
+    /// [`handle_timeout`](Self::handle_timeout).
+    ///
+    /// See [`Dtls::resume`](crate::Dtls::resume).
+    pub fn resume(&mut self, session: &Session) -> bool {
+        self.client.resume(session)
+    }
+
+    /// Whether this connection goes on with a session of an earlier one.
+    ///
+    /// See [`Dtls::is_resumed`](crate::Dtls::is_resumed).
+    pub fn is_resumed(&self) -> bool {
+        self.client.is_resumed()
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.

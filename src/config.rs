@@ -11,6 +11,7 @@ use crate::chain::ChainAlgorithms;
 use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite};
 use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
+use crate::session::{MAX_LIFETIME, SessionStore};
 use crate::sync::Arc;
 use crate::types::{Dtls13CipherSuite, MaxFragmentLength, NamedGroup};
 use crate::{ConfigError, Error, SecurityError, SrtpProfile};
@@ -142,6 +143,9 @@ pub struct Config {
     server_name: Option<String>,
     max_fragment_length: Option<MaxFragmentLength>,
     alpn_protocols: Vec<Vec<u8>>,
+    keep_session: bool,
+    session_store: Option<Arc<dyn SessionStore>>,
+    session_lifetime: Duration,
     chain_algorithms: ChainAlgorithms,
     sends_chain_not_listed: bool,
 }
@@ -175,6 +179,9 @@ impl Config {
             server_name: None,
             max_fragment_length: None,
             alpn_protocols: Vec::new(),
+            keep_session: false,
+            session_store: None,
+            session_lifetime: MAX_LIFETIME,
             chain_algorithms: Ok(ChainAlgorithms::default()),
             sends_chain_not_listed: false,
         }
@@ -349,6 +356,27 @@ impl Config {
         &self.alpn_protocols
     }
 
+    /// Whether a client of DTLS 1.2 keeps its session for another connection.
+    ///
+    /// See [`ConfigBuilder::keep_session`].
+    pub fn keep_session(&self) -> bool {
+        self.keep_session
+    }
+
+    /// Where a server of DTLS 1.2 keeps its sessions, if it does.
+    ///
+    /// See [`ConfigBuilder::session_store`].
+    pub fn session_store(&self) -> Option<&dyn SessionStore> {
+        self.session_store.as_deref()
+    }
+
+    /// For how long another connection can go on with a session.
+    ///
+    /// See [`ConfigBuilder::session_lifetime`].
+    pub fn session_lifetime(&self) -> Duration {
+        self.session_lifetime
+    }
+
     /// The size of records that a client asks for, if it does.
     ///
     /// See [`ConfigBuilder::max_fragment_length`].
@@ -520,6 +548,9 @@ pub struct ConfigBuilder {
     server_name: Option<String>,
     max_fragment_length: Option<MaxFragmentLength>,
     alpn_protocols: Vec<Vec<u8>>,
+    keep_session: bool,
+    session_store: Option<Arc<dyn SessionStore>>,
+    session_lifetime: Duration,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
     sends_chain_not_listed: bool,
 }
@@ -1041,6 +1072,47 @@ impl ConfigBuilder {
         self
     }
 
+    /// Keep the session of a DTLS 1.2 client, so that the application can take it from
+    /// [`Dtls::session`](crate::Dtls::session) and the next client can go on with it. Defaults to `false`.
+    ///
+    /// The secret of a session then stays in memory for as long as the application has it. Whoever gets that secret
+    /// can read all connections of this session, also those with forward secrecy.
+    ///
+    /// It is not for a session with a CBC suite. A server ignores this setting, and has
+    /// [`session_store`](Self::session_store).
+    pub fn keep_session(mut self, keep: bool) -> Self {
+        self.keep_session = keep;
+        self
+    }
+
+    /// Where a DTLS 1.2 server keeps its sessions, so that its clients can go on with them (RFC 5246, section 7.3).
+    /// Without one, which is the default, each handshake is a full one.
+    ///
+    /// Give the same store to all servers that a client sees as one. A client can only go on with its session if the
+    /// server would take it again: see [`SessionStore`](crate::SessionStore). The same applies to the secret as for
+    /// [`keep_session`](Self::keep_session).
+    ///
+    /// A session with a client that shows a certificate or a raw public key is only kept if a
+    /// [`PeerVerifier`](crate::PeerVerifier) has accepted that. So a server without one, as of
+    /// [`Dtls::new_12`](crate::Dtls::new_12), does a full handshake with these clients each time.
+    ///
+    /// It is not for a session with a CBC suite, and a client ignores it.
+    pub fn session_store(mut self, store: Arc<dyn SessionStore>) -> Self {
+        self.session_store = Some(store);
+        self
+    }
+
+    /// For how long after its full handshake a session can begin another connection, for a client and for a server.
+    /// A connection that is there then stays.
+    ///
+    /// Defaults to 24 hours, which is also the most (RFC 5246, appendix F.1.4). Zero and more than that is the
+    /// error [`ConfigError::InvalidSessionLifetime`] of [`Self::build`]. It counts by the time that the
+    /// application gives, so that has to go on while a device sleeps.
+    pub fn session_lifetime(mut self, lifetime: Duration) -> Self {
+        self.session_lifetime = lifetime;
+        self
+    }
+
     /// The most content that a record may have in either direction, which a client asks the server for at the
     /// start of the handshake (RFC 6066, section 4).
     ///
@@ -1177,6 +1249,10 @@ impl ConfigBuilder {
         let profiles = &self.srtp_profiles;
         if (0..profiles.len()).any(|i| profiles[..i].contains(&profiles[i])) {
             return Err(ConfigError::InvalidSrtpProfiles.into());
+        }
+
+        if self.session_lifetime.is_zero() || self.session_lifetime > MAX_LIFETIME {
+            return Err(ConfigError::InvalidSessionLifetime.into());
         }
 
         alpn::check(&self.alpn_protocols)?;
@@ -1324,6 +1400,9 @@ impl ConfigBuilder {
             server_name: self.server_name,
             max_fragment_length: self.max_fragment_length,
             alpn_protocols: self.alpn_protocols,
+            keep_session: self.keep_session,
+            session_store: self.session_store,
+            session_lifetime: self.session_lifetime,
             chain_algorithms,
             sends_chain_not_listed: self.sends_chain_not_listed,
         })
@@ -1410,6 +1489,9 @@ impl fmt::Debug for Config {
             .field("server_name", &self.server_name)
             .field("max_fragment_length", &self.max_fragment_length)
             .field("alpn_protocols", &self.alpn_protocols)
+            .field("keep_session", &self.keep_session)
+            .field("session_store", &self.session_store.is_some())
+            .field("session_lifetime", &self.session_lifetime)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()
@@ -1452,6 +1534,9 @@ impl fmt::Debug for ConfigBuilder {
             .field("server_name", &self.server_name)
             .field("max_fragment_length", &self.max_fragment_length)
             .field("alpn_protocols", &self.alpn_protocols)
+            .field("keep_session", &self.keep_session)
+            .field("session_store", &self.session_store.is_some())
+            .field("session_lifetime", &self.session_lifetime)
             .field("chain_algorithms", &self.chain_algorithms)
             .field("sends_chain_not_listed", &self.sends_chain_not_listed)
             .finish()

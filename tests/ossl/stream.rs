@@ -3,7 +3,7 @@ use std::{io, mem};
 
 use openssl::hash::MessageDigest;
 use openssl::srtp::SrtpProfileId;
-use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl, SslStream};
+use openssl::ssl::{HandshakeError, MidHandshakeSslStream, Ssl, SslRef, SslStream};
 
 use super::{CryptoError, Fingerprint, SrtpProfile};
 
@@ -72,6 +72,14 @@ where
         match &mut self.state {
             State::Init(ssl, _) => ssl,
             _ => panic!("the handshake has started"),
+        }
+    }
+
+    /// After the handshake: the TLS session that has done it.
+    pub fn ssl(&self) -> &SslRef {
+        match &self.state {
+            State::Established(stream) => stream.ssl(),
+            _ => panic!("the handshake is not over"),
         }
     }
 

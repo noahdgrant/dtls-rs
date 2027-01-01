@@ -601,6 +601,8 @@ pub enum ConfigError {
     /// A name in the list for ALPN is empty, longer than 255 bytes or there twice, or the list is longer than 1024
     /// bytes.
     InvalidAlpnProtocols,
+    /// The lifetime of a session is zero or longer than 24 hours.
+    InvalidSessionLifetime,
     /// The SRTP profile list contains duplicates.
     InvalidSrtpProfiles,
     /// Cipher-suite filtering removed every available suite.
@@ -1380,6 +1382,9 @@ impl fmt::Display for ConfigError {
             }
             Self::InvalidServerName => {
                 write!(f, "server_name must be a DNS name without a dot at its end")
+            }
+            Self::InvalidSessionLifetime => {
+                write!(f, "session_lifetime has to be from 1 ns to 24 hours")
             }
             Self::InvalidAlpnProtocols => {
                 write!(f, "alpn_protocols has a wrong name, one twice, or too many")

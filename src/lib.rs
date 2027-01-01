@@ -107,6 +107,13 @@
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
 //! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.
 //!
+//! ## Session resumption
+//! In DTLS 1.2 a client can go on with the session of an earlier connection ([RFC 5246], section 7.3). That takes
+//! fewer and smaller messages, and no public-key cryptography. Both ends have to turn it on: a client with
+//! `ConfigBuilder::keep_session`, `Dtls::session` and `Dtls::resume`, and a server with
+//! `ConfigBuilder::session_store`. Sessions are in memory only, and for a day at most. There are no session
+//! tickets ([RFC 5077]).
+//!
 //! ## CBC cipher suites
 //! Some endpoints must have a suite with CBC for old peers, as the servers of LwM2M do. The `cbc` feature adds
 //! two, with AES-128 and HMAC-SHA256. They stay off until `ConfigBuilder::dtls12_cipher_suites` names them.
@@ -321,12 +328,14 @@
 //! Rust 1.89.0
 //!
 //! ### Status
-//! - Session resumption is not implemented.
+//! - Session resumption is only for DTLS 1.2, and there are no session tickets ([RFC 5077]).
 //! - Connection ID ([RFC 9146]) is not implemented.
 //! - Renegotiation is not implemented. A DTLS 1.2 peer that asks for one is told so, and the session goes on.
 //!
 //! [handle_packet]: Dtls::handle_packet
 //! [handle_timeout]: Dtls::handle_timeout
+//! [RFC 5077]: https://www.rfc-editor.org/rfc/rfc5077
+//! [RFC 5246]: https://www.rfc-editor.org/rfc/rfc5246
 //! [RFC 5764]: https://www.rfc-editor.org/rfc/rfc5764
 //! [RFC 7714]: https://www.rfc-editor.org/rfc/rfc7714
 //! [RFC 6066]: https://www.rfc-editor.org/rfc/rfc6066
@@ -409,6 +418,11 @@ pub use client_hello::{HelloVerdict, VerifiedClientHello, verify_client_hello};
 
 mod credentials;
 pub use credentials::{CertificateType, Credentials, PeerRejected, PeerVerifier};
+
+mod session;
+#[cfg(feature = "std")]
+pub use session::MemorySessionStore;
+pub use session::{Session, SessionStore};
 
 #[cfg(feature = "rcgen")]
 pub mod certificate;
@@ -718,6 +732,53 @@ impl Dtls {
             Inner::Client13(client) => client.alpn_protocol(),
             Inner::Server13(server) => server.alpn_protocol(),
             Inner::ClientPending(_) => None,
+        }
+    }
+
+    /// The session of a DTLS 1.2 client, for [`resume`](Self::resume) of the next one.
+    ///
+    /// It is there from [`Output::Connected`] on, if [`ConfigBuilder::keep_session`] is set and the server keeps
+    /// it too. It stays after the connection has ended, unless that has failed: then the session is not good for
+    /// another one any more, and neither is a clone of it (RFC 5246, section 7.2.2).
+    ///
+    /// Without a [`PeerVerifier`], take it only if the certificates of [`Output::PeerCert`] are right.
+    pub fn session(&self) -> Option<Session> {
+        match self.inner.as_ref()? {
+            Inner::Client12(client) => client.session(),
+            _ => None,
+        }
+    }
+
+    /// Ask the server to go on with this session, in place of a full handshake (RFC 5246, section 7.3).
+    ///
+    /// It is for a client that has DTLS 1.2 only, after [`set_active`](Self::set_active) and before the first
+    /// [`handle_timeout`](Self::handle_timeout). Gives whether the server will be asked. If not, or if the
+    /// server does not go on with it, the handshake is a full one: [`is_resumed`](Self::is_resumed) says which
+    /// it was.
+    ///
+    /// The server is only asked if all is as it was. The session is not older than
+    /// [`ConfigBuilder::session_lifetime`], and none of its connections has failed. The configuration still has
+    /// its cipher suite, and the same own identity, server name and
+    /// [`max_fragment_length`](ConfigBuilder::max_fragment_length). The [`PskResolver`] has the same key, or
+    /// the [`PeerVerifier`] still trusts the server. Without a verifier the certificates come again as
+    /// [`Output::PeerCert`], for the application to look at.
+    ///
+    /// If the handshake fails, begin the next one without a session.
+    pub fn resume(&mut self, session: &Session) -> bool {
+        match self.inner.as_mut() {
+            Some(Inner::Client12(client)) => client.resume(session),
+            _ => false,
+        }
+    }
+
+    /// Whether this connection goes on with a session of an earlier one.
+    ///
+    /// It is there from [`Output::Connected`] on, for both ends of DTLS 1.2.
+    pub fn is_resumed(&self) -> bool {
+        match self.inner.as_ref() {
+            Some(Inner::Client12(client)) => client.is_resumed(),
+            Some(Inner::Server12(server)) => server.is_resumed(),
+            _ => false,
         }
     }
 
@@ -1096,8 +1157,9 @@ impl Dtls {
     /// peer has not acknowledged the last flight of the handshake, the two go again together: call
     /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
     ///
-    /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only a server that got no data from
-    /// the client keeps them, as its last flight may have to go again. It forgets them at the first
+    /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only the side that has sent the last
+    /// flight of the handshake keeps them if it got no data from the other, as that flight may have to go again:
+    /// the server, or the client if the two went on with an earlier session. It forgets them at the first
     /// [`handle_timeout`](Self::handle_timeout) after 4 minutes, for which [`poll_output`](Self::poll_output)
     /// does not ask, or when it is dropped.
     pub fn close(&mut self) -> Result<(), Error> {

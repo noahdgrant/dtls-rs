@@ -12,7 +12,7 @@ use crate::buffer::Buf;
 use crate::chain::ChainAlgorithms;
 use crate::credentials::{CertificateType, CertificateTypes, Credentials, MAX_TYPES};
 use crate::credentials::{PeerRejected, PeerVerifier};
-use crate::crypto::{SignatureScheme, SigningKey};
+use crate::crypto::{Digest, HashAlgorithm, SignatureScheme, SigningKey};
 use crate::dtls12::client::{CertificateStates, certificate_states};
 use crate::dtls12::message::{Asn1Cert, Certificate, Dtls12CipherSuite, ExtensionType};
 use crate::dtls12::message::{OfferedTypes, SelectedTypes, is_host_name, serialize_host_name};
@@ -49,6 +49,8 @@ pub struct CertificateAuth {
     /// that never makes a `CertificateAuth` does not contain it.
     pub(super) client_states: CertificateStates,
     client_hello_extensions: Vec<ExtraExtension>,
+    /// The name in them, of the server that a client wants
+    server_name: Option<String>,
     /// What we take in the certificates of the peer.
     chain_algorithms: ChainAlgorithms,
 }
@@ -136,6 +138,7 @@ impl CertificateAuth {
         let chain_algorithms = config.chain_algorithms().clone();
         CertificateAuth {
             client_hello_extensions: chain_extensions(&chain_algorithms, &accepted, config),
+            server_name: None,
             chain_algorithms,
             identities: ArrayVec::from_iter([identity]),
             accepted,
@@ -188,14 +191,15 @@ impl CertificateAuth {
             None => config.chain_algorithms().clone(),
         };
         client_hello_extensions.extend(chain_extensions(&chain_algorithms, &accepted, config));
-        if let Some(name) = credentials.server_name {
-            if !is_host_name(&name) {
+        if let Some(name) = &credentials.server_name {
+            if !is_host_name(name) {
                 return Err(ConfigError::InvalidServerName.into());
             }
-            client_hello_extensions.push((ExtensionType::ServerName, serialize_host_name(&name)));
+            client_hello_extensions.push((ExtensionType::ServerName, serialize_host_name(name)));
         }
         Ok(CertificateAuth {
             client_hello_extensions,
+            server_name: credentials.server_name,
             chain_algorithms,
             identities,
             accepted,
@@ -228,6 +232,11 @@ impl CertificateAuth {
     /// without certificates contains of it.
     pub fn client_hello_extensions(&self) -> &[ExtraExtension] {
         &self.client_hello_extensions
+    }
+
+    /// The name in them, of the server that a client wants.
+    pub fn server_name(&self) -> Option<&str> {
+        self.server_name.as_deref()
     }
 
     /// For a server: what its CertificateRequest lists for the chain, beside what the client can sign with. A
@@ -365,25 +374,45 @@ impl CertificateAuth {
         }
     }
 
+    pub fn has_verifier(&self) -> bool {
+        self.verifier.is_some()
+    }
+
     /// Ask the verifier about what the peer sent. An application without one looks at the
     /// certificate itself, and gets no raw public key, as those are not accepted then.
     ///
     /// Gives the name that the verifier has for the peer.
     pub fn verify_peer(&self, chain: &[Buf]) -> Result<Option<String>, Refusal> {
-        let verified = match (&self.verifier, self.peer_type, chain) {
+        let chain: Vec<&[u8]> = chain.iter().map(|der| &der[..]).collect();
+        self.verify(self.peer_type, &chain)
+    }
+
+    /// The same for what the peer has shown in an earlier handshake, if we still take that type.
+    pub fn verify_again(&self, is_raw: bool, chain: &[&[u8]]) -> Result<Option<String>, Refusal> {
+        let kind = match is_raw {
+            true => CertificateType::RawPublicKey,
+            false => CertificateType::X509,
+        };
+        let kind = Some(kind).filter(|kind| self.accepted.contains(kind));
+        self.verify(kind, chain)
+    }
+
+    fn verify(
+        &self,
+        peer_type: Option<CertificateType>,
+        chain: &[&[u8]],
+    ) -> Result<Option<String>, Refusal> {
+        let verified = match (&self.verifier, peer_type, chain) {
             (_, None, _) | (_, _, []) => Err(PeerRejected::CertificateUnknown),
             (Some(verifier), Some(CertificateType::RawPublicKey), [public_key]) => {
                 verifier.verify_raw_public_key(public_key)
             }
-            (Some(verifier), Some(CertificateType::X509), _) => {
-                let chain: Vec<&[u8]> = chain.iter().map(|der| &der[..]).collect();
-                verifier.verify_certificate(&chain)
-            }
+            (Some(verifier), Some(CertificateType::X509), _) => verifier.verify_certificate(chain),
             (None, Some(CertificateType::X509), _) => Ok(None),
             (_, Some(CertificateType::RawPublicKey), _) => Err(PeerRejected::BadCertificate),
         };
         verified.map_err(|rejected| Refusal {
-            alert: match self.peer_type {
+            alert: match peer_type {
                 Some(CertificateType::RawPublicKey) => raw_public_key_alert(rejected.alert()),
                 _ => rejected.alert(),
             },
@@ -391,11 +420,29 @@ impl CertificateAuth {
         })
     }
 
+    /// The hash of what we show, once the two ends agreed on that.
+    pub fn own_digest(&self, config: &Config) -> Result<Option<Digest>, CryptoError> {
+        let own = self.selected.map(|index| &self.identities[index].shown);
+        own.map(|own| digest(own, config)).transpose()
+    }
+
+    /// Whether we still have what this is the hash of, or there was nothing.
+    pub fn has_own(&self, own: Option<&Digest>, config: &Config) -> bool {
+        let is_it = |it: &LoadedIdentity| digest(&it.shown, config).ok().as_ref() == own;
+        own.is_none() || self.identities.iter().any(is_it)
+    }
+
     fn identity(&self, certificate_type: CertificateType) -> Option<usize> {
         self.identities
             .iter()
             .position(|own| own.certificate_type == certificate_type)
     }
+}
+
+fn digest(shown: &[u8], config: &Config) -> Result<Digest, CryptoError> {
+    config
+        .crypto_provider()
+        .digest(HashAlgorithm::SHA256, shown)
 }
 
 /// Whether a raw public key is one, and that of the private key.
@@ -546,6 +593,7 @@ mod tests {
             peer_type: None,
             client_states: certificate_states,
             client_hello_extensions: Vec::new(),
+            server_name: None,
             chain_algorithms: ChainAlgorithms::default(),
         };
         let mut shown = Buf::new();

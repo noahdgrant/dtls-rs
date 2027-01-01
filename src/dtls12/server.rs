@@ -9,6 +9,9 @@
 //    CertificateVerify (if client cert), ChangeCipherSpec, Finished
 // 5. Server verifies Finished, then sends ChangeCipherSpec, Finished
 // 6. Handshake complete, application data can flow
+//
+// If the client can go on with a session that we have, 3 is ServerHello, ChangeCipherSpec and Finished, and 4 only
+// ChangeCipherSpec and Finished. Then there is no 5.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -43,9 +46,11 @@ use crate::dtls12::message::{HashAlgorithm, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
 use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master};
+use crate::dtls12::resume::{self, Asked};
 use crate::dtls12::secrets::{PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
 use crate::failure::HANDSHAKE_FAILURE;
+use crate::session::{Peer, Session};
 use crate::sync::Arc;
 use crate::timer::Timeout;
 use crate::types::MaxFragmentLength;
@@ -75,6 +80,12 @@ pub struct Server {
 
     /// The name of the server that the client wants, if it said so
     server_name: Option<String>,
+
+    /// What is in the store for other connections, if this one goes on with it or has made it
+    session: Option<Session>,
+
+    /// Whether this connection goes on with a session of an earlier one
+    is_resumed: bool,
 
     /// Client random. Set by ClientHello.
     client_random: Option<Random>,
@@ -132,6 +143,15 @@ struct Chosen {
     signature: Option<SignatureAndHashAlgorithm>,
     /// Those that our CertificateRequest lists, if we ask for a certificate
     requested: Option<SignatureAndHashAlgorithmVec>,
+    /// The session that the two go on with, and who the client is if it has its secret
+    resumed: Option<(Session, Claim)>,
+}
+
+/// What a full handshake is with.
+struct Suite {
+    suite: Dtls12CipherSuite,
+    certificate_types: SelectedTypes,
+    signature: Option<SignatureAndHashAlgorithm>,
 }
 
 /// Our key for this handshake, with ECDHE.
@@ -179,11 +199,14 @@ struct AwaitFinished {
     hs: Hs,
     master: Master,
     claim: Claim,
+    /// The session that the two go on with. Then our own Finished has gone already, and it comes after that of the
+    /// client otherwise
+    resumed: Option<Session>,
     /// Whether ChangeCipherSpec has come, so that only what is protected is read
     reads_protected: bool,
 }
 
-/// All of the client is right. The handshake is over once our last flight is made.
+/// All of the client is right. The handshake is over once all that we have to say has gone.
 struct Finishing {
     hs: Hs,
     master: Master,
@@ -240,6 +263,8 @@ impl Server {
             engine,
             extension_data,
             protocol: None,
+            session: None,
+            is_resumed: false,
             client_random: None,
             server_name: None,
             client_certificates: Vec::with_capacity(3),
@@ -283,6 +308,10 @@ impl Server {
         matches!(self.state, State::Closed(_))
             && self.local_events.is_empty()
             && !self.engine.has_pending_close_output()
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        self.is_resumed
     }
 
     /// The client, once it has proved who it is. It stays known after the session.
@@ -358,6 +387,14 @@ impl Server {
         };
         if self.engine.has_ended() {
             self.local_events.retain(LocalEvent::outlives_failure);
+            // RFC 5246, section 7.2.2. Only the client that the session is of can have such keys, so nobody else can
+            // take it out of the store.
+            if let Some(session) = self.session.take_if(|_| self.engine.has_opened()) {
+                session.fail();
+                if let Some(store) = self.engine.config().session_store() {
+                    store.remove(session.id());
+                }
+            }
         }
     }
 
@@ -652,101 +689,44 @@ impl AwaitHello {
         let hello_bytes = server.defragment_buffer.len();
         server.engine.stop_awaiting_cookie(hello_bytes);
 
-        if ch.lacks_uncompressed_points() {
+        // RFC 8422, section 4: with a session of before, the curves and point formats do not count.
+        let resumed = find_session(&ch, server);
+        if resumed.is_none() && ch.lacks_uncompressed_points() {
             let error = crate::SecurityError::UncompressedPointFormatMissing;
             return Err(error.into());
         }
 
-        // RFC 6066, section 4: a value that there is not ends the handshake. We agree to each other one.
+        // RFC 6066, section 4: a value that there is not ends the handshake. We agree to each other one. That of a
+        // session stays, and is not answered again (section 1.1).
         let asked = ch.max_fragment_length();
         let wrong = crate::SecurityError::WrongMaxFragmentLength;
         let size = |value| MaxFragmentLength::from_u8(value).ok_or(wrong(value));
-        let max_fragment_length = asked.map(size).transpose()?;
-        if let Some(size) = max_fragment_length {
+        let asked = asked.map(size).transpose()?;
+        let of_session = resumed.as_ref().map(|(session, _)| &*session.0);
+        let (max_fragment_length, size) = match of_session {
+            Some(session) => (None, session.max_fragment_length),
+            None => (asked, asked),
+        };
+        if let Some(size) = size {
             server.engine.agree_on(size);
         }
 
-        // Suites that do an ECDHE exchange are only usable with a group and a point format in common
-        // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
-        let has_common_group = ch.takes_uncompressed_points()
-            && negotiate_named_group(server.engine.config(), ch.supported_groups()).is_ok();
-
-        // Suites with a certificate or key are only usable with a type of it in common with the
-        // client (RFC 7250, section 4.2). Otherwise one with a pre-shared key may still work.
-        let ask_client = server.engine.config().require_client_certificate();
-        // Without a group in common there is no suite for a certificate or key anyway.
-        let groups = ch.supported_groups().filter(|_| has_common_group);
-        // The certificate has to be signed in a way that the client has listed (RFC 5246, section 7.4.2).
-        // Without a signature that we have too, there is no suite for one anyway.
-        let listed = ch.listed_for_chain(&server.defragment_buffer);
-        let listed = listed.filter(|_| {
-            ch.signature_algorithms()
-                .is_some_and(|ours| !ours.is_empty())
-        });
-        let auth = server.engine.crypto_context().certificate_auth();
-        let chain = match (listed, auth) {
-            (Some(listed), Some(auth)) => auth.check_chain(listed, server.engine.config()),
-            _ => Ok(()),
-        };
-        let certificate_types = server
-            .engine
-            .crypto_context_mut()
-            .certificate_auth_mut()
-            .map(|auth| auth.choose_types(ch.certificate_types(), ask_client, chain, groups));
-        let has_common_type = !matches!(certificate_types, Some(Err(_)));
-
-        // We also have to sign in a way that the client can check (RFC 5246, section 7.4.3). One that
-        // names none can only check SHA-1 (section 7.4.1.4.1), which we do not have.
-        let crypto = server.engine.crypto_context();
-        let theirs = ch.signature_algorithms();
-        let signature = theirs.and_then(|theirs| choose_signature(theirs, crypto));
-
-        // One with CBC is only taken if there is no other (RFC 7925, section 13). Then one with forward secrecy
-        // goes first (RFC 9325, section 4.1), which are those with a curve. Then the order of the client counts.
-        let rank = |suite: Dtls12CipherSuite| (suite.is_cbc(), !suite.has_ecc());
-        let mut selected: Option<Dtls12CipherSuite> = None;
-        let mut lacks_only_signature = false;
-        for s in ch.cipher_suites.iter() {
-            if selected.is_some_and(|selected| rank(selected) <= rank(*s)) {
-                continue;
-            }
-            let is_allowed = server.engine.is_cipher_suite_allowed(*s);
-            let is_compatible = server
-                .engine
-                .crypto_context()
-                .is_cipher_suite_compatible(*s);
-            let has_usable_kx = !s.has_ecc() || has_common_group;
-            let has_usable_type = s.is_psk() || has_common_type;
-            let has_usable_signature = s.is_psk() || signature.is_some();
-            if is_allowed && is_compatible && has_usable_kx && has_usable_type {
-                if !has_usable_signature {
-                    lacks_only_signature = true;
-                    continue;
-                }
-                selected = Some(*s);
-            }
-        }
-
-        let Some(cs) = selected else {
-            if let Some(Err(refusal)) = certificate_types {
-                return Err(Failure::with_alert(refusal.alert, refusal.error));
-            }
-            // RFC 5246, section 7.4.1.3.
-            let error = match lacks_only_signature {
-                true => crate::SecurityError::NoCommonSignatureAlgorithm,
-                false => crate::SecurityError::NoMutuallyAcceptableCipherSuite,
-            };
-            return Err(Failure::with_alert(HANDSHAKE_FAILURE, error));
-        };
-
-        // The answers of RFC 7250 only belong in a hello that comes before a certificate or key.
-        let certificate_types = match certificate_types {
-            Some(Ok(types)) if !cs.is_psk() => types,
-            _ => SelectedTypes::default(),
+        let Suite {
+            suite: cs,
+            certificate_types,
+            signature,
+        } = match of_session {
+            // RFC 5246, section 7.4.1.3
+            Some(session) => Suite {
+                suite: session.suite,
+                certificate_types: SelectedTypes::default(),
+                signature: None,
+            },
+            None => choose_suite(&ch, server)?,
         };
 
         server.engine.set_cipher_suite(cs);
-        let point_formats = cs.has_ecc() && ch.has_point_formats();
+        let point_formats = cs.has_ecc() && ch.has_point_formats() && resumed.is_none();
         server.client_random = Some(client_random);
 
         // RFC 7366, section 3: only a suite with CBC has it.
@@ -819,13 +799,31 @@ impl AwaitHello {
         let protocol = protocol.map(|name| alpn::serialize(core::iter::once(name)));
 
         // If the client has to sign, it does so with one of the algorithms that we list.
-        let asks = !cs.is_psk() && server.engine.config().require_client_certificate();
+        let asks = !cs.is_psk()
+            && resumed.is_none()
+            && server.engine.config().require_client_certificate();
         let requested = asks.then(|| {
             let ours = server.engine.crypto_context().signature_algorithms();
             select_certificate_request_sig_algs(ch.signature_algorithms(), &ours)
         });
         let signed = requested.as_deref().unwrap_or_default();
         server.engine.run_transcript(signed.iter().map(|a| a.hash));
+
+        // That of a client is only kept if a verifier has accepted what the client shows.
+        let auth = server.engine.crypto_context().certificate_auth();
+        let is_judged = !asks || auth.is_some_and(CertificateAuth::has_verifier);
+        // A session that is not kept has no name. One that is has a name that nobody can guess, and that says
+        // nothing (RFC 5246, section 7.4.1.2).
+        let has_store = server.engine.config().session_store().is_some();
+        let is_kept = has_store && is_judged && !cs.is_cbc();
+        let session_id = match of_session {
+            Some(session) => session.id,
+            None if is_kept => {
+                let id: [u8; 32] = server.engine.rng.random()?;
+                SessionId::try_new(&id).unwrap_or_else(|_| SessionId::empty())
+            }
+            None => SessionId::empty(),
+        };
 
         trace!("Extended Master Secret enabled");
         Ok(Some(Chosen {
@@ -835,6 +833,7 @@ impl AwaitHello {
                 // unwrap: both packet and timeout handling initialize the random before advancing
                 server_random: self.random.unwrap(),
                 srtp_profile,
+                session_id,
             },
             answer: Answer {
                 certificate_types,
@@ -847,8 +846,133 @@ impl AwaitHello {
             groups: ch.supported_groups().cloned(),
             signature,
             requested,
+            resumed,
         }))
     }
+}
+
+/// The session that the client wants to go on with, if we have it and it would get it again. If not, the handshake is
+/// a full one, and the client is not told why.
+fn find_session(ch: &ClientHello, server: &mut Server) -> Option<(Session, Claim)> {
+    if ch.session_id.is_empty() {
+        return None;
+    }
+    let config = server.engine.config();
+    let store = config.session_store()?;
+    let session = store.get(&ch.session_id)?;
+    let kept = &*session.0;
+    // RFC 5246, section 7.4.1.2: the client still offers the suite.
+    if kept.id != ch.session_id || !ch.cipher_suites.contains(&kept.suite) {
+        return None;
+    }
+    if session.is_over(server.last_now, config.session_lifetime()) {
+        store.remove(&ch.session_id);
+        return None;
+    }
+    // What is malformed ends the full handshake.
+    let name = ch
+        .extensions
+        .iter()
+        .find(|ext| ext.extension_type == ExtensionType::ServerName)
+        .map(|ext| parse_host_name(ext.extension_data(&server.defragment_buffer)));
+    let size = ch.max_fragment_length().map(MaxFragmentLength::from_u8);
+    let asked = Asked {
+        server_name: name.transpose().ok()?.flatten(),
+        max_fragment_length: match size {
+            Some(size) => Some(size?),
+            None => None,
+        },
+    };
+    let claim = resume::claim(&session, &asked, &server.engine, server.last_now)?;
+    Some((session, claim))
+}
+
+/// Choose the cipher suite of a full handshake, and what it needs of the client.
+#[inline(never)]
+fn choose_suite(ch: &ClientHello, server: &mut Server) -> Result<Suite, Failure> {
+    // Suites that do an ECDHE exchange are only usable with a group and a point format in common
+    // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
+    let has_common_group = ch.takes_uncompressed_points()
+        && negotiate_named_group(server.engine.config(), ch.supported_groups()).is_ok();
+
+    // Suites with a certificate or key are only usable with a type of it in common with the
+    // client (RFC 7250, section 4.2). Otherwise one with a pre-shared key may still work.
+    let ask_client = server.engine.config().require_client_certificate();
+    // Without a group in common there is no suite for a certificate or key anyway.
+    let groups = ch.supported_groups().filter(|_| has_common_group);
+    // The certificate has to be signed in a way that the client has listed (RFC 5246, section 7.4.2).
+    // Without a signature that we have too, there is no suite for one anyway.
+    let listed = ch.listed_for_chain(&server.defragment_buffer);
+    let listed = listed.filter(|_| {
+        ch.signature_algorithms()
+            .is_some_and(|ours| !ours.is_empty())
+    });
+    let auth = server.engine.crypto_context().certificate_auth();
+    let chain = match (listed, auth) {
+        (Some(listed), Some(auth)) => auth.check_chain(listed, server.engine.config()),
+        _ => Ok(()),
+    };
+    let certificate_types = server
+        .engine
+        .crypto_context_mut()
+        .certificate_auth_mut()
+        .map(|auth| auth.choose_types(ch.certificate_types(), ask_client, chain, groups));
+    let has_common_type = !matches!(certificate_types, Some(Err(_)));
+
+    // We also have to sign in a way that the client can check (RFC 5246, section 7.4.3). One that
+    // names none can only check SHA-1 (section 7.4.1.4.1), which we do not have.
+    let crypto = server.engine.crypto_context();
+    let theirs = ch.signature_algorithms();
+    let signature = theirs.and_then(|theirs| choose_signature(theirs, crypto));
+
+    // One with CBC is only taken if there is no other (RFC 7925, section 13). Then one with forward secrecy
+    // goes first (RFC 9325, section 4.1), which are those with a curve. Then the order of the client counts.
+    let rank = |suite: Dtls12CipherSuite| (suite.is_cbc(), !suite.has_ecc());
+    let mut selected: Option<Dtls12CipherSuite> = None;
+    let mut lacks_only_signature = false;
+    for s in ch.cipher_suites.iter() {
+        if selected.is_some_and(|selected| rank(selected) <= rank(*s)) {
+            continue;
+        }
+        let is_allowed = server.engine.is_cipher_suite_allowed(*s);
+        let is_compatible = server
+            .engine
+            .crypto_context()
+            .is_cipher_suite_compatible(*s);
+        let has_usable_kx = !s.has_ecc() || has_common_group;
+        let has_usable_type = s.is_psk() || has_common_type;
+        let has_usable_signature = s.is_psk() || signature.is_some();
+        if is_allowed && is_compatible && has_usable_kx && has_usable_type {
+            if !has_usable_signature {
+                lacks_only_signature = true;
+                continue;
+            }
+            selected = Some(*s);
+        }
+    }
+
+    let Some(cs) = selected else {
+        if let Some(Err(refusal)) = certificate_types {
+            return Err(Failure::with_alert(refusal.alert, refusal.error));
+        }
+        // RFC 5246, section 7.4.1.3.
+        let error = match lacks_only_signature {
+            true => crate::SecurityError::NoCommonSignatureAlgorithm,
+            false => crate::SecurityError::NoMutuallyAcceptableCipherSuite,
+        };
+        return Err(Failure::with_alert(HANDSHAKE_FAILURE, error));
+    };
+
+    // The answers of RFC 7250 only belong in a hello that comes before a certificate or key.
+    let certificate_types = match certificate_types {
+        Some(Ok(types)) if !cs.is_psk() => types,
+        _ => SelectedTypes::default(),
+    };
+    Ok(Suite {
+        suite: cs,
+        certificate_types,
+        signature,
+    })
 }
 
 impl Chosen {
@@ -856,6 +980,9 @@ impl Chosen {
     #[inline(never)]
     fn send_flight(self, server: &mut Server) -> Result<State, Error> {
         self.hs.send_server_hello(&self.answer, server)?;
+        if let Some((session, claim)) = self.resumed {
+            return go_on_with(session, claim, self.hs, server);
+        }
         let exchange = match self.hs.suite.as_key_exchange_algorithm() {
             KeyExchangeAlgorithm::PSK => {
                 send_psk_hint(server)?;
@@ -934,6 +1061,18 @@ impl Chosen {
             })?;
         Ok(ours)
     }
+}
+
+/// The rest of our flight is ChangeCipherSpec and Finished (RFC 5246, section 7.3).
+fn go_on_with(session: Session, claim: Claim, hs: Hs, server: &mut Server) -> Result<State, Error> {
+    debug!("Going on with a session of the client");
+    let master = Master::resume(&session, &hs, &mut server.engine)?;
+    server.session = Some(session.clone());
+    write_finished(&hs, &master, server)?;
+    Ok(State::AwaitFinished(AwaitFinished {
+        resumed: Some(session),
+        ..AwaitFinished::new(hs, master, claim)
+    }))
 }
 
 impl Hs {
@@ -1118,13 +1257,18 @@ impl NeedsPsk {
         key: Option<PreSharedKey>,
         server: &mut Server,
     ) -> Result<AwaitFinished, Failure> {
-        let identity = &server.defragment_buffer[self.identity];
-        let (key, claim) = match key {
-            Some(key) => (key, Claim::Psk(identity.to_vec())),
+        let (key, is_known) = match key {
+            Some(key) => (key, true),
             None => {
                 let dummy: [u8; DUMMY_PSK_LEN] = server.engine.rng.random()?;
-                (PreSharedKey::from(dummy), Claim::UnknownPsk)
+                (PreSharedKey::from(dummy), false)
             }
+        };
+        let identity = server.defragment_buffer[self.identity].to_vec();
+        let tag = resume::tag(&key, &self.hs, &server.engine)?;
+        let claim = match is_known {
+            true => Claim::Psk(identity, tag),
+            false => Claim::UnknownPsk,
         };
 
         let shared = match self.shares {
@@ -1172,6 +1316,7 @@ impl AwaitFinished {
             hs,
             master,
             claim,
+            resumed: None,
             reads_protected: false,
         }
     }
@@ -1194,8 +1339,38 @@ impl AwaitFinished {
         let Some(right) = right else {
             return Ok(Step::Waiting(State::AwaitFinished(self)));
         };
+        let peer = match &self.resumed {
+            None => self.claim.peer(&server.client_certificates, &server.engine),
+            Some(_) => None,
+        };
         let client = self.claim.settle(right)?;
-        send_last_flight(&self.hs, &self.master, server)?;
+        server.is_resumed = self.resumed.is_some();
+        server.session = match self.resumed {
+            Some(session) => {
+                // Only now has the client proven that it has the secret of the session.
+                if let Peer::Shown { is_raw, chain } = &session.0.peer {
+                    server.client_certificates = chain.iter().cloned().map(Vec::to_buf).collect();
+                    let events = LocalEvent::of_peer(chain.len(), *is_raw);
+                    server.local_events.extend(events);
+                }
+                Some(session)
+            }
+            None => {
+                let name = server.server_name.clone();
+                let now = server.last_now;
+                let engine = &server.engine;
+                let session = resume::keep(&self.hs, &self.master, peer, name, engine, now)?;
+                // Flight 6 is ChangeCipherSpec and Finished.
+                server.engine.flight_begin(6);
+                write_finished(&self.hs, &self.master, server)?;
+                if let (Some(session), Some(store)) =
+                    (&session, server.engine.config().session_store())
+                {
+                    store.insert(session.clone());
+                }
+                session
+            }
+        };
         let state = Finishing {
             hs: self.hs,
             master: self.master,
@@ -1205,10 +1380,8 @@ impl AwaitFinished {
     }
 }
 
-/// Flight 6 is ChangeCipherSpec and Finished.
-fn send_last_flight(hs: &Hs, master: &Master, server: &mut Server) -> Result<(), Error> {
+fn write_finished(hs: &Hs, master: &Master, server: &mut Server) -> Result<(), Error> {
     trace!("Sending ChangeCipherSpec and Finished");
-    server.engine.flight_begin(6);
     server.engine.create_change_cipher_spec();
     server
         .engine
@@ -1220,12 +1393,15 @@ fn send_last_flight(hs: &Hs, master: &Master, server: &mut Server) -> Result<(),
 }
 
 impl Finishing {
-    /// Our last flight is made, so the handshake is over.
+    /// The handshake is over.
     #[inline(never)]
     fn complete(self, server: &mut Server) -> Result<Authenticated, Failure> {
         // Final flight sent; stop periodic retransmission timers per RFC 6347 FINISHED state.
-        // If this flight need resending, it relies on the client to resend its last flight.
-        server.engine.flight_stop_resend_timers(server.last_now);
+        // If this flight need resending, it relies on the client to resend its last flight. With a session of before,
+        // the last flight is that of the client.
+        server
+            .engine
+            .flight_stop_resend_timers(!server.is_resumed, server.last_now);
 
         let srtp_keys = self.master.srtp_keys(&self.hs, &mut server.engine)?;
         debug!("Handshake complete; ready for application data");
@@ -1308,7 +1484,7 @@ fn handshake_create_server_hello(
     let sh = ServerHello::new(
         ProtocolVersion::DTLS1_2,
         hs.server_random,
-        SessionId::empty(),
+        hs.session_id,
         hs.suite,
         CompressionMethod::Null,
         None,

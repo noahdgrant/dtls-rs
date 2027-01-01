@@ -10,12 +10,13 @@ use subtle::ConstantTimeEq;
 use crate::buffer::{Buf, Secret};
 use crate::crypto::prf_hkdf::prf_tls12;
 use crate::crypto::{KeyingMaterial, SrtpProfile};
-use crate::dtls12::auth::proof_alert;
+use crate::dtls12::auth::{CertificateAuth, proof_alert};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::SignatureAndHashAlgorithmVec;
 use crate::dtls12::message::{CertificateVerify, DigitallySigned, Finished};
-use crate::dtls12::secrets::PreMaster;
+use crate::dtls12::secrets::{KeyTag, PreMaster};
 use crate::dtls12::step::{Failure, Hs};
+use crate::session::{Peer, Session};
 use crate::{CryptoError, Error, SecurityError};
 
 /// RFC 5246, section 8.1.
@@ -143,7 +144,17 @@ pub struct Trusted {
     name: Option<String>,
 }
 
-/// The master secret (RFC 5246, section 8.1). The keys are made of it. Only [`Master::derive`] makes one.
+impl Trusted {
+    /// The peer of a session has shown that it has the private key when that began. Ask again whether to trust
+    /// it.
+    pub fn again(is_raw: bool, chain: &[&[u8]], auth: &CertificateAuth) -> Option<Self> {
+        let name = auth.verify_again(is_raw, chain).ok()?;
+        Some(Trusted { name })
+    }
+}
+
+/// The master secret (RFC 5246, section 8.1). The keys are made of it. Only [`Master::derive`] makes one,
+/// and [`Master::resume`] has that of a session.
 pub struct Master(Secret);
 
 impl Master {
@@ -160,18 +171,31 @@ impl Master {
             hs,
             engine,
         )?;
+        trace!("Derived session keys (EMS)");
+        Master(secret).expand(hs, engine)
+    }
 
+    /// That of a session, with new keys for this connection (RFC 5246, section 7.3, and RFC 7627, section 5.3).
+    pub fn resume(session: &Session, hs: &Hs, engine: &mut Engine) -> Result<Self, Error> {
+        Master(copy(&session.0.master)?).expand(hs, engine)
+    }
+
+    /// For a session that is kept.
+    pub fn copy(&self) -> Result<Secret, CryptoError> {
+        copy(&self.0)
+    }
+
+    /// Make the keys (RFC 5246, section 6.3).
+    fn expand(self, hs: &Hs, engine: &mut Engine) -> Result<Self, Error> {
         let suite = engine.config().find_dtls12_cipher_suite(hs.suite);
         let suite = suite.ok_or(CryptoError::UnsupportedCipherSuite(hs.suite))?;
         let (mac_key_len, enc_key_len, fixed_iv_len) = suite.key_lengths();
         let len = 2 * (mac_key_len + enc_key_len + fixed_iv_len);
         let seed = [hs.server_random.bytes, hs.client_random.bytes].concat();
-        let key_block = prf(&secret, "key expansion", &seed, len, hs, engine)?;
+        let key_block = prf(&self.0, "key expansion", &seed, len, hs, engine)?;
         let keys = engine.crypto_context().protections(suite, &key_block)?;
         engine.set_keys(keys)?;
-
-        trace!("Derived session keys (EMS)");
-        Ok(Master(secret))
+        Ok(self)
     }
 
     /// What our Finished has in it, or that of the peer (RFC 5246, section 7.4.9).
@@ -241,6 +265,13 @@ impl Master {
     }
 }
 
+fn copy(secret: &Secret) -> Result<Secret, CryptoError> {
+    Secret::new(secret.len(), |out| {
+        out.extend_from_slice(secret);
+        Ok(())
+    })
+}
+
 /// The pseudorandom function (RFC 5246, section 5). What it writes elsewhere tells nothing without the secret.
 #[inline(never)]
 fn prf(
@@ -263,8 +294,8 @@ fn prf(
 
 /// Who the peer says it is. It counts for nothing without [`RightFinished`].
 pub enum Claim {
-    /// The client has named a key that we know.
-    Psk(Vec<u8>),
+    /// The client has named a key that we know. What the key is for a session that is kept comes with it.
+    Psk(Vec<u8>, Option<KeyTag>),
     /// The client has named one that we do not know.
     UnknownPsk,
     /// It has a certificate or a raw public key that was accepted.
@@ -272,16 +303,34 @@ pub enum Claim {
     /// We have not asked the client.
     NotAsked,
     /// The server has nothing but the key that we have too.
-    SharedKey,
+    SharedKey(Option<KeyTag>),
 }
 
 impl Claim {
+    /// What a session keeps of the peer. `None` if it is not kept.
+    pub fn peer(&self, certificates: &[Buf], engine: &Engine) -> Option<Peer> {
+        let of_key = |identity: &[u8], tag: KeyTag| Peer::Psk {
+            identity: identity.to_vec(),
+            tag,
+        };
+        match self {
+            Claim::Psk(identity, tag) => Some(of_key(identity, (*tag)?)),
+            Claim::SharedKey(tag) => Some(of_key(engine.config().psk_identity()?, (*tag)?)),
+            Claim::Certificate(_) => Some(Peer::Shown {
+                is_raw: engine.crypto_context().peer_has_raw_public_key(),
+                chain: certificates.iter().map(|der| der.to_vec()).collect(),
+            }),
+            Claim::NotAsked => Some(Peer::Unknown),
+            Claim::UnknownPsk => None,
+        }
+    }
+
     /// The claim holds once the Finished of the peer is right, and only if there is something to it.
     pub fn settle(self, _: RightFinished) -> Result<Authenticated, Failure> {
         let (psk_identity, name) = match self {
-            Claim::Psk(identity) => (Some(identity), None),
+            Claim::Psk(identity, _) => (Some(identity), None),
             Claim::Certificate(peer) => (None, peer.name),
-            Claim::NotAsked | Claim::SharedKey => (None, None),
+            Claim::NotAsked | Claim::SharedKey(_) => (None, None),
             // As if its Finished was wrong, which it is with a random key.
             Claim::UnknownPsk => {
                 return Err(SecurityError::ClientFinishedVerificationFailed.into());

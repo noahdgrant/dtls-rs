@@ -2,7 +2,7 @@
 //! next one, so a handshake that has failed has no state to go on with.
 
 use crate::crypto::SrtpProfile;
-use crate::dtls12::message::{Dtls12CipherSuite, Random};
+use crate::dtls12::message::{Dtls12CipherSuite, Random, SessionId};
 use crate::failure::ILLEGAL_PARAMETER;
 use crate::{CryptoError, Error};
 
@@ -27,6 +27,8 @@ pub struct Hs {
     pub client_random: Random,
     pub server_random: Random,
     pub srtp_profile: Option<SrtpProfile>,
+    /// What the hellos call the session. Empty if we do not keep it
+    pub session_id: SessionId,
 }
 
 impl<E: Into<Error>> From<E> for Failure {

@@ -12,7 +12,8 @@ use dtls::crypto::{CryptoProvider, Digest, Dtls12CipherSuite};
 use dtls::crypto::{SignatureAlgorithm, SignatureScheme, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
 use dtls::{CryptoError, Dtls, DtlsCertificate, Error, MaxFragmentLength, NamedGroup};
-use dtls::{PeerRejected, PeerVerifier};
+use dtls::{MemorySessionStore, PeerRejected, PeerVerifier, Session};
+use openssl::ssl::SslOptions;
 
 use CertificateType::{RawPublicKey, X509};
 
@@ -1311,6 +1312,80 @@ fn openssl_agrees_with_us_on_the_size_of_records() {
         let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
         assert!(passed, "client {active}: {outputs:?}");
         assert_eq!(dtls_rs.max_fragment_length(), Some(size));
+    }
+}
+
+/// RFC 5246, section 7.3: each of the two goes on with the session of the other, and what it knows of the peer
+/// stays. A session of OpenSSL has a ticket unless that is off, and then only has an ID.
+#[test]
+fn openssl_goes_on_with_a_session_and_so_do_we() {
+    let us = Identity::new();
+    for active in [true, false] {
+        for kind in [Some(X509), Some(RawPublicKey), None] {
+            let what = format!("client {active}, {kind:?}");
+            let (peer, cert) = ossl_identity();
+            let mut ossl = match kind {
+                Some(kind) => OsslDtlsImpl::new_configured(cert, OSSL_SUITE, |ctx| {
+                    let number = if kind == X509 { 0 } else { 2 };
+                    set_certificate_types(ctx, CertificateTypes::OfClient, &[number]);
+                    set_certificate_types(ctx, CertificateTypes::OfServer, &[number]);
+                    ctx.set_options(SslOptions::NO_TICKET);
+                    ctx.set_session_id_context(b"dtls-rs").expect("context");
+                }),
+                None => {
+                    let list = "ECDHE-PSK-CHACHA20-POLY1305";
+                    let (identity, key) = (b"device", b"0123456789abcdef");
+                    let options = SslOptions::NO_TICKET;
+                    OsslDtlsImpl::new_psk_with_options(list, identity, key, options)
+                }
+            }
+            .expect("OpenSSL endpoint");
+            let store = Arc::new(MemorySessionStore::new(1));
+            let connect = |ossl: &mut OsslDtlsImpl, session: Option<&Session>| {
+                let config = match (kind, active) {
+                    (Some(_), _) => one_suite(),
+                    (None, true) => {
+                        Config::builder().with_psk_client(b"device".to_vec(), Arc::new(OnePsk))
+                    }
+                    (None, false) => Config::builder().with_psk_server(None, Arc::new(OnePsk)),
+                };
+                let config = match active {
+                    true => config.keep_session(true),
+                    false => config.session_store(store.clone()),
+                };
+                let mut dtls_rs = match kind {
+                    Some(_) => {
+                        let (credentials, _) = us.credentials(&[X509, RawPublicKey], &peer);
+                        endpoint_with(config, credentials, active)
+                    }
+                    None => {
+                        let mut dtls_rs =
+                            Dtls::new_12_psk(Arc::new(config.build().unwrap()), Instant::now());
+                        dtls_rs.set_active(active);
+                        dtls_rs
+                    }
+                };
+                assert!(session.is_none_or(|session| dtls_rs.resume(session)));
+                let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, ossl);
+                assert!(passed, "{what}: {outputs:?}");
+                match kind {
+                    Some(RawPublicKey) => assert!(outputs.peer_raw_public_key.is_some()),
+                    Some(_) => assert!(outputs.peer_cert.is_some()),
+                    None => {
+                        let identity = (!active).then_some(&b"device"[..]);
+                        assert_eq!(dtls_rs.peer_psk_identity(), identity);
+                    }
+                }
+                dtls_rs
+            };
+            let first = connect(&mut ossl, None);
+            assert!(!first.is_resumed() && !ossl.is_resumed(), "{what}");
+            let session = first.session();
+            assert_eq!(session.is_some(), active, "{what}");
+            let mut another = ossl.another().expect("OpenSSL endpoint");
+            let second = connect(&mut another, session.as_ref());
+            assert!(second.is_resumed() && another.is_resumed(), "{what}");
+        }
     }
 }
 
