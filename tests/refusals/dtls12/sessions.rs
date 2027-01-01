@@ -892,6 +892,67 @@ fn a_server_forgets_a_session_that_is_too_old() {
     assert!(pair.store.get(session.id()).is_none());
 }
 
+/// RFC 5246, appendix F.1.4. Nobody has to ask for a session for it to go, and the order does not matter.
+#[test]
+fn a_store_forgets_what_is_too_old_when_it_is_told_the_time() {
+    let pair = Pair::new(Kind::Psk);
+    let store = MemorySessionStore::new(8);
+    let now = |at: Duration| (pair.start + at).into();
+    assert_eq!(store.remove_over(now(DAY)), None);
+
+    let mut other = Pair::new(Kind::Psk);
+    other.client.psk_identity = b"another";
+    other.start = pair.start;
+    let later = other.connect_at(None, HOUR);
+    let (first, second) = (pair.connect(None).session(), later.session());
+    // What the client has is the same session for this.
+    store.insert(second.clone());
+    store.insert(first.clone());
+    assert_eq!(first.ends_at(), now(DAY));
+    assert_eq!(second.ends_at(), now(DAY + HOUR));
+
+    let moment = Duration::from_nanos(1);
+    assert_eq!(store.remove_over(now(DAY - moment)), Some(now(DAY)));
+    assert!(store.get(first.id()).is_some());
+    assert_eq!(store.remove_over(now(DAY)), Some(now(DAY + HOUR)));
+    assert!(store.get(first.id()).is_none() && store.get(second.id()).is_some());
+    assert_eq!(store.remove_over(now(DAY + HOUR)), None);
+    assert!(store.get(second.id()).is_none());
+}
+
+/// RFC 5246, appendix F.1.4. The connection asks to be called for that, and stays open.
+#[test]
+fn an_open_connection_forgets_a_session_that_is_too_old() {
+    for new_pair in WAYS {
+        let mut pair = new_pair(Kind::Psk);
+        pair.client.change(|c| c.session_lifetime(HOUR));
+        let mut connection = pair.connect(None);
+        let client = &mut connection.client;
+        let moment = Duration::from_nanos(1);
+        client.pass(HOUR - moment);
+        assert!(client.dtls.session().is_some());
+        assert_eq!(client.rests_for(), moment);
+        client.wait();
+        assert!(client.dtls.session().is_none());
+        assert!(client.rests_for() > HOUR);
+        assert!(!connection.is_resumed());
+    }
+}
+
+/// RFC 5246, appendix F.1.4.
+#[test]
+fn a_closed_connection_forgets_a_session_that_is_too_old() {
+    let pair = Pair::new(Kind::Psk);
+    let mut connection = pair.connect(None);
+    connection.client.dtls.close().expect("a close");
+    connection.client.poll();
+    exchange(&mut connection.client, &mut connection.server);
+    assert!(connection.client.dtls.is_closed());
+    assert!(connection.client.dtls.session().is_some());
+    connection.client.pass(DAY);
+    assert!(connection.client.dtls.session().is_none());
+}
+
 /// A server whose clock is behind that of another with the same store cannot say how old a session is.
 #[test]
 fn a_session_of_a_later_time_stays_in_the_store() {

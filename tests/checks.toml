@@ -1514,6 +1514,56 @@ code = 'store.remove(id)'
 broken = '{}'
 
 [[check]]
+name = "12-session-age/store"
+what = "A store forgets the sessions that are too old when it is told the time"
+rfc = "RFC 5246, appendix F.1.4"
+tests = [
+    "forgotten_keys::a_server_forgets_the_secret_of_a_session_that_is_too_old",
+    "refusals::dtls12::sessions::a_store_forgets_what_is_too_old_when_it_is_told_the_time",
+]
+
+[[check.places]]
+file = "src/session.rs"
+code = 'over.into_iter().for_each(|number| sessions.remove(number))'
+broken = 'drop(over)'
+
+[[check]]
+name = "12-session-age/open-client"
+what = "The connection of a client does not keep a session that is too old"
+rfc = "RFC 5246, appendix F.1.4"
+tests = [
+    "refusals::dtls12::sessions::an_open_connection_forgets_a_session_that_is_too_old",
+    "refusals::dtls12::sessions::a_closed_connection_forgets_a_session_that_is_too_old",
+]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'session.is_too_old(now, lifetime)'
+broken = 'false'
+
+[[check]]
+name = "12-session-age/open-client-timeout"
+what = "The connection of a client asks to be called when its session is too old"
+rfc = "RFC 5246, appendix F.1.4"
+tests = ["refusals::dtls12::sessions::an_open_connection_forgets_a_session_that_is_too_old"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'Output::Timeout(self.next_timeout(when))'
+broken = 'Output::Timeout(when)'
+
+[[check]]
+name = "12-session-age/open-server"
+what = "The connection of a server does not keep a session that is too old"
+rfc = "RFC 5246, appendix F.1.4"
+tests = ["forgotten_keys::a_server_forgets_the_secret_of_a_session_that_is_too_old"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'session.is_too_old(now, lifetime)'
+broken = 'false'
+
+[[check]]
 name = "12-session-failed"
 what = "A session is not good after a fatal alert"
 rfc = "RFC 5246, section 7.2.2"

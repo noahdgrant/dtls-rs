@@ -1175,7 +1175,8 @@ impl ConfigBuilder {
     /// [`Dtls::session`](crate::Dtls::session) and the next client can go on with it. Defaults to `false`.
     ///
     /// The secret of a session then stays in memory for as long as the application has it. Whoever gets that secret
-    /// can read all connections of this session, also those with forward secrecy.
+    /// can read all connections of this session, also those with forward secrecy. So drop it at
+    /// [`Session::ends_at`](crate::Session::ends_at).
     ///
     /// The server can give the client a ticket in place of a session ID (RFC 5077). One is kept with the session if the
     /// next ClientHello still fits in one datagram of the [`mtu`](Self::mtu) with it.
