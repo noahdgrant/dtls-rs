@@ -48,3 +48,7 @@ jobs:
         if: steps.cargo-deny-cache.outputs.cache-hit != 'true'
         run: cargo install cargo-deny --version 0.20.2 --locked
       - run: scripts/check.sh
+      # Cargo builds both providers where two dependencies want one each. It takes minutes, so only on main.
+      - name: Test with both crypto providers
+        if: github.event_name == 'push'
+        run: cargo test --locked --no-default-features --features aws-lc-rs,rust-crypto,rcgen,cbc
