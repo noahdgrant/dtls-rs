@@ -10593,3 +10593,15 @@ tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is
 file = "src/dtls13/server.rs"
 code = 'crate::own_chain::check_format(&certificate.certificate, false)'
 broken = 'Ok::<(), crate::CertificateError>(())'
+
+[[check]]
+name = "12-client-forward-secrecy-first"
+what = "A client lists the cipher suites without forward secrecy first"
+rfc = "RFC 9325, section 4.1"
+tests = ["refusals::dtls12::suites::a_client_offers_pre_shared_keys_with_forward_secrecy_first"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = '// Create ClientHello with all required extensions'
+code = 'cipher_suites'
+broken = '{ let mut all = cipher_suites; all.reverse(); all }'
