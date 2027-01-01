@@ -1516,7 +1516,7 @@ fn handshake_create_client_hello(
         .take(MAX_CIPHER_SUITES)
         .collect();
 
-    #[cfg(feature = "cbc")]
+    // A hello has at least one (RFC 5246, section 7.4.1.2). The config can have some of DTLS 1.3 alone.
     if cipher_suites.is_empty() {
         return Err(crate::ConfigError::NoCipherSuitesAfterFiltering.into());
     }

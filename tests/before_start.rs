@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dtls::certificate::generate_self_signed_certificate;
-use dtls::{Config, Dtls, Output, PskClient, PskResolver, ReceivedAlert};
+use dtls::crypto::Dtls12CipherSuite;
+use dtls::{Config, ConfigError, Dtls, Error, Output, PskClient, PskResolver, ReceivedAlert};
 
 const DATA: &[u8] = b"sent before the start";
 
@@ -301,5 +302,63 @@ fn a_session_can_be_closed_before_the_start() {
             assert!(seen.packets.is_empty() && !seen.connected, "{context}");
             assert!(closed.is_closed(), "{context}");
         }
+    }
+}
+
+/// RFC 5246, section 7.4.1.2, and RFC 8446, section 4.1.2: a hello has at least one cipher suite. A config can have
+/// suites, and none for this client.
+fn a_client_without_a_cipher_suite_says_so(
+    new: impl Fn(Arc<Config>, Instant) -> Dtls,
+    config: Config,
+) {
+    let now = Instant::now();
+    let mut client = new(Arc::new(config), now);
+    client.set_active(true);
+    let error = Error::ConfigError(ConfigError::NoCipherSuitesAfterFiltering);
+    assert_eq!(client.handle_timeout(now), Err(error));
+    let mut seen = Seen::default();
+    seen.poll(&mut client);
+    // No hello, only an internal_error.
+    assert_eq!(seen.packets, [record(21, &[2, 80])]);
+    assert!(!seen.connected && client.is_closed());
+}
+
+#[test]
+fn a_client_of_12_without_a_cipher_suite_says_so() {
+    let certificate = || generate_self_signed_certificate().expect("certificate");
+    let new = |config, now| Dtls::new_12(config, certificate(), now);
+    let config = Config::builder().dtls12_cipher_suites(&[]);
+    a_client_without_a_cipher_suite_says_so(new, config.build().expect("config"));
+
+    // Those that it has are only for pre-shared keys, and it has a certificate.
+    let config = Config::builder()
+        .with_psk_client(b"device".to_vec(), Arc::new(OneKey))
+        .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256]);
+    a_client_without_a_cipher_suite_says_so(new, config.build().expect("config"));
+}
+
+#[test]
+fn a_client_of_13_without_a_cipher_suite_says_so() {
+    let certificate = || generate_self_signed_certificate().expect("certificate");
+    let new = |config, now| Dtls::new_13(config, certificate(), now);
+    let config = Config::builder().dtls13_cipher_suites(&[]);
+    a_client_without_a_cipher_suite_says_so(new, config.build().expect("config"));
+}
+
+/// A client of both versions has a hello of the one that there are suites for.
+#[test]
+fn a_client_of_both_versions_connects_with_the_suites_of_one() {
+    for (kind, config) in [
+        (Kind::V13, Config::builder().dtls12_cipher_suites(&[])),
+        (Kind::V12, Config::builder().dtls13_cipher_suites(&[])),
+    ] {
+        let now = Instant::now();
+        let config = Arc::new(config.build().expect("config"));
+        let certificate = generate_self_signed_certificate().expect("certificate");
+        let mut client = Dtls::new_auto(config, certificate, now);
+        client.set_active(true);
+        let mut server = session(kind, false, now);
+        let (of_client, of_server) = connect(&mut client, &mut *server, now);
+        assert!(of_client.connected && of_server.connected, "{kind:?}");
     }
 }

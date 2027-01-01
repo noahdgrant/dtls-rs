@@ -1300,6 +1300,11 @@ fn handshake_create_client_hello(
         .take(3)
         .collect();
 
+    // A hello has at least one (RFC 8446, section 4.1.2). The config can have some of DTLS 1.2 alone.
+    if cipher_suites.is_empty() {
+        return Err(crate::ConfigError::NoCipherSuitesAfterFiltering.into());
+    }
+
     debug!(
         "Sending ClientHello: offering {} cipher suites",
         cipher_suites.len()
