@@ -951,14 +951,24 @@ mod certificates {
     }
 
     #[test]
-    fn the_client_says_which_of_the_two_comes_first() {
+    fn the_one_with_forward_secrecy_comes_first() {
         let (ecdsa, psk) = ("ECDHE-ECDSA-AES128-SHA256", "PSK-AES128-CBC-SHA256");
-        for (list, expected) in [([ecdsa, psk], ECDSA_CBC), ([psk, ecdsa], PSK_CBC)] {
+        for list in [[ecdsa, psk], [psk, ecdsa]] {
             let mut server = endpoint(false, &[PSK_CBC, ECDSA_CBC]);
             let mut client = ossl(false, true, &list.join(":"));
             let packets = handshake_with_ossl(&mut server, &mut client).expect("a session");
-            assert_eq!(server_hello(&packets), (expected.as_u16(), true));
+            assert_eq!(server_hello(&packets), (ECDSA_CBC.as_u16(), true));
         }
+    }
+
+    /// RFC 7925, section 13, goes before RFC 9325, section 4.1.
+    #[test]
+    fn a_suite_without_forward_secrecy_comes_before_one_with_cbc() {
+        let mut server = endpoint(false, &[ECDSA_CBC, PSK_AEAD]);
+        let list = format!("ECDHE-ECDSA-AES128-SHA256:{PSK_AEAD_OSSL}");
+        let packets = handshake_with_ossl(&mut server, &mut ossl(false, true, &list));
+        let packets = packets.expect("a session");
+        assert_eq!(server_hello(&packets), (PSK_AEAD.as_u16(), false));
     }
 
     #[test]

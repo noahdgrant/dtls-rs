@@ -39,6 +39,8 @@ pub struct CertificateAuth {
     /// `None` if the application looks at the certificate after the handshake, as with
     /// [`Dtls::new_12`](crate::Dtls::new_12).
     verifier: Option<Arc<dyn PeerVerifier>>,
+    /// Whether the pre-shared keys of the configuration are allowed beside the certificates.
+    takes_psk: bool,
     /// The identity in use, once the two ends agreed.
     selected: Option<usize>,
     /// The type that the peer shows, once the two ends agreed.
@@ -138,6 +140,7 @@ impl CertificateAuth {
             identities: ArrayVec::from_iter([identity]),
             accepted,
             verifier: None,
+            takes_psk: false,
             selected: None,
             peer_type: None,
             client_states: certificate_states,
@@ -197,26 +200,27 @@ impl CertificateAuth {
             identities,
             accepted,
             verifier: Some(credentials.verifier),
+            takes_psk: true,
             selected: None,
             peer_type: None,
             client_states: certificate_states,
         })
     }
 
-    /// Whether the verifier decides on the peer, during the handshake.
-    pub fn has_verifier(&self) -> bool {
-        self.verifier.is_some()
+    /// Allow the pre-shared keys of the configuration too.
+    pub fn allow_psk(&mut self) {
+        self.takes_psk = true;
     }
 
-    /// A certificate suite needs a key of ours that can sign for it. Pre-shared keys are only
-    /// allowed beside credentials: `Dtls::new_12` is documented to have certificates only.
+    /// A certificate suite needs a key of ours that can sign for it. Pre-shared keys are only allowed beside
+    /// credentials, and for a server of both versions: `Dtls::new_12` is documented to have certificates only.
     pub fn is_cipher_suite_compatible(&self, suite: Dtls12CipherSuite) -> bool {
         match suite.signature_algorithm() {
             Some(algorithm) => self
                 .identities
                 .iter()
                 .any(|own| own.private_key.algorithm() == algorithm),
-            None => self.has_verifier(),
+            None => self.takes_psk,
         }
     }
 
@@ -537,6 +541,7 @@ mod tests {
             identities: ArrayVec::new(),
             accepted: CertificateTypes::new(),
             verifier: None,
+            takes_psk: false,
             selected: None,
             peer_type: None,
             client_states: certificate_states,

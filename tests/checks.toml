@@ -10605,3 +10605,36 @@ file = "src/dtls12/client.rs"
 after = '// Create ClientHello with all required extensions'
 code = 'cipher_suites'
 broken = '{ let mut all = cipher_suites; all.reverse(); all }'
+
+[[check]]
+name = "12-server-forward-secrecy-first"
+what = "A server goes by the order of the client alone"
+rfc = "RFC 9325, section 4.1"
+tests = ["refusals::dtls12::suites::a_server_takes_a_suite_with_forward_secrecy_first"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '(suite.is_cbc(), !suite.has_ecc())'
+broken = '(suite.is_cbc(), false)'
+
+[[check]]
+name = "12-server-forward-secrecy-first/cbc"
+what = "The same among the suites with CBC only"
+rfc = "RFC 9325, section 4.1"
+tests = ["cbc::certificates::the_one_with_forward_secrecy_comes_first"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '(suite.is_cbc(), !suite.has_ecc())'
+broken = '(suite.is_cbc(), !suite.is_cbc() && !suite.has_ecc())'
+
+[[check]]
+name = "12-server-forward-secrecy-first/before-aead"
+what = "A server takes a suite with forward secrecy and CBC before an AEAD suite without it"
+rfc = "RFC 7925, section 13"
+tests = ["cbc::certificates::a_suite_without_forward_secrecy_comes_before_one_with_cbc"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = '(suite.is_cbc(), !suite.has_ecc())'
+broken = '(!suite.has_ecc(), suite.is_cbc())'
