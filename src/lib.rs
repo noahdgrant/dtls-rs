@@ -1224,7 +1224,8 @@ impl Dtls {
     /// the client has shown that it has the keys: a session that a client has only named stays. A server cannot take
     /// a [ticket](ConfigBuilder::session_ticket_keys) back.
     ///
-    /// 0 is close_notify, which is no error: it is as [`close`](Self::close). The error is
+    /// 0 is close_notify, which is no error: it is as [`close`](Self::close). So is an alert of RFC 6066, 111 to 114, of
+    /// a client of DTLS 1.2 that has no ServerHello yet (section 9 there). The error is
     /// [`Error::AlertNotToSend`], and the session goes on, for what is no fatal alert:
     ///
     /// - decryption_failed (21), no_certificate (41) and export_restriction (60), which must not be sent (RFC 5246,

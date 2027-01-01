@@ -551,6 +551,41 @@ fn a_client_forgets_a_ticket_in_time() {
     }
 }
 
+/// RFC 5077, section 3.2.
+#[test]
+fn a_client_asks_for_a_ticket_only_if_it_keeps_sessions() {
+    let mut keeps = connect(honest_psk(), None);
+    assert_eq!(keeps.extension_of_hello(SESSION_TICKET), Some(vec![]));
+    assert_connected(&mut keeps);
+    for peer in [honest(), honest_psk()] {
+        let mut does_not = client(peer);
+        assert_eq!(does_not.extension_of_hello(SESSION_TICKET), None);
+        assert_connected(&mut does_not);
+    }
+}
+
+/// RFC 5077, section 3.3: a server makes one once it has checked Finished, and a client uses it after that too.
+#[test]
+fn a_ticket_waits_for_the_finished_of_the_other_side() {
+    let key = ticket_key(Instant::now());
+    for is_right in [true, false] {
+        let change = move |body: &mut Vec<u8>| {
+            if !is_right {
+                damage(body);
+            }
+        };
+        let peer = asking(&[], None).alter(Part::Message(FINISHED), change);
+        let session = serve(&key, peer, usual);
+        assert!(session.extension_of_hello(SESSION_TICKET).is_some());
+        assert_eq!(session.new_ticket.is_some(), is_right);
+
+        let mut peer = honest_psk().alter(Part::Message(FINISHED), change);
+        peer.new_ticket = Some(new_session_ticket(0, b"ticket"));
+        let session = connect(peer, None);
+        assert_eq!(session.subject.dtls.session().is_some(), is_right);
+    }
+}
+
 /// RFC 5077, sections 3.2 and 3.3: the ServerHello has the empty extension if a ticket comes, and only then.
 #[test]
 fn a_client_gets_a_ticket_only_as_the_server_has_said() {

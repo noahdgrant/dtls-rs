@@ -182,3 +182,20 @@ fn a_client_refuses_a_session_ticket() {
         assert_connected(&mut client(peer));
     }
 }
+
+/// RFC 5246, section 7.4.1.4, and RFC 9846, section 9.3. No standard gives a meaning to these values (RFC 8701).
+#[test]
+fn a_server_passes_over_what_it_does_not_know() {
+    const NOBODY_KNOWS: u16 = 0xfafa;
+    for mut peer in [honest(), honest_psk()] {
+        peer.more_extensions = vec![(NOBODY_KNOWS, vec![7; 9]), (0x0a0a, vec![])];
+        peer.listed = vec![NOBODY_KNOWS, ECDSA_SECP256R1_SHA256, 0x0a0a];
+        let groups = [NOBODY_KNOWS, SECP256R1, SECP384R1].map(u16::to_be_bytes);
+        peer.without_extensions = vec![SUPPORTED_GROUPS];
+        peer.more_extensions
+            .push((SUPPORTED_GROUPS, with_len::<2>(&groups.concat())));
+        let mut session = server(peer);
+        assert_connected(&mut session);
+        assert_eq!(session.extension_of_hello(NOBODY_KNOWS), None);
+    }
+}

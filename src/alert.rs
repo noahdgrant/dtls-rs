@@ -1,9 +1,14 @@
+use core::ops::RangeInclusive;
+
 use arrayvec::ArrayVec;
 
 use crate::{Error, ProtocolVersion};
 
 /// How many alerts are kept until the application takes them.
 const MAX_ALERTS: usize = 8;
+
+/// The descriptions of RFC 6066, section 9, which are about its extensions.
+pub const OF_EXTENSIONS: RangeInclusive<u8> = 111..=114;
 
 /// An alert that the peer sent (RFC 5246, section 7.2).
 ///
