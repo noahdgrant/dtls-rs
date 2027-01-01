@@ -71,6 +71,34 @@ fn nobody_is_told_before_a_handshake() {
     assert_silent(&mut client, "a client");
 }
 
+/// RFC 6066, section 9: before the client knows that the server has extensions, it closes the handshake.
+#[test]
+fn an_alert_of_an_extension_waits_for_the_server_hello() {
+    for description in [110, 111, UNRECOGNIZED_NAME, 113, 114, 115] {
+        let is_of_an_extension = (111..=114).contains(&description);
+        let mut client = with_certificate(config(), true);
+        assert_eq!(client.take().len(), 1);
+        assert_eq!(client.dtls.close_with_alert(description), Ok(()));
+        client.take_output();
+        let told = if is_of_an_extension {
+            [1, 0]
+        } else {
+            [2, description]
+        };
+        assert_eq!(client.take(), [record(ALERT, 0, 1, &told)]);
+        assert_silent(&mut client, "a client");
+
+        // With the ServerHello it goes. What follows that one has not come yet.
+        let mut peer = honest();
+        peer.gap_before = Some(CERTIFICATE);
+        let mut session = self::client(peer);
+        let subject = &mut session.subject;
+        assert_eq!(subject.dtls.close_with_alert(description), Ok(()));
+        subject.take_output();
+        assert_eq!(session.alerts(), [(PLAINTEXT, vec![2, description])]);
+    }
+}
+
 /// It is protected once there are keys. Nobody goes on with such a session, and 0 is no error.
 #[test]
 fn an_alert_ends_a_session_that_is_open() {

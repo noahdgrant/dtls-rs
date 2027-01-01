@@ -32,6 +32,7 @@ mod repeated;
 mod resumption;
 mod server_name;
 mod sessions;
+mod shared_key;
 mod shared_secret;
 mod signatures;
 mod sizes;

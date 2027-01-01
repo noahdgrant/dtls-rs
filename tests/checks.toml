@@ -8884,6 +8884,28 @@ code = 'self.end_with(FATAL, description)'
 broken = 'self.end_with(WARNING, description)'
 
 [[check]]
+name = "12-alert-of-extension"
+what = "A client tells an alert of an extension before it has a ServerHello"
+rfc = "RFC 6066, section 9"
+tests = ["refusals::dtls12::own_alert::an_alert_of_an_extension_waits_for_the_server_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'description == 0 || is_too_early'
+broken = 'description == 0'
+
+[[check]]
+name = "12-alert-of-extension/always"
+what = "A client never tells one"
+rfc = "RFC 6066, section 9"
+tests = ["refusals::dtls12::own_alert::an_alert_of_an_extension_waits_for_the_server_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'OF_EXTENSIONS.contains(&description) && matches!(self.state, State::AwaitHello(_))'
+broken = 'OF_EXTENSIONS.contains(&description)'
+
+[[check]]
 name = "12-own-alert/before-cookie"
 what = "A server tells it to a client without its cookie"
 rfc = "RFC 6347, section 4.2.1"

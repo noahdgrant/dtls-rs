@@ -26,7 +26,7 @@ use core::time::Duration;
 use arrayvec::ArrayVec;
 
 use crate::Instant;
-use crate::alert::{self, ReceivedAlert};
+use crate::alert::{self, OF_EXTENSIONS, ReceivedAlert};
 use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::{Buf, ToBuf};
@@ -439,7 +439,10 @@ impl Client {
 
     /// End with a fatal alert. That of close_notify is no error.
     pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
-        if description == 0 {
+        // RFC 6066, section 9: an alert of an extension only goes to who has sent an extended hello.
+        let is_too_early =
+            OF_EXTENSIONS.contains(&description) && matches!(self.state, State::AwaitHello(_));
+        if description == 0 || is_too_early {
             return self.close();
         }
         alert::check_own(description, ProtocolVersion::DTLS1_2)?;
