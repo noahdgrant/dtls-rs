@@ -8,16 +8,16 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [RFC 5246](conformance/rfc5246.md) | 125 | 78 | 25 | 5 | 17 | 4 |
+| [RFC 5246](conformance/rfc5246.md) | 125 | 85 | 20 | 3 | 17 | 4 |
 | [RFC 5746](conformance/rfc5746.md) | 27 | 14 | 1 | 0 | 12 | 0 |
-| [RFC 5764](conformance/rfc5764.md) | 36 | 14 | 1 | 1 | 20 | 2 |
-| [RFC 6347](conformance/rfc6347.md) | 68 | 43 | 16 | 4 | 5 | 1 |
+| [RFC 5764](conformance/rfc5764.md) | 36 | 16 | 0 | 0 | 20 | 2 |
+| [RFC 6347](conformance/rfc6347.md) | 68 | 48 | 13 | 2 | 5 | 1 |
 | [RFC 7627](conformance/rfc7627.md) | 16 | 12 | 0 | 0 | 4 | 0 |
 | [RFC 7925](conformance/rfc7925.md) | 48 | 21 | 12 | 3 | 12 | 4 |
 | [RFC 8422](conformance/rfc8422.md) | 50 | 39 | 4 | 0 | 7 | 0 |
-| [RFC 9325](conformance/rfc9325.md) | 39 | 19 | 8 | 4 | 8 | 4 |
+| [RFC 9325](conformance/rfc9325.md) | 39 | 20 | 8 | 3 | 8 | 4 |
 | [Updates](conformance/updates.md) | 23 | 17 | 1 | 0 | 5 | 5 |
-| All | 432 | 257 | 68 | 17 | 90 | 20 |
+| All | 432 | 272 | 59 | 11 | 90 | 20 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 

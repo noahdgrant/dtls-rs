@@ -423,7 +423,10 @@ fn a_server_connects_with_its_finished_after_any_record() {
     late.handle_packet(&record).expect("it is dropped");
     let result = late.handle_timeout(now + Duration::from_secs(60));
     assert!(matches!(result, Err(Error::Timeout(_))));
-    assert!(drain(&mut late).0.is_empty());
+    // Nothing but its close_notify goes, which is protected.
+    let (packets, connected) = drain(&mut late);
+    assert!(!connected && packets.len() == 1);
+    assert_eq!(packets[0][..5], [21, 0xfe, 0xfd, 0, 1]);
 
     let later = now + Duration::from_millis(100);
     server.handle_timeout(later).expect("there is room now");
@@ -522,13 +525,15 @@ fn is_full(result: Result<(), Error>) -> bool {
 }
 
 #[test]
-fn nothing_of_a_flight_goes_after_close() {
+fn only_close_notify_of_a_flight_goes_after_close() {
     let now = Instant::now();
     for is_client in [true, false] {
         let mut endpoint = within_a_flight(is_client, now);
         endpoint.close().expect("close it");
         endpoint.handle_timeout(now).expect("nothing to do");
-        assert!(drain(&mut endpoint).0.is_empty(), "client: {is_client}");
+        let sent = drain(&mut endpoint).0;
+        assert_eq!(sent.len(), 1, "client: {is_client}");
+        assert_eq!((sent[0][0], &sent[0][13..]), (21, &[1, 0][..]));
         let Output::Timeout(at) = endpoint.poll_output(&mut [0; 2048]) else {
             panic!("not idle");
         };
@@ -1062,6 +1067,21 @@ fn a_client_takes_a_verify_request_in_fragments() {
 }
 
 #[test]
+fn a_client_answers_an_empty_cookie() {
+    let mut client = new_client(Instant::now());
+    let first = drain(&mut client).0.remove(0);
+    let second = take(&mut client, &request(0, &[])).remove(0);
+    assert_eq!(number_and_cookie(&second), (1, &[][..]));
+    assert_eq!(second[19..], first[19..]);
+    // It is the same cookie when it comes again, so there is nothing to answer.
+    assert!(take(&mut client, &request(0, &[])).is_empty());
+    let third = take(&mut client, &request(0, b"cookie"));
+    assert!(third.is_empty(), "it waits for the timeout");
+    let (third, _) = after_timeout(&mut client);
+    assert_eq!(number_and_cookie(&third[0]), (2, &b"cookie"[..]));
+}
+
+#[test]
 fn a_client_drops_a_verify_request_that_cannot_be_read() {
     let longest = [&[0xfe, 0xff, 255][..], &[7; 255]].concat();
     // Its version does not count (RFC 6347, section 4.2.1).
@@ -1070,7 +1090,6 @@ fn a_client_drops_a_verify_request_that_cannot_be_read() {
     for body in [
         &[][..],
         &[0xfe, 0xff],
-        &[0xfe, 0xff, 0],
         &[0xfe, 0xff, 2, 1],
         &[0xfe, 0xff, 1, 1, 1],
         &too_long,

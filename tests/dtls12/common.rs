@@ -160,6 +160,13 @@ pub fn deliver_packets(packets: &[Vec<u8>], dest: &mut Dtls) {
 /// Trigger a timeout by advancing time 2 seconds.
 pub fn trigger_timeout(ep: &mut Dtls, now: &mut Instant) {
     *now += Duration::from_secs(2);
+    // After a loss a flight waits longer. Without one there is nothing to wait for.
+    if let Output::Timeout(due) = ep.poll_output(&mut [0; 2048]) {
+        let wait = due.saturating_duration_since((*now).into());
+        if wait < Duration::from_secs(20) {
+            *now += wait;
+        }
+    }
     ep.handle_timeout(*now).expect("handle_timeout");
 }
 

@@ -24,11 +24,16 @@ use crate::sync::Arc;
 use crate::timer::{HandshakeTimers, Timeout, deadline};
 use crate::transcript::Transcript;
 use crate::types::{MaxFragmentLength, Sequence};
-use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng};
+use crate::{Config, CryptoError, Error, Output, SecurityError, SeededRng, UnexpectedMessageError};
 
 /// Of RFC 5246, section 7.2.
 const DECRYPT_ERROR: u8 = 51;
 const NO_RENEGOTIATION: u8 = 100;
+const CLOSE_NOTIFY: u8 = 0;
+
+/// Levels of RFC 5246, section 7.2.
+const WARNING: u8 = 1;
+const FATAL: u8 = 2;
 
 /// The last flight with a ClientHello.
 const LAST_HELLO_FLIGHT: u8 = 3;
@@ -300,6 +305,7 @@ impl Engine {
         next_number: u64,
     ) {
         self.timers = timers;
+        self.flight_no = 1;
         self.transcript.add(message);
         let hello = MessageType::ClientHello.as_u8();
         self.flight.push(0, hello, 0, &message[Header::LEN..]);
@@ -382,6 +388,9 @@ impl Engine {
     ///
     /// The states have to run after each record, as it can lead to the keys of the next.
     pub fn take_record(&mut self, datagram: &mut Datagram, now: Instant) -> Result<bool, Error> {
+        if self.has_ended {
+            return Ok(false);
+        }
         let record = loop {
             match self.records.next(datagram) {
                 Ok(Next::Record(record)) => break record,
@@ -429,6 +438,12 @@ impl Engine {
                     self.app_data.push_back(data);
                 }
             }
+            // RFC 5246, section 6. It is protected: in plaintext it can be of anybody, and the records have dropped it
+            // like any other that is not valid (RFC 6347, section 4.1.2.7).
+            kind if !self.close_notify_received => {
+                let error = UnexpectedMessageError::UnknownRecordType(kind.as_u8());
+                return Err(Error::UnexpectedMessage(error));
+            }
             _ => {}
         }
         Ok(true)
@@ -474,6 +489,11 @@ impl Engine {
         };
         match alert {
             Some(description) => self.end_session(description, error),
+            // No fatal alert has gone (RFC 5246, section 7.2.1).
+            None if matches!(error, Error::Timeout(_)) => {
+                self.cancel();
+                error
+            }
             None => {
                 self.abort();
                 error
@@ -484,13 +504,37 @@ impl Engine {
     /// End the session for this error, and tell the peer, unless we have said that we send nothing more.
     /// The first error does so, and nothing after it takes its alert away.
     pub fn end_session(&mut self, description: u8, error: Error) -> Error {
+        self.end_with(FATAL, description);
+        error
+    }
+
+    /// End a handshake with a close_notify (RFC 5246, section 7.2.1). Before one has begun there is nobody to tell:
+    /// a server keeps nothing of a client then (RFC 6347, section 4.2.1).
+    pub fn cancel(&mut self) {
+        match self.flight_no {
+            0 => self.abort(),
+            _ => self.end_with(WARNING, CLOSE_NOTIFY),
+        }
+    }
+
+    /// End the session with a fatal alert that the application has chosen (RFC 5246, section 7.2.2), or without one as
+    /// in [`Self::cancel`].
+    pub fn refuse(&mut self, description: u8) {
+        match self.flight_no {
+            0 => self.abort(),
+            _ => self.end_with(FATAL, description),
+        }
+    }
+
+    /// Nothing else that waits goes any more.
+    fn end_with(&mut self, level: u8, description: u8) {
         if self.has_ended {
-            return error;
+            return;
         }
         if self.has_closed {
             // The queue can have our close_notify.
             self.end();
-            return error;
+            return;
         }
         self.queue_tx.clear();
         self.end_last_flight();
@@ -498,7 +542,7 @@ impl Engine {
         // was still in the queue is lost.
         let epoch = u16::from(self.has_changed_cipher_spec);
         let told = self.create_record(ContentType::Alert, epoch, |body| {
-            body.push(2); // fatal
+            body.push(level);
             body.push(description);
         });
         if let Err(error) = told {
@@ -506,7 +550,6 @@ impl Engine {
         }
         // Only now, as the alert needs the keys.
         self.end();
-        error
     }
 
     /// Whether the session is over, as [`Self::abort`] or an error has ended it.
@@ -548,7 +591,7 @@ impl Engine {
         let [level, description, ..] = *content else {
             return Ok(());
         };
-        let is_fatal = level == 2;
+        let is_fatal = level == FATAL;
         let is_protected = epoch != 0;
         if is_protected && self.have_both_closed() {
             // What comes after the closure alerts is ignored (RFC 5246, section 7.2.1).
@@ -557,7 +600,7 @@ impl Engine {
         self.alerts
             .push(ReceivedAlert::new(level, description, is_protected));
 
-        if is_protected && description == 0 {
+        if is_protected && description == CLOSE_NOTIFY {
             self.close_notify_received = true;
             self.closed_as_fatal = is_fatal;
             self.forget_keys();
@@ -567,6 +610,12 @@ impl Engine {
         // the application can want the same.
         let counts = is_protected
             || !self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts();
+        if counts && description == CLOSE_NOTIFY && !self.awaits_cookie {
+            // RFC 5246, section 7.2.1: it is answered, and ends the handshake at once.
+            self.close_notify_received = true;
+            self.cancel();
+            return Ok(());
+        }
         if counts && is_fatal {
             let alert = SecurityError::FatalAlert { description };
             return Err(alert.into());
@@ -723,7 +772,7 @@ impl Engine {
             return;
         }
         let told = self.create_record(ContentType::Alert, 1, |body| {
-            body.push(1); // warning
+            body.push(WARNING);
             body.push(NO_RENEGOTIATION);
         });
         if let Err(error) = told {
@@ -834,7 +883,8 @@ impl Engine {
                 }
                 self.timers.flight_sent(now);
                 if self.flight_dupe_timeout == Timeout::Unarmed {
-                    self.flight_dupe_timeout = Timeout::Armed(deadline(now, self.timers.rto()));
+                    let quiet = self.timers.quiet_time();
+                    self.flight_dupe_timeout = Timeout::Armed(deadline(now, quiet));
                 }
                 return Output::Packet(p);
             }
@@ -915,7 +965,12 @@ impl Engine {
         self.timers.begin_flight(&mut self.rng);
         self.flight.clear();
         self.flight_no = flight_no;
-        self.queue_tx.begin_flight();
+        // Hellos are not cut smaller: see `flight_resend`.
+        let resends = match flight_no {
+            ..=LAST_HELLO_FLIGHT => 0,
+            _ => self.timers.resends(),
+        };
+        self.queue_tx.begin_flight(resends, &self.config);
         self.flight_dupe_timeout = Timeout::Disabled;
         // A server that awaits the Finished only gets to its next flight with the right one, and no record
         // after that can be a wrong one.
@@ -935,6 +990,8 @@ impl Engine {
     pub fn flight_stop_resend_timers(&mut self, sent_last: bool, now: Instant) {
         debug!("Stop connect and flight timeouts");
         self.timers.stop();
+        // The last flight only goes when the peer asks for it, and what was lost before says nothing of when.
+        self.timers.forget_loss();
         if sent_last {
             self.last_flight_ends = Timeout::Armed(deadline(now, LAST_FLIGHT_TIME));
         } else {
@@ -951,18 +1008,14 @@ impl Engine {
     }
 
     fn flight_resend_on_dupe(&mut self) -> Result<(), Error> {
-        // Rate-limit duplicate responses and avoid spending a retry when there
-        // is no saved flight.
+        // What comes again soon after our flight has gone again asks for the same.
         if self.flight_dupe_timeout != Timeout::Disabled || self.flight.is_empty() {
             return Ok(());
         }
 
-        // Reserve a resend from the same budget used by timed retries, so
-        // duplicates cannot bypass flight_retries. This also advances backoff,
-        // but allows final-flight responses after local completion regardless
-        // of budget (RFC 6347 section 4.2.4).
-        let resend_requested = self.timers.request_resend(&mut self.rng);
-        if !resend_requested {
+        // It goes again however often it has gone by itself (RFC 6347, section 4.2.4). Each time it is quiet for
+        // longer, so who asks without an end gets few answers.
+        if !self.timers.answer_repeat(&mut self.rng) {
             return Ok(());
         }
 
@@ -1233,6 +1286,31 @@ impl Engine {
     /// Whether close-related output remains to be polled.
     pub fn has_pending_close_output(&self) -> bool {
         !self.queue_tx.is_empty() || self.close_notify_pending()
+    }
+
+    /// The most data for a record of at most this size (RFC 6347, section 4.1.1.1). `None` without keys, or if not
+    /// even an empty one fits.
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        let most = self.records.max_content(1, datagram)?;
+        Some(most.min(self.most_data()))
+    }
+
+    /// Our datagrams have at most this size from now on. What has gone of a handshake was too large if this is less,
+    /// so it goes again at once (RFC 6347, section 4.1.1.1). A ClientHello does not: see [`Self::flight_resend`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        let is_less = mtu < self.config.mtu();
+        self.config = Arc::new(self.config.with_mtu(mtu)?);
+        let is_in_handshake = !self.release_app_data && !self.has_ended;
+        if is_less && is_in_handshake && self.flight_no > LAST_HELLO_FLIGHT {
+            self.queue_tx.clear();
+            self.flight.send_again();
+            return match self.send_flight() {
+                // The rest goes once there is room.
+                Err(Error::TransmitQueueFull) => Ok(()),
+                sent => sent,
+            };
+        }
+        Ok(())
     }
 
     /// The two have agreed on a size for the records (RFC 6066, section 4).
@@ -1601,7 +1679,7 @@ mod tests {
         repeat_finished(&mut engine);
         let (packets, deadline) = poll_packets(&mut engine, now);
         assert_eq!(packets, 1);
-        assert_eq!(deadline, now + engine.timers.rto());
+        assert_eq!(deadline, now + engine.timers.quiet_time());
         engine
             .handle_timeout(now)
             .expect("final-flight cooldown remains armed");
@@ -1615,7 +1693,7 @@ mod tests {
         repeat_finished(&mut engine);
         let (packets, next_deadline) = poll_packets(&mut engine, deadline);
         assert_eq!(packets, 1);
-        assert_eq!(next_deadline, deadline + engine.timers.rto());
+        assert_eq!(next_deadline, deadline + engine.timers.quiet_time());
         engine
             .handle_timeout(deadline)
             .expect("longer cooldown remains armed");
@@ -1794,6 +1872,36 @@ mod tests {
         }
     }
 
+    /// RFC 6347, section 4.2.4.1, has the wait go on from one flight to the next, and with it goes what is known of
+    /// the path.
+    #[test]
+    fn a_flight_after_hellos_without_an_answer_is_cut_smaller() {
+        const WHOLE: usize = 13 + 12 + 900;
+        for (flight_no, resends, largest) in [
+            (5, 0, WHOLE),
+            (5, 2, WHOLE),
+            (5, 3, 508),
+            (5, 4, 508),
+            (3, 4, WHOLE),
+        ] {
+            let mut engine = Engine::new(Arc::new(Config::default()), AuthMode::Psk);
+            let mut now = Instant::now();
+            engine.flight_begin(1);
+            engine.flight.push(0, 1, 0, &[7; 900]);
+            engine.send_flight().expect("send it");
+            for _ in 0..resends {
+                now = poll_packets(&mut engine, now).1;
+                assert_eq!(engine.handle_timeout(now), Ok(true));
+            }
+            poll_packets(&mut engine, now);
+            engine.flight_begin(flight_no);
+            engine.flight.push(0, 1, 1, &[7; 900]);
+            engine.send_flight().expect("send the next one");
+            let sizes = engine.queue_tx.iter().map(|datagram| datagram.len());
+            assert_eq!(sizes.max(), Some(largest), "{flight_no}, {resends}");
+        }
+    }
+
     #[test]
     fn duplicate_cooldown_starts_when_resend_is_emitted() {
         let now = Instant::now();
@@ -1813,7 +1921,7 @@ mod tests {
         assert_eq!(engine.flight_dupe_timeout, Timeout::Unarmed);
         let (packets, deadline) = poll_packets(&mut engine, emitted_at);
         assert_eq!(packets, 1);
-        assert_eq!(deadline, emitted_at + engine.timers.rto());
+        assert_eq!(deadline, emitted_at + engine.timers.quiet_time());
         repeat_finished(&mut engine);
         assert_eq!(poll_packets(&mut engine, emitted_at), (0, deadline));
     }

@@ -729,8 +729,8 @@ fn under_a_changed_hello(mut client: Dtls, mut server: Dtls, change: Change) -> 
 const NO_SUITE: [u8; 2] = [0x0a, 0x0a];
 const ENCRYPT_THEN_MAC: [u8; 4] = [0, 22, 0, 0];
 const NO_EXTENSION: [u8; 4] = [0x0a, 0x0a, 0, 0];
-/// The answer to a server name, which the client has in its hello (RFC 6066, section 3).
-const SERVER_NAME: [u8; 4] = [0, 0, 0, 0];
+/// The answer of a server that will send a ticket, which the client has asked for (RFC 5077, section 3.2).
+const SESSION_TICKET: [u8; 4] = [0, 35, 0, 0];
 
 #[test]
 fn nobody_on_the_way_can_bring_a_client_to_cbc() {
@@ -759,7 +759,7 @@ fn nobody_on_the_way_can_bring_a_client_to_cbc() {
                 "no encrypt-then-MAC in the answer",
                 2,
                 &ENCRYPT_THEN_MAC,
-                &SERVER_NAME,
+                &SESSION_TICKET,
             ),
             &both[1..],
             PSK_CBC,
@@ -767,7 +767,7 @@ fn nobody_on_the_way_can_bring_a_client_to_cbc() {
     ];
     for (change, suites, expected) in changes {
         let (client, server) = (
-            psk_client_with(builder(suites).with_server_name("server.example")),
+            psk_client_with(builder(suites).keep_session(true)),
             psk_server_with(builder(suites)),
         );
         let suite = under_a_changed_hello(client, server, change);

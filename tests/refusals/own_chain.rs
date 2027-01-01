@@ -69,9 +69,18 @@ impl Party {
 
     /// The certificate that `issuer` makes for this one.
     fn by(&self, issuer: &Party, digest: MessageDigest) -> Vec<u8> {
+        self.made(issuer, digest, 2)
+    }
+
+    /// One whose version has this number, which is one less than its name.
+    fn of_version(&self, number: i32, issuer: &Party) -> Vec<u8> {
+        self.made(issuer, MessageDigest::sha256(), number)
+    }
+
+    fn made(&self, issuer: &Party, digest: MessageDigest, version: i32) -> Vec<u8> {
         let make = || {
             let mut builder = X509::builder()?;
-            builder.set_version(2)?;
+            builder.set_version(version)?;
             builder.set_subject_name(&self.name())?;
             builder.set_issuer_name(&issuer.name())?;
             let (from, until) = (Asn1Time::days_from_now(0)?, Asn1Time::days_from_now(1)?);
@@ -134,10 +143,21 @@ type Listed = (&'static [u16], Option<&'static [u16]>);
 struct Case {
     chain: Chain,
     listed: Listed,
-    /// For both roles of DTLS 1.2. Our server gives this error, and our client sends no certificate.
+    /// For both roles of DTLS 1.2. Our server gives this error, and our client sends no certificate. There is no
+    /// session at all with a chain that is out of order.
     in_12: Result<(), CertificateError>,
     client_of_13: Result<(), CertificateError>,
     server_of_13: Result<(), CertificateError>,
+}
+
+impl Case {
+    /// What can have a session with this chain that takes this version.
+    fn of(&self, version: New) -> Vec<New> {
+        match self.in_12 {
+            Err(CertificateError::OwnChainNotInOrder(_)) => vec![Dtls::new_13],
+            _ => vec![version, Dtls::new_auto],
+        }
+    }
 }
 
 fn cases() -> Vec<Case> {
@@ -220,7 +240,8 @@ fn cases() -> Vec<Case> {
     let middle = with_p384.by(&with_p256, sha256);
     let root = with_p256.by(&with_p256, sha256);
     let out_of_order = chain("the root before its issuer", &[one, root, middle]);
-    case(out_of_order, listed, Ok(()), not_listed(0), Ok(()));
+    let unordered = Err(CertificateError::OwnChainNotInOrder(1));
+    case(out_of_order, listed, unordered, not_listed(0), Ok(()));
 
     // A server of DTLS 1.3 holds back what has SHA-1.
     let one = || chain("SHA-1", &[us.by(&with_p256, sha1)]);
@@ -411,9 +432,9 @@ fn assert_client(case: &Case) {
             true => &case.chain.certificates[..],
             false => &[],
         };
-        for new in [Dtls::new_12 as New, Dtls::new_auto] {
+        for new in case.of(Dtls::new_12) {
             // The CertificateRequest of DTLS 1.2 has one list.
-            if case.listed.1.is_some() {
+            if case.listed.1.is_some() || case.of(new).len() == 1 {
                 continue;
             }
             let client = subject(new, &case.chain, sends_any, true);
@@ -422,7 +443,7 @@ fn assert_client(case: &Case) {
             let sent = certificates(&session.transcript, MESSAGE_HEADER).pop();
             assert_eq!(sent, Some(message_of(shown(&case.in_12), true)), "{what}");
         }
-        for new in [Dtls::new_13 as New, Dtls::new_auto] {
+        for new in case.of(Dtls::new_13) {
             let client = subject(new, &case.chain, sends_any, true);
             let session = dtls13::Session::accept(server(case.listed, peer_of_13()), client);
             assert!(session.subject.connected, "{what}");
@@ -446,6 +467,10 @@ fn assert_server(case: &Case) {
             (Dtls::new_13, false),
             (Dtls::new_auto, false),
         ] {
+            // Only the one of DTLS 1.3 takes any order.
+            if case.of(new).len() == 1 && new as usize != Dtls::new_13 as New as usize {
+                continue;
+            }
             let server = subject(new, &case.chain, sends_any, false);
             let (subject, sent, alerts) = if is_12 {
                 let client = client(case.listed, peer_of_12());
@@ -707,6 +732,62 @@ fn a_certificate_whose_key_must_not_sign_is_refused_at_once() {
             let certificate = certificate.clone();
             let made = catch_unwind(move || drop(new(Arc::default(), certificate, now)));
             assert_eq!(made.is_ok(), can_sign, "{usage:?}");
+        }
+    }
+}
+
+/// RFC 5246, section 7.4.2: each certificate is of who has issued the one before it, and of version 3. DTLS 1.3 does
+/// not ask for an order.
+#[test]
+fn a_chain_out_of_order_has_no_session_of_dtls_12() {
+    let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);
+    let middle = Party::with_curve("middle", Nid::X9_62_PRIME256V1);
+    let root = Party::with_curve("root", Nid::X9_62_PRIME256V1);
+    let digest = MessageDigest::sha256();
+    let first = us.by(&middle, digest);
+    let [middle_by_root, root_by_root] = [middle.by(&root, digest), root.by(&root, digest)];
+    let old = |who: &Party, issuer| who.of_version(0, issuer);
+    let order = |position| Err(CertificateError::OwnChainNotInOrder(position));
+    let version = |position| Err(CertificateError::OwnCertificateNotVersion3(position));
+    for (chain, expected) in [
+        (vec![first.clone()], Ok(())),
+        (vec![first.clone(), middle_by_root.clone()], Ok(())),
+        (
+            vec![first.clone(), middle_by_root.clone(), root_by_root.clone()],
+            Ok(()),
+        ),
+        (
+            vec![first.clone(), root_by_root.clone(), middle_by_root.clone()],
+            order(1),
+        ),
+        (vec![first.clone(), root_by_root.clone()], order(1)),
+        (
+            vec![first.clone(), middle_by_root.clone(), middle_by_root],
+            order(2),
+        ),
+        (vec![old(&us, &middle)], version(0)),
+        (vec![first, old(&middle, &root)], version(1)),
+    ] {
+        let now = Instant::now();
+        let certificate = DtlsCertificate {
+            certificate: chain[0].clone(),
+            private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
+        };
+        let config = Config::builder().intermediates(chain[1..].to_vec());
+        let config = Arc::new(config.build().expect("config"));
+        let credentials =
+            Credentials::new(Arc::new(TrustAll)).with_certificate(certificate.clone());
+        let made = Dtls::new_12_with_credentials(config.clone(), credentials, now);
+        let expected = expected.map_err(Error::from);
+        assert_eq!(made.map(drop), expected);
+        for (new, takes_it) in [
+            (Dtls::new_12 as New, expected.is_ok()),
+            (Dtls::new_auto, expected.is_ok()),
+            (Dtls::new_13, true),
+        ] {
+            let (config, certificate) = (config.clone(), certificate.clone());
+            let made = catch_unwind(move || drop(new(config, certificate, now)));
+            assert_eq!(made.is_ok(), takes_it, "{expected:?}");
         }
     }
 }

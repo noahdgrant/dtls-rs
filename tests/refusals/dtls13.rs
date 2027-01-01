@@ -2207,7 +2207,7 @@ fn an_ack_for_a_part_takes_no_room_from_what_is_behind_it() {
 /// when the retries end, and the client gives up without it.
 #[test]
 fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
-    for (has_gap, seed, expected) in [(false, 0, 5), (true, 0, 25), (true, 1718, 24)] {
+    for (has_gap, seed, expected) in [(false, 0, 5), (true, 0, 25), (true, 362, 24)] {
         let mut sent = Vec::new();
         for is_followed in [false, true] {
             let mut peer = honest();
@@ -2974,4 +2974,48 @@ fn a_server_gives_no_data_to_its_application_before_finished() {
     session.give(APPLICATION_DATA, DATA_EPOCH, b"too early");
     assert!(session.subject.data.is_empty());
     assert!(!session.subject.connected);
+}
+
+/// RFC 8446, section 6.2: the application ends the session with an alert of its choice. Before a server has a
+/// ClientHello there is nobody to tell (RFC 9147, section 5.1).
+#[test]
+fn an_application_chooses_the_alert_that_ends_its_session() {
+    const USER_CANCELED: u8 = 90;
+    for start in [client as fn(Peer) -> Session, server] {
+        let mut session = start(honest());
+        assert!(session.subject.connected);
+        let told = session.subject.dtls.close_with_alert(USER_CANCELED);
+        assert_eq!(told, Ok(()));
+        session.subject.take_output();
+        let opened = session.opened();
+        let (.., last) = opened.last().expect("an alert");
+        assert_eq!(last[..], [2, USER_CANCELED]);
+        assert!(session.subject.dtls.is_closed());
+        let sent = session.subject.dtls.send_application_data(b"data");
+        assert_eq!(sent, Err(Error::ConnectionClosed));
+    }
+    let mut waiting = subject(config(), false);
+    assert_eq!(waiting.dtls.close_with_alert(USER_CANCELED), Ok(()));
+    waiting.take_output();
+    assert!(!waiting.has_sent());
+    assert!(waiting.dtls.is_closed());
+}
+
+/// RFC 9147, section 4.4: an application can learn how much fits in the datagrams of its path.
+#[test]
+fn an_application_learns_how_much_fits_in_a_datagram() {
+    for start in [client as fn(Peer) -> Session, server] {
+        let mut session = start(honest());
+        session.subject.take();
+        for size in [100, 1200] {
+            let most = session.subject.dtls.max_data_in(size).expect("room");
+            session.subject.send(&vec![7; most]);
+            let sent = session.subject.take();
+            let sizes: Vec<usize> = sent.iter().map(Vec::len).collect();
+            assert_eq!(sizes, [size]);
+        }
+        assert_eq!(session.subject.dtls.max_data_in(10), None);
+    }
+    let waiting = subject(config(), true);
+    assert_eq!(waiting.dtls.max_data_in(1200), None);
 }

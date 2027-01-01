@@ -3,7 +3,13 @@ use core::time::Duration;
 use crate::Instant;
 use crate::{Config, SeededRng, TimeoutError};
 
-const JITTER_RANGE: f32 = 0.5;
+/// Up to this part of a wait is added at random. Nothing is taken off, or the first could be shorter than it should be
+/// (RFC 6347, section 4.2.4.1, and RFC 9147, section 5.8.2).
+const MOST_JITTER: f32 = 0.25;
+
+/// A wait doubles up to this (RFC 6347, section 4.2.4.1).
+const LONGEST_RTO: Duration = Duration::from_secs(60);
+
 const IDLE_INTERVAL: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
 pub struct HandshakeTimers {
@@ -26,6 +32,10 @@ pub struct ExponentialBackoff {
     rto: Duration,
     jitter: f32,
     left: usize,
+    /// Whether the last flight went more than once.
+    had_loss: bool,
+    /// How often flights went again since the last that went only once.
+    resends: u32,
 }
 
 impl HandshakeTimers {
@@ -60,6 +70,7 @@ impl HandshakeTimers {
         self.handshake = timeout;
     }
 
+    /// The next flight waits as long as the last if that had to go again.
     pub fn begin_flight(&mut self, rng: &mut SeededRng) {
         self.backoff.reset(rng);
         self.flight = Timeout::Unarmed;
@@ -69,6 +80,18 @@ impl HandshakeTimers {
         if self.flight == Timeout::Unarmed {
             self.flight = Timeout::Armed(deadline(now, self.backoff.rto()));
         }
+    }
+
+    /// Begin with the first wait again.
+    pub fn forget_loss(&mut self) {
+        self.backoff.rto = self.backoff.start_rto;
+        self.backoff.had_loss = false;
+        self.backoff.resends = 0;
+    }
+
+    /// How often flights went again since the last that went only once.
+    pub fn resends(&self) -> u32 {
+        self.backoff.resends
     }
 
     pub fn stop_flight(&mut self) {
@@ -91,6 +114,32 @@ impl HandshakeTimers {
 
     pub fn rto(&self) -> Duration {
         self.backoff.rto()
+    }
+
+    /// How long what comes again asks for nothing new, after our flight has gone again.
+    ///
+    /// In a handshake that is until the flight goes again by itself. The last flight does not. Its wait has just
+    /// doubled, as that of the peer has, so half of it is less than the peer waits.
+    pub fn quiet_time(&self) -> Duration {
+        match self.flight {
+            Timeout::Disabled => self.backoff.rto / 2,
+            _ => self.rto(),
+        }
+    }
+
+    /// Send a saved flight again, as the peer has sent its own again. Its timer begins again when it goes (RFC 6347,
+    /// section 4.2.4).
+    ///
+    /// That takes none of the retries. Each time the next wait is longer.
+    pub fn answer_repeat(&mut self, rng: &mut SeededRng) -> bool {
+        if self.flight == Timeout::Unarmed {
+            return false;
+        }
+        self.backoff.double(rng);
+        if matches!(self.flight, Timeout::Armed(_)) {
+            self.flight = Timeout::Unarmed;
+        }
+        true
     }
 
     /// Reserve a retry for a saved flight. Emission arms its next timeout.
@@ -147,27 +196,30 @@ impl ExponentialBackoff {
             rto: start_rto,
             jitter: Self::jitter(rng),
             left: retries,
+            had_loss: false,
+            resends: 0,
         }
     }
 
+    /// For the next flight. The wait stays as it is until a flight got its answer without going again (RFC 6347,
+    /// section 4.2.4.1, and RFC 9147, section 5.8.2).
     pub fn reset(&mut self, rng: &mut SeededRng) {
-        self.rto = self.start_rto;
+        if !self.had_loss {
+            self.rto = self.start_rto;
+            self.resends = 0;
+        }
+        self.had_loss = false;
         self.jitter = Self::jitter(rng);
         self.left = self.retries;
     }
 
     pub fn rto(&self) -> Duration {
-        let jitter = self.rto.mul_f64(f64::from(self.jitter.abs()));
-        if self.jitter < 0.0 {
-            self.rto.saturating_sub(jitter)
-        } else {
-            self.rto.saturating_add(jitter)
-        }
-        .max(Duration::from_nanos(1))
+        let jitter = self.rto.mul_f64(f64::from(self.jitter));
+        self.rto.saturating_add(jitter)
     }
 
     fn jitter(rng: &mut SeededRng) -> f32 {
-        rng.jitter_unit_f32() * JITTER_RANGE - (JITTER_RANGE / 2.0)
+        rng.jitter_unit_f32() * MOST_JITTER
     }
 
     pub fn attempt(&mut self, rng: &mut SeededRng) {
@@ -178,8 +230,16 @@ impl ExponentialBackoff {
         }
 
         self.left = n;
+        self.double(rng);
+    }
+
+    /// A flight goes again.
+    pub fn double(&mut self, rng: &mut SeededRng) {
+        let longest = LONGEST_RTO.max(self.start_rto);
+        self.rto = self.rto.saturating_mul(2).min(longest);
         self.jitter = Self::jitter(rng);
-        self.rto = self.rto.saturating_mul(2);
+        self.had_loss = true;
+        self.resends = self.resends.saturating_add(1);
     }
 
     pub fn can_retry(&self) -> bool {
@@ -317,11 +377,9 @@ mod test {
         assert_eq!(timers.handle_timeout(later, &mut rng), Ok(false));
         timers.begin_flight(&mut rng);
         timers.flight_sent(later);
-        assert_eq!(timers.poll_timeout(later), later + timers.rto());
-        assert_eq!(
-            timers.handle_timeout(later + timers.rto(), &mut rng),
-            Ok(true)
-        );
+        let retry_at = later + timers.rto();
+        assert_eq!(timers.poll_timeout(later), retry_at);
+        assert_eq!(timers.handle_timeout(retry_at, &mut rng), Ok(true));
         timers.stop_flight();
         assert!(timers.poll_timeout(later) > later);
     }
@@ -412,8 +470,6 @@ mod test {
             Duration::from_secs(100),
         ] {
             let mut exp = ExponentialBackoff::new(rto, 1, &mut rng);
-            exp.jitter = -0.25;
-            assert_eq!(exp.rto(), rto - rto / 4);
             exp.jitter = 0.0;
             assert_eq!(exp.rto(), rto);
             exp.jitter = 0.25;
@@ -422,12 +478,73 @@ mod test {
     }
 
     #[test]
-    fn smallest_rto_stays_positive() {
+    fn no_wait_is_shorter_than_without_jitter() {
         let mut rng = SeededRng::seeded(42);
-        let mut exp = ExponentialBackoff::new(Duration::from_nanos(1), 1, &mut rng);
-        for jitter in [-0.25, 0.0, 0.25] {
-            exp.jitter = jitter;
-            assert_eq!(exp.rto(), Duration::from_nanos(1));
+        for start in [Duration::from_nanos(1), Duration::from_secs(1)] {
+            let mut exp = ExponentialBackoff::new(start, 1, &mut rng);
+            for _ in 0..100 {
+                exp.reset(&mut rng);
+                assert!(exp.rto() >= start);
+            }
+        }
+    }
+
+    #[test]
+    fn a_wait_doubles_up_to_a_minute_or_the_first_one() {
+        let mut rng = SeededRng::seeded(42);
+        for (start, longest) in [(1, 60), (100, 100)] {
+            let start = Duration::from_secs(start);
+            let mut exp = ExponentialBackoff::new(start, 10, &mut rng);
+            for _ in 0..10 {
+                exp.attempt(&mut rng);
+            }
+            assert_eq!(exp.rto, Duration::from_secs(longest));
+        }
+    }
+
+    #[test]
+    fn the_wait_stays_until_a_flight_went_only_once() {
+        let mut rng = SeededRng::seeded(42);
+        let start = Duration::from_secs(1);
+        let mut exp = ExponentialBackoff::new(start, 2, &mut rng);
+        exp.attempt(&mut rng);
+        exp.double(&mut rng);
+        exp.reset(&mut rng);
+        assert_eq!((exp.rto, exp.left, exp.resends), (start * 4, 2, 2));
+        exp.attempt(&mut rng);
+        exp.reset(&mut rng);
+        assert_eq!((exp.rto, exp.left, exp.resends), (start * 8, 2, 3));
+        exp.reset(&mut rng);
+        assert_eq!((exp.rto, exp.left, exp.resends), (start, 2, 0));
+    }
+
+    #[test]
+    fn an_answer_takes_no_retry_and_begins_the_timer_again() {
+        let (mut timers, mut rng) = timers(0);
+        let now = Instant::now();
+        timers.start_handshake(now);
+        timers.begin_flight(&mut rng);
+        assert!(!timers.answer_repeat(&mut rng), "it has not gone yet");
+        timers.flight_sent(now);
+        let first = timers.poll_timeout(now);
+        for count in 1..4 {
+            assert!(timers.answer_repeat(&mut rng));
+            timers.flight_sent(now);
+            assert!(timers.poll_timeout(now) > first);
+            assert_eq!(timers.backoff.rto, Duration::from_millis(20 << count));
+            assert_eq!(timers.quiet_time(), timers.rto());
+        }
+        let last = timers.poll_timeout(now);
+        assert_eq!(
+            timers.handle_timeout(last, &mut rng),
+            Err(TimeoutError::Handshake)
+        );
+
+        timers.stop();
+        timers.forget_loss();
+        for count in 0..3 {
+            assert!(timers.answer_repeat(&mut rng));
+            assert_eq!(timers.quiet_time(), Duration::from_millis(20 << count));
         }
     }
 
@@ -440,9 +557,6 @@ mod test {
         exp.attempt(&mut rng);
         assert_eq!(exp.rto, Duration::MAX);
         assert_eq!(exp.left, usize::MAX - 1);
-        exp.jitter = -0.25;
-        assert!(exp.rto() < Duration::MAX);
-        assert!(exp.rto() > Duration::MAX / 2);
     }
 
     #[test]
@@ -465,7 +579,6 @@ mod test {
         exp.reset(&mut rng);
         assert!(exp.can_retry());
         assert_eq!(exp.left, 2);
-        assert_eq!(exp.rto, start);
     }
 
     #[test]
@@ -476,8 +589,8 @@ mod test {
         let mut second = ExponentialBackoff::new(Duration::from_millis(20), 10, &mut second_rng);
         for _ in 0..10 {
             assert_eq!(first.rto(), second.rto());
-            assert!((-0.25..0.25).contains(&first.jitter));
-            assert!(first.rto() >= first.rto - first.rto / 4);
+            assert!((0.0..0.25).contains(&first.jitter));
+            assert!(first.rto() >= first.rto);
             assert!(first.rto() <= first.rto + first.rto / 4);
             first.attempt(&mut first_rng);
             second.attempt(&mut second_rng);

@@ -77,6 +77,8 @@ pub enum UnexpectedMessageError {
     /// A protected record of DTLS 1.3 had no type, or was an alert or a part of the handshake with
     /// nothing in it.
     EmptyRecord,
+    /// A protected record of DTLS 1.2 had a type that there is not (RFC 5246, section 6).
+    UnknownRecordType(u8),
     /// Two fragments of a protected handshake message did not agree.
     ContradictingFragments,
     /// A protected handshake message does not fit in `max_queue_rx_bytes`.
@@ -382,6 +384,12 @@ pub enum CertificateError {
     CompressedPublicKey,
     /// The key of our certificate, or our raw public key, is on a curve that the client does not list.
     CurveNotListedByPeer,
+    /// This certificate of ours is not that of who has issued the one before it, as it has to be in DTLS 1.2 (RFC 5246,
+    /// section 7.4.2). The number is as in [`ChainNotListedByPeer`](Self::ChainNotListedByPeer).
+    OwnChainNotInOrder(usize),
+    /// This certificate of ours is not X.509 of version 3, as it has to be in DTLS 1.2 (RFC 5246, sections 7.4.2 and
+    /// 7.4.6). The number is as in [`ChainNotListedByPeer`](Self::ChainNotListedByPeer).
+    OwnCertificateNotVersion3(usize),
 }
 
 /// Fine-grained reason for an [`Error::SecurityError`].
@@ -416,6 +424,8 @@ pub enum SecurityError {
     ServerMustSelectOneSrtpProfile,
     /// The `use_srtp` of a server has an MKI, and we never offer one (RFC 5764, section 4.1.3).
     ServerSelectedUnofferedSrtpMki,
+    /// The server has agreed to SRTP, and not both sides show a certificate or raw public key (RFC 5764, section 4.1).
+    SrtpWithoutCertificates,
     /// The server sent an unsolicited `use_srtp` extension.
     UnexpectedUseSrtpExtension,
     /// More records failed authentication than a session takes with one key. It is closed.
@@ -866,6 +876,9 @@ impl fmt::Display for UnexpectedMessageError {
                 write!(f, "a protected handshake message could not be read")
             }
             Self::EmptyRecord => write!(f, "a protected record had nothing in it"),
+            Self::UnknownRecordType(kind) => {
+                write!(f, "a protected record had the unknown type {kind}")
+            }
             Self::ContradictingFragments => {
                 write!(f, "fragments of a protected handshake message contradict")
             }
@@ -1148,6 +1161,13 @@ impl fmt::Display for CertificateError {
             Self::CompressedPublicKey => {
                 write!(f, "our public key is a compressed point")
             }
+            Self::OwnChainNotInOrder(position) => write!(
+                f,
+                "certificate {position} of our chain is not that of the issuer of the one before it"
+            ),
+            Self::OwnCertificateNotVersion3(position) => {
+                write!(f, "certificate {position} of our chain is not of version 3")
+            }
             Self::CurveNotListedByPeer => {
                 write!(f, "our key is on a curve that the client does not list")
             }
@@ -1193,6 +1213,9 @@ impl fmt::Display for SecurityError {
             }
             Self::ServerMustSelectOneSrtpProfile => {
                 write!(f, "server must select one SRTP profile that we offered")
+            }
+            Self::SrtpWithoutCertificates => {
+                write!(f, "SRTP without a certificate of both sides")
             }
             Self::ServerSelectedUnofferedSrtpMki => {
                 write!(f, "server selected an SRTP MKI that we did not offer")

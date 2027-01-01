@@ -720,7 +720,13 @@ fn without_a_pre_shared_key_a_forged_finished_gets_no_alert() {
         let later = Instant::now() + Duration::from_secs(60);
         let result = server.handle_timeout(later);
         assert!(matches!(result, Err(Error::Timeout(_))));
-        assert!(drain_outputs(&mut server).packets.is_empty());
+        let told = drain_outputs(&mut server).packets;
+        assert_eq!(told.len(), 1);
+        // A close_notify in plaintext, as nobody has said what is wrong
+        assert_eq!(
+            (told[0][0], told[0][4], &told[0][13..]),
+            (21, 0, &[1, 0][..])
+        );
     }
 }
 
@@ -1131,7 +1137,8 @@ fn the_server_learns_the_name_that_the_client_asks_for() {
         assert!(outcome.is_connected(), "{outcome:?}");
         assert_eq!(server.server_name(), name);
         assert_eq!(client.server_name(), None);
-        assert_eq!(answers, 0);
+        // RFC 6066, section 3: the server says that it uses the name.
+        assert_eq!(answers, usize::from(name.is_some()));
     }
 }
 
@@ -1545,7 +1552,8 @@ fn chains_get_through_a_link_for_small_datagrams() {
         packet.len() > 508
     });
     assert!(outcome.is_connected(), "{outcome:?}");
-    assert!(lost[0] > 0 && lost[1] > 0, "{lost:?}");
+    // The client can know by then that only small ones come through, as its ClientHello had no answer so often.
+    assert!(lost[1] > 0, "{lost:?}");
     // The size of what comes after the handshake is not changed.
     let long = [b'x'; 1000];
     server_end.send_application_data(&long).expect("send");

@@ -547,6 +547,9 @@ impl Dtls {
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
     /// must not sign the handshake then (RFC 5280, section 4.2.1.3). Also if the point of its key is compressed, as
     /// DTLS 1.2 has only uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
+    ///
+    /// And if the [`intermediates`](ConfigBuilder::intermediates) are not in order, or a certificate is not of version 3
+    /// (RFC 5246, section 7.4.2).
     pub fn new_12(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -574,7 +577,8 @@ impl Dtls {
     ///
     /// Fails if a private key cannot be read, if a raw public key is not one or not that of its
     /// private key, if the certificate has a key usage without digitalSignature, if the point of a public key is
-    /// compressed (RFC 8422, sections 5.1.2 and 5.6), and if there is no key and no certificate.
+    /// compressed (RFC 8422, sections 5.1.2 and 5.6), if the certificates are not in order or not of version 3 (RFC
+    /// 5246, section 7.4.2), and if there is no key and no certificate.
     pub fn new_12_with_credentials(
         config: Arc<Config>,
         credentials: Credentials,
@@ -665,6 +669,9 @@ impl Dtls {
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
     /// must not sign the handshake then (RFC 5280, section 4.2.1.3). Also if the point of its key is compressed, as
     /// DTLS 1.2 has only uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
+    ///
+    /// And if the [`intermediates`](ConfigBuilder::intermediates) are not in order, or a certificate is not of version 3
+    /// (RFC 5246, section 7.4.2).
     pub fn new_auto(
         config: Arc<Config>,
         certificate: DtlsCertificate,
@@ -1157,14 +1164,76 @@ impl Dtls {
         .map(|()| data.len())
     }
 
+    /// The most application data that goes in one datagram of this size, which is that of the payload of UDP.
+    ///
+    /// It tells by how much a record is longer than its data (RFC 6347, section 4.1.1.1, and RFC 9147, section 4.4):
+    /// by 29 bytes with AES-CCM-8 in DTLS 1.2, for example. With more data the datagram is larger, as one record has
+    /// it all. `None` until the handshake has keys, after the session, and if the size has no room for any record.
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        match self.inner.as_ref()? {
+            Inner::Client12(client) => client.max_data_in(datagram),
+            Inner::Server12(server) => server.max_data_in(datagram),
+            Inner::Client13(client) => client.max_data_in(datagram),
+            Inner::Server13(server) => server.max_data_in(datagram),
+            Inner::ClientPending(_) => None,
+        }
+    }
+
+    /// Change the [`mtu`](ConfigBuilder::mtu) of this session, as when the path turns out to take less.
+    ///
+    /// It is for all datagrams from now on, but for data: what does not fit with its record has a larger datagram, so
+    /// see [`max_data_in`](Self::max_data_in). If the value is less than before, a handshake of DTLS 1.2 sends its
+    /// flight again at once, cut to this size (RFC 6347, section 4.1.1.1). Only a ClientHello is not cut again.
+    ///
+    /// The error is [`ConfigError::MtuTooSmall`], as for the configuration, and then nothing changes. The session gets
+    /// a configuration of its own, which takes memory.
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        match self.inner.as_mut().unwrap() {
+            Inner::Client12(client) => client.set_mtu(mtu),
+            Inner::Server12(server) => server.set_mtu(mtu),
+            Inner::Client13(client) => client.set_mtu(mtu),
+            Inner::Server13(server) => server.set_mtu(mtu),
+            Inner::ClientPending(client) => client.set_mtu(mtu),
+        }
+    }
+
+    /// End the session with a fatal alert that has this description (RFC 5246, section 7.2.2, or RFC 8446, section
+    /// 6.2), for what only the application can judge.
+    ///
+    /// A server that does not know the [name](Self::server_name) that the client wants says `unrecognized_name`, 112
+    /// (RFC 6066, section 3), before it takes the next output: nothing of its answer has gone then, and the alert goes
+    /// in its place. One that gets a warning it does not want to go on after can also end the session so (see
+    /// [`poll_alert`](Self::poll_alert)), or one without a [profile for SRTP](ConfigBuilder::srtp_profiles) in common
+    /// (RFC 5764, section 4.1.1).
+    ///
+    /// What waits to be sent is lost, and nobody can go on with this session later. The next
+    /// [`poll_output`](Self::poll_output) has the alert. There is none if no handshake has begun, as a server has not
+    /// seen the cookie of a client yet, if the session has ended, or if the version is not known yet. 0 is
+    /// close_notify, which is no error: it is as [`close`](Self::close).
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        match self.inner.as_mut().unwrap() {
+            Inner::Client12(client) => client.close_with_alert(description),
+            Inner::Server12(server) => server.close_with_alert(description),
+            Inner::Client13(client) => client.close_with_alert(description),
+            Inner::Server13(server) => server.close_with_alert(description),
+            Inner::ClientPending(client) => {
+                client.close();
+                Ok(())
+            }
+        }
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     ///
     /// **Connected** (`AwaitApplicationData`): queues a `close_notify` alert;
     /// the next [`poll_output`](Self::poll_output) cycle yields it as
     /// [`Output::Packet`].
     ///
-    /// **Handshake in progress**: aborts immediately without sending an
-    /// alert (no authenticated channel exists). Subsequent calls to
+    /// **Handshake in progress**: ends it at once. In DTLS 1.2 the next
+    /// [`poll_output`](Self::poll_output) has a `close_notify` alert too (RFC 5246, section 7.2.1),
+    /// which nothing protects before there are keys. None goes if no handshake
+    /// has begun, as a server has not seen the cookie of a client yet, and
+    /// none in DTLS 1.3. Subsequent calls to
     /// [`send_application_data`](Self::send_application_data) will return
     /// an error.
     ///
@@ -1176,8 +1245,8 @@ impl Dtls {
     /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
     ///
     /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only the side that has sent the last
-    /// flight of the handshake keeps them if it got no data from the other, as that flight may have to go again:
-    /// the server, or the client if the two went on with an earlier session. It forgets them at the first
+    /// flight of the handshake keeps them, as that flight may have to go again: the server, or the client if the two
+    /// went on with an earlier session. It forgets them at the first
     /// [`handle_timeout`](Self::handle_timeout) after 4 minutes, for which [`poll_output`](Self::poll_output)
     /// does not ask, or when it is dropped.
     pub fn close(&mut self) -> Result<(), Error> {

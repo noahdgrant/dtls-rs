@@ -137,6 +137,31 @@ fn connects_exchanges_data_and_closes() {
     assert_eq!(result, Err(Error::ConnectionClosed));
 }
 
+/// RFC 5246, section 7.2.2, and RFC 6347, section 4.1.1.1. `refusals::dtls12::own_alert` and `sizes` have more.
+#[test]
+fn an_application_chooses_the_size_and_the_last_alert() {
+    let now = Instant::now();
+    let (mut client, mut server) = endpoints(config, now);
+    let (mut client_out, mut server_out) = (Observed::default(), Observed::default());
+    client.handle_timeout(now).expect("start client");
+    server.handle_timeout(now).expect("start server");
+    assert_eq!(client.max_data_in(100), None);
+    exchange(&mut client, &mut server, &mut client_out, &mut server_out);
+    assert_eq!(client.max_data_in(100), Some(71));
+    assert!(client.set_mtu(10).is_err());
+    assert_eq!(client.set_mtu(100), Ok(()));
+
+    client.close_with_alert(90).expect("close");
+    client_out.packets.clear();
+    client_out.drain_client(&mut client);
+    assert!(client.is_closed());
+    let [alert] = &client_out.packets[..] else {
+        panic!("one alert");
+    };
+    let error = SecurityError::FatalAlert { description: 90 };
+    assert_eq!(server.handle_packet(alert), Err(error.into()));
+}
+
 /// Fails, as a device has that cannot have its source in a `static`.
 #[derive(Debug)]
 struct NoRandom;

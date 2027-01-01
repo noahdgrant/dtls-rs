@@ -129,8 +129,7 @@ impl CertificateAuth {
             .key_provider
             .load_private_key(&key_der)
             .unwrap_or_else(|e| panic!("Failed to parse {role} private key: {e:?}"));
-        own_chain::check_key_usage(&certificate.certificate)
-            .and_then(|()| own_chain::check_format(&certificate.certificate, false))
+        own_chain::check_for_12(&certificate.certificate, config)
             .unwrap_or_else(|e| panic!("{role} certificate: {e}"));
         let identity = LoadedIdentity {
             curve: own_chain::curve_of_certificate(&certificate.certificate),
@@ -174,15 +173,14 @@ impl CertificateAuth {
             let curve = match identity.certificate_type {
                 CertificateType::RawPublicKey => {
                     check_key_pair(&identity.shown, &mut *private_key, config)?;
+                    own_chain::check_format(&identity.shown, true)?;
                     own_chain::curve_of_public_key(&identity.shown)
                 }
                 CertificateType::X509 => {
-                    own_chain::check_key_usage(&identity.shown)?;
+                    own_chain::check_for_12(&identity.shown, config)?;
                     own_chain::curve_of_certificate(&identity.shown)
                 }
             };
-            let is_raw = identity.certificate_type == CertificateType::RawPublicKey;
-            own_chain::check_format(&identity.shown, is_raw)?;
             identities.push(LoadedIdentity {
                 certificate_type: identity.certificate_type,
                 shown: identity.shown,

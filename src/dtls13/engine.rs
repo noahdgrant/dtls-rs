@@ -944,6 +944,7 @@ impl Engine {
 
     pub fn flight_begin(&mut self, flight_no: u8) {
         debug!("Begin flight {}", flight_no);
+        self.timers.forget_loss();
         self.timers.begin_flight(&mut self.rng);
         self.flight_clear_resends();
         if !self.peer_encryption_enabled {
@@ -960,7 +961,7 @@ impl Engine {
     fn flight_clear_resends(&mut self) {
         self.flight.clear();
         self.sent.clear();
-        self.queue_tx.begin_flight();
+        self.queue_tx.begin_flight(0, &self.config);
         self.has_sent_rest = false;
     }
 
@@ -1418,6 +1419,19 @@ impl Engine {
             body.extend_from_slice(data);
         });
         sent.map(drop)
+    }
+
+    /// The most data for a record of at most this size. `None` until data can go, or if not even an empty one fits.
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.app_send_secret.as_ref()?;
+        let most = self.records.max_content(self.app_send_epoch, datagram)?;
+        Some(most.min(self.most_data()))
+    }
+
+    /// Our datagrams have at most this size from now on.
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.config = Arc::new(self.config.with_mtu(mtu)?);
+        Ok(())
     }
 
     /// Abort the connection: flush all queued output, retransmission state, and
@@ -1972,6 +1986,7 @@ impl Engine {
 
         // Our last flight of the handshake may still be on its way. Then this one joins it, and both go again
         // until they are acknowledged. The retries begin anew, once for a session.
+        self.timers.forget_loss();
         self.timers.begin_flight(&mut self.rng);
 
         let msg_seq = self.take_message_number()?;

@@ -39,7 +39,7 @@ fn assert_told(mut session: Session, epoch: u16, description: u8, why: &str) {
 }
 
 #[track_caller]
-fn assert_silent(subject: &mut Subject, why: &str) {
+pub(super) fn assert_silent(subject: &mut Subject, why: &str) {
     let hello = message(CLIENT_HELLO, 0, &[7; 60]);
     let sent = subject.dtls.send_application_data(b"data");
     assert_eq!(sent, Err(Error::ConnectionClosed), "{why}");
@@ -420,12 +420,14 @@ fn an_alert_that_is_still_to_go_does_not_go_after_a_close() {
     ));
     assert_eq!(session.alerts(), []);
     session.subject.dtls.close().expect("close");
+    session.subject.take_output();
+    assert_eq!(session.alerts(), [(PLAINTEXT, vec![1, 0])]);
     assert_silent(&mut session.subject, "a close");
 }
 
-/// Who gives up says nothing, as nobody is there (RFC 6347, section 4.2.4).
+/// RFC 5246, section 7.2.1: without a fatal alert there is a close_notify.
 #[test]
-fn a_session_that_gives_up_waiting_is_closed_and_silent() {
+fn a_session_that_gives_up_waiting_closes() {
     for (start, kind) in [
         (client as Start, SERVER_HELLO_DONE),
         (server, CLIENT_KEY_EXCHANGE),
@@ -437,7 +439,8 @@ fn a_session_that_gives_up_waiting_is_closed_and_silent() {
             session.subject.wait();
         }
         assert!(matches!(session.subject.error, Some(Error::Timeout(_))));
-        assert_eq!(session.alerts(), []);
+        // The client has sent its ChangeCipherSpec by then, if it got that far.
+        assert_eq!(session.alerts(), [(PLAINTEXT, vec![1, 0])]);
         assert_silent(&mut session.subject, "a timeout");
     }
 }

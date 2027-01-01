@@ -581,7 +581,7 @@ fn too_small_retry_output_does_not_start_or_exhaust_flight_timers() {
                 "{version:?}, active={active}"
             );
             let nominal = initial_rto * 2;
-            assert!(deadline >= emission + nominal.mul_f64(0.75));
+            assert!(deadline >= emission + nominal);
             assert!(deadline <= emission + nominal.mul_f64(1.25));
         }
     }
@@ -651,7 +651,7 @@ fn configured_rto_jitter_and_exact_retry_counts_apply_to_every_role() {
                     for attempt in 0..=retries {
                         let nominal = initial_rto * (1 << attempt);
                         let interval = deadline.duration_since(now);
-                        assert!(interval >= nominal.mul_f64(0.75).max(Duration::from_nanos(1)));
+                        assert!(interval >= nominal);
                         assert!(interval <= nominal.mul_f64(1.25).max(Duration::from_nanos(1)));
                         endpoint
                             .handle_timeout(deadline - Duration::from_nanos(1))
@@ -716,7 +716,7 @@ fn overall_deadline_precedes_long_rto_with_generous_retries() {
 }
 
 #[test]
-fn duplicate_client_hellos_share_the_flight_retry_budget() {
+fn a_hello_that_comes_again_gets_the_flight_again() {
     let base = Instant::now();
     let certificate = generate_self_signed_certificate().expect("certificate");
     let initial_rto = Duration::from_millis(20);
@@ -747,8 +747,9 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                     .expect("initial ClientHello");
                 let (original, mut retry_at) = drain(&mut server);
                 assert!(!original.is_empty());
-                let suppress_duplicate_bursts =
-                    server.protocol_version() == Some(ProtocolVersion::DTLS1_2);
+                // RFC 6347, section 4.2.4: then the flight goes again however often it has gone by itself. If that
+                // was just before, it does not. DTLS 1.3 takes a retry for it.
+                let is_12 = server.protocol_version() == Some(ProtocolVersion::DTLS1_2);
                 if use_cookie {
                     // Nothing is kept of a hello without a cookie, so each has an answer (RFC 6347,
                     // section 4.2.1, and RFC 9147, section 5.1).
@@ -773,6 +774,7 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                 }
                 let remaining = retries - timed_retries;
                 let mut resends = timed_retries;
+                let mut left = remaining;
                 for duplicate in 0..remaining + 2 {
                     now += Duration::from_millis(1);
                     server.handle_timeout(now).expect("before retry timer");
@@ -781,34 +783,33 @@ fn duplicate_client_hellos_share_the_flight_retry_budget() {
                         .handle_packet(&hello[0])
                         .expect("duplicate ClientHello");
                     let output = drain(&mut server);
-                    let expected_packets =
-                        if resends < retries && (!suppress_duplicate_bursts || resends == 0) {
-                            original.len()
-                        } else {
-                            0
-                        };
+                    let is_answered = if is_12 { resends == 0 } else { left > 0 };
+                    let expected_packets = if is_answered { original.len() } else { 0 };
                     assert_eq!(
                         output.0.len(),
                         expected_packets,
                         "{client_version:?} -> {server_version:?}, retries={retries}, duplicate={duplicate}"
                     );
-                    if expected_packets > 0 {
+                    if is_answered {
                         resends += 1;
+                        left -= usize::from(!is_12);
                         let nominal = initial_rto * (1 << resends);
-                        assert!(output.1 >= now + nominal.mul_f64(0.75));
+                        assert!(output.1 >= now + nominal);
                         assert!(output.1 <= now + nominal.mul_f64(1.25));
                         retry_at = output.1;
                     } else {
                         assert_eq!(output.1, retry_at);
                     }
                 }
-                for attempt in resends..retries {
+                for attempt in resends..resends + left {
                     now = retry_at;
                     server.handle_timeout(now).expect("remaining timer retry");
                     let output = drain(&mut server);
-                    assert_eq!(output.0.len(), original.len());
+                    // Once it has gone often, it is cut smaller (RFC 6347, section 4.1.1.1).
+                    let is_cut = is_12 && attempt >= 2;
+                    assert_eq!(output.0.len() > original.len(), is_cut);
                     let nominal = initial_rto * (1 << (attempt + 1));
-                    assert!(output.1 >= now + nominal.mul_f64(0.75));
+                    assert!(output.1 >= now + nominal);
                     assert!(output.1 <= now + nominal.mul_f64(1.25));
                     retry_at = output.1;
                 }
@@ -1082,7 +1083,7 @@ fn auto_handoff_preserves_outstanding_flight_retries() {
                     );
                 }
                 let nominal = initial_rto * (1 << (attempt + 1));
-                assert!(output.1 >= sent_at + nominal.mul_f64(0.75));
+                assert!(output.1 >= sent_at + nominal);
                 assert!(output.1 <= sent_at + nominal.mul_f64(1.25));
                 retry_at = output.1;
             }
@@ -1395,8 +1396,11 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
             next_client = output.1;
         }
         assert!(!cookie_hello.is_empty());
-        assert!(next_client >= now + rto.mul_f64(0.75));
-        assert!(next_client <= now + rto.mul_f64(1.25));
+        // The first hello went twice. DTLS 1.2 keeps the longer wait then (RFC 6347, section 4.2.4.1).
+        let is_12 = [client_version, server_version].contains(&Version::Dtls12);
+        let nominal = if is_12 { rto * 2 } else { rto };
+        assert!(next_client >= now + nominal);
+        assert!(next_client <= now + nominal.mul_f64(1.25));
         for packet in cookie_packets {
             client
                 .handle_packet(&packet)
@@ -1417,8 +1421,9 @@ fn cookie_exchanges_and_fresh_flights_reset_only_retry_state() {
             next_server = output.1;
         }
         assert!(!server_flight.is_empty());
-        assert!(next_server >= now + rto.mul_f64(0.75));
-        assert!(next_server <= now + rto.mul_f64(1.25));
+        let nominal = rto;
+        assert!(next_server >= now + nominal);
+        assert!(next_server <= now + nominal.mul_f64(1.25));
         assert_expires_at(&mut client, base + BUDGET);
         // The client has shown its cookie now, so it has all of the time from here.
         assert_expires_at(&mut server, now + BUDGET);
@@ -1597,7 +1602,7 @@ fn key_update_uses_configured_retries_without_restarting_handshake_budget() {
                 let mut sent_at = now;
                 for attempt in 0..=retries {
                     let nominal = rto * (1 << attempt);
-                    assert!(deadline >= sent_at + nominal.mul_f64(0.75));
+                    assert!(deadline >= sent_at + nominal);
                     assert!(deadline <= sent_at + nominal.mul_f64(1.25));
                     if attempt == retries {
                         assert_eq!(

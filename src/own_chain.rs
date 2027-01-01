@@ -1,6 +1,8 @@
 //! How the certificates that we show are signed, and whether that is what the peer has listed (RFC 5246,
 //! sections 7.4.2 and 7.4.6, and RFC 8446, section 4.4.2).
 
+use alloc::vec::Vec;
+
 use crate::chain::is_obsolete;
 use crate::crypto::{NamedGroup, SignatureScheme, is_uncompressed};
 use crate::{CertificateError, Config, CryptoError};
@@ -73,6 +75,35 @@ pub fn check(
         if !is_listed {
             return Err(CertificateError::ChainNotListedByPeer(position));
         }
+    }
+    Ok(())
+}
+
+/// What a certificate of ours, and those after it, have to be for DTLS 1.2.
+pub fn check_for_12(certificate: &[u8], config: &Config) -> Result<(), CertificateError> {
+    check_key_usage(certificate)?;
+    check_format(certificate, false)?;
+    check_order(certificate, config)
+}
+
+/// Each certificate after the first is of who has issued the one before it, and all are of version 3 (RFC 5246, section
+/// 7.4.2). One that cannot be read says nothing of it.
+///
+/// This does not check the signatures.
+fn check_order(certificate: &[u8], config: &Config) -> Result<(), CertificateError> {
+    let above = config.intermediates().iter().map(Vec::as_slice);
+    let mut issuer = None;
+    for (position, der) in core::iter::once(certificate).chain(above).enumerate() {
+        let shown = Shown::read(der).ok();
+        if shown.as_ref().is_some_and(|shown| !shown.is_version_3) {
+            return Err(CertificateError::OwnCertificateNotVersion3(position));
+        }
+        if let (Some(issuer), Some(shown)) = (issuer, &shown)
+            && issuer != shown.subject
+        {
+            return Err(CertificateError::OwnChainNotInOrder(position));
+        }
+        issuer = shown.map(|shown| shown.issuer);
     }
     Ok(())
 }
@@ -157,6 +188,7 @@ struct Unreadable(&'static str);
 /// What a certificate says of its signature and of its key.
 #[derive(Debug, PartialEq, Eq)]
 struct Shown<'a> {
+    is_version_3: bool,
     issuer: &'a [u8],
     subject: &'a [u8],
     signature: Signature,
@@ -312,7 +344,10 @@ impl<'a> Shown<'a> {
         certificate.take(BIT_STRING, "signatureValue")?;
         certificate.end("something follows the signature")?;
 
-        tbs.take_if(context(0));
+        // Version 3 has the number 2, and version 1 is left out.
+        let is_version_3 = tbs
+            .take_if(context(0))
+            .is_some_and(|version| version == [INTEGER, 1, 2]);
         let serial = tbs.take(INTEGER, "serialNumber")?;
         if tbs.take(SEQUENCE, "signature")? != algorithm {
             return Err(Unreadable("it names two signature algorithms"));
@@ -322,6 +357,7 @@ impl<'a> Shown<'a> {
         let subject = tbs.take(SEQUENCE, "subject")?;
         let mut key = Der(tbs.take(SEQUENCE, "subjectPublicKeyInfo")?);
         Ok(Shown {
+            is_version_3,
             issuer,
             subject,
             signature: signature(algorithm)?,
@@ -961,6 +997,7 @@ mod tests {
         let long_name = [b'n'; 300];
         let der = certificate(&long_name, &long_name, &parameters, &ec_key(P256));
         let expected = Shown {
+            is_version_3: true,
             issuer: &long_name,
             subject: &long_name,
             signature: Signature::RsaPss(SHA256),

@@ -363,6 +363,35 @@ impl Client {
         sent
     }
 
+    /// End with a fatal alert. That of close_notify is no error.
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        if description == 0 {
+            return self.close();
+        }
+        match self.state {
+            State::Closed => return Ok(()),
+            // There is nobody to tell.
+            State::SendClientHello => self.engine.abort(),
+            _ => {
+                _ = self
+                    .engine
+                    .end_session(description, Error::ConnectionClosed)
+            }
+        }
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    /// See [`Engine::max_data_in`].
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.engine.max_data_in(datagram)
+    }
+
+    /// See [`Engine::set_mtu`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.engine.set_mtu(mtu)
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     pub fn close(&mut self) -> Result<(), Error> {
         if self.state == State::Closed || self.state == State::HalfClosedLocal {

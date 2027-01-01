@@ -816,7 +816,7 @@ fn dtls12_app_data_after_close_notify_is_ignored() {
 }
 
 #[test]
-fn dtls12_close_during_handshake_emits_no_packets() {
+fn dtls12_close_during_handshake_sends_close_notify() {
     //! Call close() on the client while the handshake is in progress.
     //! Per `Dtls::close` API contract, close() during handshake silently
     //! discards state without sending any packets.
@@ -852,12 +852,12 @@ fn dtls12_close_during_handshake_emits_no_packets() {
     // Now abort the client mid-handshake
     client.close().unwrap();
 
-    // After close(), polling must not emit any more packets (library policy, not RFC mandate).
+    // RFC 5246, section 7.2.1. There are no keys yet.
     let client_out = drain_outputs(&mut client);
-    assert!(
-        client_out.packets.is_empty(),
-        "Client should not emit packets after close() during handshake"
-    );
+    assert_eq!(client_out.packets.len(), 1);
+    let told = &client_out.packets[0];
+    assert_eq!((told[0], told[4], &told[13..]), (21, 0, &[1, 0][..]));
+    assert!(client.is_closed());
 
     // Even after a timeout, no packets should appear.
     let later = now + Duration::from_secs(5);

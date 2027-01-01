@@ -161,6 +161,27 @@ impl Dtls12Client {
         self.client.is_resumed()
     }
 
+    /// The most application data that goes in one datagram of this size.
+    ///
+    /// See [`Dtls::max_data_in`](crate::Dtls::max_data_in).
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.client.max_data_in(datagram)
+    }
+
+    /// Change the [`mtu`](crate::ConfigBuilder::mtu) of this session.
+    ///
+    /// See [`Dtls::set_mtu`](crate::Dtls::set_mtu).
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.client.set_mtu(mtu)
+    }
+
+    /// End the session with a fatal alert that has this description.
+    ///
+    /// See [`Dtls::close_with_alert`](crate::Dtls::close_with_alert).
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        self.client.close_with_alert(description)
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     ///
     /// See [`Dtls::close`](crate::Dtls::close).

@@ -24,6 +24,7 @@ mod certificate_events;
 mod certificate_url;
 mod fragment_length;
 mod new_handshake;
+mod own_alert;
 mod own_curve;
 mod point_formats;
 mod renegotiation;
@@ -33,6 +34,7 @@ mod server_name;
 mod sessions;
 mod shared_secret;
 mod signatures;
+mod sizes;
 mod srtp;
 mod suites;
 mod tickets;
@@ -413,23 +415,37 @@ fn a_client_signs_with_the_hash_of_its_curve_if_the_server_lists_it() {
 /// A server only takes a signature algorithm that it listed (RFC 5246, section 7.4.8).
 #[test]
 fn a_server_refuses_a_signature_algorithm_that_it_did_not_list() {
-    let schemes = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
     for suite in [ECDHE_ECDSA_AES128_GCM_SHA256, ECDHE_ECDSA_AES256_GCM_SHA384] {
-        for (listed, signs_with) in [(schemes[0], schemes[1]), (schemes[1], schemes[0])] {
+        for signs_with in [0x0203, 0x0603, 0x0401] {
             let peer = Peer {
-                listed: vec![listed],
                 signs_with: Some(signs_with),
                 ..honest_with(suite)
             };
-            let ours = match listed {
-                ECDSA_SECP256R1_SHA256 => Identity::new(),
-                _ => Identity::with_p384(),
-            };
-            let session = Session::connect(peer, with_identity(any_chain(), ours, false));
+            let session =
+                Session::connect(peer, with_identity(any_chain(), Identity::new(), false));
             assert_refused_for(&session, CryptoError::SignatureAlgorithmNotRequested);
             let refused = session.received.last().expect("an alert");
             assert_eq!(refused[..], record(ALERT, 0, seq(refused), &[2, 47]));
         }
+    }
+}
+
+/// RFC 5246, section 7.4.4: what the server can verify, in its own order, whatever the client lists.
+#[test]
+fn a_server_lists_all_signature_algorithms_that_it_has() {
+    let ours = [ECDSA_SECP256R1_SHA256, ECDSA_SECP384R1_SHA384];
+    for (listed, signs_with) in [(vec![ours[0]], ours[1]), (vec![ours[1], ours[0]], ours[0])] {
+        let peer = Peer {
+            listed,
+            signs_with: Some(signs_with),
+            ..honest()
+        };
+        let mut session = server(peer);
+        assert_connected(&mut session);
+        // ecdsa_sign, the algorithms, and any authority
+        let request = [1, 64, 0, 4, 4, 3, 5, 3, 0, 0];
+        let mut parts = session.transcript.windows(request.len());
+        assert!(parts.any(|part| part == request));
     }
 }
 
@@ -806,11 +822,16 @@ fn neither_side_takes_an_extension_twice() {
         assert!(!start(peer).subject.connected);
     }
 
+    // RFC 5246, section 7.4.1.4: also of a type that the server does not know.
+    let unknown = (0xfafa, vec![7]);
     let listed = (SIGNATURE_ALGORITHMS_CERT, vec![0, 2, 4, 3]);
-    for count in [1, 2] {
-        let mut peer = honest();
-        peer.more_extensions = vec![listed.clone(); count];
-        assert_eq!(server(peer).subject.connected, count == 1);
+    for (extension, other) in [(&listed, &unknown), (&unknown, &listed)] {
+        for count in [1, 2] {
+            let mut peer = honest();
+            peer.more_extensions = vec![extension.clone(); count];
+            peer.more_extensions.insert(1, other.clone());
+            assert_eq!(server(peer).subject.connected, count == 1);
+        }
     }
 
     let versions = (SUPPORTED_VERSIONS, vec![2, 0xfe, 0xfd]);
@@ -1078,9 +1099,9 @@ fn each_random_is_a_new_one() {
 }
 
 /// RFC 5246, section 7.2.1, and RFC 6347, section 4.1.2.7: anybody can have sent a close_notify that is not
-/// protected.
+/// protected. Before there are keys the application can have it count: then it is answered, and nothing follows.
 #[test]
-fn a_close_notify_in_plaintext_closes_nothing() {
+fn a_close_notify_in_plaintext_closes_a_handshake_only_if_that_is_wanted() {
     for ignored in [true, false] {
         for (is_client, before) in [
             (true, SERVER_HELLO),
@@ -1097,8 +1118,20 @@ fn a_close_notify_in_plaintext_closes_nothing() {
                 true => Session::accept(peer, subject),
                 false => Session::connect(peer, subject),
             };
-            assert_connected(&mut session);
-            assert_eq!(session.alerts(), []);
+            // Behind the ChangeCipherSpec of the peer there are keys.
+            if ignored || before == FINISHED {
+                assert_connected(&mut session);
+                assert_eq!(session.alerts(), []);
+                continue;
+            }
+            assert_eq!(session.alerts(), [(0, vec![1, 0])]);
+            let subject = &mut session.subject;
+            assert!(!subject.connected && subject.dtls.is_closed());
+            assert_eq!(subject.error, None);
+            let hello = record(HANDSHAKE, 0, 91, &message(CLIENT_HELLO, 0, &[7; 60]));
+            assert_eq!(subject.dtls.handle_packet(&hello), Ok(()));
+            subject.wait();
+            assert!(subject.take().is_empty());
         }
     }
 }

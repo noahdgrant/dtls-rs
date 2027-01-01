@@ -14,7 +14,9 @@ use nom::number::complete::{be_u8, be_u16};
 use nom::{Err, IResult};
 
 use super::OfferedTypes;
-use super::extension::{ExtensionVec, has_renegotiation_info, parse_max_fragment_length};
+use super::extension::{
+    ExtensionVec, has_renegotiation_info, has_repeated_type, parse_max_fragment_length,
+};
 use super::extensions::certificate_type::parse_offered;
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use super::extensions::server_name::serialize_host_name;
@@ -129,7 +131,9 @@ impl ClientHello {
 
         // Add use_srtp extension for DTLS-SRTP support
         let srtp_profiles = config.srtp_profiles();
-        if !srtp_profiles.is_empty() {
+        // It goes with certificates (RFC 5764, section 4.1).
+        let has_certificates = self.cipher_suites.iter().any(|suite| !suite.is_psk());
+        if !srtp_profiles.is_empty() && has_certificates {
             let use_srtp = UseSrtpExtension::new(srtp_profiles.iter().copied(), []);
             let start_pos = buf.len();
             use_srtp.serialize(buf);
@@ -292,6 +296,11 @@ impl ClientHello {
         let consumed = extensions_data.as_ptr() as usize - original_input.as_ptr() as usize;
         let data_base_offset = base_offset + consumed;
 
+        // RFC 5246, section 7.4.1.4. Here it is also about those that we do not know.
+        if has_repeated_type(extensions_data) {
+            return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
+        }
+
         // Parse individual extensions, filtering to only known types
         let mut extensions_rest = extensions_data;
         let mut current_offset = data_base_offset;
@@ -303,15 +312,6 @@ impl ClientHello {
 
             // Only keep supported extension types
             if extension.extension_type.is_supported() {
-                if extensions
-                    .iter()
-                    .any(|existing| existing.extension_type == extension.extension_type)
-                {
-                    return Err(Err::Failure(Error::new(
-                        extensions_rest,
-                        ErrorKind::LengthValue,
-                    )));
-                }
                 // Parse payloads once, retaining the values used by the server.
                 // Ranges are absolute, while this input starts at base_offset.
                 let range = &extension.extension_data_range;

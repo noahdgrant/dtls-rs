@@ -2,7 +2,6 @@ use super::Cookie;
 use super::ProtocolVersion;
 use crate::buffer::Buf;
 use nom::IResult;
-use nom::error::{Error, ErrorKind};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct HelloVerifyRequest {
@@ -24,10 +23,6 @@ impl HelloVerifyRequest {
     pub fn parse(input: &[u8]) -> IResult<&[u8], HelloVerifyRequest> {
         let (input, server_version) = ProtocolVersion::parse(input)?;
         let (input, cookie) = Cookie::parse(input)?;
-
-        if cookie.is_empty() {
-            return Err(nom::Err::Failure(Error::new(input, ErrorKind::LengthValue)));
-        }
 
         Ok((
             input,
@@ -75,14 +70,14 @@ mod tests {
     }
 
     #[test]
-    fn empty_cookie() {
+    fn a_cookie_can_be_empty() {
         let message: &[u8] = &[
             0xFE, 0xFD, // ProtocolVersion::DTLS1_2
-            0x00, // Cookie length (0, which is empty)
+            0x00, // Cookie length
         ];
 
-        let result = HelloVerifyRequest::parse(message);
-        assert!(result.is_err());
+        let (rest, request) = HelloVerifyRequest::parse(message).unwrap();
+        assert!(rest.is_empty() && request.cookie.is_empty());
     }
 
     #[test]

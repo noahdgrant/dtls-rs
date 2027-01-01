@@ -43,7 +43,10 @@ pub fn keep(
     let is_client = engine.is_client();
     let auth = engine.crypto_context().certificate_auth();
     let own = match (auth, &peer) {
-        (Some(auth), Peer::Shown { .. } | Peer::Unknown) => auth.own_digest(config)?,
+        // A client only shows it if it is asked.
+        (Some(auth), Peer::Shown { .. } | Peer::Unknown) if hs.has_signed || !is_client => {
+            auth.own_digest(config)?
+        }
         _ => None,
     };
     Ok(Some(Kept {

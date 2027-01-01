@@ -29,6 +29,8 @@ pub struct Hs {
     pub srtp_profile: Option<SrtpProfile>,
     /// Whether we keep the session for other connections, if it gets a name
     pub is_kept: bool,
+    /// Whether we have signed the handshake, if we are the client
+    pub has_signed: bool,
     /// What the ServerHello calls the session, if it does
     pub session_id: SessionId,
     /// How long the ticket may be that the server sends before its ChangeCipherSpec. `None` if it sends none

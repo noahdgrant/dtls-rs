@@ -197,7 +197,7 @@ impl Server {
     /// first answers with a HelloVerifyRequest and keeps nothing.
     pub fn new_auto(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
         // The session can become one of DTLS 1.2.
-        crate::own_chain::check_format(&certificate.certificate, false)
+        crate::own_chain::check_for_12(&certificate.certificate, &config)
             .unwrap_or_else(|e| panic!("certificate: {e}"));
         let engine = Engine::new(config, certificate);
         Self::new_with_engine(engine, now, true)
@@ -422,6 +422,35 @@ impl Server {
         let sent = queued.and_then(|()| self.engine.send_data(data));
         self.close_if_ended();
         sent
+    }
+
+    /// End with a fatal alert. That of close_notify is no error.
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        if description == 0 {
+            return self.close();
+        }
+        match self.state {
+            State::Closed => return Ok(()),
+            // There is nobody to tell.
+            State::AwaitClientHello => self.engine.abort(),
+            _ => {
+                _ = self
+                    .engine
+                    .end_session(description, Error::ConnectionClosed)
+            }
+        }
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    /// See [`Engine::max_data_in`].
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.engine.max_data_in(datagram)
+    }
+
+    /// See [`Engine::set_mtu`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.engine.set_mtu(mtu)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.

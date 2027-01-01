@@ -658,6 +658,12 @@ impl ClientPending {
         }
     }
 
+    /// The next ClientHello has datagrams of at most this size, and so has the client that goes on.
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.config = Arc::new(self.config.with_mtu(mtu)?);
+        Ok(())
+    }
+
     /// The ClientHello, for the client that goes on.
     pub fn take_hello(&mut self) -> Option<Box<HybridClientHello>> {
         self.hybrid.take()

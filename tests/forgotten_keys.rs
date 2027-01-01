@@ -217,7 +217,9 @@ impl Pair {
         pair.watched.give(&last.concat()).expect("the last flight");
         pair.answer();
         assert!(pair.watched.is_connected && pair.other.is_connected);
-        assert!(pair.watched.has_srtp_keys, "{}", pair.why);
+        // SRTP goes with certificates (RFC 5764, section 4.1).
+        let is_psk = pair.why.contains("PSK");
+        assert_eq!(pair.watched.has_srtp_keys, !is_psk, "{}", pair.why);
         pair
     }
 
