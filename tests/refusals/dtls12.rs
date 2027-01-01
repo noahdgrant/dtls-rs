@@ -1055,8 +1055,15 @@ fn a_client_refuses_what_it_did_not_offer() {
 
     let srtp = config().srtp_profiles(&[SrtpProfile::AES128_CM_SHA1_80]);
     let mut peer = honest();
+    // Both sides show a certificate, as SRTP needs.
+    peer.requested = vec![ECDSA_SECP256R1_SHA256];
     peer.more_extensions = vec![(USE_SRTP, SRTP_WITH_AES_128_GCM.to_vec())];
-    assert_refused(&Session::accept(peer, with_certificate(srtp, true)));
+    let session = Session::accept(peer, with_certificate(srtp, true));
+    let gcm = SrtpProfile::AEAD_AES_128_GCM;
+    assert_refused_for(
+        &session,
+        SecurityError::ServerSelectedDisallowedSrtpProfile(gcm),
+    );
 
     // The algorithm comes after the curve and the public key: SHA-1 in place of SHA-256.
     let sha1 = |body: &mut Vec<u8>| body[4 + 65] = 2;

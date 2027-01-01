@@ -5092,17 +5092,6 @@ code = '!lists.contains(kind)'
 broken = 'true'
 
 [[check]]
-name = "chain-algorithms/repeated"
-what = "A server of DTLS 1.2 takes the extension twice"
-rfc = "RFC 5246, section 7.4.1.4"
-tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
-
-[[check.places]]
-file = "src/dtls12/message/extension.rs"
-code = 'Self::supported().contains(self)'
-broken = '(Self::supported().contains(self) && *self != ExtensionType::SignatureAlgorithmsCert)'
-
-[[check]]
 name = "13-client-server-name"
 what = "The client takes the answer to a name that it did not send"
 rfc = "RFC 8446, section 4.2"

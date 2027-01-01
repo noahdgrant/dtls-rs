@@ -419,7 +419,7 @@ fn a_server_connects_with_its_finished_after_any_record() {
     let (packets, connected) = drain(&mut server);
     assert!(!connected && packets.is_empty());
 
-    let (_, mut late) = before_the_last_finished(now);
+    let (mut told, mut late) = before_the_last_finished(now);
     late.handle_packet(&record).expect("it is dropped");
     let result = late.handle_timeout(now + Duration::from_secs(60));
     assert!(matches!(result, Err(Error::Timeout(_))));
@@ -427,6 +427,9 @@ fn a_server_connects_with_its_finished_after_any_record() {
     let (packets, connected) = drain(&mut late);
     assert!(!connected && packets.len() == 1);
     assert_eq!(packets[0][..5], [21, 0xfe, 0xfd, 0, 1]);
+    let _ = told.handle_packet(&packets[0]);
+    let alert = told.poll_alert().expect("an alert");
+    assert_eq!((alert.level(), alert.description()), (1, 0));
 
     let later = now + Duration::from_millis(100);
     server.handle_timeout(later).expect("there is room now");
