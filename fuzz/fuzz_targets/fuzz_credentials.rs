@@ -7,6 +7,8 @@
 //! as they are, changed, repeated or left out, forged messages, and time. The endpoint goes on
 //! after errors, as a careless application would.
 //!
+//! Both can have the extensions that are off by default, and go on with a session of before.
+//!
 //! Only the trusted peer may ever be connected, and the verifier has to have been asked.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,6 +18,9 @@ use std::time::{Duration, Instant};
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Digest, HashAlgorithm, SignatureAlgorithm, SignatureVerifier};
 use dtls::{CachedCertificate, CertificateError, CertificateType, Config, Credentials};
+use dtls::{
+    ClientCertificateUrl, MaxFragmentLength, MemorySessionStore, Session, SessionTicketKey,
+};
 use dtls::{
     CryptoError, Dtls, DtlsCertificate, Error, Output, PeerRejected, PeerVerifier, PskResolver,
 };
@@ -237,6 +242,65 @@ fn prepend_length(body: &mut Vec<u8>) {
     body.splice(0..0, length[1..].iter().copied());
 }
 
+/// This datagram with one more extension in its first message, if that is a whole hello.
+fn with_extension(packet: &[u8], kind: u16, data: &[u8]) -> Option<Vec<u8>> {
+    const BODY: usize = 13 + 12;
+    let length = usize::from(u16::from_be_bytes(*packet.get(11..)?.first_chunk()?));
+    let (record, rest) = packet.split_at_checked(13 + length)?;
+    let is_client = *record.get(13)? == 1;
+    let is_hello = record[0] == 22 && record[4] == 0 && (is_client || record[13] == 2);
+    if !is_hello || record.len() < BODY || record[14..17] != record[22..25] {
+        return None;
+    }
+    // The version, the random and the ID
+    let behind = |at: usize| Some(at + 1 + usize::from(*record.get(at)?));
+    let mut at = behind(BODY + 34)?;
+    if is_client {
+        at = behind(at)?;
+        at += 2 + usize::from(u16::from_be_bytes(*record.get(at..)?.first_chunk()?));
+        at = behind(at)?;
+    } else {
+        at += 3;
+    }
+    let mut out = record.to_vec();
+    out.extend(kind.to_be_bytes());
+    out.extend((data.len() as u16).to_be_bytes());
+    out.extend(data);
+    let more = (4 + data.len()) as u16;
+    // The record, the message, its only fragment and the extensions
+    for at in [11, 15, 23, at] {
+        let length = out.get_mut(at..at + 2)?;
+        let longer = u16::from_be_bytes([length[0], length[1]]).checked_add(more)?;
+        length.copy_from_slice(&longer.to_be_bytes());
+    }
+    Some([&out, rest].concat())
+}
+
+/// The session of two ends where nothing is wrong.
+fn session(mut client: Dtls, mut server: Dtls, now: Instant) -> Option<Session> {
+    client.set_active(true);
+    server.set_active(false);
+    client.handle_timeout(now).ok()?;
+    server.handle_timeout(now).ok()?;
+    let mut buffer = [0; 4096];
+    for _ in 0..10 {
+        for is_client in [true, false] {
+            let (from, to) = match is_client {
+                true => (&mut client, &mut server),
+                false => (&mut server, &mut client),
+            };
+            loop {
+                match from.poll_output(&mut buffer) {
+                    Output::Packet(packet) => to.handle_packet(packet).ok()?,
+                    Output::Timeout(_) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    client.session()
+}
+
 /// Keys and certificates that nobody has a private key for, or that are none.
 fn verify_forged(data: &[u8]) {
     let peer = &identities().peer;
@@ -277,6 +341,7 @@ fuzz_target!(|data: &[u8]| {
     } = identities();
     let mut input = Input(data);
     let mode = input.byte();
+    let more = input.byte();
     if mode & 7 == 7 {
         return verify_forged(input.0);
     }
@@ -297,6 +362,10 @@ fuzz_target!(|data: &[u8]| {
     ];
     let cached = if mode & 128 != 0 { &cached[..] } else { &[] };
 
+    let mut now = Instant::now();
+    let key = SessionTicketKey::new(Config::default().crypto_provider(), now).expect("a key");
+    let store = Arc::new(MemorySessionStore::new(4));
+
     let config = |intermediates: usize, psk: &'static [u8], provider: Option<CryptoProvider>| {
         let mut builder = Config::builder()
             .intermediates(vec![vec![1; 40]; intermediates])
@@ -306,18 +375,34 @@ fuzz_target!(|data: &[u8]| {
         if with_psk {
             builder = builder.with_psk_client(b"device".to_vec(), Arc::new(FixedPsk(psk)));
         }
+        if more & 1 != 0 {
+            builder = builder
+                .alpn_protocols(&[b"coap", b"co"])
+                .max_fragment_length(MaxFragmentLength::Bytes1024)
+                .client_certificate_url(ClientCertificateUrl::pki_path("http://a/b", [7; 20]));
+        }
+        if more & 2 != 0 {
+            builder = builder.keep_session(true);
+            builder = match more & 4 != 0 {
+                true => builder.session_ticket_keys(std::slice::from_ref(&key)),
+                false => builder.session_store(store.clone()),
+            };
+        }
         if let Some(provider) = provider {
             builder = builder.with_crypto_provider(provider);
         }
         Arc::new(builder.build().expect("config"))
     };
-    let mut now = Instant::now();
 
     let trust = Trust::new(known, false);
-    let own_credentials = credentials(&mut input, own, own, Arc::clone(&trust));
+    let own_types = [input.byte()];
     let own_config = config(input.number() % 4, PSK, None);
-    let mut victim =
-        Dtls::new_12_with_credentials(own_config, own_credentials, now).expect("credentials");
+    let new_victim = |trust: &Arc<Trust>| {
+        let own_credentials = credentials(&mut Input(&own_types), own, own, Arc::clone(trust));
+        Dtls::new_12_with_credentials(own_config.clone(), own_credentials, now)
+            .expect("credentials")
+    };
+    let mut victim = new_victim(&trust);
     let gullible = CryptoProvider {
         signature_verification: &Gullible,
         ..Config::default().crypto_provider().clone()
@@ -327,11 +412,30 @@ fuzz_target!(|data: &[u8]| {
         true => config(intermediates, PSK, None),
         false => config(intermediates, WRONG_PSK, Some(gullible)),
     };
-    let peer_credentials = credentials(&mut input, shown, signer, Trust::new(own, true));
-    let mut peer =
-        Dtls::new_12_with_credentials(peer_config, peer_credentials, now).expect("credentials");
+    let peer_types = [input.byte()];
+    let new_peer = || {
+        let trust = Trust::new(own, true);
+        let peer_credentials = credentials(&mut Input(&peer_types), shown, signer, trust);
+        Dtls::new_12_with_credentials(peer_config.clone(), peer_credentials, now)
+            .expect("credentials")
+    };
+    let mut peer = new_peer();
     victim.set_active(victim_is_client);
     peer.set_active(!victim_is_client);
+    if more & 8 != 0 && more & 2 != 0 && is_honest {
+        let (first, other) = (new_victim(&Trust::new(known, false)), new_peer());
+        let (client, server) = match victim_is_client {
+            true => (first, other),
+            false => (other, first),
+        };
+        if let Some(session) = session(client, server, now) {
+            let client = match victim_is_client {
+                true => &mut victim,
+                false => &mut peer,
+            };
+            client.resume(&session);
+        }
+    }
     let _ = victim.handle_timeout(now);
     let _ = peer.handle_timeout(now);
     let _ = victim.send_application_data(SECRET);
@@ -419,6 +523,14 @@ fuzz_target!(|data: &[u8]| {
             (13, Some(_)) => {
                 next += 1;
                 Ok(())
+            }
+            (15, Some(packet)) if input.0.first().is_some_and(|byte| byte & 1 == 1) => {
+                next += 1;
+                input.byte();
+                let kind = input.choose(&[0, 1, 2, 11, 13, 14, 16, 19, 20, 23, 25, 35, 50, 0xff01]);
+                let length = input.number() % 80;
+                let changed = with_extension(packet, kind, input.bytes(length));
+                victim.handle_packet(changed.as_deref().unwrap_or(packet))
             }
             (14, Some(packet)) => {
                 // A forged message, before the one that has its number

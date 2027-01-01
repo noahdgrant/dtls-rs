@@ -11,7 +11,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use dtls::crypto::{Dtls12CipherSuite, rust_crypto};
-use dtls::{Config, ConfigBuilder, Dtls, Output, PskClient, PskResolver};
+use dtls::{Config, ConfigBuilder, Dtls, MaxFragmentLength, Output, PskClient, PskResolver};
+use dtls::{Session, SessionTicketKey};
 use libfuzzer_sys::fuzz_target;
 
 const SECRET: &[u8] = b"secret";
@@ -27,8 +28,14 @@ impl PskResolver for FixedPsk {
 
 struct Configs {
     /// With little memory, and with an end by a forged alert.
-    clients: [Arc<Config>; 2],
-    server: Arc<Config>,
+    ///
+    /// The third takes the extensions that are off by default, and a ticket.
+    clients: [Arc<Config>; 3],
+    /// The one for each client
+    servers: [Arc<Config>; 3],
+    now: Instant,
+    /// The configuration does not keep it.
+    _key: SessionTicketKey,
 }
 
 static CONFIGS: OnceLock<Configs> = OnceLock::new();
@@ -45,13 +52,29 @@ fn configs() -> Configs {
         let builder = builder.with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
         Arc::new(builder.build().expect("client config"))
     };
-    let server = builder().with_psk_server(Some(b"hint".to_vec()), Arc::new(FixedPsk));
+    let server = |builder: ConfigBuilder| {
+        let builder = builder.with_psk_server(Some(b"hint".to_vec()), Arc::new(FixedPsk));
+        Arc::new(builder.build().expect("server config"))
+    };
+    let now = Instant::now();
+    let key = SessionTicketKey::new(&rust_crypto::default_provider(), now).expect("a key");
+    let more = || builder().mtu(600).alpn_protocols(&[b"coap", b"co"]);
+    let with_ticket = more().session_ticket_keys(std::slice::from_ref(&key));
+    let plain = server(builder());
     Configs {
         clients: [
             client(builder().max_queue_rx_bytes(2048)),
             client(builder().ignore_unprotected_alerts(false)),
+            client(
+                more()
+                    .keep_session(true)
+                    .with_server_name("a.example")
+                    .max_fragment_length(MaxFragmentLength::Bytes512),
+            ),
         ],
-        server: Arc::new(server.build().expect("server config")),
+        servers: [plain.clone(), plain, server(with_ticket)],
+        now,
+        _key: key,
     }
 }
 
@@ -128,13 +151,44 @@ fn forged_message(input: &mut Input, out: &mut Vec<u8>) {
     out.extend_from_slice(body);
 }
 
+/// The session of an earlier connection, where nothing was wrong.
+fn session(client: &Arc<Config>, server: &Arc<Config>, now: Instant) -> Session {
+    let mut client = PskClient::new(Arc::clone(client), now);
+    let mut server = Dtls::new_12_psk(Arc::clone(server), now);
+    client.handle_timeout(now).expect("start client");
+    server.handle_timeout(now).expect("start server");
+    let mut buffer = [0; 4096];
+    for _ in 0..10 {
+        loop {
+            match client.poll_output(&mut buffer) {
+                Output::Packet(packet) => server.handle_packet(packet).expect("a flight"),
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+        loop {
+            match server.poll_output(&mut buffer) {
+                Output::Packet(packet) => client.handle_packet(packet).expect("a flight"),
+                Output::Timeout(_) => break,
+                _ => {}
+            }
+        }
+    }
+    client.session().expect("a session")
+}
+
 fuzz_target!(|data: &[u8]| {
     let configs = CONFIGS.get_or_init(configs);
     let mut input = Input(data);
-    let mut now = Instant::now();
-    let config = &configs.clients[input.number() % 2];
+    let mut now = configs.now;
+    let mode = input.number() % 4;
+    let config = &configs.clients[mode.min(2)];
+    let server = &configs.servers[mode.min(2)];
     let mut client = PskClient::new(Arc::clone(config), now);
-    let mut server = Dtls::new_12_psk(Arc::clone(&configs.server), now);
+    if mode == 3 {
+        assert!(client.resume(&session(config, server, now)));
+    }
+    let mut server = Dtls::new_12_psk(Arc::clone(server), now);
     client.handle_timeout(now).expect("start client");
     server.handle_timeout(now).expect("start server");
 
@@ -151,7 +205,8 @@ fuzz_target!(|data: &[u8]| {
                 }
                 // Only the server knows the key, and this is all it says.
                 Output::ApplicationData(data) => assert_eq!(data, SECRET),
-                Output::Connected => assert!(server_connected),
+                // With an old session the server has its Finished first.
+                Output::Connected => assert!(server_connected || mode == 3),
                 Output::Timeout(_) => break,
                 _ => {}
             }

@@ -10,7 +10,8 @@ use libfuzzer_sys::fuzz_target;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls::{Config, Dtls, Output, certificate};
+use dtls::{CachedCertificate, certificate};
+use dtls::{Config, Dtls, MaxFragmentLength, MemorySessionStore, Output, SessionTicketKey};
 
 fuzz_target!(|data: &[u8]| {
     // Generate a certificate once for the test instance
@@ -19,8 +20,18 @@ fuzz_target!(|data: &[u8]| {
         Err(_) => return, // Skip if certificate generation fails
     };
 
-    let config = Arc::new(Config::default());
     let now = Instant::now();
+    // With all extensions that are off by default
+    let key = SessionTicketKey::new(Config::default().crypto_provider(), now).expect("a key");
+    let config = Config::builder()
+        .with_server_name("a.example")
+        .alpn_protocols(&[b"coap", b"co"])
+        .max_fragment_length(MaxFragmentLength::Bytes512)
+        .cached_certificates(&[CachedCertificate::x509(&[&cert.certificate])])
+        .keep_session(true)
+        .session_store(Arc::new(MemorySessionStore::new(2)))
+        .session_ticket_keys(std::slice::from_ref(&key));
+    let config = Arc::new(config.build().expect("config"));
 
     // Test as server (default mode)
     // Servers can receive packets immediately

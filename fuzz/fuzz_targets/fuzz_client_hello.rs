@@ -10,7 +10,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use dtls::crypto::rust_crypto;
-use dtls::{Config, Dtls, HelloVerdict, Output, PskResolver, verify_client_hello};
+use dtls::{Config, Dtls, HelloVerdict, MaxFragmentLength, MemorySessionStore, Output};
+use dtls::{PskResolver, SessionTicketKey, verify_client_hello};
 use libfuzzer_sys::fuzz_target;
 
 const SECRETS: [[u8; 32]; 2] = [[1; 32], [2; 32]];
@@ -28,6 +29,8 @@ impl PskResolver for FixedPsk {
 struct Fixture {
     now: Instant,
     config: Arc<Config>,
+    /// The configuration does not keep it.
+    _key: SessionTicketKey,
     /// The hello of a client without a cookie, and with one.
     hellos: [Vec<u8>; 2],
 }
@@ -40,11 +43,20 @@ fn fixture() -> &'static Fixture {
         let client = Config::builder()
             .with_crypto_provider(rust_crypto::default_provider())
             .dangerously_set_rng_seed(7)
+            .with_server_name("a.example")
+            .alpn_protocols(&[b"coap", b"co"])
+            .max_fragment_length(MaxFragmentLength::Bytes512)
+            .keep_session(true)
             .with_psk_client(b"device".to_vec(), Arc::new(FixedPsk));
+        let provider = rust_crypto::default_provider();
+        let key = SessionTicketKey::new(&provider, now).expect("a key");
         let server = Config::builder()
             .with_crypto_provider(rust_crypto::default_provider())
             .dangerously_set_rng_seed(8)
             .max_handshake_bytes(16 * 1024)
+            .alpn_protocols(&[b"co"])
+            .session_store(Arc::new(MemorySessionStore::new(2)))
+            .session_ticket_keys(std::slice::from_ref(&key))
             .with_psk_server(None, Arc::new(FixedPsk));
         let config = Arc::new(server.build().expect("config"));
         let client = Arc::new(client.build().expect("config"));
@@ -63,6 +75,7 @@ fn fixture() -> &'static Fixture {
         Fixture {
             now,
             config,
+            _key: key,
             hellos: [first, second],
         }
     })
