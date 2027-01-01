@@ -44,7 +44,7 @@ use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm};
 use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master, Trusted};
 use crate::dtls12::secrets::{PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
-use crate::records::MAX_CONTENT;
+use crate::types::MaxFragmentLength;
 use crate::{Arc, CertificateError, Config, CryptoError, Error, KeyingMaterial, Output};
 use crate::{PskError, SecurityError, SeededRng, UnexpectedMessageError};
 
@@ -298,6 +298,11 @@ impl Client {
         self.make_progress()
     }
 
+    /// The size of records that the two have agreed on (RFC 6066, section 4).
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.engine.max_fragment_length()
+    }
+
     /// Send application data when the client is in the Running state
     ///
     /// This should only be called when the client is in the Running state,
@@ -307,7 +312,7 @@ impl Client {
             return Err(Error::ConnectionClosed);
         }
 
-        if data.len() > MAX_CONTENT {
+        if data.len() > self.engine.most_data() {
             return Err(Error::RecordTooLarge);
         }
 
@@ -694,6 +699,14 @@ impl AwaitHello {
         if named.is_some_and(|ext| !ext.extension_data_range.is_empty()) {
             let error = UnexpectedMessageError::MalformedHandshake;
             return Err(Error::UnexpectedMessage(error).into());
+        }
+
+        // RFC 6066, section 4: the server repeats the value, or leaves the extension out.
+        if let Some(value) = server_hello.max_fragment_length() {
+            let asked = client.engine.config().max_fragment_length();
+            let size = asked.filter(|size| size.as_u8() == value);
+            let size = size.ok_or(SecurityError::WrongMaxFragmentLength(value))?;
+            client.engine.agree_on(size);
         }
 
         let has_info = has_renegotiation_info(extensions, &client.defragment_buffer)?;

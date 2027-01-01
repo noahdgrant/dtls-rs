@@ -68,7 +68,6 @@ use crate::dtls13::message::SupportedVersionsServerHello;
 use crate::dtls13::message::UseSrtpExtension;
 use crate::dtls13::message::parse_cookie_extension;
 use crate::own_chain::{self, Rule};
-use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
 use crate::{Config, DtlsCertificate, Error, InternalError, Output, SecurityError};
@@ -399,7 +398,7 @@ impl Server {
             return Err(Error::ConnectionClosed);
         }
 
-        if data.len() > MAX_CONTENT {
+        if data.len() > self.engine.most_data() {
             return Err(Error::RecordTooLarge);
         }
 

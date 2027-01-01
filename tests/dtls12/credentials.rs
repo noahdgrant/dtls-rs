@@ -11,7 +11,8 @@ use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Digest, Dtls12CipherSuite};
 use dtls::crypto::{SignatureAlgorithm, SignatureScheme, SignatureVerifier};
 use dtls::{CertificateError, CertificateType, Config, ConfigBuilder, ConfigError, Credentials};
-use dtls::{CryptoError, Dtls, DtlsCertificate, Error, NamedGroup, PeerRejected, PeerVerifier};
+use dtls::{CryptoError, Dtls, DtlsCertificate, Error, MaxFragmentLength, NamedGroup};
+use dtls::{PeerRejected, PeerVerifier};
 
 use CertificateType::{RawPublicKey, X509};
 
@@ -20,7 +21,7 @@ use crate::common::{raw_key_pair, server_key_exchange_body_mut};
 use crate::ossl_helper::{
     CertificateTypes, DtlsCertOptions, DtlsEvent, DtlsPKeyType, OsslDtlsCert,
 };
-use crate::ossl_helper::{OsslDtlsImpl, set_certificate_types};
+use crate::ossl_helper::{OsslDtlsImpl, ask_for_512_bytes, set_certificate_types};
 
 const CLIENT_HELLO: u8 = 1;
 const CERTIFICATE_VERIFY: u8 = 15;
@@ -1256,6 +1257,35 @@ fn openssl_reads_our_server_name_and_we_read_its_own() {
         } else {
             assert_eq!(dtls_rs.server_name(), Some("from.openssl.example"));
         }
+    }
+}
+
+/// RFC 6066, section 4: OpenSSL takes our answer and our size, and we take its own.
+#[test]
+fn openssl_agrees_with_us_on_the_size_of_records() {
+    let us = Identity::new();
+    let size = MaxFragmentLength::Bytes512;
+    for active in [true, false] {
+        let (peer, cert) = ossl_identity();
+        let mut ossl = OsslDtlsImpl::new_configured(cert, OSSL_SUITE, |ctx| {
+            if !active {
+                ask_for_512_bytes(ctx);
+            }
+        })
+        .expect("OpenSSL endpoint");
+        // They are too long for one record.
+        let chain = vec![us.certificate.certificate.clone(); 4];
+        let config = one_suite().intermediates(chain).send_chain_not_listed(true);
+        let config = match active {
+            true => config.max_fragment_length(size),
+            false => config,
+        };
+        let (credentials, _) = us.credentials(&[X509], &peer);
+        let mut dtls_rs = endpoint_with(config, credentials, active);
+
+        let (outputs, passed) = handshake_with_ossl(&mut dtls_rs, &mut ossl);
+        assert!(passed, "client {active}: {outputs:?}");
+        assert_eq!(dtls_rs.max_fragment_length(), Some(size));
     }
 }
 

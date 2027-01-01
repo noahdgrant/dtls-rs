@@ -31,6 +31,7 @@ use crate::dtls12::context::{AuthMode, CryptoContext};
 use crate::dtls12::engine::Engine;
 use crate::dtls12::message::PskParams;
 use crate::dtls12::message::SignatureAndHashAlgorithm;
+use crate::dtls12::message::{Answer, SelectedTypes, ServerHello, SessionId};
 use crate::dtls12::message::{
     Certificate, CertificateRequest, CertificateTypeVec, ClientHello, ClientKeyExchange,
     Dtls12CipherSuite,
@@ -39,15 +40,14 @@ use crate::dtls12::message::{ClientCertificateType, CompressionMethod, ContentTy
 use crate::dtls12::message::{CurveType, DistinguishedName, ExchangeKeys, ExtensionType};
 use crate::dtls12::message::{HashAlgorithm, KeyExchangeAlgorithm};
 use crate::dtls12::message::{MessageType, NamedGroup, NamedGroupVec, ProtocolVersion, Random};
-use crate::dtls12::message::{SelectedTypes, ServerHello, SessionId};
 use crate::dtls12::message::{SignatureAndHashAlgorithmVec, SrtpProfileId, parse_host_name};
 use crate::dtls12::proof::{Accepted, Authenticated, Claim, Master};
 use crate::dtls12::secrets::{PreMaster, PreSharedKey, SharedSecret, start_exchange};
 use crate::dtls12::step::{self, Failure, Hs};
 use crate::failure::HANDSHAKE_FAILURE;
-use crate::records::MAX_CONTENT;
 use crate::sync::Arc;
 use crate::timer::Timeout;
+use crate::types::MaxFragmentLength;
 use crate::{Config, Credentials, Error, Output, SecurityError, SeededRng};
 
 type Step = step::Step<State>;
@@ -116,14 +116,6 @@ struct AwaitHello {
     cookie_secret: Option<[u8; 32]>,
     /// Whether this server has DTLS 1.3 too, which its random then says
     has_dtls13: bool,
-}
-
-/// What only our ServerHello says.
-struct Answer {
-    certificate_types: SelectedTypes,
-    encrypt_then_mac: bool,
-    renegotiation_info: bool,
-    point_formats: bool,
 }
 
 /// What a ClientHello has settled, and what our flight still needs of it.
@@ -443,13 +435,18 @@ impl Server {
         Ok(())
     }
 
+    /// The size of records that the two have agreed on (RFC 6066, section 4).
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.engine.max_fragment_length()
+    }
+
     /// Send application data when the server is in the Running state
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<(), Error> {
         if matches!(self.state, State::Closed(_)) {
             return Err(Error::ConnectionClosed);
         }
 
-        if data.len() > MAX_CONTENT {
+        if data.len() > self.engine.most_data() {
             return Err(Error::RecordTooLarge);
         }
 
@@ -649,6 +646,15 @@ impl AwaitHello {
             return Err(error.into());
         }
 
+        // RFC 6066, section 4: a value that there is not ends the handshake. We agree to each other one.
+        let asked = ch.max_fragment_length();
+        let wrong = crate::SecurityError::WrongMaxFragmentLength;
+        let size = |value| MaxFragmentLength::from_u8(value).ok_or(wrong(value));
+        let max_fragment_length = asked.map(size).transpose()?;
+        if let Some(size) = max_fragment_length {
+            server.engine.agree_on(size);
+        }
+
         // Suites that do an ECDHE exchange are only usable with a group and a point format in common
         // with the client (RFC 8422 §5.1); otherwise a later suite may still work.
         let has_common_group = ch.takes_uncompressed_points()
@@ -811,6 +817,7 @@ impl AwaitHello {
                 encrypt_then_mac,
                 renegotiation_info,
                 point_formats,
+                max_fragment_length,
             },
             groups: ch.supported_groups().cloned(),
             signature,
@@ -1281,14 +1288,7 @@ fn handshake_create_server_hello(
         CompressionMethod::Null,
         None,
     )
-    .with_extensions(
-        extension_data,
-        srtp_pid,
-        answer.certificate_types,
-        answer.encrypt_then_mac,
-        answer.renegotiation_info,
-        answer.point_formats,
-    );
+    .with_extensions(extension_data, srtp_pid, answer);
 
     sh.serialize(extension_data, body);
 }

@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::dtls12::Client;
-use crate::{Arc, Config, Error, Instant, Output, ReceivedAlert};
+use crate::{Arc, Config, Error, Instant, MaxFragmentLength, Output, ReceivedAlert};
 
 /// Sans-IO DTLS 1.2 client that only uses pre-shared keys.
 ///
@@ -98,6 +98,13 @@ impl PskClient {
     /// [`Dtls::send_application_data`](crate::Dtls::send_application_data).
     pub fn send_application_data(&mut self, data: &[u8]) -> Result<usize, Error> {
         self.client.send_application_data(data).map(|()| data.len())
+    }
+
+    /// The most content that a record has in this session, if the server has agreed to a size.
+    ///
+    /// See [`Dtls::max_fragment_length`](crate::Dtls::max_fragment_length).
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        self.client.max_fragment_length()
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.

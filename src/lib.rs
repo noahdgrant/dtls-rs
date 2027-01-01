@@ -98,6 +98,9 @@
 //! `ConfigBuilder::with_server_name`, or `Credentials::with_server_name` for one of these endpoints.
 //! The server gets it from `Dtls::server_name`, and `PskResolver::resolve_for_server` gets it to look up a key.
 //!
+//! A client with little memory can ask for smaller records: `ConfigBuilder::max_fragment_length`, of the same RFC.
+//! In DTLS 1.2 a server agrees to it.
+//!
 //! `ConfigBuilder::intermediates` go with the certificate, and not with a raw public key.
 //! The `PeerVerifier` gets the whole chain of the peer. dtls-rs does not check that it leads anywhere.
 //!
@@ -349,8 +352,8 @@ use crate::buffer::Buf;
 // Shared types used by both DTLS versions
 mod types;
 pub use types::{
-    CompressionMethod, ContentType, HashAlgorithm, NamedGroup, ProtocolVersion, Sequence,
-    SignatureAlgorithm,
+    CompressionMethod, ContentType, HashAlgorithm, MaxFragmentLength, NamedGroup, ProtocolVersion,
+    Sequence, SignatureAlgorithm,
 };
 
 // DTLS version-specific modules
@@ -680,6 +683,20 @@ impl Dtls {
         match self.inner.as_ref()? {
             Inner::Server12(server) => server.server_name(),
             Inner::Server13(server) => server.server_name(),
+            _ => None,
+        }
+    }
+
+    /// The most content that a record has in this session, if the two have agreed on a size (RFC 6066, section 4).
+    ///
+    /// It is there once the hello of the peer was taken, and holds for both directions. It is then the most that
+    /// [`send_application_data`](Self::send_application_data) takes too. A client asks for it with
+    /// [`ConfigBuilder::max_fragment_length`]. A server of DTLS 1.3 never agrees to one.
+    pub fn max_fragment_length(&self) -> Option<MaxFragmentLength> {
+        match self.inner.as_ref()? {
+            Inner::Client12(client) => client.max_fragment_length(),
+            Inner::Server12(server) => server.max_fragment_length(),
+            Inner::Client13(client) => client.max_fragment_length(),
             _ => None,
         }
     }
@@ -1017,6 +1034,9 @@ impl Dtls {
     ///
     /// `data` goes in one record, which can have 2^14 bytes (RFC 5246, section 6.2.1, and RFC 8446,
     /// section 5.1). For more the error is [`Error::RecordTooLarge`]: nothing was sent, and the session goes on.
+    /// With a [size that a client asks for](ConfigBuilder::max_fragment_length) it is no more than that (RFC
+    /// 6066, section 4). A server knows that size once it has taken the hello of the client: what it was
+    /// given before, and is larger, is not sent.
     /// [`Error::TransmitQueueFull`] says that too: take the output until [`Output::Timeout`], and then try again.
     /// After any other error there may be an alert for the peer, so poll until [`Output::Timeout`]
     /// before you drop this.

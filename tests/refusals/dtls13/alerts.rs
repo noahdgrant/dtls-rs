@@ -6,7 +6,7 @@ use std::time::Duration;
 use dtls::UnexpectedMessageError::HandshakeOutOfOrder;
 use dtls::crypto::{Buf, CryptoProvider, Digest, HashAlgorithm, KeyProvider};
 use dtls::crypto::{SignatureAlgorithm, SigningKey};
-use dtls::{CryptoError, ProtocolVersion};
+use dtls::{CryptoError, MaxFragmentLength, ProtocolVersion};
 use openssl::nid::Nid;
 
 use super::*;
@@ -575,6 +575,52 @@ fn a_server_may_only_say_that_it_used_the_name_it_was_given() {
     peer.more_extensions = vec![(SERVER_NAME, Vec::new())];
     let session = client_with(named(), peer);
     assert_told(session, PLAINTEXT, ILLEGAL_PARAMETER, "in ServerHello");
+}
+
+/// RFC 6066, section 4, and RFC 8446, section 4.2.
+#[test]
+fn a_server_may_only_agree_to_the_size_it_was_asked_for() {
+    let answer = |data: &'static [u8]| {
+        let extension = [&MAX_FRAGMENT_LENGTH.to_be_bytes()[..], &with_len::<2>(data)].concat();
+        let extensions = with_len::<2>(&extension);
+        honest().alter(Part::Message(ENCRYPTED_EXTENSIONS), move |body| {
+            body.clone_from(&extensions);
+        })
+    };
+    let size = MaxFragmentLength::Bytes1024;
+    let asking = || config().max_fragment_length(size);
+    let agreed = |session: &Session| session.subject.dtls.max_fragment_length();
+
+    let session = client_with(asking(), honest());
+    assert!(session.subject.connected, "{:?}", session.subject.error);
+    assert_eq!(agreed(&session), None);
+
+    let mut session = client_with(asking(), answer(&[2]));
+    assert!(session.subject.connected, "{:?}", session.subject.error);
+    assert_eq!(agreed(&session), Some(size));
+    let most = vec![b'x'; 1024];
+    let more = vec![b'x'; 1025];
+    session.give(APPLICATION_DATA, DATA_EPOCH, &more);
+    session.give(APPLICATION_DATA, DATA_EPOCH, &most);
+    assert_eq!(session.subject.data, [&most[..]]);
+    session.subject.send(&most);
+    let sent = session.subject.dtls.send_application_data(&more);
+    assert_eq!(sent, Err(Error::RecordTooLarge));
+
+    for other in [&[0], &[1], &[3], &[5]] {
+        let session = client_with(asking(), answer(other));
+        let error = SecurityError::WrongMaxFragmentLength(other[0]);
+        assert_eq!(session.subject.error, Some(error.into()));
+        assert_told(session, HANDSHAKE_EPOCH, ILLEGAL_PARAMETER, "another size");
+    }
+    for malformed in [&[][..], &[2, 2]] {
+        let session = client_with(asking(), answer(malformed));
+        assert_told(session, HANDSHAKE_EPOCH, DECODE_ERROR, "not one byte");
+    }
+    let session = client(answer(&[2]));
+    let error = SecurityError::UnaskedExtension(MAX_FRAGMENT_LENGTH);
+    assert_eq!(session.subject.error, Some(error.into()));
+    assert_told(session, HANDSHAKE_EPOCH, UNSUPPORTED_EXTENSION, "not asked");
 }
 
 /// RFC 8446, sections 4.2 and 4.3.1, and RFC 5764, section 4.1.1.

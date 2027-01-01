@@ -1,15 +1,29 @@
-use super::extension::ExtensionVec;
+use super::extension::{ExtensionVec, parse_max_fragment_length};
 use super::extensions::certificate_type::{SelectedTypes, parse_selected};
 use super::extensions::ec_point_formats::{UNCOMPRESSED_ONLY, parse_has_uncompressed};
 use super::extensions::use_srtp::{SrtpProfileId, UseSrtpExtension};
 use super::{CompressionMethod, Dtls12CipherSuite, Extension, ExtensionType};
 use super::{ProtocolVersion, Random, SessionId};
+use crate::MaxFragmentLength;
 use crate::buffer::Buf;
 use arrayvec::ArrayVec;
 use core::ops::Range;
 use nom::Err;
 use nom::error::{Error, ErrorKind};
 use nom::{IResult, bytes::complete::take, number::complete::be_u16};
+
+/// What our ServerHello answers to the extensions of the client. Each is only there if the client has sent its own.
+pub struct Answer {
+    pub certificate_types: SelectedTypes,
+    /// RFC 7366: for a suite with CBC
+    pub encrypt_then_mac: bool,
+    /// Empty, as this is a first handshake (RFC 5746, section 3.6)
+    pub renegotiation_info: bool,
+    /// For a suite with a curve (RFC 8422, section 5.2)
+    pub point_formats: bool,
+    /// The value that the client has sent (RFC 6066, section 4)
+    pub max_fragment_length: Option<MaxFragmentLength>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ServerHello {
@@ -24,6 +38,7 @@ pub struct ServerHello {
     /// Whether use_srtp has an MKI
     has_srtp_mki: bool,
     certificate_types: SelectedTypes,
+    max_fragment_length: Option<u8>,
     /// Whether the uncompressed point format is in ec_point_formats, if the server sends that
     has_uncompressed: Option<bool>,
     /// Where all the extensions are, with those that we do not know
@@ -49,6 +64,7 @@ impl ServerHello {
             srtp_profile: None,
             has_srtp_mki: false,
             certificate_types: SelectedTypes::default(),
+            max_fragment_length: None,
             has_uncompressed: None,
             extension_block: 0..0,
         }
@@ -59,18 +75,12 @@ impl ServerHello {
     /// - Uses the provided buffer to stage extension bytes and then stores Range references
     /// - Includes UseSRTP if a profile is provided
     /// - Includes Extended Master Secret if the flag is set
-    /// - Includes the certificate types that are to be told to the client
-    /// - Includes Encrypt-then-MAC (RFC 7366) if the flag is set
-    /// - Includes an empty `renegotiation_info` (RFC 5746) if the flag is set
-    /// - Includes `ec_point_formats` (RFC 8422) if the flag is set
+    /// - Includes what `answer` has
     pub fn with_extensions(
         mut self,
         buf: &mut Buf,
         srtp_profile: Option<SrtpProfileId>,
-        certificate_types: SelectedTypes,
-        encrypt_then_mac: bool,
-        renegotiation_info: bool,
-        point_formats: bool,
+        answer: &Answer,
     ) -> Self {
         // Clear the buffer and collect extension byte ranges
         buf.clear();
@@ -92,34 +102,37 @@ impl ServerHello {
         let start = buf.len();
         ranges.push((ExtensionType::ExtendedMasterSecret, start, start));
 
-        // Only if the client offers it, for a suite with CBC
-        if encrypt_then_mac {
+        if answer.encrypt_then_mac {
             let start = buf.len();
             ranges.push((ExtensionType::EncryptThenMac, start, start));
         }
 
-        // Only if the client has asked for it, and empty in a first handshake (RFC 5746, section 3.6)
-        if renegotiation_info {
+        if answer.renegotiation_info {
             let start = buf.len();
             buf.push(0); // renegotiated_connection length = 0
             ranges.push((ExtensionType::RenegotiationInfo, start, buf.len()));
         }
 
-        // Only if the client has sent its own, for a suite with a curve (RFC 8422, section 5.2)
-        if point_formats {
+        if answer.point_formats {
             let start = buf.len();
             buf.extend_from_slice(&UNCOMPRESSED_ONLY);
             ranges.push((ExtensionType::EcPointFormats, start, buf.len()));
         }
 
+        if let Some(size) = answer.max_fragment_length {
+            let start = buf.len();
+            buf.push(size.as_u8());
+            ranges.push((ExtensionType::MaxFragmentLength, start, buf.len()));
+        }
+
         for (extension_type, value) in [
             (
                 ExtensionType::ClientCertificateType,
-                certificate_types.client,
+                answer.certificate_types.client,
             ),
             (
                 ExtensionType::ServerCertificateType,
-                certificate_types.server,
+                answer.certificate_types.server,
             ),
         ] {
             if let Some(value) = value {
@@ -146,6 +159,7 @@ impl ServerHello {
         let mut srtp_profile = None;
         let mut has_srtp_mki = false;
         let mut certificate_types = SelectedTypes::default();
+        let mut max_fragment_length = None;
         let mut has_uncompressed = None;
         let mut extension_block = 0..0;
         let (input, server_version) = ProtocolVersion::parse(input)?;
@@ -217,6 +231,9 @@ impl ServerHello {
                             ExtensionType::ServerCertificateType => {
                                 certificate_types.server = Some(parse_selected(data)?.1);
                             }
+                            ExtensionType::MaxFragmentLength => {
+                                max_fragment_length = Some(parse_max_fragment_length(data)?.1);
+                            }
                             // As in a ClientHello: it is empty (RFC 7366, section 2).
                             ExtensionType::EncryptThenMac
                                 if cfg!(feature = "cbc") && !data.is_empty() =>
@@ -255,6 +272,7 @@ impl ServerHello {
                 srtp_profile,
                 has_srtp_mki,
                 certificate_types,
+                max_fragment_length,
                 has_uncompressed,
                 extension_block,
             },
@@ -289,6 +307,11 @@ impl ServerHello {
             rest = next;
         }
         None
+    }
+
+    /// The value of max_fragment_length, which can be another than the client sent (RFC 6066, section 4).
+    pub fn max_fragment_length(&self) -> Option<u8> {
+        self.max_fragment_length
     }
 
     /// The certificate types of RFC 7250 that the server selected.

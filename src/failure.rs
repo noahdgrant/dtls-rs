@@ -175,6 +175,7 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         | RenegotiationInfoNotAcknowledged
         | RenegotiationInfoNotEmpty => HANDSHAKE_FAILURE,
         UncompressedPointFormatMissing => ILLEGAL_PARAMETER, // RFC 8422, section 5.1.2
+        WrongMaxFragmentLength(_) => ILLEGAL_PARAMETER,      // RFC 6066, section 4
         // RFC 8446, sections 4.1.2 to 4.1.4, 4.2, 4.2.8 and 4.4.3, RFC 9147, sections 5.1 and 5.3, and RFC 5764,
         // sections 4.1.1 and 4.1.3
         Downgrade

@@ -14,7 +14,7 @@ use crate::crypto::cbc::{CbcCipher, IV_LEN, MIN_FRAGMENT_LEN};
 use crate::crypto::{Aad, Cipher, Dtls12CipherSuite, Iv, Nonce, SupportedDtls13CipherSuite};
 use crate::error::bounded_error_len;
 use crate::rng::SeededRng;
-use crate::types::{ContentType, ProtocolVersion, Sequence};
+use crate::types::{ContentType, MaxFragmentLength, ProtocolVersion, Sequence};
 use crate::window::ReplayWindow;
 use crate::{CryptoError, Error, SecurityError};
 
@@ -125,6 +125,8 @@ pub struct Records {
     /// we have acknowledged its KeyUpdate, and then we have the keys (RFC 9147, section 8).
     last_of_handshake: u16,
     is_13: bool,
+    /// The size that the two have agreed on, if they have (RFC 6066, section 4).
+    agreed_size: Option<MaxFragmentLength>,
 }
 
 /// What was not read yet of a datagram.
@@ -183,6 +185,7 @@ impl Records {
             // DTLS 1.2 has no renegotiation here, so no epoch follows the first that has keys.
             last_of_handshake: if is_13 { 3 } else { 1 },
             is_13,
+            agreed_size: None,
         }
     }
 
@@ -192,6 +195,22 @@ impl Records {
         if let Some(plain) = self.send.iter_mut().find(|e| e.epoch == 0) {
             plain.next = number;
         }
+    }
+
+    /// The two have agreed on this size (RFC 6066, section 4). It is for each record from now on, also those that
+    /// have no protection.
+    pub fn agree_on(&mut self, size: MaxFragmentLength) {
+        self.agreed_size = Some(size);
+    }
+
+    pub fn agreed_size(&self) -> Option<MaxFragmentLength> {
+        self.agreed_size
+    }
+
+    /// The most content that a record has.
+    pub fn most_content(&self) -> usize {
+        self.agreed_size
+            .map_or(MAX_CONTENT, MaxFragmentLength::bytes)
     }
 
     /// What the next record in plaintext would be.
@@ -294,7 +313,7 @@ impl Records {
     pub fn max_content(&self, epoch: u16, room: usize) -> Option<usize> {
         let epoch = self.send.iter().find(|e| e.epoch == epoch)?;
         let most = epoch.protection.max_content(room)?;
-        Some(most.min(MAX_CONTENT))
+        Some(most.min(self.most_content()))
     }
 
     /// Add a record to `out`. Its content is in pieces, which follow each other.
@@ -306,10 +325,11 @@ impl Records {
         rng: &mut SeededRng,
         out: &mut Buf,
     ) -> Result<Sequence, Error> {
+        let most = self.most_content();
         let Some(sending) = self.send.iter_mut().find(|e| e.epoch == epoch) else {
             return Err(CryptoError::SendKeysNotAvailable { epoch }.into());
         };
-        if len_of(content) > MAX_CONTENT {
+        if len_of(content) > most {
             return Err(Error::RecordTooLarge);
         }
         // Two records with one number would have one nonce, so none comes after the last (RFC 6347,
@@ -390,7 +410,7 @@ impl Records {
                     return Ok(Next::Refused(claimed));
                 }
             };
-            if content.len() > MAX_CONTENT {
+            if content.len() > self.most_content() {
                 continue;
             }
             let content = &datagram.bytes[start + content.start..start + content.end];

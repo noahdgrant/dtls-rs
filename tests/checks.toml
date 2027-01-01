@@ -1810,7 +1810,7 @@ tests = ["refusals::dtls12::a_record_has_at_most_2_14_bytes_of_content"]
 
 [[check.places]]
 file = "src/records.rs"
-code = 'content.len() > MAX_CONTENT'
+code = 'content.len() > self.most_content()'
 broken = 'false'
 
 [[check]]
@@ -1821,17 +1821,17 @@ tests = ["refusals::dtls12::a_record_has_at_most_2_14_bytes_of_content"]
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check.places]]
 file = "src/records.rs"
-code = 'len_of(content) > MAX_CONTENT'
+code = 'len_of(content) > most'
 broken = 'false'
 
 [[check]]
@@ -1842,12 +1842,12 @@ tests = ["refusals::dtls12::too_much_data_for_a_record_is_refused_before_there_i
 
 [[check.places]]
 file = "src/dtls12/client.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check]]
@@ -2984,8 +2984,7 @@ tests = ["refusals::dtls12::renegotiation::a_server_acknowledges_only_who_asks_f
 
 [[check.places]]
 file = "src/dtls12/message/server_hello.rs"
-after = '// Only if the client has asked for it'
-code = 'renegotiation_info'
+code = 'answer.renegotiation_info'
 broken = 'true'
 
 [[check]]
@@ -5700,17 +5699,17 @@ tests = ["refusals::dtls13::a_record_has_at_most_2_14_bytes_of_content"]
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check.places]]
 file = "src/records.rs"
-code = 'len_of(content) > MAX_CONTENT'
+code = 'len_of(content) > most'
 broken = 'false'
 
 [[check]]
@@ -5721,12 +5720,12 @@ tests = ["refusals::dtls13::too_much_data_for_a_record_is_refused_before_there_i
 
 [[check.places]]
 file = "src/dtls13/client.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check.places]]
 file = "src/dtls13/server.rs"
-code = 'data.len() > MAX_CONTENT'
+code = 'data.len() > self.engine.most_data()'
 broken = 'false'
 
 [[check]]
@@ -10650,3 +10649,179 @@ tests = ["cbc::certificates::a_suite_without_forward_secrecy_comes_before_one_wi
 file = "src/dtls12/server.rs"
 code = '(suite.is_cbc(), !suite.has_ecc())'
 broken = '(!suite.has_ecc(), suite.is_cbc())'
+
+[[check]]
+name = "12-fragment-length"
+what = "A client sends the size that it asks for"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::a_client_asks_for_its_size"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = 'config.max_fragment_length()'
+broken = 'config.max_fragment_length().filter(|_| false)'
+
+[[check]]
+name = "12-fragment-length/hybrid"
+what = "So does one of both versions"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::a_client_asks_for_its_size"]
+
+[[check.places]]
+file = "src/auto.rs"
+code = 'config.max_fragment_length()'
+broken = 'config.max_fragment_length().filter(|_| false)'
+
+[[check]]
+name = "12-fragment-length/answer"
+what = "A server repeats the size that it was asked for"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::a_server_agrees_to_each_size"]
+
+[[check.places]]
+file = "src/dtls12/message/server_hello.rs"
+code = 'answer.max_fragment_length'
+broken = 'answer.max_fragment_length.filter(|_| false)'
+
+[[check]]
+name = "12-fragment-length/no-such-size"
+what = "A server refuses a size that there is not"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::a_server_refuses_a_size_that_there_is_not"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'asked.map(size).transpose()?'
+broken = 'asked.and_then(|value| size(value).ok())'
+
+[[check]]
+name = "12-fragment-length/another"
+what = "A client refuses another size than the one that it asked for"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::a_client_refuses_another_size"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'size.as_u8() == value'
+broken = 'size.as_u8() != 0'
+
+[[check]]
+name = "12-fragment-length/one-byte"
+what = "The extension has one byte"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::the_extension_has_one_byte"]
+
+[[check.places]]
+file = "src/dtls12/message/extension.rs"
+code = 'all_consuming(be_u8).parse(data)'
+broken = 'be_u8(data)'
+
+[[check]]
+name = "12-fragment-length/client"
+what = "A client cuts its messages once the server has agreed"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::both_cut_their_messages"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'client.engine.agree_on(size)'
+broken = '{}'
+
+[[check]]
+name = "12-fragment-length/server"
+what = "A server cuts its messages once it has agreed"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::both_cut_their_messages"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.agree_on(size)'
+broken = '{}'
+
+[[check]]
+name = "12-fragment-length/messages"
+what = "A part of a message fits in a record of that size"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::both_cut_their_messages"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'most.min(self.most_content())'
+broken = 'most.min(MAX_CONTENT)'
+
+[[check]]
+name = "12-fragment-length/data"
+what = "Data that is too large for a record is refused"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::data_fits_in_a_record_of_that_size"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'data.len() > self.engine.most_data()'
+broken = 'data.len() > 1 << 14'
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'data.len() > self.engine.most_data()'
+broken = 'data.len() > 1 << 14'
+
+[[check.places]]
+file = "src/records.rs"
+code = 'len_of(content) > most'
+broken = 'len_of(content) > MAX_CONTENT'
+
+[[check]]
+name = "12-fragment-length/received"
+what = "A record with more content is dropped"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::data_fits_in_a_record_of_that_size"]
+
+[[check.places]]
+file = "src/records.rs"
+code = 'content.len() > self.most_content()'
+broken = 'content.len() > MAX_CONTENT'
+
+[[check]]
+name = "12-fragment-length/queued"
+what = "Data that waits and turns out too large is left out, and the session goes on"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::a_server_leaves_out_early_data_that_is_too_large"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'data.len() > self.most_data()'
+broken = 'false'
+
+[[check]]
+name = "13-fragment-length"
+what = "A client takes only the size that it asked for"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls13::alerts::a_server_may_only_agree_to_the_size_it_was_asked_for"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'size.as_u8() == value'
+broken = 'size.as_u8() != 0'
+
+[[check]]
+name = "13-fragment-length/unasked"
+what = "It takes none if it has not asked"
+rfc = "RFC 8446, section 4.2"
+tests = ["refusals::dtls13::alerts::a_server_may_only_agree_to_the_size_it_was_asked_for"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+after = 'ExtensionType::MaxFragmentLength.as_u16();'
+code = 'Some(SecurityError::UnaskedExtension(kind))'
+broken = 'Some(SecurityError::UnaskedExtension(kind)).filter(|_| false)'
+
+[[check]]
+name = "13-fragment-length/applied"
+what = "It then keeps to the size"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls13::alerts::a_server_may_only_agree_to_the_size_it_was_asked_for"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'client.engine.agree_on(size)'
+broken = '{}'

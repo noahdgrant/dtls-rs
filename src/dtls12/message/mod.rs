@@ -48,7 +48,7 @@ pub use crate::types::{
     Random, SignatureAlgorithm,
 };
 pub use crate::wrapped::{Asn1Cert, DistinguishedName};
-pub use server_hello::ServerHello;
+pub use server_hello::{Answer, ServerHello};
 pub use server_key_exchange::{EcdhParams, PskParams, ServerKeyExchange, ServerKeyExchangeParams};
 
 use crate::crypto::CryptoProvider;

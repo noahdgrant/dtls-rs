@@ -441,6 +441,9 @@ pub enum SecurityError {
     /// The `ec_point_formats` of the peer does not have the uncompressed format, which it has to have (RFC
     /// 8422, sections 5.1.2 and 5.2).
     UncompressedPointFormatMissing,
+    /// The `max_fragment_length` of the peer has this value, which is none of the four that there are, or not
+    /// the one that the client asked for (RFC 6066, section 4).
+    WrongMaxFragmentLength(u8),
     /// The peer answered with an extension of this type, which was not asked for (RFC 5246, section 7.4.1.4,
     /// and RFC 8446, section 4.2).
     UnaskedExtension(u16),
@@ -1194,6 +1197,9 @@ impl fmt::Display for SecurityError {
             }
             Self::UncompressedPointFormatMissing => {
                 write!(f, "the peer does not take uncompressed points")
+            }
+            Self::WrongMaxFragmentLength(value) => {
+                write!(f, "the peer sent a wrong max_fragment_length: {value}")
             }
             Self::UnaskedExtension(extension) => {
                 write!(

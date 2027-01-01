@@ -45,6 +45,7 @@ use crate::{SecurityError, UnexpectedMessageError};
 
 // Extension type constants
 const EXT_SERVER_NAME: u16 = 0x0000;
+const EXT_MAX_FRAGMENT_LENGTH: u16 = 0x0001;
 const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
 const EXT_EC_POINT_FORMATS: u16 = 0x000B;
 const EXT_SIGNATURE_ALGORITHMS: u16 = 0x000D;
@@ -200,7 +201,14 @@ impl HybridClientHello {
             ext_entries.push((EXT_SERVER_NAME, start, ext_buf.len()));
         }
 
-        // 10. signature_algorithms_cert
+        // 10. max_fragment_length (RFC 6066, section 4)
+        if let Some(size) = config.max_fragment_length() {
+            let start = ext_buf.len();
+            ext_buf.push(size.as_u8());
+            ext_entries.push((EXT_MAX_FRAGMENT_LENGTH, start, ext_buf.len()));
+        }
+
+        // 11. signature_algorithms_cert
         if let Some(listed) = chain.signature_algorithms_cert(&ours) {
             let start = ext_buf.len();
             ext_buf.extend_from_slice(&listed);
