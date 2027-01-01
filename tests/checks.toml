@@ -2856,6 +2856,18 @@ code = 'ext_entries.push((EXT_EC_POINT_FORMATS, start, ext_buf.len()));'
 broken = '{}'
 
 [[check]]
+name = "12-psk-server-name"
+what = "The lookup of a pre-shared key does not get the name of the server"
+rfc = "RFC 7925, section 4.2"
+tests = ["refusals::dtls12::server_name::the_server_name_guides_the_choice_of_the_key"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+after = 'fn look_up('
+code = 'server.server_name.as_deref()'
+broken = 'None'
+
+[[check]]
 name = "12-renegotiation-info"
 what = "A client does not say that it knows renegotiation_info"
 rfc = "RFC 5746, section 3.4"
