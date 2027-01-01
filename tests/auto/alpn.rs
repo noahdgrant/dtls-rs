@@ -4,7 +4,8 @@
 
 use std::time::Instant;
 
-use dtls::{Config, Dtls, ProtocolVersion};
+use dtls::crypto::SignatureScheme;
+use dtls::{Config, Dtls, MaxFragmentLength, ProtocolVersion, SrtpProfile};
 
 use crate::server_name::{New, connect, endpoint};
 
@@ -48,6 +49,41 @@ fn the_two_agree_on_a_protocol_in_every_version() {
                 assert_eq!(client.alpn_protocol(), agreed, "{why}");
                 assert_eq!(server.alpn_protocol(), agreed, "{why}");
             }
+        }
+    }
+}
+
+/// Each extension that the application can ask for has room in the hello, with the cookie of the server too.
+#[test]
+fn a_client_can_ask_for_everything_at_once() {
+    let listed = [
+        SignatureScheme::ECDSA_SECP256R1_SHA256,
+        SignatureScheme::RSA_PKCS1_SHA256,
+    ];
+    let with_all = || {
+        let config = Config::builder().alpn_protocols(&[b"coap"]);
+        let config = config.max_fragment_length(MaxFragmentLength::Bytes1024);
+        let config = config.srtp_profiles(&[SrtpProfile::AEAD_AES_128_GCM]);
+        config.with_chain_signature_algorithms(&listed)
+    };
+    let pairs: [(New, New); 4] = [
+        (Dtls::new_12, Dtls::new_12),
+        (Dtls::new_13, Dtls::new_13),
+        (Dtls::new_auto, Dtls::new_12),
+        (Dtls::new_auto, Dtls::new_13),
+    ];
+    for (i, (new_client, new_server)) in pairs.into_iter().enumerate() {
+        for has_cookie in [false, true] {
+            let now = Instant::now();
+            let ours = with_all().with_server_name("example.com");
+            let theirs = with_all().use_server_cookie(has_cookie);
+            let mut client = endpoint(new_client, ours, true, now);
+            let mut server = endpoint(new_server, theirs, false, now);
+            connect(&mut client, &mut server, now);
+
+            let why = format!("pair {i}, cookie {has_cookie}");
+            assert_eq!(client.alpn_protocol(), Some(&b"coap"[..]), "{why}");
+            assert_eq!(server.server_name(), Some("example.com"), "{why}");
         }
     }
 }

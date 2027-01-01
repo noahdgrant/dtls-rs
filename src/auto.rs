@@ -81,7 +81,8 @@ pub(crate) struct HybridClientHello {
 
     cipher_suites: ArrayVec<u16, 16>,
     cookie: Cookie,
-    extensions: ArrayVec<Extension, 11>,
+    /// As many as the settings of the application ask for, and the cookie of a server.
+    extensions: Vec<Extension>,
     extension_data: Buf,
 
     /// DTLS handshake fragment: msg_type(1) + length(3) + message_seq(2)
