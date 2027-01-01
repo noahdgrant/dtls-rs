@@ -94,6 +94,7 @@ fuzz_target!(|data: &[u8]| {
         let offer = Offer {
             suites: &[PSK_AES128_CBC_SHA256],
             encrypt_then_mac: encrypt_then_mac_data,
+            takes_ticket: false,
         };
         connect(&mut dtls, &offer, PSK)
     };

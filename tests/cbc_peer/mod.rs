@@ -20,6 +20,7 @@ const CLIENT_HELLO: u8 = 1;
 const SERVER_HELLO: u8 = 2;
 const ENCRYPT_THEN_MAC: u16 = 22;
 const EXTENDED_MASTER_SECRET: u16 = 23;
+const SESSION_TICKET: u16 = 35;
 const RENEGOTIATION_INFO: u16 = 0xff01;
 
 pub const HEADER_LEN: usize = 13;
@@ -215,11 +216,16 @@ pub struct Offer<'a> {
     pub suites: &'a [u16],
     /// What is in the extension for encrypt-then-MAC, which is nothing in an honest one.
     pub encrypt_then_mac: Option<&'a [u8]>,
+    /// Whether it would take a session ticket.
+    pub takes_ticket: bool,
 }
 
 pub struct ServerHello {
     pub suite: u16,
     pub encrypt_then_mac: bool,
+    pub has_session_id: bool,
+    /// Whether the server says that it sends a session ticket.
+    pub sends_ticket: bool,
 }
 
 /// A session after the handshake, whose Finished had sequence number 0.
@@ -247,12 +253,12 @@ fn client_hello(random: &[u8; 32], offer: &Offer) -> Vec<u8> {
     body.extend(offer.suites.iter().flat_map(|suite| suite.to_be_bytes()));
     body.extend([1, 0]); // no compression
 
-    body.extend(extensions(offer.encrypt_then_mac));
+    body.extend(extensions(offer.encrypt_then_mac, offer.takes_ticket));
     message(CLIENT_HELLO, 0, &body)
 }
 
 /// The extensions of either hello, with their length.
-fn extensions(encrypt_then_mac: Option<&[u8]>) -> Vec<u8> {
+fn extensions(encrypt_then_mac: Option<&[u8]>, takes_ticket: bool) -> Vec<u8> {
     let mut extensions = Vec::new();
     let mut extension = |kind: u16, data: &[u8]| {
         extensions.extend(kind.to_be_bytes());
@@ -263,6 +269,9 @@ fn extensions(encrypt_then_mac: Option<&[u8]>) -> Vec<u8> {
     extension(RENEGOTIATION_INFO, &[0]);
     if let Some(data) = encrypt_then_mac {
         extension(ENCRYPT_THEN_MAC, data);
+    }
+    if takes_ticket {
+        extension(SESSION_TICKET, &[]);
     }
     let mut out = (extensions.len() as u16).to_be_bytes().to_vec();
     out.extend(extensions);
@@ -288,7 +297,7 @@ pub fn read_client_hello(body: &[u8]) -> ClientHello {
     ClientHello {
         random,
         suites: suites.iter().map(|two| u16::from_be_bytes(*two)).collect(),
-        encrypt_then_mac: has_encrypt_then_mac(&rest[2..]),
+        encrypt_then_mac: has_empty(ENCRYPT_THEN_MAC, &rest[2..]),
     }
 }
 
@@ -297,17 +306,20 @@ pub fn read_server_hello(body: &[u8]) -> ([u8; 32], ServerHello) {
     let rest = &body[35 + usize::from(body[34])..];
     let hello = ServerHello {
         suite: u16::from_be_bytes([rest[0], rest[1]]),
-        encrypt_then_mac: has_encrypt_then_mac(&rest[5..]),
+        encrypt_then_mac: has_empty(ENCRYPT_THEN_MAC, &rest[5..]),
+        has_session_id: body[34] != 0,
+        sends_ticket: has_empty(SESSION_TICKET, &rest[5..]),
     };
     (random, hello)
 }
 
-fn has_encrypt_then_mac(mut extensions: &[u8]) -> bool {
+/// Whether there is this extension, which has nothing in it.
+fn has_empty(wanted: u16, mut extensions: &[u8]) -> bool {
     let mut found = false;
     while !extensions.is_empty() {
         let kind = u16::from_be_bytes([extensions[0], extensions[1]]);
         let len = usize::from(u16::from_be_bytes([extensions[2], extensions[3]]));
-        if kind == ENCRYPT_THEN_MAC {
+        if kind == wanted {
             assert_eq!(len, 0, "the extension is empty");
             found = true;
         }
@@ -428,7 +440,7 @@ pub fn begin_to_accept(
     body.push(0); // no session ID
     body.extend(PSK_AES128_CBC_SHA256.to_be_bytes());
     body.push(0); // no compression
-    body.extend(extensions(encrypt_then_mac));
+    body.extend(extensions(encrypt_then_mac, false));
     let server_hello = message(SERVER_HELLO, 0, &body);
     let done = message(14, 1, &[]);
     transcript.extend(&server_hello);
@@ -466,6 +478,8 @@ pub fn begin_to_accept(
         hello: ServerHello {
             suite: PSK_AES128_CBC_SHA256,
             encrypt_then_mac: etm,
+            has_session_id: false,
+            sends_ticket: false,
         },
         ours,
         theirs,

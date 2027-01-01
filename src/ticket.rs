@@ -13,6 +13,7 @@ use crate::buffer::{Buf, Secret, TmpBuf};
 use crate::crypto::{Aad, Cipher, CryptoProvider, Digest, Dtls12CipherSuite, HashAlgorithm};
 use crate::crypto::{HmacProvider, Nonce, SupportedDtls12CipherSuite};
 use crate::session::{Kept, Peer};
+use crate::sync::Weak;
 use crate::types::MaxFragmentLength;
 use crate::{Arc, CryptoError, Instant};
 
@@ -34,9 +35,23 @@ const HEADERS_LEN: usize = 13 + 12;
 ///
 /// It is random, and nobody gets to see it: whoever knew it could read all sessions whose tickets it made, and make
 /// tickets for any client. It makes tickets for 24 hours, and opens them for another 24. After that it does nothing.
-/// It is wiped when the last clone is dropped, and with it each [`Config`](crate::Config) that has one.
+///
+/// The application owns it. It is wiped as soon as the application has dropped it, with all its clones. A
+/// [`Config`](crate::Config) does not keep it, and neither does a connection. So keep it for as long as it is of use,
+/// and drop it when it is 48 hours old, as it has to be destroyed then (RFC 9325, section 3.4). This crate has no
+/// clock to do that by.
 #[derive(Clone)]
 pub struct SessionTicketKey(Arc<Key>);
+
+/// What a configuration has of a key, which is only there for as long as the application has it.
+#[derive(Clone, Debug)]
+pub(crate) struct WeakKey(Weak<Key>);
+
+impl WeakKey {
+    pub fn upgrade(&self) -> Option<SessionTicketKey> {
+        self.0.upgrade().map(SessionTicketKey)
+    }
+}
 
 struct Key {
     secret: Secret,
@@ -63,6 +78,10 @@ impl SessionTicketKey {
             suite: suite.ok_or(CryptoError::UnsupportedCipherSuite(wanted))?,
             hmac: provider.hmac_provider,
         })))
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakKey {
+        WeakKey(Arc::downgrade(&self.0))
     }
 
     /// Whether it still makes tickets.

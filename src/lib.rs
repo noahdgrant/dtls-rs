@@ -765,6 +765,9 @@ impl Dtls {
     /// the [`PeerVerifier`] still trusts the server. Without a verifier the certificates come again as
     /// [`Output::PeerCert`], for the application to look at.
     ///
+    /// A session with a ticket is left out, and the handshake is a full one, if the ClientHello does not fit in one
+    /// datagram of the [`mtu`](ConfigBuilder::mtu) with it.
+    ///
     /// If the handshake fails, begin the next one without a session.
     pub fn resume(&mut self, session: &Session) -> bool {
         match self.inner.as_mut() {

@@ -3,9 +3,9 @@
 use std::time::Duration;
 
 use dtls::UnexpectedMessageError::MalformedHandshake;
-use dtls::{MaxFragmentLength, SessionStore, SessionTicketKey};
+use dtls::{HelloVerdict, MaxFragmentLength, MemorySessionStore, SessionStore, SessionTicketKey};
 
-use super::sessions::{DAY, End, HOUR, KINDS, Kind, Pair, ticket_key};
+use super::sessions::{DAY, End, HOUR, KINDS, Kind, Pair, exchange, ticket_key};
 use super::*;
 
 /// That of a configuration which does not say another.
@@ -23,7 +23,7 @@ fn new_session_ticket(hint: u32, ticket: &[u8]) -> Vec<u8> {
 fn serve(
     key: &SessionTicketKey,
     peer: Peer,
-    change: fn(ConfigBuilder) -> ConfigBuilder,
+    change: impl Fn(ConfigBuilder) -> ConfigBuilder,
 ) -> Session {
     let config = change(config()).session_ticket_keys(std::slice::from_ref(key));
     let config = config.with_psk_server(None, Arc::new(Keys));
@@ -98,6 +98,61 @@ fn a_server_sends_a_ticket_only_to_who_asks_for_it() {
     }
     let session = serve(&key, asking(&[], None), |c| c.session_lifetime(90 * SECOND));
     assert_eq!(parts(&session).0, 90);
+    // Zero would not say that it is over soon (section 3.3).
+    let least = Duration::from_millis(500);
+    let session = serve(&key, asking(&[], None), |c| c.session_lifetime(least));
+    assert_eq!(parts(&session).0, 1);
+}
+
+/// What a ticket is encrypted with differs each time (RFC 9325, section 3.4), and a seed for tests does not.
+#[test]
+fn a_server_with_a_seed_for_tests_makes_different_tickets_and_ids() {
+    let key = ticket_key(Instant::now());
+    let store = Arc::new(MemorySessionStore::new(8));
+    let connect = || {
+        let session = serve(&key, asking(&[], None), |c| {
+            let store = store.clone();
+            c.session_store(store).dangerously_set_rng_seed(1)
+        });
+        (parts(&session).1[..32].to_vec(), session.kept.0)
+    };
+    let (first, second) = (connect(), connect());
+    assert_ne!(first.0, second.0);
+    assert_eq!(first.1.len(), 32);
+    assert_ne!(first.1, second.1);
+}
+
+/// The client keeps a session with a ticket, so the server does not.
+#[test]
+fn a_store_gets_only_the_sessions_without_a_ticket() {
+    let key = ticket_key(Instant::now());
+    for asks in [true, false] {
+        let store = Arc::new(MemorySessionStore::new(8));
+        let peer = if asks {
+            asking(&[], None)
+        } else {
+            honest_psk()
+        };
+        let mut session = serve(&key, peer, |c| c.session_store(store.clone()));
+        assert_connected(&mut session);
+        assert_eq!(session.new_ticket.is_some(), asks);
+        assert_eq!(session.kept.0.len(), 32);
+        assert_eq!(store.get(&session.kept.0).is_some(), !asks);
+    }
+}
+
+/// RFC 9325, section 3.4: a key that the application has dropped is not there any more. Then each handshake is a full
+/// one.
+#[test]
+fn a_server_makes_no_tickets_with_a_key_that_was_dropped() {
+    let mut pair = Pair::with_tickets(Kind::Psk);
+    let session = pair.session();
+    let start = pair.start;
+    pair.server
+        .change(move |c| c.session_ticket_keys(&[ticket_key(start)]));
+    let mut again = pair.connect(Some(&session));
+    assert!(again.is_asked && !again.is_resumed());
+    assert!(again.client.dtls.session().is_none());
 }
 
 /// The ID is that of the client, which can be empty (RFC 5077, section 3.4).
@@ -113,7 +168,7 @@ fn a_server_goes_on_with_its_ticket_whatever_the_id_is() {
                 &key,
                 peer,
                 match has_cookie {
-                    true => |c| c.use_server_cookie(true),
+                    true => |c: ConfigBuilder| c.use_server_cookie(true),
                     false => usual,
                 },
             );
@@ -344,6 +399,57 @@ fn a_client_keeps_a_ticket_that_fits_in_its_hello() {
         client.give(&record(HANDSHAKE, 0, 0, &request));
         let hello = client.take();
         assert_eq!(hello.iter().map(Vec::len).collect::<Vec<_>>(), [MTU]);
+    }
+}
+
+/// A server that keeps nothing before the cookie takes no fragments (RFC 6347, section 4.2.1). So a hello is without a
+/// ticket that it has no room for, and the handshake is a full one.
+#[test]
+fn a_client_leaves_out_a_ticket_that_does_not_fit_in_its_hello() {
+    let long: &[u8] = &[b'a'; 250];
+    type Change = fn(ConfigBuilder) -> ConfigBuilder;
+    let changes: [(Change, usize, bool); 3] = [
+        (usual, MTU, true),
+        (|c| c.mtu(700), 700, false),
+        (
+            |c| c.alpn_protocols(&[&[b'a'; 250], &[b'b'; 250]]),
+            MTU,
+            false,
+        ),
+    ];
+    for (change, mtu, goes_on) in changes {
+        let mut pair = Pair::with_tickets(Kind::Verified);
+        let more = long.to_vec();
+        pair.client.change(move |c| {
+            c.intermediates(vec![more.clone()])
+                .send_chain_not_listed(true)
+        });
+        let session = pair.session();
+        pair.client.change(change);
+        let mut connection = pair.begin(Some(&session), Duration::ZERO);
+        assert!(connection.is_asked);
+
+        let client = &mut connection.client;
+        let provider = pair.client.config().build().expect("config");
+        let provider = provider.crypto_provider();
+        let verify = |client: &mut Subject| {
+            let hello = client.take();
+            assert!(hello.len() == 1 && hello[0].len() <= mtu);
+            dtls::verify_client_hello(provider, &[[1; 32]], b"address", &hello[0])
+        };
+        let HelloVerdict::SendCookie(request) = verify(client) else {
+            panic!("no cookie");
+        };
+        client.give(&request);
+        let HelloVerdict::Verified(hello) = verify(client) else {
+            panic!("not verified");
+        };
+        let server = &mut connection.server;
+        let taken = server.dtls.handle_client_hello(&hello, pair.start);
+        taken.expect("a hello");
+        server.poll();
+        exchange(client, server);
+        assert_eq!(connection.is_resumed(), goes_on);
     }
 }
 

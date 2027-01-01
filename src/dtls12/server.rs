@@ -835,7 +835,7 @@ impl AwaitHello {
             // RFC 5077, section 3.4: with a ticket this is the client's own.
             Some(_) => ch.session_id,
             None if has_store => {
-                let id: [u8; 32] = server.engine.rng.random()?;
+                let id: [u8; 32] = server.engine.rng.secret()?;
                 SessionId::try_new(&id).unwrap_or_else(|_| SessionId::empty())
             }
             None => SessionId::empty(),
@@ -879,7 +879,7 @@ fn find_session(ch: &ClientHello, server: &mut Server) -> Option<(Session, Claim
     let session = match ticket.filter(|ticket| !ticket.is_empty()) {
         // RFC 5077, section 3.4: the ID is not one of ours then.
         Some(ticket) => {
-            let mut keys = config.session_ticket_keys().iter();
+            let mut keys = config.session_ticket_keys();
             Session(Arc::new(keys.find_map(|key| key.open(ticket, now))?))
         }
         None => find_stored(&ch.session_id, server)?,
@@ -926,8 +926,8 @@ fn session_ticket<'a>(ch: &ClientHello, body: &'a [u8]) -> Option<&'a [u8]> {
 }
 
 /// The key for a new ticket, if there is one that still makes any.
-fn sealing_key(server: &Server) -> Option<&SessionTicketKey> {
-    let key = server.engine.config().session_ticket_keys().first();
+fn sealing_key(server: &Server) -> Option<SessionTicketKey> {
+    let key = server.engine.config().session_ticket_keys().next();
     key.filter(|key| key.can_seal(server.last_now))
 }
 
@@ -1436,7 +1436,7 @@ impl AwaitFinished {
 /// Send a ticket for the session, which is empty if it would have more than `room` bytes (RFC 5077, section 3.3).
 /// Gives whether the client has got one.
 fn send_ticket(kept: Option<&Kept>, room: usize, server: &mut Server) -> Result<bool, Error> {
-    let salt = server.engine.rng.random()?;
+    let salt = server.engine.rng.secret()?;
     let ticket = match (kept, sealing_key(server)) {
         (Some(kept), Some(key)) => key.seal(kept, salt, room)?,
         _ => None,

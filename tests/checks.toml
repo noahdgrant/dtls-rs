@@ -1678,9 +1678,21 @@ tests = ["refusals::dtls12::resumption::a_server_names_only_the_sessions_that_it
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.rng.random()?'
+code = 'server.engine.rng.secret()?'
 after = 'let id: [u8; 32] ='
 broken = '[7; 32]'
+
+[[check]]
+name = "12-session-id/seed"
+what = "An ID does not come from a seed for tests"
+rfc = "RFC 5246, section 7.4.1.2"
+tests = ["refusals::dtls12::tickets::a_server_with_a_seed_for_tests_makes_different_tickets_and_ids"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.secret()?'
+after = 'let id: [u8; 32] ='
+broken = 'server.engine.rng.random()?'
 
 [[check]]
 name = "12-session-cbc"
@@ -1697,6 +1709,17 @@ broken = 'is_judged'
 file = "src/dtls12/client.rs"
 code = 'client.engine.config().keep_session() && !cs.is_cbc()'
 broken = 'client.engine.config().keep_session()'
+
+[[check]]
+name = "12-session-cbc/server"
+what = "A server keeps no session with CBC"
+rfc = "RFC 9325, section 3.4"
+tests = ["cbc::a_server_keeps_no_session_with_cbc_and_sends_no_ticket_for_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'is_judged && !cs.is_cbc()'
+broken = 'is_judged'
 
 [[check]]
 name = "12-session-last-flight"
@@ -1921,6 +1944,17 @@ code = 'self.age(now).is_some_and(|age| age < 2 * KEY_TIME)'
 broken = 'self.age(now).is_some()'
 
 [[check]]
+name = "12-ticket-key/dropped"
+what = "A key is destroyed when the application drops it"
+rfc = "RFC 9325, section 3.4"
+tests = ["forgotten_keys::a_connection_does_not_keep_a_key_for_tickets"]
+
+[[check.places]]
+file = "src/config.rs"
+code = 'key.downgrade()'
+broken = '{ core::mem::forget(key.clone()); key.downgrade() }'
+
+[[check]]
 name = "12-ticket-salt"
 what = "Each ticket has a key of its own"
 rfc = "RFC 9325, section 3.4"
@@ -1928,9 +1962,21 @@ tests = ["refusals::dtls12::tickets::a_ticket_that_does_not_open_is_as_good_as_n
 
 [[check.places]]
 file = "src/dtls12/server.rs"
-code = 'server.engine.rng.random()?'
+code = 'server.engine.rng.secret()?'
 after = 'let salt ='
 broken = '[7; 32]'
+
+[[check]]
+name = "12-ticket-salt/seed"
+what = "The key of a ticket does not come from a seed for tests"
+rfc = "RFC 9325, section 3.4"
+tests = ["refusals::dtls12::tickets::a_server_with_a_seed_for_tests_makes_different_tickets_and_ids"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.engine.rng.secret()?'
+after = 'let salt ='
+broken = 'server.engine.rng.random()?'
 
 [[check]]
 name = "12-ticket-salt/used"
@@ -2010,6 +2056,28 @@ code = '(1..=room).contains(&new.ticket.len())'
 broken = '(0..=room).contains(&new.ticket.len())'
 
 [[check]]
+name = "12-ticket-room/hello"
+what = "A client leaves out a ticket that does not fit in its hello"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::tickets::a_client_leaves_out_a_ticket_that_does_not_fit_in_its_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'ticket_len <= ticket::room(engine.config().mtu(), self.hello_len)'
+broken = 'true'
+
+[[check]]
+name = "12-ticket-room/store"
+what = "A store gets no session that has a ticket"
+rfc = "RFC 5077, section 3.1"
+tests = ["refusals::dtls12::tickets::a_store_gets_only_the_sessions_without_a_ticket"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'send_ticket(kept.as_ref(), room, server)?'
+broken = 'send_ticket(kept.as_ref(), room, server)? && false'
+
+[[check]]
 name = "12-ticket-lifetime"
 what = "A client forgets a ticket when the server says so"
 rfc = "RFC 5077, section 3.3"
@@ -2019,6 +2087,17 @@ tests = ["refusals::dtls12::tickets::a_client_forgets_a_ticket_in_time"]
 file = "src/session.rs"
 code = 'self.0.ticket_ends.is_some_and(|end| now >= end)'
 broken = 'false'
+
+[[check]]
+name = "12-ticket-lifetime/least"
+what = "A server says it when a ticket is good for less than a second"
+rfc = "RFC 5077, section 3.3"
+tests = ["refusals::dtls12::tickets::a_server_sends_a_ticket_only_to_who_asks_for_it"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'u32::try_from(lifetime).unwrap_or(u32::MAX).max(1)'
+broken = 'u32::try_from(lifetime).unwrap_or(u32::MAX)'
 
 [[check]]
 name = "12-ticket-failed"

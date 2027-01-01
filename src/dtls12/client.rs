@@ -684,14 +684,6 @@ impl AwaitHello {
             self.offer
                 .take_if(|offer| !offer.session.is_alive(now, lifetime));
         }
-        let offer = self.offer.as_ref();
-        let session_id = offer.map_or_else(SessionId::empty, |offer| offer.id);
-        // RFC 5077, section 3.2: it is empty if we have none and would take one.
-        let keeps = client.engine.config().keep_session();
-        let ticket = offer.map(|offer| &offer.session.0.ticket[..]);
-        let ticket = ticket.filter(|ticket| !ticket.is_empty());
-        let ticket = ticket.or(keeps.then_some(&[]));
-
         // Determine flight number: 1 for initial CH, 3 for the one with a cookie. Another cookie keeps
         // the timer and the retries that are left.
         match &self.cookie {
@@ -705,19 +697,33 @@ impl AwaitHello {
                 self.asked_extensions = write(hello, cookie, engine.config(), body);
                 return Ok(());
             }
-            let names = (session_id, ticket);
-            handshake_create_client_hello(
-                body,
-                engine,
-                names,
-                cookie,
-                random,
-                &mut client.extension_data,
-                &mut self.asked_extensions,
-            )?;
-            let ticket_len = ticket.map_or(0, <[u8]>::len);
-            self.hello_len = body.len() - session_id.len() - cookie.len() - ticket_len;
-            Ok(())
+            loop {
+                let offer = self.offer.as_ref();
+                let session_id = offer.map_or_else(SessionId::empty, |offer| offer.id);
+                // RFC 5077, section 3.2: it is empty if we have none and would take one.
+                let keeps = engine.config().keep_session();
+                let ticket = offer.map(|offer| &offer.session.0.ticket[..]);
+                let ticket = ticket.filter(|ticket| !ticket.is_empty());
+                let ticket = ticket.or(keeps.then_some(&[]));
+                let ticket_len = ticket.map_or(0, <[u8]>::len);
+                handshake_create_client_hello(
+                    body,
+                    engine,
+                    (session_id, ticket),
+                    cookie,
+                    random,
+                    &mut client.extension_data,
+                    &mut self.asked_extensions,
+                )?;
+                self.hello_len = body.len() - session_id.len() - cookie.len() - ticket_len;
+                // A server that keeps nothing before the cookie takes no fragments (RFC 6347, section 4.2.1). The
+                // hello can be longer than when the ticket came, or the datagrams shorter.
+                if ticket_len <= ticket::room(engine.config().mtu(), self.hello_len) {
+                    return Ok(());
+                }
+                self.offer = None;
+                body.clear();
+            }
         })
     }
 

@@ -173,7 +173,7 @@ impl Subject {
         self.poll();
     }
 
-    fn poll(&mut self) {
+    pub fn poll(&mut self) {
         let result = self.dtls.handle_timeout(self.now);
         self.note(result);
         self.take_output();

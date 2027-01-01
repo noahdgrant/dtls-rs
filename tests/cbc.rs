@@ -9,6 +9,7 @@ mod ossl_helper;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use cbc_peer::{ALERT, APPLICATION_DATA, CHANGE_CIPHER_SPEC, HANDSHAKE};
@@ -17,7 +18,7 @@ use cbc_peer::{PSK_AES128_CBC_SHA256, Polled, Protection, Session};
 use cbc_peer::{accept, begin_to_accept, connect, poll, read_client_hello, records};
 use dtls::crypto::Dtls12CipherSuite;
 use dtls::{Config, ConfigBuilder, ConfigError, Dtls, Error, HelloVerdict, Output, PskClient};
-use dtls::{PskResolver, verify_client_hello};
+use dtls::{PskResolver, SessionStore, SessionTicketKey, verify_client_hello};
 use openssl::ssl::SslOptions;
 use ossl_helper::{DtlsEvent, NO_ENCRYPT_THEN_MAC, OsslDtlsImpl};
 
@@ -84,6 +85,7 @@ fn offer(encrypt_then_mac: bool) -> Offer<'static> {
     Offer {
         suites: &[PSK_AES128_CBC_SHA256],
         encrypt_then_mac: encrypt_then_mac.then_some(&[]),
+        takes_ticket: false,
     }
 }
 
@@ -161,6 +163,44 @@ fn an_offer_of_encrypt_then_mac_that_is_not_empty_ends_the_handshake() {
         ..offer(true)
     };
     assert!(connect(&mut server, &malformed, PSK).is_none());
+}
+
+/// Counts the sessions that it gets.
+struct Counting(AtomicUsize);
+
+impl SessionStore for Counting {
+    fn insert(&self, _: dtls::Session) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn get(&self, _: &[u8]) -> Option<dtls::Session> {
+        None
+    }
+
+    fn remove(&self, _: &[u8]) {}
+}
+
+/// Each connection with CBC has a full handshake.
+#[test]
+fn a_server_keeps_no_session_with_cbc_and_sends_no_ticket_for_it() {
+    for takes_ticket in [false, true] {
+        let builder = builder(&[PSK_CBC]);
+        let provider = Config::default().crypto_provider().clone();
+        let key = SessionTicketKey::new(&provider, Instant::now()).expect("a key");
+        let store = Arc::new(Counting(AtomicUsize::new(0)));
+        let builder = builder.session_ticket_keys(std::slice::from_ref(&key));
+        let mut server = psk_server_with(builder.session_store(store.clone()));
+        let offer = Offer {
+            takes_ticket,
+            ..offer(true)
+        };
+        let (session, polled) = connect(&mut server, &offer, PSK).expect("a session");
+        assert!(polled.connected);
+        assert!(!session.hello.sends_ticket && !session.hello.has_session_id);
+        // ChangeCipherSpec and Finished, and no ticket before them
+        assert_eq!(records(&polled.packets).len(), 2);
+        assert_eq!(store.0.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! `Arc`: the standard library's where the target has atomic
+//! `Arc`, and its `Weak`: the standard library's where the target has atomic
 //! compare-and-swap, else `portable-atomic`'s (e.g. riscv32imc, the
 //! ESP32-C3, which has none). The latter can't coerce `Arc<T>` to
 //! `Arc<dyn Trait>` by itself: use `Arc::from(Box::new(x) as Box<dyn Trait>)`.
@@ -7,7 +7,7 @@
 //! mustn't.
 
 #[cfg(target_has_atomic = "ptr")]
-pub use alloc::sync::Arc;
+pub use alloc::sync::{Arc, Weak};
 
 #[cfg(not(target_has_atomic = "ptr"))]
-pub use portable_atomic_util::Arc;
+pub use portable_atomic_util::{Arc, Weak};

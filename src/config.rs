@@ -13,7 +13,7 @@ use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
 use crate::session::{MAX_LIFETIME, SessionStore};
 use crate::sync::Arc;
-use crate::ticket::SessionTicketKey;
+use crate::ticket::{SessionTicketKey, WeakKey};
 use crate::types::{Dtls13CipherSuite, MaxFragmentLength, NamedGroup};
 use crate::{ConfigError, Error, SecurityError, SrtpProfile};
 
@@ -146,7 +146,7 @@ pub struct Config {
     alpn_protocols: Vec<Vec<u8>>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
-    session_ticket_keys: Vec<SessionTicketKey>,
+    session_ticket_keys: Vec<WeakKey>,
     session_lifetime: Duration,
     chain_algorithms: ChainAlgorithms,
     sends_chain_not_listed: bool,
@@ -375,9 +375,9 @@ impl Config {
 
     /// What a server of DTLS 1.2 seals its session tickets with.
     ///
-    /// See [`ConfigBuilder::session_ticket_keys`].
-    pub fn session_ticket_keys(&self) -> &[SessionTicketKey] {
-        &self.session_ticket_keys
+    /// Those that the application still has. See [`ConfigBuilder::session_ticket_keys`].
+    pub(crate) fn session_ticket_keys(&self) -> impl Iterator<Item = SessionTicketKey> + '_ {
+        self.session_ticket_keys.iter().filter_map(WeakKey::upgrade)
     }
 
     /// For how long another connection can go on with a session.
@@ -560,7 +560,7 @@ pub struct ConfigBuilder {
     alpn_protocols: Vec<Vec<u8>>,
     keep_session: bool,
     session_store: Option<Arc<dyn SessionStore>>,
-    session_ticket_keys: Vec<SessionTicketKey>,
+    session_ticket_keys: Vec<WeakKey>,
     session_lifetime: Duration,
     chain_algorithms: Result<ChainAlgorithms, ConfigError>,
     sends_chain_not_listed: bool,
@@ -1121,7 +1121,12 @@ impl ConfigBuilder {
     ///
     /// The first key makes the tickets, and all of them open those that they have made. A key makes tickets for 24
     /// hours and opens them for another 24. So put a new one in front each day, and leave only the last one behind
-    /// it, in the configuration of the servers that come then:
+    /// it, in the configuration of the servers that come then.
+    ///
+    /// The application owns the keys, and has to keep them: the configuration does not. A key that it has dropped is
+    /// wiped at once, and makes and opens no more tickets, also for the connections that have begun with it. They stay
+    /// as they are. So a key is destroyed at the end of its time (RFC 9325, section 3.4) if the application drops it
+    /// then, as here:
     ///
     /// ```
     /// # #[cfg(feature = "rust-crypto")]
@@ -1130,14 +1135,20 @@ impl ConfigBuilder {
     /// use dtls::crypto::rust_crypto::default_provider;
     ///
     /// let provider = default_provider();
-    /// let last = SessionTicketKey::new(&provider, Instant::from_micros(0))?;
-    /// let now = Instant::from_micros(24 * 60 * 60 * 1_000_000);
-    /// let newest = SessionTicketKey::new(&provider, now)?;
-    /// let builder = Config::builder()
-    ///     .with_crypto_provider(provider)
-    ///     .session_ticket_keys(&[newest, last]);
+    /// const DAY: u64 = 24 * 60 * 60 * 1_000_000;
+    /// // They stay here.
+    /// let mut keys = Vec::new();
+    /// for now in [0, DAY, 2 * DAY].map(Instant::from_micros) {
+    ///     // The one before the last is two days old now.
+    ///     keys.truncate(1);
+    ///     keys.insert(0, SessionTicketKey::new(&provider, now)?);
+    ///     let _config = Config::builder()
+    ///         .with_crypto_provider(provider.clone())
+    ///         .session_ticket_keys(&keys)
+    ///         .build()?;
+    /// }
     /// # }
-    /// # Ok::<(), dtls::CryptoError>(())
+    /// # Ok::<(), dtls::Error>(())
     /// ```
     ///
     /// A ticket has the certificates of the client in it, if it has shown any. As with a store, such a client only gets
@@ -1145,13 +1156,18 @@ impl ConfigBuilder {
     /// ClientHello still fits in one datagram of the [`mtu`](Self::mtu) with it. A client without a ticket can go on
     /// with its session if there is a [`session_store`](Self::session_store) too, which only gets those sessions.
     ///
+    /// With a store the server gives each new session an ID, also that of a client that then gets a ticket. RFC 5077,
+    /// section 3.4, says that there should be none for such a client. But the ID goes out before the server knows how
+    /// long the ticket is, and without one the store could not have the session whose ticket is too long. An ID
+    /// beside a ticket is not in the store, and the client does not use it.
+    ///
     /// A server cannot take a ticket back. So a session of one that has failed can go on in another connection, for
     /// as long as its [lifetime](Self::session_lifetime) (RFC 5077, section 5.1). All that a full handshake would ask
     /// is asked again all the same.
     ///
     /// It is not for a session with a CBC suite, and a client ignores it.
     pub fn session_ticket_keys(mut self, keys: &[SessionTicketKey]) -> Self {
-        self.session_ticket_keys = keys.to_vec();
+        self.session_ticket_keys = keys.iter().map(|key| key.downgrade()).collect();
         self
     }
 
