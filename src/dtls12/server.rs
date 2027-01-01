@@ -214,6 +214,13 @@ impl Server {
         Ok(Self::new_with_engine(engine, now))
     }
 
+    /// The server of both versions has pre-shared keys too, if its configuration has them.
+    pub fn allow_psk(&mut self) {
+        if let Some(auth) = self.engine.crypto_context_mut().certificate_auth_mut() {
+            auth.allow_psk();
+        }
+    }
+
     /// Create a new PSK-only DTLS server (no certificate).
     pub fn new_psk(config: Arc<Config>, now: Instant) -> Server {
         let engine = Engine::new(config, AuthMode::Psk);
@@ -677,12 +684,13 @@ impl AwaitHello {
         let theirs = ch.signature_algorithms();
         let signature = theirs.and_then(|theirs| choose_signature(theirs, crypto));
 
-        // Client offered suites; we pick per client order intersecting allowed and server key compatibility.
-        // One with CBC is only taken if there is no other, whatever the client prefers.
+        // One with CBC is only taken if there is no other (RFC 7925, section 13). Then one with forward secrecy
+        // goes first (RFC 9325, section 4.1), which are those with a curve. Then the order of the client counts.
+        let rank = |suite: Dtls12CipherSuite| (suite.is_cbc(), !suite.has_ecc());
         let mut selected: Option<Dtls12CipherSuite> = None;
         let mut lacks_only_signature = false;
         for s in ch.cipher_suites.iter() {
-            if s.is_cbc() && selected.is_some() {
+            if selected.is_some_and(|selected| rank(selected) <= rank(*s)) {
                 continue;
             }
             let is_allowed = server.engine.is_cipher_suite_allowed(*s);
@@ -699,9 +707,6 @@ impl AwaitHello {
                     continue;
                 }
                 selected = Some(*s);
-                if !s.is_cbc() {
-                    break;
-                }
             }
         }
 

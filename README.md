@@ -18,7 +18,7 @@ This crate comes from **dimpl, by Martin Algesten and contributors**. It started
 | Cipher suites with pre-shared keys | `PSK_AES128_CCM_8`, `ECDHE_PSK_CHACHA20_POLY1305_SHA256` |
 | Cipher suites with ECDHE and ECDSA | `AES128_CCM_8`, `AES128_GCM_SHA256`, `AES256_GCM_SHA384`, `CHACHA20_POLY1305_SHA256` |
 | With the `cbc` feature, for old peers | `ECDHE_ECDSA_AES128_CBC_SHA256`, `PSK_AES128_CBC_SHA256`, with encrypt-then-MAC (RFC 7366) if the peer has it |
-| Key exchange | P-256, P-384, X25519 |
+| Key exchange | P-256, P-384, X25519. A server takes a cipher suite with ECDHE before one without it |
 | For servers | The cookie of a client is checked before anything is kept for it. Until then a server waits on after a ClientHello that it refuses, and tells the application. What a peer can make a session keep has limits |
 | Also | Extended master secret (RFC 7627), Server Name Indication (RFC 6066), keys for SRTP (RFC 5764) for who asks for them |
 

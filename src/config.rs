@@ -867,6 +867,12 @@ impl ConfigBuilder {
     /// can depend on its content and length, as with every suite.
     ///
     /// These suites need an [`mtu`](Self::mtu) of at least 101.
+    ///
+    /// # Which one a server takes
+    ///
+    /// Of the suites that both sides can use, one without CBC goes before one with it. Then one with forward
+    /// secrecy, which is each one with ECDHE, goes before one without it (RFC 9325, section 4.1). Then the order
+    /// of the client counts. The order of this list does not.
     pub fn dtls12_cipher_suites(mut self, suites: &[Dtls12CipherSuite]) -> Self {
         self.dtls12_cipher_suites = Some(suites.to_vec());
         self

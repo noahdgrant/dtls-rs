@@ -483,99 +483,6 @@ fn is_dtls12_psk_only(config: &Config) -> bool {
         .is_some_and(|first| first.is_psk() && suites.all(|s| s.is_psk()))
 }
 
-/// If `packet` is a Handshake record carrying a ClientHello, return the
-/// inner handshake message bytes (msg_type + length + message_seq +
-/// fragment_offset + fragment_length + body). Returns `None` for any
-/// other content type, message type, or malformed framing.
-///
-/// [`client_hello_wants_psk`] inspects the cipher suites further.
-fn client_hello_handshake(packet: &[u8]) -> Option<&[u8]> {
-    // DTLS record header: content_type(1) + version(2) + epoch(2) + seq(6) + length(2) = 13
-    if packet.len() < 13 || packet[0] != 0x16 {
-        return None;
-    }
-    let record_len = u16::from_be_bytes([packet[11], packet[12]]) as usize;
-    let record_body = packet.get(13..13 + record_len)?;
-
-    // Handshake header: msg_type(1) + length(3) + message_seq(2) +
-    //   fragment_offset(3) + fragment_length(3) = 12
-    if record_body.len() < 12 || record_body[0] != 0x01 {
-        return None;
-    }
-    Some(record_body)
-}
-
-/// Peek at a buffered DTLS 1.2 ClientHello to decide whether the auto-sense
-/// server fallback should construct a PSK-mode Server12.
-///
-/// Walks the client's offered cipher suites in order and returns `true` iff
-/// the first one allowed by `config` is a PSK suite. One with CBC only counts
-/// if there is no other. This mirrors the suite
-/// selection inside `Server12` itself, so the chosen auth mode matches the
-/// suite that `Server12` will pick once it reprocesses the ClientHello.
-///
-/// Returns `false` if `packet` is not a ClientHello or if parsing fails —
-/// a fragmented ClientHello (fragment_offset > 0) is skipped and the next
-/// buffered packet is tried by the caller.
-fn client_hello_wants_psk(packet: &[u8], config: &Config) -> bool {
-    use dtls12::message::Dtls12CipherSuite;
-
-    let Some(record_body) = client_hello_handshake(packet) else {
-        return false;
-    };
-
-    let frag_off =
-        ((record_body[6] as u32) << 16) | ((record_body[7] as u32) << 8) | record_body[8] as u32;
-    if frag_off != 0 {
-        return false;
-    }
-
-    let frag_len = ((record_body[9] as usize) << 16)
-        | ((record_body[10] as usize) << 8)
-        | record_body[11] as usize;
-    let Some(body) = record_body.get(12..12 + frag_len) else {
-        return false;
-    };
-
-    // ClientHello body: client_version(2) + random(32) + session_id(var) +
-    //   cookie(var) + cipher_suites(var) + ...
-    let mut pos = 2 + 32;
-    let Some(&sid_len) = body.get(pos) else {
-        return false;
-    };
-    pos += 1 + sid_len as usize;
-    let Some(&cookie_len) = body.get(pos) else {
-        return false;
-    };
-    pos += 1 + cookie_len as usize;
-    if pos + 2 > body.len() {
-        return false;
-    }
-    let suites_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
-    pos += 2;
-    if pos + suites_len > body.len() || !suites_len.is_multiple_of(2) {
-        return false;
-    }
-
-    let allowed: Vec<_> = config.dtls12_cipher_suites().map(|cs| cs.suite()).collect();
-    let mut cbc_is_psk = false;
-    let mut has_cbc = false;
-    for chunk in body[pos..pos + suites_len].as_chunks::<2>().0 {
-        let suite = Dtls12CipherSuite::from_u16(u16::from_be_bytes([chunk[0], chunk[1]]));
-        if !allowed.contains(&suite) {
-            continue;
-        }
-        if !suite.is_cbc() {
-            return suite.is_psk();
-        }
-        if !has_cbc {
-            has_cbc = true;
-            cbc_is_psk = suite.is_psk();
-        }
-    }
-    cbc_is_psk
-}
-
 impl Dtls {
     fn with(inner: Inner) -> Self {
         Self {
@@ -691,7 +598,8 @@ impl Dtls {
     /// **Server role** (default): starts as a DTLS 1.3 server. If the
     /// peer's ClientHello does not offer DTLS 1.3 in `supported_versions`,
     /// the server automatically falls back to DTLS 1.2, once the hello has
-    /// its cookie ([`ConfigBuilder::use_server_cookie`]).  This handles
+    /// its cookie ([`ConfigBuilder::use_server_cookie`]).  In DTLS 1.2 it
+    /// also takes the pre-shared keys of its configuration.  This handles
     /// fragmented ClientHellos (e.g. with post-quantum key shares)
     /// correctly because the DTLS 1.3 engine performs full reassembly
     /// before inspecting extensions.
@@ -1022,22 +930,9 @@ impl Dtls {
             };
             let (config, cert, now, hello, deadline) = server.into_parts();
 
-            // A Server12 instance is either cert-auth or PSK-auth — the auth
-            // mode must be chosen before construction. Peek at the buffered
-            // ClientHello to see which cipher suite the server would pick,
-            // so PSK clients survive the fallback.
-            let use_psk = config.psk().is_some()
-                && hello
-                    .datagrams
-                    .iter()
-                    .any(|p| client_hello_wants_psk(p, &config));
-
             let has_dtls13 = has_dtls13(&config);
-            let mut server12 = if use_psk {
-                Server12::new_psk(config, now)
-            } else {
-                Server12::new(config, cert, now)
-            };
+            let mut server12 = Server12::new(config, cert, now);
+            server12.allow_psk();
             server12.set_handshake_deadline(deadline);
             server12.set_has_dtls13(has_dtls13);
             result = server12.handle_timeout(now).map(|()| hello.datagrams);
