@@ -21,11 +21,11 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 | [RFC 7366](conformance/rfc7366.md) | 7 | 6 | 0 | 0 | 1 | 0 |
 | [RFC 7627](conformance/rfc7627.md) | 16 | 12 | 0 | 0 | 4 | 0 |
 | [RFC 7924](conformance/rfc7924.md) | 12 | 9 | 0 | 0 | 3 | 0 |
-| [RFC 7925](conformance/rfc7925.md) | 48 | 26 | 7 | 3 | 12 | 4 |
-| [RFC 8422](conformance/rfc8422.md) | 50 | 42 | 1 | 0 | 7 | 0 |
+| [RFC 7925](conformance/rfc7925.md) | 48 | 25 | 8 | 3 | 12 | 4 |
+| [RFC 8422](conformance/rfc8422.md) | 50 | 40 | 3 | 0 | 7 | 0 |
 | [RFC 9325](conformance/rfc9325.md) | 39 | 20 | 8 | 3 | 8 | 4 |
 | [Updates](conformance/updates.md) | 29 | 23 | 1 | 0 | 5 | 5 |
-| All | 546 | 373 | 49 | 12 | 112 | 19 |
+| All | 546 | 370 | 52 | 12 | 112 | 19 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 
