@@ -9783,6 +9783,17 @@ code = 'is_less && is_in_handshake && self.flight_no > LAST_HELLO_FLIGHT'
 broken = 'is_less && self.flight_no > LAST_HELLO_FLIGHT'
 
 [[check]]
+name = "12-new-mtu/small"
+what = "A flight that goes in smaller datagrams goes in those of 508 bytes also on a path that takes less"
+rfc = "RFC 6347, section 4.1.1.1"
+tests = ["refusals::dtls12::sizes::a_flight_in_smaller_datagrams_keeps_to_the_size_of_a_path"]
+
+[[check.places]]
+file = "src/queue.rs"
+code = 'SMALL_DATAGRAM.min(config.mtu())'
+broken = 'SMALL_DATAGRAM'
+
+[[check]]
 name = "12-smaller-datagrams/too-many"
 what = "They are more than may wait, and the handshake ends"
 rfc = "RFC 6347, section 4.1.1.1"

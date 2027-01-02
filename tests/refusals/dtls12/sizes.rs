@@ -30,7 +30,7 @@ fn an_application_learns_how_much_fits_in_a_datagram() {
             session.subject.send(&vec![7; most]);
             assert_eq!(session.subject.take()[0].len(), 1200);
 
-            session.subject.dtls.close_with_alert(90).expect("close");
+            session.subject.dtls.close_with_alert(40).expect("close");
             assert_eq!(session.subject.dtls.max_data_in(1200), None);
         }
     }
@@ -85,6 +85,35 @@ fn a_flight_goes_again_at_once_if_a_path_takes_less() {
     assert!(again.iter().all(|packet| packet.len() <= 200));
     assert_eq!(flight_of(&again), flight_of(&first));
     assert!(!waiting.dtls.is_closed());
+}
+
+/// RFC 6347, section 4.1.1.1: also once the flight goes in smaller datagrams by itself.
+#[test]
+fn a_flight_in_smaller_datagrams_keeps_to_the_size_of_a_path() {
+    let mut peer = honest();
+    peer.held_back = Some(CLIENT_HELLO);
+    let mut session = Session::connect(peer, with_certificate(config().mtu(1150), false));
+    session.subject.give(&session.held);
+    let mut waiting = session.subject;
+    let first = waiting.take();
+    for _ in 0..3 {
+        waiting.wait();
+    }
+    let longest = |packets: &[Vec<u8>]| packets.iter().map(Vec::len).max();
+    assert!(longest(&waiting.take()) > Some(200));
+
+    // What has gone last fits.
+    assert_eq!(waiting.dtls.set_mtu(600), Ok(()));
+    waiting.take_output();
+    assert!(!waiting.has_sent());
+
+    assert_eq!(waiting.dtls.set_mtu(200), Ok(()));
+    waiting.take_output();
+    let again = waiting.take();
+    assert!(longest(&again) <= Some(200));
+    assert_eq!(flight_of(&again), flight_of(&first));
+    waiting.wait();
+    assert!(longest(&waiting.take()) <= Some(200));
 }
 
 /// What a client says first stays as it is: a server reads it before it keeps anything of it (RFC 6347, section 4.2.1).

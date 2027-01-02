@@ -54,9 +54,9 @@ impl QueueTx {
     }
 
     /// The size up to which records go in one datagram.
-    fn most(&self, config: &Config) -> usize {
+    pub fn most(&self, config: &Config) -> usize {
         match self.is_small {
-            true => SMALL_DATAGRAM,
+            true => SMALL_DATAGRAM.min(config.mtu()),
             false => config.mtu(),
         }
     }

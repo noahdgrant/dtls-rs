@@ -1291,8 +1291,9 @@ impl Engine {
     /// Our datagrams have at most this size from now on. What has gone of a handshake was too large if this is less,
     /// so it goes again at once (RFC 6347, section 4.1.1.1). A ClientHello does not: see [`Self::flight_resend`].
     pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
-        let is_less = mtu < self.config.mtu();
+        let before = self.queue_tx.most(&self.config);
         self.config = Arc::new(self.config.with_mtu(mtu)?);
+        let is_less = self.queue_tx.most(&self.config) < before;
         let is_in_handshake = !self.release_app_data && !self.has_ended;
         if is_less && is_in_handshake && self.flight_no > LAST_HELLO_FLIGHT {
             self.queue_tx.clear();
