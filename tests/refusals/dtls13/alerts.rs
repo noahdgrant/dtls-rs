@@ -650,12 +650,15 @@ fn a_server_may_only_agree_to_the_size_it_was_asked_for() {
     assert_eq!(agreed(&session), Some(size));
     let most = vec![b'x'; 1024];
     let more = vec![b'x'; 1025];
-    session.give(APPLICATION_DATA, DATA_EPOCH, &more);
     session.give(APPLICATION_DATA, DATA_EPOCH, &most);
     assert_eq!(session.subject.data, [&most[..]]);
     session.subject.send(&most);
     let sent = session.subject.dtls.send_application_data(&more);
     assert_eq!(sent, Err(Error::RecordTooLarge));
+    session.give(APPLICATION_DATA, DATA_EPOCH, &more);
+    assert_eq!(session.subject.data, [&most[..]]);
+    let error = SecurityError::RecordOverflow;
+    assert_eq!(session.subject.error, Some(error.into()));
 
     for other in [&[0], &[1], &[3], &[5]] {
         let session = client_with(asking(), answer(other));
