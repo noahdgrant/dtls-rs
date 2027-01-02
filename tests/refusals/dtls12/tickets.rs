@@ -640,6 +640,62 @@ fn a_client_forgets_all_tickets_of_a_session_that_has_failed() {
     assert!(!is_good(&session) && !is_good(&newest));
 }
 
+/// RFC 5077, section 3.2: the client deletes its ticket if the server takes it and the handshake then fails. An ID
+/// stays, and so does a ticket that no server has taken, or whose handshake was only closed.
+#[test]
+fn a_client_deletes_a_ticket_whose_handshake_has_failed() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Answer {
+        Nothing,
+        ServerHello,
+        AnotherSuite,
+    }
+    use Answer::*;
+
+    for (new_pair, has_ticket) in [
+        (Pair::new as fn(Kind) -> Pair, false),
+        (Pair::with_tickets, true),
+    ] {
+        for (answer, is_closed) in [
+            (Nothing, false),
+            (ServerHello, false),
+            (ServerHello, true),
+            (AnotherSuite, false),
+        ] {
+            let pair = new_pair(Kind::Certificate);
+            let session = pair.session();
+            let mut begun = pair.begin(Some(&session), Duration::ZERO);
+            assert!(begun.is_asked);
+            let hello = begun.client.take();
+            hello.iter().for_each(|packet| begun.server.give(packet));
+            // The first of its flight is the ServerHello.
+            let mut server_hello = records(&begun.server.take()).remove(0);
+            if answer == AnotherSuite {
+                let suite = RECORD_HEADER + MESSAGE_HEADER + 2 + 32 + 1 + 32;
+                let all = [
+                    Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256,
+                    Dtls12CipherSuite::ECDHE_ECDSA_AES256_GCM_SHA384,
+                ];
+                let all = all.map(|suite| suite.as_u16().to_be_bytes());
+                let another = all.iter().find(|one| one[..] != server_hello[suite..][..2]);
+                let another = *another.expect("another");
+                server_hello[suite..][..2].copy_from_slice(&another);
+            }
+            if answer != Nothing {
+                begun.client.give(&server_hello);
+            }
+            match is_closed {
+                true => begun.client.dtls.close().expect("close"),
+                false => (0..8).for_each(|_| begun.client.wait()),
+            }
+            assert_eq!(begun.client.error.is_some(), !is_closed);
+            let again = pair.begin(Some(&session), Duration::ZERO);
+            let has_failed = has_ticket && answer != Nothing && !is_closed;
+            assert_eq!(again.is_asked, !has_failed, "{has_ticket} {answer:?}");
+        }
+    }
+}
+
 /// All that the server would keep is in the ticket, whoever the client is.
 #[test]
 fn a_ticket_has_all_that_a_session_has() {
