@@ -2011,7 +2011,7 @@ broken = 'None'
 [[check.places]]
 file = "src/dtls12/client.rs"
 code = 'Some(session.clone())'
-after = 'let master = Master::resume(&session, &hs, &mut client.engine)?;'
+after = 'let Offer { session, claim, .. } = offer;'
 broken = 'None'
 
 [[check]]
@@ -2237,6 +2237,28 @@ tests = ["refusals::dtls12::tickets::a_client_forgets_all_tickets_of_a_session_t
 file = "src/session.rs"
 code = 'kept.has_failed.clone()'
 broken = 'Arc::new(AtomicBool::new(false))'
+
+[[check]]
+name = "12-ticket-refused"
+what = "A client deletes its ticket if the server takes it and the handshake fails"
+rfc = "RFC 5077, section 3.2"
+tests = ["refusals::dtls12::tickets::a_client_deletes_a_ticket_whose_handshake_has_failed"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.session.take_if(has_ticket)'
+broken = 'self.session.take_if(|_| false)'
+
+[[check]]
+name = "12-ticket-refused/id"
+what = "An ID stays"
+rfc = "RFC 5077, section 3.2"
+tests = ["refusals::dtls12::tickets::a_client_deletes_a_ticket_whose_handshake_has_failed"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.session.take_if(has_ticket)'
+broken = 'self.session.take_if(|_| true)'
 
 [[check]]
 name = "12-ticket-answer"

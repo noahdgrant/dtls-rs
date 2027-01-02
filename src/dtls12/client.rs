@@ -229,6 +229,14 @@ impl Client {
     /// An error of the handshake or of the peer ends the session.
     fn end_if_failed(&mut self, result: Result<(), Error>) -> Result<(), Error> {
         let result = result.map_err(|error| self.engine.fail(error));
+        // RFC 5077, section 3.2: a ticket is of no more use if the server takes it and the handshake fails.
+        let has_ticket = |session: &mut Session| !session.0.ticket.is_empty();
+        if result.is_err()
+            && self.engine.has_ended()
+            && let Some(session) = self.session.take_if(has_ticket)
+        {
+            session.fail();
+        }
         if self.engine.has_ended() {
             self.end();
         }
@@ -1045,6 +1053,7 @@ impl AwaitHello {
 /// The server goes on with our session, so its ChangeCipherSpec and Finished come next.
 fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failure> {
     let Offer { session, claim, .. } = offer;
+    client.session = Some(session.clone());
     // RFC 5246, section 7.4.1.3
     if hs.suite != session.0.suite {
         return Err(SecurityError::ServerSelectedDisallowedCipherSuite(hs.suite).into());
@@ -1065,7 +1074,6 @@ fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failur
     }
     client.engine.run_transcript([]);
     let master = Master::resume(&session, &hs, &mut client.engine)?;
-    client.session = Some(session.clone());
     debug!("The server goes on with our session");
     Ok(State::AwaitFinished(AwaitFinished {
         resumed: Some(session),
