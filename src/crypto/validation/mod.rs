@@ -16,7 +16,32 @@ fn provider_error(error: CryptoProviderValidationError) -> Error {
     Error::ConfigError(ConfigError::CryptoProvider(error))
 }
 
+/// A [`CryptoProvider`] that was tried out, for several configurations: see
+/// [`ConfigBuilder::with_validated_crypto_provider`](crate::ConfigBuilder::with_validated_crypto_provider).
+/// Only [`CryptoProvider::validated`] makes one.
+#[derive(Clone, Debug)]
+pub struct ValidatedCryptoProvider(CryptoProvider);
+
+impl ValidatedCryptoProvider {
+    /// The provider, which can be changed no more without trying it out again.
+    pub fn provider(&self) -> &CryptoProvider {
+        &self.0
+    }
+
+    pub(crate) fn into_provider(self) -> CryptoProvider {
+        self.0
+    }
+}
+
 impl CryptoProvider {
+    /// Tries it out as [`validate`](Self::validate) does, once for all the configurations that it goes into.
+    ///
+    /// With elliptic curves that takes a microcontroller seconds.
+    pub fn validated(self) -> Result<ValidatedCryptoProvider, Error> {
+        self.validate()?;
+        Ok(ValidatedCryptoProvider(self))
+    }
+
     /// Returns an iterator over validated cipher suites supported by dtls-rs.
     ///
     /// Only cipher suites documented in lib.rs are returned:

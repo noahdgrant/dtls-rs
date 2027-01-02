@@ -1094,6 +1094,29 @@ code = 'alice_secret.as_ref() != bob_secret.as_ref()'
 broken = 'false'
 
 [[check]]
+name = "provider-validated"
+what = "Only a provider that was tried out is a validated one"
+rfc = "RFC 8422, section 5.10"
+tests = ["refusals::provider::a_provider_that_does_not_work_is_never_a_validated_one"]
+
+[[check.places]]
+file = "src/crypto/validation/mod.rs"
+after = 'pub fn validated('
+code = 'self.validate()?'
+broken = '()'
+
+[[check]]
+name = "provider-validated/replaced"
+what = "A provider that takes the place of a validated one is tried out too"
+rfc = "RFC 8422, section 5.10"
+tests = ["refusals::provider::a_provider_that_does_not_work_is_never_a_validated_one"]
+
+[[check.places]]
+file = "src/config.rs"
+code = 'self.is_provider_valid = false'
+broken = '()'
+
+[[check]]
 name = "12-credentials-seed"
 what = "A client with raw public keys gets its random numbers from the seed that it was given"
 rfc = "RFC 5246, section 7.4.1.2"

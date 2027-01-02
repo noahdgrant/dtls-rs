@@ -11,7 +11,7 @@ use crate::cached_info::{self, CachedCertificate};
 use crate::certificate_url::ClientCertificateUrl;
 use crate::chain::ChainAlgorithms;
 use crate::crypto::{CryptoProvider, SignatureScheme, SupportedDtls12CipherSuite};
-use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup};
+use crate::crypto::{SupportedDtls13CipherSuite, SupportedKxGroup, ValidatedCryptoProvider};
 use crate::dtls12::message::{Dtls12CipherSuite, is_host_name};
 use crate::session::{MAX_LIFETIME, SessionStore};
 use crate::sync::Arc;
@@ -177,6 +177,7 @@ impl Config {
             flight_retries: 4,
             handshake_timeout: Duration::from_secs(40),
             crypto_provider: None,
+            is_provider_valid: false,
             rng_seed: None,
             aead_encryption_limit: 1 << 23,
             authentication_failure_limit: None,
@@ -592,6 +593,8 @@ pub struct ConfigBuilder {
     flight_retries: usize,
     handshake_timeout: Duration,
     crypto_provider: Option<CryptoProvider>,
+    /// Whether that was tried out before.
+    is_provider_valid: bool,
     rng_seed: Option<u64>,
     aead_encryption_limit: u64,
     authentication_failure_limit: Option<u64>,
@@ -873,8 +876,24 @@ impl ConfigBuilder {
     ///
     /// If not set, the default aws-lc-rs provider will be used, if the feature
     /// flag `aws-lc-rs` is enabled.
+    ///
+    /// [`build`](Self::build) tries it out each time. With
+    /// [`with_validated_crypto_provider`](Self::with_validated_crypto_provider) that is done once for
+    /// several configurations.
     pub fn with_crypto_provider(mut self, provider: CryptoProvider) -> Self {
         self.crypto_provider = Some(provider);
+        self.is_provider_valid = false;
+        self
+    }
+
+    /// Set a custom crypto provider that [`CryptoProvider::validated`] has tried out, so that
+    /// [`build`](Self::build) does not do it again.
+    ///
+    /// It is for a device that is slow with elliptic curves and has a configuration for each of its
+    /// peers.
+    pub fn with_validated_crypto_provider(mut self, provider: ValidatedCryptoProvider) -> Self {
+        self.crypto_provider = Some(provider.into_provider());
+        self.is_provider_valid = true;
         self
     }
 
@@ -1414,11 +1433,11 @@ impl ConfigBuilder {
 
     /// Build the configuration.
     ///
-    /// Validates timing settings and the crypto provider before returning the
+    /// Validates timing settings and the crypto provider, if that is not a validated one, before returning the
     /// configuration. Returns `Error::ConfigError` for invalid settings.
     ///
     /// The crypto provider is selected in the following priority order:
-    /// 1. Explicit provider set via `with_crypto_provider()`
+    /// 1. Explicit provider set via `with_crypto_provider()` or `with_validated_crypto_provider()`
     /// 2. Default provider installed via `CryptoProvider::install_default()`
     /// 3. AWS-LC provider (if `aws-lc-rs` feature is enabled)
     /// 4. RustCrypto provider (if `rust-crypto` feature is enabled)
@@ -1467,8 +1486,10 @@ impl ConfigBuilder {
              with the 'critical-section' feature), or enable the 'aws-lc-rs' or 'rust-crypto' feature.",
         );
 
-        // Always validate the crypto provider
-        crypto_provider.validate()?;
+        // Only `with_validated_crypto_provider` says that this was done.
+        if !self.is_provider_valid {
+            crypto_provider.validate()?;
+        }
 
         // Validate MTU: must be large enough for DTLS record + handshake headers
         if self.mtu < MIN_MTU {
