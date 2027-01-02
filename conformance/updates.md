@@ -2,7 +2,7 @@
 
 What other RFCs have changed in DTLS 1.2 since RFC 5246 and RFC 6347, rule by rule. [CONFORMANCE.md](../CONFORMANCE.md) says how to read this, and has the totals. `scripts/conformance.sh "Updates"` runs the tests, and `scripts/conformance.sh "Updates, section 9155"` those of one RFC: a rule has the number of the RFC in front.
 
-Those that have a page of their own are not here: [RFC 5746](rfc5746.md), [RFC 7627](rfc7627.md) and [RFC 8422](rfc8422.md). Nor are those that only update TLS or say nothing to a client or server:
+Those that have a page of their own are not here: [RFC 5746](rfc5746.md), [RFC 7627](rfc7627.md) and [RFC 8422](rfc8422.md), and the extensions and cipher suites that [CONFORMANCE.md](../CONFORMANCE.md) lists. Nor are those that only update TLS or say nothing to a client or server:
 
 - RFC 6176 and RFC 7568 forbid SSL 2.0 and 3.0, which DTLS never had.
 - RFC 7507 has a value for clients that try again with an older version. RFC 8996 has made it obsolete.
@@ -79,6 +79,31 @@ Those that have a page of their own are not here: [RFC 5746](rfc5746.md), [RFC 7
 |---|---|---|---|---|
 | 9155.5-1 | No CertificateVerify is signed with MD5 or SHA-1 | Client | Yes | `dtls12::a_client_without_a_suitable_certificate_sends_an_empty_list` |
 | 9155.5-2 | A server that gets such a one ends the handshake with an illegal_parameter alert | Server | Yes | `a_message_with_an_old_hash_is_refused` |
+
+## 9846 The TLS Protocol Version 1.3
+
+It has made RFC 5246 obsolete, with RFC 5077, RFC 7627 and RFC 8422. What these say of DTLS 1.2 still holds (section 1), and has its own pages. Here is only what RFC 9846 itself says of version 1.2 (sections 1.4 and 9.3). Its other rules are for DTLS 1.3, which has no page yet. The master secret is called main secret there, and the premaster secret preliminary secret: nothing else changes with that.
+
+### 9846.4.2.3 Server Hello
+
+| Rule | What it says | For | Have | Shown by |
+|---|---|---|---|---|
+| 9846.4.2.3-1 | A server that has version 1.3 too and chooses 1.2 ends its random with bytes that say so | Server | Yes | `a_server_with_dtls_13_says_so_when_it_takes_12` |
+| 9846.4.2.3-2 | A client that has version 1.3 too refuses such a random with an illegal_parameter alert | Client | Yes | `a_client_with_dtls_13_does_not_take_12_from_a_server_that_has_it` |
+
+### 9846.4.3.3 Signature Algorithms
+
+| Rule | What it says | For | Have | Shown by |
+|---|---|---|---|---|
+| 9846.4.3.3-1 | No signature with MD5, SHA-224 or DSA is offered or taken | Both | Yes | `a_client_says_what_it_takes_in_a_chain`, `a_message_with_an_old_hash_is_refused`, `a_list_that_no_peer_may_get_is_refused`. There is only ECDSA, with SHA-256 and SHA-384 |
+| 9846.4.3.3-2 | In version 1.2, a signature can have any curve that the client has in supported_groups, whatever its hash | Both | Yes | `openssl_and_we_sign_with_each_hash_and_curve` |
+
+### 9846.9.3 Protocol Invariants
+
+| Rule | What it says | For | Have | Shown by |
+|---|---|---|---|---|
+| 9846.9.3-1 | A client supports all that its ClientHello offers | Client | Yes | `dtls12_all_cipher_suites`, `a_client_lists_its_protocols_in_their_order`, `a_client_asks_for_its_size` |
+| 9846.9.3-2 | A server ignores the cipher suites, extensions and other values that it does not know | Server | Yes | `a_server_passes_over_what_it_does_not_know`, `a_server_finds_the_value_only_where_a_cipher_suite_is`, `dtls12_ossl_server_handshake` |
 
 ## 10015 Deprecating Obsolete Key Exchange Methods
 

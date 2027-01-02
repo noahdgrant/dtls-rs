@@ -359,8 +359,8 @@ impl Records {
     /// One that is repeated, too large, of an epoch that is over, or not of the form it should have is
     /// left out, and those after it count (RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2). So do
     /// those after one that is too early, as records of a datagram can be of several epochs. It is
-    /// an error if more records of the newest epoch than its limit do not authenticate, or if one of
-    /// DTLS 1.3 does and is too large. An older epoch is over at its limit.
+    /// an error if more records of the newest epoch than its limit do not authenticate, or if one does and is
+    /// too large. An older epoch is over at its limit.
     pub fn next<'a>(&mut self, datagram: &'a mut Datagram) -> Result<Next<'a>, Error> {
         loop {
             if datagram.refused >= MAX_REFUSED {
@@ -411,6 +411,10 @@ impl Records {
                 }
             };
             if content.len() > self.most_content() {
+                // The peer itself has made a protected one (RFC 6066, section 4). Anybody can make the others.
+                if number.epoch != 0 {
+                    return Err(SecurityError::RecordOverflow.into());
+                }
                 continue;
             }
             let content = &datagram.bytes[start + content.start..start + content.end];
@@ -1595,7 +1599,7 @@ mod tests {
         }
     }
 
-    /// RFC 5246, section 6.2.1.
+    /// RFC 5246, section 6.2.1. One that is too long ends the session if the peer has made it.
     #[test]
     fn a_record_has_at_most_2_14_bytes_of_content() {
         for (name, mut sender, mut reader) in pairs() {
@@ -1622,10 +1626,9 @@ mod tests {
                 let next = reader
                     .next(&mut datagram(&out))
                     .map(|next| matches!(next, Next::End));
-                let is_authentic_13 = reader.is_13 && epoch != 0;
-                let expected = match is_authentic_13 {
-                    true => Err(SecurityError::RecordOverflow.into()),
-                    false => Ok(true),
+                let expected = match epoch {
+                    0 => Ok(true),
+                    _ => Err(SecurityError::RecordOverflow.into()),
                 };
                 assert_eq!(next, expected, "{name}");
             }

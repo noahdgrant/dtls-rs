@@ -2011,7 +2011,7 @@ broken = 'None'
 [[check.places]]
 file = "src/dtls12/client.rs"
 code = 'Some(session.clone())'
-after = 'let master = Master::resume(&session, &hs, &mut client.engine)?;'
+after = 'let Offer { session, claim, .. } = offer;'
 broken = 'None'
 
 [[check]]
@@ -2237,6 +2237,28 @@ tests = ["refusals::dtls12::tickets::a_client_forgets_all_tickets_of_a_session_t
 file = "src/session.rs"
 code = 'kept.has_failed.clone()'
 broken = 'Arc::new(AtomicBool::new(false))'
+
+[[check]]
+name = "12-ticket-refused"
+what = "A client deletes its ticket if the server takes it and the handshake fails"
+rfc = "RFC 5077, section 3.2"
+tests = ["refusals::dtls12::tickets::a_client_deletes_a_ticket_whose_handshake_has_failed"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.session.take_if(has_ticket)'
+broken = 'self.session.take_if(|_| false)'
+
+[[check]]
+name = "12-ticket-refused/id"
+what = "An ID stays"
+rfc = "RFC 5077, section 3.2"
+tests = ["refusals::dtls12::tickets::a_client_deletes_a_ticket_whose_handshake_has_failed"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'self.session.take_if(has_ticket)'
+broken = 'self.session.take_if(|_| true)'
 
 [[check]]
 name = "12-ticket-answer"
@@ -2982,7 +3004,7 @@ broken = 'true'
 
 [[check]]
 name = "12-most-content"
-what = "A record with more than 2^14 bytes is dropped"
+what = "A record with more than 2^14 bytes is not taken"
 rfc = "RFC 5246, section 6.2.1"
 tests = ["refusals::dtls12::a_record_has_at_most_2_14_bytes_of_content"]
 
@@ -6986,9 +7008,9 @@ broken = 'Some(ContentType::from_u8(record[0]))'
 
 [[check]]
 name = "13-most-content"
-what = "A record with more than 2^14 bytes ends the session"
+what = "A record with more than 2^14 bytes ends the session, also if they are padding"
 rfc = "RFC 8446, section 5.2"
-tests = ["lib::records::tests::a_record_has_at_most_2_14_bytes_of_content"]
+tests = ["lib::records::tests::padding_counts_for_the_size_of_a_record"]
 
 [[check.places]]
 file = "src/records.rs"
@@ -8882,6 +8904,28 @@ file = "src/dtls12/engine.rs"
 after = 'pub fn refuse(&mut self, description: u8) {'
 code = 'self.end_with(FATAL, description)'
 broken = 'self.end_with(WARNING, description)'
+
+[[check]]
+name = "12-alert-of-extension"
+what = "A client tells an alert of an extension before it has a ServerHello"
+rfc = "RFC 6066, section 9"
+tests = ["refusals::dtls12::own_alert::an_alert_of_an_extension_waits_for_the_server_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'description == 0 || is_too_early'
+broken = 'description == 0'
+
+[[check]]
+name = "12-alert-of-extension/always"
+what = "A client never tells one"
+rfc = "RFC 6066, section 9"
+tests = ["refusals::dtls12::own_alert::an_alert_of_an_extension_waits_for_the_server_hello"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'OF_EXTENSIONS.contains(&description) && matches!(self.state, State::AwaitHello(_))'
+broken = 'OF_EXTENSIONS.contains(&description)'
 
 [[check]]
 name = "12-own-alert/before-cookie"
@@ -12405,8 +12449,32 @@ code = 'len_of(content) > most'
 broken = 'len_of(content) > MAX_CONTENT'
 
 [[check]]
+name = "12-fragment-length/alert"
+what = "A protected record with more content ends the session"
+rfc = "RFC 6066, section 4"
+tests = ["refusals::dtls12::fragment_length::data_fits_in_a_record_of_that_size"]
+
+[[check.places]]
+file = "src/records.rs"
+after = 'if content.len() > self.most_content()'
+code = 'number.epoch != 0'
+broken = 'self.is_13 && number.epoch != 0'
+
+[[check]]
+name = "12-fragment-length/alert-plaintext"
+what = "One that is not protected ends nothing"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["lib::records::tests::a_record_has_at_most_2_14_bytes_of_content"]
+
+[[check.places]]
+file = "src/records.rs"
+after = 'if content.len() > self.most_content()'
+code = 'number.epoch != 0'
+broken = 'true'
+
+[[check]]
 name = "12-fragment-length/received"
-what = "A record with more content is dropped"
+what = "A record with more content is not taken"
 rfc = "RFC 6066, section 4"
 tests = ["refusals::dtls12::fragment_length::data_fits_in_a_record_of_that_size"]
 

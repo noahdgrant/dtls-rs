@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use dtls::SecurityError::FatalAlert;
+use dtls::SecurityError::{FatalAlert, RecordOverflow};
 use dtls::UnexpectedMessageError::HandshakeOutOfOrder;
 use dtls::certificate::generate_self_signed_certificate;
 use dtls::crypto::{CryptoProvider, Dtls12CipherSuite, NamedGroup, SecureRandom};
@@ -32,6 +32,7 @@ mod repeated;
 mod resumption;
 mod server_name;
 mod sessions;
+mod shared_key;
 mod shared_secret;
 mod signatures;
 mod sizes;
@@ -1341,7 +1342,7 @@ fn a_changed_record_is_dropped_and_changes_nothing() {
     }
 }
 
-/// RFC 5246, section 6.2.1.
+/// RFC 5246, section 6.2.1. One that is too long gets a record_overflow alert.
 #[test]
 fn a_record_has_at_most_2_14_bytes_of_content() {
     let most = vec![b'x'; 1 << 14];
@@ -1349,9 +1350,7 @@ fn a_record_has_at_most_2_14_bytes_of_content() {
     for start in SIDES {
         for suite in suites() {
             let mut session = start(honest_with(suite));
-            session.give(APPLICATION_DATA, 1, &more);
-            assert!(session.subject.data.is_empty(), "{suite:04x}");
-            assert_eq!(session.subject.error, None);
+            session.give(APPLICATION_DATA, 0, &more);
             session.give(APPLICATION_DATA, 1, &most);
             assert_eq!(session.subject.data, [&most[..]]);
 
@@ -1361,6 +1360,11 @@ fn a_record_has_at_most_2_14_bytes_of_content() {
             let opened = session.opened();
             assert_eq!(opened.last(), Some(&most), "{suite:04x}");
             assert!(!opened.contains(&more));
+
+            session.give(APPLICATION_DATA, 1, &more);
+            assert_eq!(session.subject.data, [&most[..]], "{suite:04x}");
+            assert_eq!(session.subject.error, Some(RecordOverflow.into()));
+            assert_eq!(session.alerts().last(), Some(&(1, vec![2, 22])));
         }
     }
 }
