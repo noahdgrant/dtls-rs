@@ -45,10 +45,10 @@ fn prepare_server_final_flight_resend(max_queue_rx: usize) -> FinalFlightResend 
             .expect("Failed to build config"),
     );
 
-    let mut client = Dtls::new_12(config_client, client_cert, now);
+    let mut client = Dtls::new_12(config_client, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config_server, server_cert, now);
+    let mut server = Dtls::new_12(config_server, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout start");
@@ -170,7 +170,8 @@ fn dtls12_client_hello_retransmits_using_advertised_deadlines() {
 
     let now = Instant::now();
     let certificate = generate_self_signed_certificate().expect("generate client certificate");
-    let mut client = Dtls::new_12(Arc::new(Config::default()), certificate, now);
+    let mut client =
+        Dtls::new_12(Arc::new(Config::default()), certificate, now).expect("a certificate");
     client.set_active(true);
 
     client.handle_timeout(now).expect("start client handshake");
@@ -218,6 +219,7 @@ fn dtls12_a_part_of_a_flight_does_not_change_the_timer() {
             certificate.expect("certificate"),
             now,
         )
+        .expect("a certificate")
     });
     ends[0].set_active(true);
     let mut timeouts = [None; 2];
@@ -262,11 +264,11 @@ fn dtls12_resends_each_flight_epoch_and_sequence_increase() {
     let config_server = Arc::new(Config::default());
 
     // Client
-    let mut client = Dtls::new_12(config_client, client_cert.clone(), now);
+    let mut client = Dtls::new_12(config_client, client_cert.clone(), now).expect("a certificate");
     client.set_active(true);
 
     // Server
-    let mut server = Dtls::new_12(config_server, server_cert.clone(), now);
+    let mut server = Dtls::new_12(config_server, server_cert.clone(), now).expect("a certificate");
     server.set_active(false);
 
     // FLIGHT 1 (ClientHello): block initial, deliver resend
@@ -421,10 +423,12 @@ fn dtls12_resend_replaces_pending_handshake_flight_tail() {
     );
 
     let expected_initial_headers = {
-        let mut client = Dtls::new_12(Arc::clone(&config_client), client_cert.clone(), now0);
+        let mut client = Dtls::new_12(Arc::clone(&config_client), client_cert.clone(), now0)
+            .expect("a certificate");
         client.set_active(true);
 
-        let mut server = Dtls::new_12(Arc::clone(&config_server), server_cert.clone(), now0);
+        let mut server = Dtls::new_12(Arc::clone(&config_server), server_cert.clone(), now0)
+            .expect("a certificate");
         server.set_active(false);
 
         client.handle_timeout(now0).expect("client timeout start");
@@ -457,10 +461,10 @@ fn dtls12_resend_replaces_pending_handshake_flight_tail() {
         "control flight 4 should contain records"
     );
 
-    let mut client = Dtls::new_12(config_client, client_cert, now);
+    let mut client = Dtls::new_12(config_client, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config_server, server_cert, now);
+    let mut server = Dtls::new_12(config_server, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout start");
@@ -793,10 +797,10 @@ fn dtls12_handshake_completes_after_packet_loss() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -867,10 +871,10 @@ fn dtls12_handshake_completes_with_early_packet_loss() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -953,10 +957,10 @@ fn dtls12_survives_random_packet_loss_pattern() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -1046,7 +1050,7 @@ fn dtls12_retransmit_exponential_backoff() {
     );
 
     let mut now = Instant::now();
-    let mut client = Dtls::new_12(config, client_cert, now);
+    let mut client = Dtls::new_12(config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
     // No server -- we never deliver packets.
@@ -1138,7 +1142,7 @@ fn dtls12_handshake_timeout_aborts() {
     );
 
     let mut now = Instant::now();
-    let mut client = Dtls::new_12(config, client_cert, now);
+    let mut client = Dtls::new_12(config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
     // Start the handshake
@@ -1318,9 +1322,9 @@ fn dtls12_forged_epoch1_appdata_before_encryption_does_not_confirm_peer() {
     let config_client = Arc::new(Config::builder().mtu(115).build().expect("config"));
     let config_server = Arc::new(Config::builder().mtu(115).build().expect("config"));
 
-    let mut client = Dtls::new_12(config_client, client_cert, now);
+    let mut client = Dtls::new_12(config_client, client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config_server, server_cert, now);
+    let mut server = Dtls::new_12(config_server, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Flight 1: ClientHello.
@@ -1408,9 +1412,9 @@ fn dtls12_duplicate_epoch1_before_ccs_is_dropped() {
     let config_client = Arc::new(Config::builder().mtu(115).build().expect("config"));
     let config_server = Arc::new(Config::builder().mtu(115).build().expect("config"));
 
-    let mut client = Dtls::new_12(config_client, client_cert, now);
+    let mut client = Dtls::new_12(config_client, client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config_server, server_cert, now);
+    let mut server = Dtls::new_12(config_server, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Poll after every packet and retain any response emitted during polling.

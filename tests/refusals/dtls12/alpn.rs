@@ -56,7 +56,11 @@ fn a_client_lists_its_protocols_in_their_order() {
         ] {
             let config = Arc::new(config.build().expect("config"));
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let client = Subject::new(new(config, certificate, now), true, now);
+            let client = Subject::new(
+                new(config, certificate, now).expect("a certificate"),
+                true,
+                now,
+            );
             let mut session = Session::accept(honest(), client);
             assert_eq!(sent(&session), list);
             // The server has said nothing of it.

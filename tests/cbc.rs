@@ -1062,7 +1062,8 @@ mod certificates {
         let certificate = generate_self_signed_certificate().expect("certificate");
         let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
         let config = Arc::new(builder(&[ECDSA_CBC, gcm]).build().expect("config"));
-        let mut client = active(Dtls::new_auto(Arc::clone(&config), certificate, now));
+        let mut client =
+            active(Dtls::new_auto(Arc::clone(&config), certificate, now).expect("a certificate"));
         let (offers, encrypt_then_mac) = offered(&mut client);
         assert!(offers.contains(&gcm.as_u16()), "{offers:x?}");
         assert!(!offers.contains(&ECDSA_CBC.as_u16()), "{offers:x?}");
@@ -1077,12 +1078,13 @@ mod certificates {
         let config =
             |suites: &[Dtls12CipherSuite]| Arc::new(builder(suites).build().expect("config"));
         let clients = [
-            Dtls::new_12(config(&[gcm]), certificate(), now),
-            Dtls::new_auto(config(&[gcm, ECDSA_CBC]), certificate(), now),
+            Dtls::new_12(config(&[gcm]), certificate(), now).expect("a certificate"),
+            Dtls::new_auto(config(&[gcm, ECDSA_CBC]), certificate(), now).expect("a certificate"),
         ];
         for client in clients {
             let mut client = active(client);
-            let mut server = Dtls::new_12(config(&[gcm]), certificate(), now);
+            let mut server =
+                Dtls::new_12(config(&[gcm]), certificate(), now).expect("a certificate");
             server.handle_timeout(now).expect("start");
             for packet in poll(&mut client).packets {
                 server.handle_packet(&packet).expect("ClientHello");
@@ -1115,7 +1117,8 @@ mod certificates {
                 .build()
                 .expect("config");
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let mut server = Dtls::new_auto(Arc::new(config), certificate, Instant::now());
+            let mut server = Dtls::new_auto(Arc::new(config), certificate, Instant::now())
+                .expect("a certificate");
             let mut client = if expected == PSK_CBC {
                 ossl_with_cbc(true)
             } else {

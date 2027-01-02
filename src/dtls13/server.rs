@@ -183,9 +183,13 @@ enum State {
 
 impl Server {
     /// Create a new DTLS 1.3 server.
-    pub fn new(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
-        let engine = Engine::new(config, certificate);
-        Self::new_with_engine(engine, now, false)
+    pub fn new(
+        config: Arc<Config>,
+        certificate: DtlsCertificate,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let engine = Engine::new(config, certificate)?;
+        Ok(Self::new_with_engine(engine, now, false))
     }
 
     /// Create a new DTLS 1.3 server in auto-sense mode.
@@ -195,12 +199,13 @@ impl Server {
     /// instead of a fatal security error, allowing the caller to switch
     /// to a DTLS 1.2 server. If the config asks for a cookie, the server
     /// first answers with a HelloVerifyRequest and keeps nothing.
-    pub fn new_auto(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
-        // The session can become one of DTLS 1.2.
-        crate::own_chain::check_for_12(&certificate.certificate, &config)
-            .unwrap_or_else(|e| panic!("certificate: {e}"));
-        let engine = Engine::new(config, certificate);
-        Self::new_with_engine(engine, now, true)
+    pub fn new_auto(
+        config: Arc<Config>,
+        certificate: DtlsCertificate,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let engine = Engine::new(config, certificate)?;
+        Ok(Self::new_with_engine(engine, now, true))
     }
 
     pub fn new_with_engine(mut engine: Engine, now: Instant, auto_mode: bool) -> Server {
@@ -1588,7 +1593,8 @@ mod tests {
             Some(KeyUpdateRequest::UpdateRequested),
         ] {
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let mut server = Server::new(Arc::new(Config::default()), certificate, Instant::now());
+            let mut server = Server::new(Arc::new(Config::default()), certificate, Instant::now())
+                .expect("a certificate");
             server.engine = Engine::connected();
             server.state = State::AwaitApplicationData;
             let mut peer = Engine::connected();

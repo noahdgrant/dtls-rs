@@ -188,7 +188,8 @@ impl Client {
             timers,
             next_number,
         } = begun;
-        let mut engine = Engine::new(config, certificate);
+        let mut engine =
+            Engine::new(config, certificate).expect("`Dtls::new_auto` has read the key");
         engine.set_client(true);
 
         // Inject the message and the sequence state from the hybrid CH that was
@@ -1709,7 +1710,7 @@ mod tests {
 
     fn client() -> Client {
         let cert = generate_self_signed_certificate().expect("generate cert");
-        let engine = Engine::new(Arc::new(Config::default()), cert);
+        let engine = Engine::new(Arc::new(Config::default()), cert).expect("a certificate");
         Client::new_with_engine(engine, Instant::now())
     }
 
@@ -1792,7 +1793,7 @@ mod tests {
             .build()
             .expect("client config");
         let cert = generate_self_signed_certificate().expect("client certificate");
-        let engine = Engine::new(Arc::new(config), cert);
+        let engine = Engine::new(Arc::new(config), cert).expect("a certificate");
         let mut client = Client::new_with_engine(engine, Instant::now());
         client
             .engine
@@ -1817,7 +1818,7 @@ mod tests {
         for same_record in [false, true] {
             let mut client = client();
             let cert = generate_self_signed_certificate().expect("server certificate");
-            let mut server = Engine::new(Arc::new(Config::default()), cert);
+            let mut server = Engine::new(Arc::new(Config::default()), cert).expect("a certificate");
             let mut secret = Buf::new();
             secret.extend_from_slice(&[0x42; 32]);
             for engine in [&mut client.engine, &mut server] {
@@ -1892,7 +1893,7 @@ mod tests {
         for half_closed in [false, true] {
             let mut client = client();
             let cert = generate_self_signed_certificate().expect("server certificate");
-            let mut server = Engine::new(Arc::new(Config::default()), cert);
+            let mut server = Engine::new(Arc::new(Config::default()), cert).expect("a certificate");
             let mut secret = Buf::new();
             secret.extend_from_slice(&[0x42; 32]);
             for engine in [&mut client.engine, &mut server] {

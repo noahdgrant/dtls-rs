@@ -43,7 +43,11 @@ fn a_client_asks_for_its_size() {
             let config = config().max_fragment_length(size);
             let config = Arc::new(config.build().expect("config"));
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let client = Subject::new(new(config, certificate, now), true, now);
+            let client = Subject::new(
+                new(config, certificate, now).expect("a certificate"),
+                true,
+                now,
+            );
             assert_eq!(client.dtls.max_fragment_length(), None);
             let session = Session::accept(honest(), client);
             let sent = session.extension_of_hello(MAX_FRAGMENT_LENGTH);

@@ -222,11 +222,15 @@ struct Finishing {
 
 impl Server {
     /// Create a new DTLS server
-    pub fn new(config: Arc<Config>, certificate: crate::DtlsCertificate, now: Instant) -> Server {
-        let auth = CertificateAuth::new(certificate, &config, "Server");
+    pub fn new(
+        config: Arc<Config>,
+        certificate: crate::DtlsCertificate,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let auth = CertificateAuth::new(certificate, &config)?;
         let auth = AuthMode::Certificate(Box::new(auth));
         let engine = Engine::new(config, auth);
-        Self::new_with_engine(engine, now)
+        Ok(Self::new_with_engine(engine, now))
     }
 
     /// Create a new DTLS server with credentials that say whom to trust.

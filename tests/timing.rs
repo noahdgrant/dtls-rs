@@ -52,9 +52,9 @@ enum Version {
 impl Version {
     fn endpoint(self, config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Dtls {
         match self {
-            Self::Dtls12 => Dtls::new_12(config, certificate, now),
-            Self::Dtls13 => Dtls::new_13(config, certificate, now),
-            Self::Auto => Dtls::new_auto(config, certificate, now),
+            Self::Dtls12 => Dtls::new_12(config, certificate, now).expect("a certificate"),
+            Self::Dtls13 => Dtls::new_13(config, certificate, now).expect("a certificate"),
+            Self::Auto => Dtls::new_auto(config, certificate, now).expect("a certificate"),
         }
     }
 }

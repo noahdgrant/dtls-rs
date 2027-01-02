@@ -61,10 +61,10 @@ fn peer_cert_reports_buffer_too_small_and_is_retained() {
     let config = dtls13_config();
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut large = vec![0u8; 8192];
@@ -188,7 +188,7 @@ fn dtls13_a_record_that_is_cut_short_takes_nothing_from_those_before_it() {
     );
     let now = Instant::now();
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut packet = dtls13_alert_record(1, 2, 40);
@@ -206,7 +206,7 @@ fn dtls13_many_control_records_are_ignored() {
     let config = dtls13_config();
     let now = Instant::now();
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut packet = Vec::new();
@@ -230,10 +230,10 @@ fn dtls13_discards_too_short_ciphertext_record() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -279,10 +279,10 @@ fn dtls13_discards_cid_bit_records() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -320,10 +320,10 @@ fn dtls13_discards_unauthenticated_ciphertext_without_length_field() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -365,10 +365,10 @@ fn dtls13_recovers_from_corrupted_packet() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -511,7 +511,7 @@ fn dtls13_unknown_warning_level_alert_is_still_fatal() {
     );
     let now = Instant::now();
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // handshake_failure(40) with level=warning(1): TLS 1.3 ignores the level
@@ -579,10 +579,10 @@ fn dtls13_client_close_after_queued_ack_sends_close_notify() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -629,10 +629,10 @@ fn dtls13_server_close_after_queued_ack_sends_close_notify() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -675,10 +675,10 @@ fn dtls13_discards_unknown_epoch_record() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -726,10 +726,10 @@ fn dtls13_discards_truncated_unified_header() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -769,10 +769,10 @@ fn dtls13_discards_plaintext_after_handshake() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -825,10 +825,10 @@ fn dtls13_post_encryption_plaintext_close_notify_is_ignored() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -872,10 +872,10 @@ fn dtls13_post_encryption_plaintext_fatal_alert_is_ignored() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -920,10 +920,10 @@ fn dtls13_post_encryption_plaintext_ack_does_not_stop_retransmit() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout");
@@ -968,10 +968,10 @@ fn dtls13_duplicate_client_hello_still_triggers_retransmit_after_peer_encryption
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout");
@@ -1085,10 +1085,10 @@ fn dtls13_alert_bad_certificate() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -1181,7 +1181,7 @@ fn dtls13_only_functional_signature_schemes_advertised() {
     let config = dtls13_config_with_mtu(1150);
 
     let now = Instant::now();
-    let mut client = Dtls::new_13(config, client_cert, now);
+    let mut client = Dtls::new_13(config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
     // Trigger the first ClientHello
@@ -1237,10 +1237,10 @@ fn dtls13_bad_record_does_not_kill_datagram() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -1308,10 +1308,10 @@ fn dtls13_old_epoch_record_accepted_after_key_update() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -1399,10 +1399,10 @@ fn dtls13_mixed_datagram_during_handshake_bogus_first() {
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Client sends ClientHello.
@@ -1458,10 +1458,10 @@ fn dtls13_mixed_datagram_plaintext_first_then_valid() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -1536,10 +1536,10 @@ fn dtls13_mixed_datagram_valid_first_then_bogus() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -1660,10 +1660,10 @@ fn dtls13_close_during_handshake_emits_no_packets() {
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Start handshake — client sends ClientHello
@@ -1821,10 +1821,10 @@ fn dtls13_half_closed_local_no_retransmit() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -2061,10 +2061,10 @@ fn dtls13_half_closed_local_no_ack() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     now = complete_dtls13_handshake(&mut client, &mut server, now);
@@ -2158,12 +2158,14 @@ fn handshake_ack_gap_does_not_busy_loop() {
         cfg(1),
         generate_self_signed_certificate().expect("client certificate"),
         t0,
-    );
+    )
+    .expect("a certificate");
     let mut server = Dtls::new_13(
         cfg(2),
         generate_self_signed_certificate().expect("server certificate"),
         t0,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
     server.set_active(false);
     client.handle_timeout(t0).unwrap();

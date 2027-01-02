@@ -101,8 +101,10 @@ fn subject(kind: Kind, is_13: bool, is_client: bool, random: &mut StdRng) -> Sub
     let config = Arc::new(config.build().expect("config"));
     let certificate = OUR_CERTIFICATE.clone();
     let dtls = match kind {
-        Kind::Certificate if is_13 => Dtls::new_13(config, certificate, now),
-        Kind::Certificate => Dtls::new_12(config, certificate, now),
+        Kind::Certificate if is_13 => {
+            Dtls::new_13(config, certificate, now).expect("a certificate")
+        }
+        Kind::Certificate => Dtls::new_12(config, certificate, now).expect("a certificate"),
         Kind::RawPublicKey => {
             let credentials = Credentials::new(Arc::new(Anybody))
                 .with_certificate(certificate)
@@ -110,7 +112,7 @@ fn subject(kind: Kind, is_13: bool, is_client: bool, random: &mut StdRng) -> Sub
             Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
         }
         Kind::Psk => Dtls::new_12_psk(config, now),
-        Kind::Auto => Dtls::new_auto(config, certificate, now),
+        Kind::Auto => Dtls::new_auto(config, certificate, now).expect("a certificate"),
     };
     Subject::new(dtls, is_client, now)
 }

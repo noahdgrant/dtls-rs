@@ -8,7 +8,7 @@ use dtls::{Config, Dtls, DtlsCertificate, SrtpProfile};
 
 use crate::common::{DrainedOutputs, drain_outputs};
 
-pub type Constructor = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+pub type Constructor = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>;
 
 pub const SRTP_PROFILE_CASES: [([SrtpProfile; 3], [SrtpProfile; 2], SrtpProfile); 3] = {
     use SrtpProfile::{AEAD_AES_128_GCM, AEAD_AES_256_GCM, AES128_CM_SHA1_80};
@@ -42,8 +42,10 @@ pub fn handshake_with_srtp(
     let mut now = Instant::now();
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
-    let mut client = client_new(config(client_profiles, cookie), client_cert, now);
-    let mut server = server_new(config(server_profiles, cookie), server_cert, now);
+    let mut client =
+        client_new(config(client_profiles, cookie), client_cert, now).expect("a certificate");
+    let mut server =
+        server_new(config(server_profiles, cookie), server_cert, now).expect("a certificate");
     client.set_active(true);
     server.set_active(false);
     let mut client_state = DrainedOutputs::default();

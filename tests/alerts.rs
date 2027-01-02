@@ -323,7 +323,8 @@ fn unprotected_alerts_end_no_dtls13_handshake() {
     let mut endpoints = [true, false].map(|is_client| {
         let certificate = dtls::certificate::generate_self_signed_certificate();
         let config = Arc::new(Config::default());
-        let mut endpoint = Dtls::new_13(config, certificate.expect("certificate"), now);
+        let mut endpoint =
+            Dtls::new_13(config, certificate.expect("certificate"), now).expect("a certificate");
         endpoint.set_active(is_client);
         endpoint.handle_timeout(now).expect("start");
         endpoint
@@ -338,7 +339,7 @@ fn unprotected_alerts_end_no_dtls13_handshake() {
 }
 
 #[cfg(feature = "rcgen")]
-type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
 /// A client that does not know the version yet, and one side or the other that finds it out.
 #[cfg(feature = "rcgen")]
@@ -356,7 +357,8 @@ fn unprotected_alerts_end_no_handshake_of_either_version() {
         let mut endpoints = [0, 1].map(|side| {
             let certificate = dtls::certificate::generate_self_signed_certificate();
             let config = Arc::new(Config::default());
-            let mut endpoint = new[side](config, certificate.expect("certificate"), now);
+            let mut endpoint =
+                new[side](config, certificate.expect("certificate"), now).expect("a certificate");
             endpoint.set_active(side == 0);
             endpoint.handle_timeout(now).expect("start");
             endpoint
@@ -372,7 +374,8 @@ fn a_client_without_an_answer_takes_alerts_as_any_other() {
     let new = |config: ConfigBuilder| {
         let certificate = dtls::certificate::generate_self_signed_certificate();
         let config = Arc::new(config.build().expect("config"));
-        let mut client = Dtls::new_auto(config, certificate.expect("certificate"), now);
+        let mut client =
+            Dtls::new_auto(config, certificate.expect("certificate"), now).expect("a certificate");
         client.set_active(true);
         client.handle_timeout(now).expect("start");
         assert_eq!(drain(&mut client).0.len(), 1);
@@ -405,7 +408,7 @@ fn dtls13_reports_them_too() {
     let new = || {
         let certificate = dtls::certificate::generate_self_signed_certificate();
         let certificate = certificate.expect("certificate");
-        Dtls::new_13(Arc::new(Config::default()), certificate, now)
+        Dtls::new_13(Arc::new(Config::default()), certificate, now).expect("a certificate")
     };
     for receiver in [0, 1] {
         let mut endpoints = [new(), new()];

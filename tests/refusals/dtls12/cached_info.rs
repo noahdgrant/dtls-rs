@@ -199,7 +199,11 @@ fn another_client_does_not_send_it() {
     let config = || knowing(&[x509(&peer.identity.certificate)]);
     let certificate = generate_self_signed_certificate().expect("certificate");
     let built = Arc::new(config().build().expect("config"));
-    let client = Subject::new(Dtls::new_auto(built, certificate, now), true, now);
+    let client = Subject::new(
+        Dtls::new_auto(built, certificate, now).expect("a certificate"),
+        true,
+        now,
+    );
     let mut session = Session::accept(short_server(ECDHE_ECDSA_AES128_GCM_SHA256), client);
     assert_eq!(session.extension_of_hello(CACHED_INFO), None);
     assert_connected(&mut session);
@@ -401,7 +405,7 @@ fn a_client_refuses_an_answer_where_there_is_no_certificate() {
         let known = knowing(&[x509(&first.identity.certificate)]).keep_session(true);
         let known = Arc::new(known.build().expect("config"));
         let certificate = generate_self_signed_certificate().expect("certificate");
-        let new = || Dtls::new_12(known.clone(), certificate.clone(), now);
+        let new = || Dtls::new_12(known.clone(), certificate.clone(), now).expect("a certificate");
         let mut first = Session::accept(first, Subject::new(new(), true, now));
         assert_connected(&mut first);
         let mut again = new();
@@ -571,7 +575,7 @@ fn a_server_does_not_answer_where_there_is_no_certificate() {
             let data = cached_info(&[(CERT, &hash)]);
             peer.more_extensions.push((CACHED_INFO, data));
         }
-        let server = Dtls::new_12(config.clone(), certificate.clone(), now);
+        let server = Dtls::new_12(config.clone(), certificate.clone(), now).expect("a certificate");
         let mut session = Session::connect(peer, Subject::new(server, false, now));
         assert_connected(&mut session);
         session

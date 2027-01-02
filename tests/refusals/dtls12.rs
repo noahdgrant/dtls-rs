@@ -82,7 +82,11 @@ fn with_certificate(config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(Dtls::new_12(config, certificate, now), is_client, now)
+    Subject::new(
+        Dtls::new_12(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 fn with_identity(config: ConfigBuilder, identity: Identity, is_client: bool) -> Subject {
@@ -92,7 +96,11 @@ fn with_identity(config: ConfigBuilder, identity: Identity, is_client: bool) -> 
         certificate: identity.certificate,
         private_key: identity.private_key,
     };
-    Subject::new(Dtls::new_12(config, certificate, now), is_client, now)
+    Subject::new(
+        Dtls::new_12(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 fn with_psk(config: ConfigBuilder, is_client: bool) -> Subject {
@@ -548,7 +556,11 @@ fn each_hello_has_an_empty_extended_master_secret() {
     let now = Instant::now();
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(config().build().expect("config"));
-    let of_both_versions = Subject::new(Dtls::new_auto(config, certificate, now), true, now);
+    let of_both_versions = Subject::new(
+        Dtls::new_auto(config, certificate, now).expect("a certificate"),
+        true,
+        now,
+    );
     for session in [
         Session::accept(honest(), of_both_versions),
         client(honest()),
@@ -840,7 +852,11 @@ fn neither_side_takes_an_extension_twice() {
             let now = Instant::now();
             let certificate = generate_self_signed_certificate().expect("certificate");
             let config = Arc::new(config().build().expect("config"));
-            let subject = Subject::new(new(config, certificate, now), false, now);
+            let subject = Subject::new(
+                new(config, certificate, now).expect("a certificate"),
+                false,
+                now,
+            );
             let mut peer = honest();
             peer.more_extensions = vec![versions.clone(); count];
             let session = Session::connect(peer, subject);

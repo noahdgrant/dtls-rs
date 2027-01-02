@@ -89,7 +89,7 @@ pub fn check_for_12(certificate: &[u8], config: &Config) -> Result<(), Certifica
 /// Each certificate after the first is of who has issued the one before it, and all are of version 3 (RFC 5246, section
 /// 7.4.2). One that cannot be read says nothing of it.
 ///
-/// This does not check the signatures.
+/// This only goes by the names, and not by the signatures.
 fn check_order(certificate: &[u8], config: &Config) -> Result<(), CertificateError> {
     let above = config.intermediates().iter().map(Vec::as_slice);
     let mut issuer = None;
@@ -99,13 +99,103 @@ fn check_order(certificate: &[u8], config: &Config) -> Result<(), CertificateErr
             return Err(CertificateError::OwnCertificateNotVersion3(position));
         }
         if let (Some(issuer), Some(shown)) = (issuer, &shown)
-            && issuer != shown.subject
+            && !can_be_same(issuer, shown.subject)
         {
             return Err(CertificateError::OwnChainNotInOrder(position));
         }
         issuer = shown.map(|shown| shown.issuer);
     }
     Ok(())
+}
+
+/// Whether two names can be the same one, which may be written in different ways (RFC 5280, section 7.1). In ASCII
+/// neither the case, nor spaces beside others, nor the type of the string makes a difference. For other characters
+/// that needs tables that are not here, so a value with any can be the same as each other one.
+fn can_be_same(one: &[u8], other: &[u8]) -> bool {
+    let (mut one, mut other) = (Der(one), Der(other));
+    while !one.0.is_empty() && !other.0.is_empty() {
+        let (Some(part), Some(other_part)) = (one.take_if(SET), other.take_if(SET)) else {
+            return true;
+        };
+        let (Some(part), Some(other_part)) = (attributes(part), attributes(other_part)) else {
+            return true;
+        };
+        let is_in_other = |one: &Attribute<'_>| other_part.iter().any(|other| one.can_be(other));
+        if part.len() != other_part.len() || !part.iter().all(is_in_other) {
+            return false;
+        }
+    }
+    one.0.is_empty() && other.0.is_empty()
+}
+
+/// A part of a name, such as the country.
+struct Attribute<'a> {
+    kind: &'a [u8],
+    tag: u8,
+    value: &'a [u8],
+}
+
+/// `None` if they cannot be read.
+fn attributes(part: &[u8]) -> Option<Vec<Attribute<'_>>> {
+    let mut part = Der(part);
+    let mut all = Vec::new();
+    while !part.0.is_empty() {
+        let mut attribute = Der(part.take_if(SEQUENCE)?);
+        let kind = attribute.take_if(OBJECT_IDENTIFIER)?;
+        let tag = *attribute.0.first()?;
+        let value = attribute.take_if(tag)?;
+        all.push(Attribute { kind, tag, value });
+    }
+    Some(all)
+}
+
+impl Attribute<'_> {
+    fn can_be(&self, other: &Self) -> bool {
+        if self.kind != other.kind {
+            return false;
+        }
+        match (self.width(), other.width()) {
+            (Some(_), Some(_)) => match (self.text(), other.text()) {
+                (Some(one), Some(other)) => one == other,
+                _ => true,
+            },
+            _ => (self.tag, self.value) == (other.tag, other.value),
+        }
+    }
+
+    /// How many bytes a character has, if the value is a string (X.680, section 8.4).
+    fn width(&self) -> Option<usize> {
+        match self.tag {
+            // UTF8String, NumericString, PrintableString, TeletexString, IA5String and VisibleString
+            12 | 18 | 19 | 20 | 22 | 26 => Some(1),
+            // UniversalString and BMPString
+            28 => Some(4),
+            30 => Some(2),
+            _ => None,
+        }
+    }
+
+    /// The string in small letters, with one space for several and none around it (RFC 4518, section 2). `None` if it
+    /// has other characters than those of ASCII.
+    fn text(&self) -> Option<Vec<u8>> {
+        let mut text = Vec::with_capacity(self.value.len());
+        for character in self.value.chunks(self.width()?) {
+            let (last, before) = character.split_last()?;
+            if !last.is_ascii() || before.iter().any(|byte| *byte != 0) {
+                return None;
+            }
+            match last {
+                b'\t'..=b'\r' | b' ' if matches!(text.last(), None | Some(b' ')) => {}
+                b'\t'..=b'\r' | b' ' => text.push(b' '),
+                last if last.is_ascii_control() => {}
+                last => text.push(last.to_ascii_lowercase()),
+            }
+        }
+        if text.last() == Some(&b' ') {
+            text.pop();
+        }
+        Some(text)
+    }
 }
 
 /// Our certificate has to allow its key to sign (RFC 5246, sections 7.4.2 and 7.4.6, and RFC 8446, section
@@ -319,6 +409,7 @@ fn is_deprecated(hash: u8) -> bool {
 }
 
 const SEQUENCE: u8 = 0x30;
+const SET: u8 = 0x31;
 const BOOLEAN: u8 = 0x01;
 const INTEGER: u8 = 0x02;
 const BIT_STRING: u8 = 0x03;

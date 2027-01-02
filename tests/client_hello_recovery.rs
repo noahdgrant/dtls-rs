@@ -43,9 +43,11 @@ fn assert_client_hello_recovery(use_cookie: bool) {
             for fragmented in [false, true] {
                 let now = Instant::now();
                 let mut client =
-                    constructors[client_version](config.clone(), certificate.clone(), now);
+                    constructors[client_version](config.clone(), certificate.clone(), now)
+                        .expect("a certificate");
                 let mut server =
-                    constructors[server_version](config.clone(), certificate.clone(), now);
+                    constructors[server_version](config.clone(), certificate.clone(), now)
+                        .expect("a certificate");
                 client.set_active(true);
                 client.handle_timeout(now).expect("client clock");
                 let mut hello = drain_outputs(&mut client).packets;

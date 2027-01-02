@@ -8,7 +8,7 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 
 | Text | Rules | Yes | Partly | No | Does not apply | Yes or partly, and no test |
 |---|---|---|---|---|---|---|
-| [RFC 5246](conformance/rfc5246.md) | 125 | 85 | 20 | 3 | 17 | 3 |
+| [RFC 5246](conformance/rfc5246.md) | 125 | 84 | 21 | 3 | 17 | 3 |
 | [RFC 5746](conformance/rfc5746.md) | 27 | 14 | 1 | 0 | 12 | 0 |
 | [RFC 5764](conformance/rfc5764.md) | 36 | 16 | 0 | 0 | 20 | 2 |
 | [RFC 6347](conformance/rfc6347.md) | 68 | 47 | 13 | 3 | 5 | 1 |
@@ -17,7 +17,7 @@ Each text gets a page with a row for each of its rules, in the order of its sect
 | [RFC 8422](conformance/rfc8422.md) | 50 | 39 | 4 | 0 | 7 | 0 |
 | [RFC 9325](conformance/rfc9325.md) | 39 | 20 | 8 | 3 | 8 | 4 |
 | [Updates](conformance/updates.md) | 23 | 17 | 1 | 0 | 5 | 5 |
-| All | 432 | 271 | 59 | 12 | 90 | 19 |
+| All | 432 | 270 | 60 | 12 | 90 | 19 |
 
 `scripts/check.sh` counts the rows, and fails with the right table when this one differs.
 

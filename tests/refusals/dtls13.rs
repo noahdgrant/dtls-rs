@@ -24,7 +24,7 @@ use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
 mod alerts;
 mod certificate_events;
@@ -40,7 +40,11 @@ fn subject(config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(Dtls::new_13(config, certificate, now), is_client, now)
+    Subject::new(
+        Dtls::new_13(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 /// The peer with a client of dtls-rs.
@@ -541,7 +545,7 @@ fn neither_side_lists_or_takes_a_scheme_whose_hash_the_provider_does_not_have() 
     let now = Instant::now();
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(without_sha384().build().expect("config"));
-    let of_either_version = Dtls::new_auto(config, certificate, now);
+    let of_either_version = Dtls::new_auto(config, certificate, now).expect("a certificate");
     for mut client in [
         subject(without_sha384(), true),
         Subject::new(of_either_version, true, now),
@@ -650,7 +654,11 @@ fn asks_for_cookie_with(config: ConfigBuilder, new: New) -> Subject {
     let now = Instant::now();
     let config = config.use_server_cookie(true).build().expect("config");
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(new(Arc::new(config), certificate, now), false, now)
+    Subject::new(
+        new(Arc::new(config), certificate, now).expect("a certificate"),
+        false,
+        now,
+    )
 }
 
 /// RFC 9147, section 5.1: it is told with `illegal_parameter`. Nothing was kept of the client then, so the

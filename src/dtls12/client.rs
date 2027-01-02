@@ -179,7 +179,8 @@ impl Client {
             timers,
             next_number,
         } = begun;
-        let auth = CertificateAuth::new(certificate, &config, "Client");
+        let auth =
+            CertificateAuth::new(certificate, &config).expect("`Dtls::new_auto` has read the key");
         let auth = AuthMode::Certificate(Box::new(auth));
         let mut client = Self::new_with_engine(Engine::new(config, auth), now);
         let hello = &hybrid.handshake_fragment;
@@ -1848,7 +1849,7 @@ mod tests {
         );
         let cert =
             crate::certificate::generate_self_signed_certificate().expect("client certificate");
-        let auth = CertificateAuth::new(cert, &config, "Client");
+        let auth = CertificateAuth::new(cert, &config).expect("a certificate");
         let engine = Engine::new(config, AuthMode::Certificate(Box::new(auth)));
         let mut client = Client::new_with_engine(engine, Instant::now());
         client.handle_timeout(Instant::now()).expect("start client");
@@ -1878,7 +1879,7 @@ mod tests {
         let cert =
             crate::certificate::generate_self_signed_certificate().expect("client certificate");
         let config = Arc::new(Config::default());
-        let auth = CertificateAuth::new(cert, &config, "Client");
+        let auth = CertificateAuth::new(cert, &config).expect("a certificate");
         let engine = Engine::new(config, AuthMode::Certificate(Box::new(auth)));
         let mut client = Client::new_with_engine(engine, Instant::now());
         client.handle_timeout(Instant::now()).expect("start client");
@@ -1977,11 +1978,11 @@ mod tests {
         let config = Arc::new(Config::default());
         let certificate =
             || crate::certificate::generate_self_signed_certificate().expect("certificate");
-        let mut auth = CertificateAuth::new(certificate(), &config, "Client");
+        let mut auth = CertificateAuth::new(certificate(), &config).expect("a certificate");
         auth.client_states = states;
         let auth = AuthMode::Certificate(Box::new(auth));
         let mut client = Client::new_with_engine(Engine::new(Arc::clone(&config), auth), now);
-        let mut server = Server::new(config, certificate(), now);
+        let mut server = Server::new(config, certificate(), now).expect("a certificate");
         client.handle_timeout(now).expect("start client");
         server.handle_timeout(now).expect("start server");
 

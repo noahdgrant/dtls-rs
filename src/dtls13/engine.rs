@@ -262,7 +262,7 @@ enum PollOutput<'a> {
 }
 
 impl Engine {
-    pub fn new(config: Arc<Config>, certificate: DtlsCertificate) -> Self {
+    pub fn new(config: Arc<Config>, certificate: DtlsCertificate) -> Result<Self, Error> {
         let mut rng = SeededRng::new(config.rng_seed(), config.crypto_provider().secure_random);
 
         let timers = HandshakeTimers::new(&config, &mut rng);
@@ -271,15 +271,14 @@ impl Engine {
             .crypto_provider()
             .key_provider
             .load_private_key(&certificate.private_key)
-            .expect("Failed to load private key");
-        crate::own_chain::check_key_usage(&certificate.certificate)
-            .unwrap_or_else(|e| panic!("certificate: {e}"));
+            .map_err(Error::CryptoError)?;
+        crate::own_chain::check_key_usage(&certificate.certificate)?;
 
         let buffers_free = BufferPool::new(config.max_queue_rx_bytes());
         let handshakes = Reassembly::new(config.max_queue_rx_bytes());
         let queue_tx = QueueTx::new();
 
-        Self {
+        Ok(Self {
             config,
             certificate,
             rng,
@@ -322,7 +321,7 @@ impl Engine {
             has_closed: false,
             has_ended: false,
             alerts: AlertQueue::default(),
-        }
+        })
     }
 
     pub fn into_fallback(self) -> (Arc<Config>, DtlsCertificate, Timeout) {
@@ -2362,7 +2361,7 @@ mod tests {
     fn test_engine() -> Engine {
         let cert = generate_self_signed_certificate().expect("gen cert");
         let config = Arc::new(Config::builder().build().expect("build config"));
-        Engine::new(config, cert)
+        Engine::new(config, cert).expect("a certificate")
     }
 
     /// The messages may come before what waits for its keys, or after it.
@@ -2371,7 +2370,8 @@ mod tests {
         const LIMIT: usize = 4000;
         let cert = generate_self_signed_certificate().expect("gen cert");
         let config = Config::builder().max_queue_rx_bytes(LIMIT).build();
-        let mut engine = Engine::new(Arc::new(config.expect("valid config")), cert);
+        let mut engine =
+            Engine::new(Arc::new(config.expect("valid config")), cert).expect("a certificate");
         let ciphertext = [
             &[
                 0x2e,
@@ -2431,7 +2431,7 @@ mod tests {
                 .build()
                 .expect("valid config"),
         );
-        let mut engine = Engine::new(config, certificate);
+        let mut engine = Engine::new(config, certificate).expect("a certificate");
         engine.flight_begin(1);
         send_message(&mut engine, 0, 0);
         let mut buffer = [0; 64];

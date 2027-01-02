@@ -115,7 +115,7 @@ fn dtls12_records_before_one_that_is_cut_short_count() {
     );
     let now = Instant::now();
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut packet = dtls12_alert_record(1, 2, 40);
@@ -133,7 +133,7 @@ fn dtls12_a_datagram_may_have_many_control_records() {
     let config = dtls12_config();
     let now = Instant::now();
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut packet = Vec::new();
@@ -162,10 +162,10 @@ fn dtls12_recovers_from_corrupted_packet() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // FLIGHT 1: Client sends ClientHello
@@ -320,10 +320,11 @@ fn dtls12_short_encrypted_records_do_not_panic() {
 
         let mut now = Instant::now();
 
-        let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+        let mut client =
+            Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
         client.set_active(true);
 
-        let mut server = Dtls::new_12(config, server_cert, now);
+        let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
         server.set_active(false);
 
         now = complete_dtls12_handshake(&mut client, &mut server, now);
@@ -369,10 +370,10 @@ fn dtls12_discards_truncated_record() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Inject a truncated packet before the handshake begins
@@ -717,9 +718,9 @@ fn check_buffered_finished(failures: usize) {
     let config = dtls12_config();
     let now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     server.handle_timeout(now).expect("initialize server");
@@ -830,10 +831,10 @@ fn dtls12_close_during_handshake_sends_close_notify() {
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Start handshake — client sends ClientHello
@@ -1064,10 +1065,10 @@ fn dtls12_fatal_alert_during_handshake() {
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut _server = Dtls::new_12(config, server_cert, now);
+    let mut _server = Dtls::new_12(config, server_cert, now).expect("a certificate");
 
     // Start the handshake so the client is expecting a response
     client.handle_timeout(now).expect("client timeout");

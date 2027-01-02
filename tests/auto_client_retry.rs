@@ -37,8 +37,8 @@ fn dtls12_only_auto_offer_uses_classical_supported_groups() {
             .expect("supported_groups")
             .1
     };
-    let auto = Dtls::new_auto(Arc::clone(&config), cert.clone(), now);
-    let dtls12 = Dtls::new_12(config, cert, now);
+    let auto = Dtls::new_auto(Arc::clone(&config), cert.clone(), now).expect("a certificate");
+    let dtls12 = Dtls::new_12(config, cert, now).expect("a certificate");
     assert_eq!(advertised_groups(auto), advertised_groups(dtls12));
 }
 
@@ -112,7 +112,7 @@ fn challenge(dtls13: bool, group: Option<u16>) -> Vec<u8> {
 }
 
 fn check_retry(
-    new: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+    new: fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>,
     dtls13: bool,
     group: Option<u16>,
 ) {
@@ -123,7 +123,7 @@ fn check_retry(
 }
 
 fn check_offer(
-    new: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+    new: fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>,
     dtls13: bool,
     group: Option<u16>,
     config: Config,
@@ -132,7 +132,7 @@ fn check_offer(
     let expect_srtp = !config.srtp_profiles().is_empty();
     let config = Arc::new(config);
     let cert = certificate::generate_self_signed_certificate().expect("certificate");
-    let mut client = new(config, cert, now);
+    let mut client = new(config, cert, now).expect("a certificate");
     client.set_active(true);
     client.handle_timeout(now).expect("timeout");
     let mut first = next_hello(&mut client);

@@ -12155,8 +12155,9 @@ rfc = "RFC 5246, section 7.4.2"
 tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
 
 [[check.places]]
-file = "src/dtls12/auth.rs"
-code = 'own_chain::check_for_12(&certificate.certificate, config)'
+file = "src/lib.rs"
+after = 'pub fn new_12('
+code = 'own_chain::check_for_12(&certificate.certificate, &config)'
 broken = 'Ok::<(), CertificateError>(())'
 
 [[check]]
@@ -12177,9 +12178,21 @@ rfc = "RFC 5246, section 7.4.2"
 tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-code = 'crate::own_chain::check_for_12(&certificate.certificate, &config)'
-broken = 'Ok::<(), crate::CertificateError>(())'
+file = "src/lib.rs"
+after = 'pub fn new_auto('
+code = 'own_chain::check_for_12(&certificate.certificate, &config)'
+broken = 'Ok::<(), CertificateError>(())'
+
+[[check]]
+name = "12-own-chain/only-for-12"
+what = "An endpoint without a cipher suite of DTLS 1.2 for its certificate takes what DTLS 1.3 does"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
+
+[[check.places]]
+file = "src/lib.rs"
+code = 'config.dtls12_cipher_suites().any(|cs| !cs.suite().is_psk())'
+broken = 'true'
 
 [[check]]
 name = "12-own-chain/order"
@@ -12189,8 +12202,30 @@ tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
 
 [[check.places]]
 file = "src/own_chain.rs"
-code = 'issuer != shown.subject'
+code = '!can_be_same(issuer, shown.subject)'
 broken = 'false'
+
+[[check]]
+name = "12-own-chain/names"
+what = "A name that is only written in another way is the same one"
+rfc = "RFC 5280, section 7.1"
+tests = ["refusals::own_chain::a_name_that_is_written_in_another_way_is_the_same_name"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = '!can_be_same(issuer, shown.subject)'
+broken = 'issuer != shown.subject'
+
+[[check]]
+name = "12-own-chain/text"
+what = "A name of other letters is another one"
+rfc = "RFC 5280, section 7.1"
+tests = ["refusals::own_chain::a_name_that_is_written_in_another_way_is_the_same_name"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = 'one == other'
+broken = 'true'
 
 [[check]]
 name = "12-own-chain/version"

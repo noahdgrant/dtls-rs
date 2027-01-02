@@ -173,7 +173,7 @@ fn a_peer_is_told_that_its_legacy_version_is_wrong() {
         let now = Instant::now();
         let config = Arc::new(config().build().expect("config"));
         let certificate = generate_self_signed_certificate().expect("certificate");
-        let server = Dtls::new_auto(config, certificate, now);
+        let server = Dtls::new_auto(config, certificate, now).expect("a certificate");
         Session::connect(peer, Subject::new(server, false, now))
     };
     for version in WRONG_LEGACY_VERSIONS {
@@ -1062,7 +1062,11 @@ fn a_session_that_gives_up_waiting_is_closed_and_rests() {
         let config = Arc::new(config().build().expect("config"));
         let certificate = generate_self_signed_certificate().expect("certificate");
         let now = Instant::now();
-        Subject::new(Dtls::new_auto(config, certificate, now), true, now)
+        Subject::new(
+            Dtls::new_auto(config, certificate, now).expect("a certificate"),
+            true,
+            now,
+        )
     };
     for (mut subject, why) in [
         (subject(config(), true), "a hello without an answer"),
@@ -1125,7 +1129,8 @@ fn a_server_with_a_full_queue_is_connected_by_the_last_flight() {
     let now = Instant::now();
     let server = |mtu| {
         let config = config().mtu(mtu).max_queue_tx(1).build().expect("config");
-        let server = Dtls::new_13(Arc::new(config), certificate.clone(), now);
+        let server =
+            Dtls::new_13(Arc::new(config), certificate.clone(), now).expect("a certificate");
         Subject::new(server, false, now)
     };
     let answer = |server: &mut Subject| {

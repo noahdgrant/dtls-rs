@@ -21,8 +21,8 @@ fn accepted_data_is_delivered_once_in_both_directions() {
             _ => Dtls::new_auto,
         };
         let mut peers = [
-            new(default_config(), certificate.clone(), now),
-            new(default_config(), certificate, now),
+            new(default_config(), certificate.clone(), now).expect("a certificate"),
+            new(default_config(), certificate, now).expect("a certificate"),
         ];
         peers[0].set_active(true);
         let messages: [&[u8]; 2] = [b"client payload", b"server payload"];
@@ -90,7 +90,8 @@ fn closing_pending_auto_aborts_without_an_alert() {
         for started in [false, true] {
             let now = Instant::now();
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let mut endpoint = Dtls::new_auto(default_config(), certificate, now);
+            let mut endpoint =
+                Dtls::new_auto(default_config(), certificate, now).expect("a certificate");
             endpoint.set_active(active);
             if started {
                 endpoint.handle_timeout(now).expect("start handshake");
@@ -128,13 +129,14 @@ fn closed_auto_server_ignores_valid_late_client_hellos() {
     for new_client in [Dtls::new_12, Dtls::new_13, Dtls::new_auto] {
         let now = Instant::now();
         let certificate = generate_self_signed_certificate().expect("certificate");
-        let mut client = new_client(default_config(), certificate.clone(), now);
+        let mut client =
+            new_client(default_config(), certificate.clone(), now).expect("a certificate");
         client.set_active(true);
         client.handle_timeout(now).expect("start client");
         let hello = drain_outputs(&mut client).packets;
         assert!(!hello.is_empty());
 
-        let mut server = Dtls::new_auto(default_config(), certificate, now);
+        let mut server = Dtls::new_auto(default_config(), certificate, now).expect("a certificate");
         server.close().expect("close unresolved server");
         drain_outputs(&mut server);
         for packet in &hello {

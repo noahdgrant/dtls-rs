@@ -25,7 +25,7 @@ pub struct DtlsRs {
     lacks_credential: bool,
 }
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>;
 
 struct Psk;
 
@@ -137,15 +137,21 @@ impl DtlsRs {
             Auth::Certificate => {
                 let config = build(config.dtls12_cipher_suites(&ecdsa));
                 if let Some(new) = new {
-                    return Self::around(new(config, certificate, START), setup, true);
+                    return Self::around(
+                        new(config, certificate, START).expect("a certificate"),
+                        setup,
+                        true,
+                    );
                 }
                 let credentials = credentials.with_certificate(certificate);
                 Dtls::new_12_with_credentials(config, credentials, START).expect("credentials")
             }
-            Auth::Certificate13 => new.unwrap_or(Dtls::new_13)(build(config), certificate, START),
+            Auth::Certificate13 => new.unwrap_or(Dtls::new_13)(build(config), certificate, START)
+                .expect("a certificate"),
             Auth::Certificate13SmallHello | Auth::Certificate13Retry => {
                 let config = config.kx_groups(&[NamedGroup::X25519, NamedGroup::Secp256r1]);
                 new.unwrap_or(Dtls::new_13)(build(config), certificate, START)
+                    .expect("a certificate")
             }
         };
         Self::around(dtls, setup, setup.auth.is_13())

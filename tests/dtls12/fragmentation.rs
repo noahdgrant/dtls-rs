@@ -62,7 +62,8 @@ fn run_client_server_with_mtu(mtu: usize) -> (usize, usize) {
             private_key: client_pkey_der,
         },
         now,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
 
     // Server events queue
@@ -240,10 +241,10 @@ fn dtls12_fragmentation_dtls_rs_to_dtls_rs() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -319,10 +320,10 @@ fn dtls12_fragmented_handshake_with_packet_loss() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // FLIGHT 1: Client sends ClientHello (possibly fragmented).
@@ -400,10 +401,10 @@ fn dtls12_out_of_order_fragments() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;

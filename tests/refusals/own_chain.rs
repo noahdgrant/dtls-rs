@@ -1,14 +1,13 @@
 //! Which chain of ours a peer gets, by the signatures that it lists (RFC 5246, sections 7.4.2 and 7.4.6, and
 //! RFC 8446, sections 4.2.3 and 4.4.2).
 
-use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dtls::crypto::NamedGroup;
+use dtls::crypto::{Dtls12CipherSuite, NamedGroup};
 use dtls::{CertificateError, Config, Credentials, Dtls, DtlsCertificate, Error};
-use dtls::{PeerRejected, PeerVerifier};
-use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time};
+use dtls::{ConfigBuilder, PeerRejected, PeerVerifier, PskResolver};
+use openssl::asn1::{Asn1Object, Asn1OctetString, Asn1Time, Asn1Type};
 use openssl::dsa::Dsa;
 use openssl::ec::{EcGroup, EcKey};
 use openssl::hash::MessageDigest;
@@ -27,7 +26,7 @@ const SHA1: u16 = 0x0203;
 const HANDSHAKE_FAILURE: u8 = 40;
 const DECODE_ERROR: u8 = 50;
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
 /// Somebody who has a certificate, or signs one.
 struct Party {
@@ -78,11 +77,22 @@ impl Party {
     }
 
     fn made(&self, issuer: &Party, digest: MessageDigest, version: i32) -> Vec<u8> {
+        self.with_names([&self.name(), &issuer.name()], issuer, digest, version)
+    }
+
+    /// One that says these names of itself and of its issuer.
+    fn with_names(
+        &self,
+        [own_name, issuer_name]: [&X509Name; 2],
+        issuer: &Party,
+        digest: MessageDigest,
+        version: i32,
+    ) -> Vec<u8> {
         let make = || {
             let mut builder = X509::builder()?;
             builder.set_version(version)?;
-            builder.set_subject_name(&self.name())?;
-            builder.set_issuer_name(&issuer.name())?;
+            builder.set_subject_name(own_name)?;
+            builder.set_issuer_name(issuer_name)?;
             let (from, until) = (Asn1Time::days_from_now(0)?, Asn1Time::days_from_now(1)?);
             builder.set_not_before(&from)?;
             builder.set_not_after(&until)?;
@@ -345,7 +355,11 @@ fn subject(new: New, chain: &Chain, sends_any: bool, is_client: bool) -> Subject
         private_key: chain.private_key.clone(),
     };
     let config = Arc::new(config.build().expect("config"));
-    Subject::new(new(config, certificate, now), is_client, now)
+    Subject::new(
+        new(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 fn list(schemes: &[u16]) -> Vec<u8> {
@@ -617,7 +631,11 @@ fn a_server_reads_its_chain_only_for_a_client_with_its_cookie() {
     for new in [Dtls::new_13 as New, Dtls::new_auto] {
         let config = Config::builder().kx_groups(&[NamedGroup::Secp256r1]);
         let config = Arc::new(config.use_server_cookie(true).build().expect("config"));
-        let server = Subject::new(new(config, certificate.clone(), now), false, now);
+        let server = Subject::new(
+            new(config, certificate.clone(), now).expect("a certificate"),
+            false,
+            now,
+        );
         let client = client((&[P256], None), peer_of_13());
         let session = dtls13::Session::connect(client, server);
         // After a HelloRetryRequest, the hash of the first ClientHello begins the transcript (RFC 8446, section 4.4.1).
@@ -726,18 +744,17 @@ fn a_certificate_whose_key_must_not_sign_is_refused_at_once() {
         let credentials =
             Credentials::new(Arc::new(TrustAll)).with_certificate(certificate.clone());
         let error = Dtls::new_12_with_credentials(Arc::default(), credentials, now).err();
-        let expected = (!can_sign).then(|| CertificateError::KeyUsageForbidsSigning.into());
+        let expected = (!can_sign).then(|| Error::from(CertificateError::KeyUsageForbidsSigning));
         assert_eq!(error, expected, "{usage:?}");
         for new in [Dtls::new_12 as New, Dtls::new_13, Dtls::new_auto] {
-            let certificate = certificate.clone();
-            let made = catch_unwind(move || drop(new(Arc::default(), certificate, now)));
-            assert_eq!(made.is_ok(), can_sign, "{usage:?}");
+            let made = new(Arc::default(), certificate.clone(), now);
+            assert_eq!(made.err(), expected, "{usage:?}");
         }
     }
 }
 
 /// RFC 5246, section 7.4.2: each certificate is of who has issued the one before it, and of version 3. DTLS 1.3 does
-/// not ask for an order.
+/// not ask for an order, and so an endpoint without a cipher suite of DTLS 1.2 for it does not either.
 #[test]
 fn a_chain_out_of_order_has_no_session_of_dtls_12() {
     let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);
@@ -773,21 +790,87 @@ fn a_chain_out_of_order_has_no_session_of_dtls_12() {
             certificate: chain[0].clone(),
             private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
         };
-        let config = Config::builder().intermediates(chain[1..].to_vec());
-        let config = Arc::new(config.build().expect("config"));
+        let config = || Config::builder().intermediates(chain[1..].to_vec());
+        let with = |config: ConfigBuilder| Arc::new(config.build().expect("config"));
         let credentials =
             Credentials::new(Arc::new(TrustAll)).with_certificate(certificate.clone());
-        let made = Dtls::new_12_with_credentials(config.clone(), credentials, now);
+        let made = Dtls::new_12_with_credentials(with(config()), credentials, now);
         let expected = expected.map_err(Error::from);
         assert_eq!(made.map(drop), expected);
-        for (new, takes_it) in [
-            (Dtls::new_12 as New, expected.is_ok()),
-            (Dtls::new_auto, expected.is_ok()),
-            (Dtls::new_13, true),
+        let only_13 = config().dtls12_cipher_suites(&[]);
+        let with_a_secret = config()
+            .dtls12_cipher_suites(&[Dtls12CipherSuite::ECDHE_PSK_CHACHA20_POLY1305_SHA256])
+            .with_psk_client(b"us".to_vec(), Arc::new(NoSecret));
+        for (new, config, expected) in [
+            (Dtls::new_12 as New, config(), &expected),
+            (Dtls::new_auto, config(), &expected),
+            (Dtls::new_auto, only_13, &Ok(())),
+            (Dtls::new_auto, with_a_secret, &Ok(())),
+            (Dtls::new_13, config(), &Ok(())),
         ] {
-            let (config, certificate) = (config.clone(), certificate.clone());
-            let made = catch_unwind(move || drop(new(config, certificate, now)));
-            assert_eq!(made.is_ok(), takes_it, "{expected:?}");
+            let made = new(with(config), certificate.clone(), now);
+            assert_eq!(&made.map(drop), expected);
         }
+    }
+}
+
+struct NoSecret;
+
+impl PskResolver for NoSecret {
+    fn resolve(&self, _: &[u8]) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+/// RFC 5280, section 7.1: two names are the same if they only differ in the case, in the spaces, or in the type of
+/// their strings. For characters that are not ASCII nobody compares them here, and the chain is taken.
+#[test]
+fn a_name_that_is_written_in_another_way_is_the_same_name() {
+    let us = Party::with_curve("us", Nid::X9_62_PRIME256V1);
+    let now = Instant::now();
+    const UTF8: Asn1Type = Asn1Type::UTF8STRING;
+    const PRINTABLE: Asn1Type = Asn1Type::PRINTABLESTRING;
+    const COUNTRY: Nid = Nid::COUNTRYNAME;
+    const NAME: Nid = Nid::COMMONNAME;
+    type Attribute = (Nid, Asn1Type, &'static str);
+    let issuer: &[Attribute] = &[(COUNTRY, PRINTABLE, "CH"), (NAME, UTF8, "An Issuer")];
+    let other = |name| [(COUNTRY, PRINTABLE, "CH"), name];
+    let wide = "\0A\0n\0 \0I\0s\0s\0u\0e\0r";
+    for (subject, is_same) in [
+        (issuer, true),
+        (&other((NAME, PRINTABLE, "An Issuer")), true),
+        (&other((NAME, Asn1Type::BMPSTRING, wide)), true),
+        (&other((NAME, UTF8, "aN iSSUER")), true),
+        (&other((NAME, UTF8, "  An   Issuer ")), true),
+        (&other((NAME, UTF8, "An Ìssuer")), true),
+        (&other((NAME, UTF8, "AnIssuer")), false),
+        (&other((NAME, UTF8, "An Issuer 2")), false),
+        (&other((NAME, UTF8, "")), false),
+        (&other((Nid::ORGANIZATIONNAME, UTF8, "An Issuer")), false),
+        (&issuer[1..], false),
+        (&issuer[..1], false),
+        (&[issuer[1], issuer[0]], false),
+        (&[issuer[0], issuer[1], issuer[1]], false),
+    ] {
+        let named = |attributes: &[Attribute]| {
+            let mut name = X509NameBuilder::new().expect("name");
+            for (kind, encoding, value) in attributes {
+                name.append_entry_by_nid_with_type(*kind, value, *encoding)
+                    .expect("name");
+            }
+            name.build()
+        };
+        let digest = MessageDigest::sha256();
+        let certificate = DtlsCertificate {
+            certificate: us.with_names([&us.name(), &named(issuer)], &us, digest, 2),
+            private_key: us.key.private_key_to_pkcs8().expect("PKCS #8"),
+        };
+        let above = us.with_names([&named(subject), &us.name()], &us, digest, 2);
+        let config = Config::builder().intermediates(vec![above]);
+        let config = Arc::new(config.build().expect("config"));
+        let made = Dtls::new_12(config, certificate, now).map(drop);
+        let out_of_order = Err(CertificateError::OwnChainNotInOrder(1).into());
+        let expected = if is_same { Ok(()) } else { out_of_order };
+        assert_eq!(made, expected, "{subject:?}");
     }
 }

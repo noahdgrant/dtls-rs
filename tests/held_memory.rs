@@ -152,7 +152,9 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
         Endpoint::PskClient12 | Endpoint::PskServer12 | Endpoint::PskServer12WithoutCookie => {
             Dtls::new_12_psk(config, now)
         }
-        Endpoint::CertificateClient12 => Dtls::new_12(config, certificate, now),
+        Endpoint::CertificateClient12 => {
+            Dtls::new_12(config, certificate, now).expect("a certificate")
+        }
         Endpoint::CredentialsClient12 | Endpoint::CredentialsServer12WithoutCookie => {
             let keys = config.crypto_provider().key_provider;
             let private_key = keys.load_private_key(&certificate.private_key);
@@ -165,8 +167,12 @@ fn waiting(endpoint: Endpoint, config: ConfigBuilder) -> Dtls {
                 .with_certificate(certificate);
             Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
         }
-        Endpoint::Client13 | Endpoint::Server13 => Dtls::new_13(config, certificate, now),
-        Endpoint::AutoServer | Endpoint::AutoClient => Dtls::new_auto(config, certificate, now),
+        Endpoint::Client13 | Endpoint::Server13 => {
+            Dtls::new_13(config, certificate, now).expect("a certificate")
+        }
+        Endpoint::AutoServer | Endpoint::AutoClient => {
+            Dtls::new_auto(config, certificate, now).expect("a certificate")
+        }
     };
     dtls.set_active(matches!(
         endpoint,

@@ -724,8 +724,9 @@ impl ConfigBuilder {
     /// At most 31 intermediates can accompany the leaf.
     ///
     /// Each has to be the certificate of who has issued the one before it, the first that of who has issued the leaf,
-    /// and they have to be X.509 of version 3 (RFC 5246, section 7.4.2). If not, no session that can become one of
-    /// DTLS 1.2 begins: see [`CertificateError::OwnChainNotInOrder`](crate::CertificateError::OwnChainNotInOrder).
+    /// and they have to be X.509 of version 3 (RFC 5246, section 7.4.2). If not, there is
+    /// an error instead of an endpoint of DTLS 1.2, or of both versions:
+    /// [`CertificateError::OwnChainNotInOrder`](crate::CertificateError::OwnChainNotInOrder).
     /// Large chains may also need a higher [`max_queue_tx`](Self::max_queue_tx)
     /// on the sender and [`max_queue_rx`](Self::max_queue_rx) on the receiver.
     pub fn intermediates(mut self, certs: impl IntoIterator<Item = Vec<u8>>) -> Self {

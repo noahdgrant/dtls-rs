@@ -107,6 +107,7 @@ impl End {
                     false => {
                         let certificate = generate_self_signed_certificate();
                         Dtls::new_12(config, certificate.expect("a certificate"), now)
+                            .expect("a certificate")
                     }
                 })
             }),

@@ -89,10 +89,10 @@ fn session(kind: Kind, is_client: bool, now: Instant) -> Box<dyn Session> {
         Kind::PskClient if is_client => {
             return Box::new(PskClient::new(psk_config(true), now));
         }
-        Kind::V12 => Dtls::new_12(config, certificate(), now),
+        Kind::V12 => Dtls::new_12(config, certificate(), now).expect("a certificate"),
         Kind::V12Psk | Kind::PskClient => Dtls::new_12_psk(psk_config(is_client), now),
-        Kind::V13 => Dtls::new_13(config, certificate(), now),
-        Kind::Auto => Dtls::new_auto(config, certificate(), now),
+        Kind::V13 => Dtls::new_13(config, certificate(), now).expect("a certificate"),
+        Kind::Auto => Dtls::new_auto(config, certificate(), now).expect("a certificate"),
     };
     session.set_active(is_client);
     Box::new(session)
@@ -326,7 +326,7 @@ fn a_client_without_a_cipher_suite_says_so(
 #[test]
 fn a_client_of_12_without_a_cipher_suite_says_so() {
     let certificate = || generate_self_signed_certificate().expect("certificate");
-    let new = |config, now| Dtls::new_12(config, certificate(), now);
+    let new = |config, now| Dtls::new_12(config, certificate(), now).expect("a certificate");
     let config = Config::builder().dtls12_cipher_suites(&[]);
     a_client_without_a_cipher_suite_says_so(new, config.build().expect("config"));
 
@@ -340,7 +340,7 @@ fn a_client_of_12_without_a_cipher_suite_says_so() {
 #[test]
 fn a_client_of_13_without_a_cipher_suite_says_so() {
     let certificate = || generate_self_signed_certificate().expect("certificate");
-    let new = |config, now| Dtls::new_13(config, certificate(), now);
+    let new = |config, now| Dtls::new_13(config, certificate(), now).expect("a certificate");
     let config = Config::builder().dtls13_cipher_suites(&[]);
     a_client_without_a_cipher_suite_says_so(new, config.build().expect("config"));
 }
@@ -355,7 +355,7 @@ fn a_client_of_both_versions_connects_with_the_suites_of_one() {
         let now = Instant::now();
         let config = Arc::new(config.build().expect("config"));
         let certificate = generate_self_signed_certificate().expect("certificate");
-        let mut client = Dtls::new_auto(config, certificate, now);
+        let mut client = Dtls::new_auto(config, certificate, now).expect("a certificate");
         client.set_active(true);
         let mut server = session(kind, false, now);
         let (of_client, of_server) = connect(&mut client, &mut *server, now);

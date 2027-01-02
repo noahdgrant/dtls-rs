@@ -25,12 +25,14 @@ fn handshake_with_held_final_ack(auto: bool) -> (Dtls, Dtls, Instant, Vec<Vec<u8
         config.clone(),
         generate_self_signed_certificate().expect("client certificate"),
         now,
-    );
+    )
+    .expect("a certificate");
     let mut server = new(
         config,
         generate_self_signed_certificate().expect("server certificate"),
         now,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
     server.handle_timeout(now).expect("start server");
     assert!(drain_outputs(&mut server).packets.is_empty());
@@ -158,8 +160,8 @@ fn an_ack_counts_for_the_first_transmission_of_a_long_flight() {
     let client = config().flight_retries(RETRIES).intermediates(chain);
     let client = Arc::new(client.build().expect("config"));
     let server = Arc::new(config().build().expect("config"));
-    let mut client = Dtls::new_13(client, certificate(), now);
-    let mut server = Dtls::new_13(server, certificate(), now);
+    let mut client = Dtls::new_13(client, certificate(), now).expect("a certificate");
+    let mut server = Dtls::new_13(server, certificate(), now).expect("a certificate");
     client.set_active(true);
     server.handle_timeout(now).expect("start the server");
     client.handle_timeout(now).expect("start the client");
@@ -206,8 +208,10 @@ fn connect_with_lost_finished(chain: usize, times: usize) -> usize {
     let chain = (0..chain).map(|_| certificate().certificate.to_vec());
     let client = config().intermediates(chain).build();
     let server = config().build();
-    let mut client = Dtls::new_13(Arc::new(client.expect("config")), certificate(), now);
-    let mut server = Dtls::new_13(Arc::new(server.expect("config")), certificate(), now);
+    let mut client =
+        Dtls::new_13(Arc::new(client.expect("config")), certificate(), now).expect("a certificate");
+    let mut server =
+        Dtls::new_13(Arc::new(server.expect("config")), certificate(), now).expect("a certificate");
     client.set_active(true);
 
     let (mut client_connected, mut server_connected) = (false, false);
@@ -273,8 +277,8 @@ fn a_flight_of_any_length_is_acknowledged() {
         let chain = (0..20).map(|_| certificate().certificate.to_vec());
         let client = config().intermediates(chain).build().expect("config");
         let server = config().build().expect("config");
-        let mut client = Dtls::new_13(Arc::new(client), certificate(), now);
-        let mut server = Dtls::new_13(Arc::new(server), certificate(), now);
+        let mut client = Dtls::new_13(Arc::new(client), certificate(), now).expect("a certificate");
+        let mut server = Dtls::new_13(Arc::new(server), certificate(), now).expect("a certificate");
         client.set_active(true);
         server.handle_timeout(now).expect("start the server");
 
@@ -349,7 +353,8 @@ fn a_long_flight_without_one_record_is_completed() {
                     false => config.intermediates(chain.clone()),
                 };
                 let config = Arc::new(config.build().expect("config"));
-                let mut endpoint = Dtls::new_13(config, certificate(), start);
+                let mut endpoint =
+                    Dtls::new_13(config, certificate(), start).expect("a certificate");
                 endpoint.set_active(is_client);
                 endpoint.handle_timeout(start).expect("start");
                 endpoint

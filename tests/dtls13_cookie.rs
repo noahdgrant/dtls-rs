@@ -118,10 +118,10 @@ fn dtls13_client_rejects_hrr_cookie_extension_trailing_bytes() {
     let config = cookie_config();
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout");
@@ -175,10 +175,10 @@ fn dtls13_server_rejects_clienthello_cookie_extension_trailing_bytes() {
     let config = cookie_config();
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout");
@@ -224,9 +224,9 @@ fn dtls13_cookie_only_retry_preserves_key_share() {
 
     let config = cookie_config();
     let now = Instant::now();
-    let mut client = Dtls::new_13(Arc::clone(&config), certificate(), now);
+    let mut client = Dtls::new_13(Arc::clone(&config), certificate(), now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, certificate(), now);
+    let mut server = Dtls::new_13(config, certificate(), now).expect("a certificate");
     server.set_active(false);
     server.handle_timeout(now).expect("start server");
     assert!(drain_outputs(&mut server).packets.is_empty());
@@ -283,9 +283,10 @@ fn dtls13_first_server_response_omits_disabled_cookie() {
         .expect("config without cookies");
     let config = Arc::new(config);
     let now = Instant::now();
-    let mut client = Dtls::new_auto(Arc::clone(&config), certificate(), now);
+    let mut client =
+        Dtls::new_auto(Arc::clone(&config), certificate(), now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, certificate(), now);
+    let mut server = Dtls::new_13(config, certificate(), now).expect("a certificate");
     server.handle_timeout(now).expect("start server");
     drain_outputs(&mut server);
 
@@ -319,7 +320,7 @@ fn dtls13_wolfssl_cookie_only_retry_preserves_key_share() {
     let mut server = wolf_cert.new_dtls13_impl(true).expect("wolfSSL server");
     let mut events = VecDeque::new();
     let mut now = Instant::now();
-    let mut client = Dtls::new_13(cookie_config(), certificate(), now);
+    let mut client = Dtls::new_13(cookie_config(), certificate(), now).expect("a certificate");
     client.set_active(true);
 
     client.handle_timeout(now).expect("send CH1");

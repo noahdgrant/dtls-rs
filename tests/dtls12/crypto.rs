@@ -151,7 +151,8 @@ fn run_dtls_rs_client_vs_ossl_server_for_suite(suite: Dtls12CipherSuite) {
             private_key: client_pkey_der,
         },
         now,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
 
     let mut server_events = VecDeque::new();
@@ -259,7 +260,8 @@ fn run_ossl_client_vs_dtls_rs_server_for_suite(suite: Dtls12CipherSuite) {
             private_key: server_pkey_der,
         },
         now,
-    );
+    )
+    .expect("a certificate");
     server.set_active(false);
 
     // Drive handshake until both sides report connected

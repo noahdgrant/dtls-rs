@@ -635,7 +635,8 @@ fn endpoints_without_credentials_only_take_certificates() {
     let (client, server) = (Identity::new(), Identity::new());
     let plain = |identity: &Identity, active| {
         let certificate = identity.certificate.clone();
-        let mut dtls = Dtls::new_12(config(Config::builder()), certificate, Instant::now());
+        let mut dtls = Dtls::new_12(config(Config::builder()), certificate, Instant::now())
+            .expect("a certificate");
         dtls.set_active(active);
         dtls
     };
@@ -816,7 +817,8 @@ impl PskResolver for AnyPsk {
 fn a_certificate_only_server_takes_no_pre_shared_key() {
     let builder = Config::builder().with_psk_server(None, Arc::new(OnePsk));
     let certificate = Identity::new().certificate;
-    let mut server_end = Dtls::new_12(config(builder), certificate, Instant::now());
+    let mut server_end =
+        Dtls::new_12(config(builder), certificate, Instant::now()).expect("a certificate");
     let builder = Config::builder().with_psk_client(b"device".to_vec(), Arc::new(OnePsk));
     let mut client_end = Dtls::new_12_psk(config(builder), Instant::now());
     client_end.set_active(true);

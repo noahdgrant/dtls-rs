@@ -89,9 +89,9 @@ fn new_endpoint(version: Version, config: &Arc<Config>, now: Instant, active: bo
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::clone(config);
     let mut endpoint = match version {
-        Version::Dtls12 => Dtls::new_12(config, certificate, now),
-        Version::Dtls13 => Dtls::new_13(config, certificate, now),
-        Version::Auto => Dtls::new_auto(config, certificate, now),
+        Version::Dtls12 => Dtls::new_12(config, certificate, now).expect("a certificate"),
+        Version::Dtls13 => Dtls::new_13(config, certificate, now).expect("a certificate"),
+        Version::Auto => Dtls::new_auto(config, certificate, now).expect("a certificate"),
     };
     endpoint.set_active(active);
     endpoint

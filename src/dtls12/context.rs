@@ -215,7 +215,8 @@ mod tests {
     #[cfg(feature = "rcgen")]
     fn cert_auth_mode(config: &Config) -> AuthMode {
         let cert = crate::certificate::generate_self_signed_certificate().expect("generate cert");
-        AuthMode::Certificate(Box::new(CertificateAuth::new(cert, config, "Client")))
+        let auth = CertificateAuth::new(cert, config).expect("a certificate");
+        AuthMode::Certificate(Box::new(auth))
     }
 
     fn every_suite() -> Vec<Dtls12CipherSuite> {

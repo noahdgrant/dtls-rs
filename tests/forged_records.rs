@@ -43,8 +43,8 @@ fn endpoint(version: Version, config: ConfigBuilder, active: bool, now: Instant)
     let certificate = generate_self_signed_certificate().expect("certificate");
     let mut dtls = match version {
         Version::Psk12 => Dtls::new_12_psk(config, now),
-        Version::Certificate12 => Dtls::new_12(config, certificate, now),
-        Version::Dtls13 => Dtls::new_13(config, certificate, now),
+        Version::Certificate12 => Dtls::new_12(config, certificate, now).expect("a certificate"),
+        Version::Dtls13 => Dtls::new_13(config, certificate, now).expect("a certificate"),
     };
     dtls.set_active(active);
     dtls

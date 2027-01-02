@@ -129,7 +129,11 @@ fn a_client_lists_its_groups_in_the_order_of_its_config() {
             let now = Instant::now();
             let config = Arc::new(config().kx_groups(groups).build().expect("config"));
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let subject = Subject::new(new(config, certificate, now), true, now);
+            let subject = Subject::new(
+                new(config, certificate, now).expect("a certificate"),
+                true,
+                now,
+            );
             let mut session = Session::accept(honest(), subject);
             let listed = session.extension_of_hello(SUPPORTED_GROUPS);
             assert_eq!(listed.as_ref(), Some(&expected));
@@ -146,7 +150,11 @@ fn a_client_lists_its_groups_in_the_order_of_its_config() {
         let groups = [P384, HYBRID, X25519, P256];
         let config = Arc::new(config().kx_groups(&groups).build().expect("config"));
         let certificate = generate_self_signed_certificate().expect("certificate");
-        let mut client = Subject::new(new(config, certificate, now), true, now);
+        let mut client = Subject::new(
+            new(config, certificate, now).expect("a certificate"),
+            true,
+            now,
+        );
         client.take();
         let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xff, 1, 7]);
         client.give(&record(HANDSHAKE, 0, 0, &request));

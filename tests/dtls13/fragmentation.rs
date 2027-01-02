@@ -21,10 +21,10 @@ fn dtls13_handshake_with_small_mtu() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -76,7 +76,9 @@ fn dtls13_minimum_mtu_hybrid_retry_with_configured_queue_capacity() {
     check_minimum_mtu_hybrid_retry(Dtls::new_13);
 }
 
-fn check_minimum_mtu_hybrid_retry(new_server: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls) {
+fn check_minimum_mtu_hybrid_retry(
+    new_server: fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>,
+) {
     use dtls::certificate::generate_self_signed_certificate;
 
     let client_config = Config::builder()
@@ -86,13 +88,13 @@ fn check_minimum_mtu_hybrid_retry(new_server: fn(Arc<Config>, DtlsCertificate, I
         .expect("client config");
     let cert = || generate_self_signed_certificate().expect("certificate");
     let now = Instant::now();
-    let mut client = Dtls::new_13(Arc::new(client_config), cert(), now);
+    let mut client = Dtls::new_13(Arc::new(client_config), cert(), now).expect("a certificate");
     client.set_active(true);
     let server_config = Config::builder()
         .max_queue_rx(64)
         .build()
         .expect("server config");
-    let mut server = new_server(Arc::new(server_config), cert(), now);
+    let mut server = new_server(Arc::new(server_config), cert(), now).expect("a certificate");
     server.handle_timeout(now).expect("start server");
     drain_outputs(&mut server);
     client.handle_timeout(now).expect("send first ClientHello");
@@ -130,10 +132,10 @@ fn dtls13_large_application_data_fragmented() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // First complete handshake
@@ -200,10 +202,10 @@ fn dtls13_fragmentation_during_hrr() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -299,10 +301,10 @@ fn dtls13_fragmented_handshake_with_packet_loss() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -419,10 +421,10 @@ fn dtls13_overlapping_fragments_reassembled_successfully() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Get the client's first flight (fragmented ClientHello)
@@ -576,10 +578,10 @@ fn dtls13_handshake_flight_over_12_records() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;

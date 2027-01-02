@@ -77,15 +77,15 @@ fn assert_pre_encryption_record_is_not_delivered(dtls13: bool, epoch: u16) {
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
     let mut client = if dtls13 {
-        Dtls::new_13(Arc::clone(&config), client_cert, now)
+        Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate")
     } else {
-        Dtls::new_12(Arc::clone(&config), client_cert, now)
+        Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate")
     };
     client.set_active(true);
     let mut server = if dtls13 {
-        Dtls::new_13(config, server_cert, now)
+        Dtls::new_13(config, server_cert, now).expect("a certificate")
     } else {
-        Dtls::new_12(config, server_cert, now)
+        Dtls::new_12(config, server_cert, now).expect("a certificate")
     };
     server.set_active(false);
     let mut client_out = Observed::default();
@@ -194,13 +194,13 @@ fn assert_old_epoch_is_dropped_at_handshake_completion(
     let server_cert = generate_self_signed_certificate().expect("server certificate");
     let (mut client, mut server) = if dtls13 {
         (
-            Dtls::new_13(Arc::clone(&config), client_cert, now),
-            Dtls::new_13(config, server_cert, now),
+            Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate"),
+            Dtls::new_13(config, server_cert, now).expect("a certificate"),
         )
     } else {
         (
-            Dtls::new_12(Arc::clone(&config), client_cert, now),
-            Dtls::new_12(config, server_cert, now),
+            Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate"),
+            Dtls::new_12(config, server_cert, now).expect("a certificate"),
         )
     };
     client.set_active(true);

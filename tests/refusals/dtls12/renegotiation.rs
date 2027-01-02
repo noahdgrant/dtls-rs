@@ -42,7 +42,8 @@ fn auto_client_that_requires(peer: Peer, require: bool) -> Session {
     let now = Instant::now();
     let config = config().require_renegotiation_info(require).build();
     let certificate = generate_self_signed_certificate().expect("certificate");
-    let dtls = Dtls::new_auto(Arc::new(config.expect("config")), certificate, now);
+    let dtls =
+        Dtls::new_auto(Arc::new(config.expect("config")), certificate, now).expect("a certificate");
     Session::accept(peer, Subject::new(dtls, true, now))
 }
 
@@ -105,7 +106,8 @@ fn a_client_of_both_versions_wants_it_after_a_verify_request_too() {
         let now = Instant::now();
         let config = config().require_renegotiation_info(require).build();
         let certificate = generate_self_signed_certificate().expect("certificate");
-        let dtls = Dtls::new_auto(Arc::new(config.expect("config")), certificate, now);
+        let dtls = Dtls::new_auto(Arc::new(config.expect("config")), certificate, now)
+            .expect("a certificate");
         let mut client = Subject::new(dtls, true, now);
         client.take();
         let request = message(HELLO_VERIFY_REQUEST, 0, &[0xfe, 0xfd, 1, 7]);

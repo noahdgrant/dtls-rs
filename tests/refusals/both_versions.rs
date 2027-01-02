@@ -31,13 +31,17 @@ fn config() -> ConfigBuilder {
     Config::builder().use_server_cookie(false)
 }
 
-type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, dtls::DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
 fn subject(new: New, config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(new(config, certificate, now), is_client, now)
+    Subject::new(
+        new(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 fn honest() -> Peer {
