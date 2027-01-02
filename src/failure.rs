@@ -167,7 +167,7 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         FatalAlert { .. } => return None,
         UnexpectedSecondHelloRetryRequest => UNEXPECTED_MESSAGE, // RFC 8446, section 4.1.4
         AuthenticationFailureLimit => BAD_RECORD_MAC,            // RFC 9147, section 4.5.3
-        RecordOverflow => RECORD_OVERFLOW,                       // RFC 8446, section 5.2
+        RecordOverflow => RECORD_OVERFLOW,                       // RFC 6066, section 4, and RFC 8446, section 5.2
         // RFC 8446, section 4.1.1
         NoMutuallyAcceptableCipherSuite
         | NoCommonCipherSuite

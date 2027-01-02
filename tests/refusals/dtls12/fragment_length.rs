@@ -4,6 +4,7 @@ use dtls::MaxFragmentLength::{self, Bytes512, Bytes1024, Bytes2048, Bytes4096};
 
 use super::*;
 
+const RECORD_OVERFLOW: u8 = 22;
 const ILLEGAL_PARAMETER: u8 = 47;
 
 /// Each size, with its value in the extension.
@@ -159,7 +160,6 @@ fn data_fits_in_a_record_of_that_size() {
             let more = vec![b'x'; bytes + 1];
             let peer = || with_size(honest_with(suite), &[value]);
             for mut session in [client_asking(config(), size, peer()), server(peer())] {
-                session.give(APPLICATION_DATA, 1, &more);
                 session.give(APPLICATION_DATA, 1, &most);
                 assert_eq!(session.subject.data, [&most[..]]);
 
@@ -168,6 +168,16 @@ fn data_fits_in_a_record_of_that_size() {
                 session.subject.send(&most);
                 assert_eq!(session.opened().last(), Some(&most));
                 assert_eq!(session.subject.error, None);
+
+                // Nobody is told of a longer one that does not authenticate.
+                let mut forged = session.record(APPLICATION_DATA, 1, &more);
+                damage(&mut forged);
+                session.subject.give(&forged);
+                assert_eq!((session.alerts(), &session.subject.error), (vec![], &None));
+                session.give(APPLICATION_DATA, 1, &more);
+                assert_eq!(session.subject.data, [&most[..]]);
+                assert_eq!(session.subject.error, Some(RecordOverflow.into()));
+                assert_eq!(session.alerts(), [(1, vec![2, RECORD_OVERFLOW])]);
             }
         }
     }
