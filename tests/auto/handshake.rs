@@ -1,6 +1,6 @@
 //! Auto-negotiation handshake integration tests.
 //!
-//! Tests the `Dtls::new_auto()` + `set_active(true)` (client) path against
+//! Tests the `Dtls::new_auto().expect("a certificate")` + `set_active(true)` (client) path against
 //! explicit DTLS 1.2, DTLS 1.3, and auto-sense servers.
 
 use std::sync::Arc;
@@ -135,10 +135,10 @@ fn auto_client_to_dtls13_server() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_connected = false;
     let mut server_connected = false;
@@ -193,10 +193,10 @@ fn auto_client_to_dtls13_server_keying_material() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_km: Option<(Vec<u8>, SrtpProfile)> = None;
     let mut server_km: Option<(Vec<u8>, SrtpProfile)> = None;
@@ -257,10 +257,10 @@ fn auto_client_to_auto_server() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, now);
+    let mut server = Dtls::new_auto(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -315,10 +315,10 @@ fn auto_client_to_dtls12_server() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -374,10 +374,10 @@ fn auto_client_to_dtls12_server_keying_material() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_km: Option<(Vec<u8>, SrtpProfile)> = None;
@@ -439,10 +439,10 @@ fn auto_client_to_dtls13_server_application_data() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_connected = false;
     let mut server_connected = false;
@@ -523,10 +523,10 @@ fn auto_client_to_dtls12_server_no_cookie() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(client_config, client_cert, now);
+    let mut client = Dtls::new_auto(client_config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(server_config, server_cert, now);
+    let mut server = Dtls::new_12(server_config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -584,9 +584,10 @@ fn auto_client_and_dtls12_server_have_the_same_messages_with_each_hash() {
             let config = Arc::new(config.build().expect("config"));
             let certificate = || generate_self_signed_certificate().expect("a certificate");
             let now = Instant::now();
-            let mut client = Dtls::new_auto(Arc::clone(&config), certificate(), now);
+            let mut client =
+                Dtls::new_auto(Arc::clone(&config), certificate(), now).expect("a certificate");
             client.set_active(true);
-            let mut server = Dtls::new_12(config, certificate(), now);
+            let mut server = Dtls::new_12(config, certificate(), now).expect("a certificate");
             server.set_active(false);
 
             let mut connected = [false; 2];
@@ -624,10 +625,10 @@ fn auto_client_to_dtls13_server_no_cookie() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(client_config, client_cert, now);
+    let mut client = Dtls::new_auto(client_config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(server_config, server_cert, now);
+    let mut server = Dtls::new_13(server_config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_connected = false;
     let mut server_connected = false;
@@ -678,7 +679,7 @@ fn auto_client_poll_output_undersized_buffer() {
     let config = default_config();
 
     let now = Instant::now();
-    let mut client = Dtls::new_auto(config, cert, now);
+    let mut client = Dtls::new_auto(config, cert, now).expect("a certificate");
     client.set_active(true);
 
     // Trigger the hybrid ClientHello
@@ -715,7 +716,7 @@ fn auto_client_drops_unknown_version_response() {
     let config = default_config();
 
     let now = Instant::now();
-    let mut client = Dtls::new_auto(config, cert, now);
+    let mut client = Dtls::new_auto(config, cert, now).expect("a certificate");
     client.set_active(true);
 
     // Trigger the hybrid ClientHello
@@ -744,10 +745,10 @@ fn auto_client_protocol_version_after_negotiating_dtls13() {
     let config = default_config();
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Before negotiation, auto-sense returns None.
@@ -801,10 +802,10 @@ fn auto_client_protocol_version_after_negotiating_dtls12() {
     let config = default_config();
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Before negotiation, auto-sense returns None.

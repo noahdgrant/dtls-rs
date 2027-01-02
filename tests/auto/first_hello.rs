@@ -9,7 +9,7 @@ use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVer
 
 use crate::common::*;
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>;
 
 const V12: ProtocolVersion = ProtocolVersion::DTLS1_2;
 const V13: ProtocolVersion = ProtocolVersion::DTLS1_3;
@@ -25,7 +25,7 @@ fn config(mtu: usize) -> ConfigBuilder {
 fn endpoint(new: New, config: ConfigBuilder, is_client: bool, now: Instant) -> Dtls {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(config.build().expect("config"));
-    let mut endpoint = new(config, certificate, now);
+    let mut endpoint = new(config, certificate, now).expect("a certificate");
     endpoint.set_active(is_client);
     endpoint.handle_timeout(now).expect("the start");
     endpoint

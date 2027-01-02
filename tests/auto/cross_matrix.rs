@@ -38,9 +38,9 @@ fn make_endpoint(ver: Ver, config: Arc<Config>, active: bool) -> Dtls {
     let cert = generate_self_signed_certificate().unwrap();
     let now = Instant::now();
     let mut d = match ver {
-        Ver::Auto => Dtls::new_auto(config, cert, now),
-        Ver::V12 => Dtls::new_12(config, cert, now),
-        Ver::V13 => Dtls::new_13(config, cert, now),
+        Ver::Auto => Dtls::new_auto(config, cert, now).expect("a certificate"),
+        Ver::V12 => Dtls::new_12(config, cert, now).expect("a certificate"),
+        Ver::V13 => Dtls::new_13(config, cert, now).expect("a certificate"),
     };
     if active {
         d.set_active(true);

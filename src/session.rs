@@ -48,7 +48,7 @@ pub(crate) struct Kept {
     pub max_fragment_length: Option<MaxFragmentLength>,
     /// What we have asked for, if we are the client
     pub asked_max_fragment_length: Option<MaxFragmentLength>,
-    /// The hash of our certificate or raw public key, if the suite is for these and we have chosen one
+    /// The hash of our certificate or raw public key, if we have shown it
     pub own: Option<Digest>,
     pub peer: Peer,
     /// What the server has made of its own, for a client to give back (RFC 5077). Then there is no ID

@@ -21,10 +21,10 @@ fn dtls12_application_data_exchange() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let client_data = b"hello";
@@ -108,10 +108,10 @@ fn dtls12_multiple_application_data_messages() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // First complete handshake
@@ -198,10 +198,10 @@ fn dtls12_bidirectional_data_exchange() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Complete handshake
@@ -289,10 +289,10 @@ fn dtls12_many_small_messages() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Complete handshake
@@ -361,10 +361,10 @@ fn dtls12_large_application_data() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Complete handshake
@@ -434,9 +434,9 @@ fn data_that_waited_goes_after_our_finished() {
     let certificate =
         || dtls::certificate::generate_self_signed_certificate().expect("certificate");
     let now = Instant::now();
-    let mut client = Dtls::new_12(dtls12_config(), certificate(), now);
+    let mut client = Dtls::new_12(dtls12_config(), certificate(), now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(dtls12_config(), certificate(), now);
+    let mut server = Dtls::new_12(dtls12_config(), certificate(), now).expect("a certificate");
     server.set_active(false);
     server.send_application_data(b"early").expect("wait");
 
@@ -462,6 +462,7 @@ fn no_data_goes_before_the_handshake_is_complete() {
     let mut ends = [(); 2].map(|_| {
         let certificate = dtls::certificate::generate_self_signed_certificate();
         Dtls::new_12(dtls12_config(), certificate.expect("certificate"), now)
+            .expect("a certificate")
     });
     ends[0].set_active(true);
 
@@ -511,6 +512,7 @@ fn dtls12_data_from_before_the_handshake_waits_for_room() {
                 .build();
             let certificate = generate_self_signed_certificate().expect("certificate");
             Dtls::new_12(Arc::new(config.expect("build config")), certificate, now)
+                .expect("a certificate")
         });
         ends[0].set_active(true);
         let data = |number| vec![number; 1000];
@@ -575,7 +577,7 @@ fn with_srtp_each_record_of_data_has_its_own_datagram() {
             let config = Config::builder().srtp_profiles(profiles).build();
             let certificate = generate_self_signed_certificate().expect("certificate");
             let config = Arc::new(config.expect("config"));
-            Dtls::new_12(config, certificate, Instant::now())
+            Dtls::new_12(config, certificate, Instant::now()).expect("a certificate")
         });
         ends[0].set_active(true);
         let mut now = Instant::now();

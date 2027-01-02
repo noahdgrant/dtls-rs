@@ -27,7 +27,7 @@ use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::Buf;
@@ -188,7 +188,8 @@ impl Client {
             timers,
             next_number,
         } = begun;
-        let mut engine = Engine::new(config, certificate);
+        let mut engine =
+            Engine::new(config, certificate).expect("`Dtls::new_auto` has read the key");
         engine.set_client(true);
 
         // Inject the message and the sequence state from the hybrid CH that was
@@ -361,6 +362,36 @@ impl Client {
         let sent = queued.and_then(|()| self.engine.send_data(data));
         self.close_if_ended();
         sent
+    }
+
+    /// End with a fatal alert. That of close_notify is no error.
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        if description == 0 {
+            return self.close();
+        }
+        alert::check_own(description, ProtocolVersion::DTLS1_3)?;
+        match self.state {
+            State::Closed => return Ok(()),
+            // There is nobody to tell.
+            State::SendClientHello => self.engine.abort(),
+            _ => {
+                _ = self
+                    .engine
+                    .end_session(description, Error::ConnectionClosed)
+            }
+        }
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    /// See [`Engine::max_data_in`].
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.engine.max_data_in(datagram)
+    }
+
+    /// See [`Engine::set_mtu`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.engine.set_mtu(mtu)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -1679,7 +1710,7 @@ mod tests {
 
     fn client() -> Client {
         let cert = generate_self_signed_certificate().expect("generate cert");
-        let engine = Engine::new(Arc::new(Config::default()), cert);
+        let engine = Engine::new(Arc::new(Config::default()), cert).expect("a certificate");
         Client::new_with_engine(engine, Instant::now())
     }
 
@@ -1762,7 +1793,7 @@ mod tests {
             .build()
             .expect("client config");
         let cert = generate_self_signed_certificate().expect("client certificate");
-        let engine = Engine::new(Arc::new(config), cert);
+        let engine = Engine::new(Arc::new(config), cert).expect("a certificate");
         let mut client = Client::new_with_engine(engine, Instant::now());
         client
             .engine
@@ -1787,7 +1818,7 @@ mod tests {
         for same_record in [false, true] {
             let mut client = client();
             let cert = generate_self_signed_certificate().expect("server certificate");
-            let mut server = Engine::new(Arc::new(Config::default()), cert);
+            let mut server = Engine::new(Arc::new(Config::default()), cert).expect("a certificate");
             let mut secret = Buf::new();
             secret.extend_from_slice(&[0x42; 32]);
             for engine in [&mut client.engine, &mut server] {
@@ -1862,7 +1893,7 @@ mod tests {
         for half_closed in [false, true] {
             let mut client = client();
             let cert = generate_self_signed_certificate().expect("server certificate");
-            let mut server = Engine::new(Arc::new(Config::default()), cert);
+            let mut server = Engine::new(Arc::new(Config::default()), cert).expect("a certificate");
             let mut secret = Buf::new();
             secret.extend_from_slice(&[0x42; 32]);
             for engine in [&mut client.engine, &mut server] {

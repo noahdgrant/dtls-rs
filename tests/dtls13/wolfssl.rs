@@ -24,7 +24,7 @@ interop_tests!(WolfDtlsImpl);
 fn does_not_answer_default_fragmented_client_hello() {
     let now = Instant::now();
     let cert = generate_self_signed_certificate().expect("client certificate");
-    let mut client = Dtls::new_13(Arc::new(Config::default()), cert, now);
+    let mut client = Dtls::new_13(Arc::new(Config::default()), cert, now).expect("a certificate");
     client.set_active(true);
     client.handle_timeout(now).expect("initial ClientHello");
     let fragments = collect_packets(&mut client);

@@ -589,9 +589,20 @@ rfc = "RFC 5246, section 7.4.1.4"
 tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
 
 [[check.places]]
-file = "src/dtls12/message/client_hello.rs"
-code = 'existing.extension_type == extension.extension_type'
+file = "src/dtls12/message/extension.rs"
+code = 'pair[0] == pair[1]'
 broken = 'false'
+
+[[check]]
+name = "12-server-extension-twice/unknown"
+what = "One that it does not know may be there twice"
+rfc = "RFC 5246, section 7.4.1.4"
+tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
+
+[[check.places]]
+file = "src/dtls12/message/extension.rs"
+code = 'pair[0] == pair[1]'
+broken = '(pair[0] == pair[1] && pair[0][0] == 0)'
 
 [[check]]
 name = "12-server-versions-twice"
@@ -600,9 +611,9 @@ rfc = "RFC 5246, section 7.4.1.4"
 tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
 
 [[check.places]]
-file = "src/dtls12/message/client_hello.rs"
-code = 'existing.extension_type == extension.extension_type'
-broken = '(existing.extension_type == extension.extension_type && existing.extension_type != ExtensionType::SupportedVersions)'
+file = "src/dtls12/message/extension.rs"
+code = 'pair[0] == pair[1]'
+broken = '(pair[0] == pair[1] && pair[0] != [0, 43])'
 
 [[check]]
 name = "12-client-group"
@@ -3062,6 +3073,52 @@ code = '!self.peer_encryption_enabled && !self.config.ignore_unprotected_alerts(
 broken = '!self.peer_encryption_enabled'
 
 [[check]]
+name = "12-plaintext-close"
+what = "A close_notify that nothing protects ends a handshake if the application wants that"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::a_close_notify_in_plaintext_closes_a_handshake_only_if_that_is_wanted"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'counts && description == CLOSE_NOTIFY && !self.awaits_cookie'
+broken = 'false'
+
+[[check]]
+name = "12-plaintext-close/always"
+what = "It ends a handshake, whatever the application wants"
+rfc = "RFC 6347, section 4.1.2.7"
+tests = ["refusals::dtls12::a_close_notify_in_plaintext_closes_a_handshake_only_if_that_is_wanted"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'counts && description == CLOSE_NOTIFY && !self.awaits_cookie'
+broken = 'description == CLOSE_NOTIFY && !self.awaits_cookie'
+
+[[check]]
+name = "12-unknown-record-type"
+what = "A protected record of an unknown type ends the session"
+rfc = "RFC 5246, section 6"
+tests = ["refusals::dtls12::own_alert::a_record_of_an_unknown_type_ends_a_session"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'like any other that is not valid (RFC 6347, section 4.1.2.7).'
+code = '!self.close_notify_received'
+broken = 'false'
+
+[[check]]
+name = "12-unknown-record-type/after-close"
+what = "One after the close_notify of the peer does so too"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::own_alert::a_record_of_an_unknown_type_ends_a_session"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'like any other that is not valid (RFC 6347, section 4.1.2.7).'
+code = '!self.close_notify_received'
+broken = 'true'
+
+[[check]]
 name = "plaintext-alert-default"
 what = "By default an alert in plaintext ends no handshake"
 rfc = "RFC 6347, section 4.1.2.7, and RFC 9147, section 4.5.2"
@@ -3605,7 +3662,7 @@ tests = [
 
 [[check.places]]
 file = "src/timer.rs"
-after = 'if matches!(self.flight, Timeout::Armed(_)) {'
+after = 'self.backoff.attempt(rng);'
 code = 'self.flight = Timeout::Unarmed'
 broken = '{}'
 
@@ -4033,6 +4090,28 @@ file = "src/dtls12/server.rs"
 after = 'fn look_up('
 code = 'server.server_name.as_deref()'
 broken = 'None'
+
+[[check]]
+name = "12-server-name-answer"
+what = "A server says that it uses the name"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls12::server_name::a_server_says_that_it_uses_the_name"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.server_name.is_some() && resumed.is_none()'
+broken = 'false'
+
+[[check]]
+name = "12-server-name-answer/resumed"
+what = "It says so for a session of before too"
+rfc = "RFC 6066, section 3"
+tests = ["refusals::dtls12::resumption::a_server_does_not_answer_the_name_of_a_session"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'server.server_name.is_some() && resumed.is_none()'
+broken = 'server.server_name.is_some()'
 
 [[check]]
 name = "12-renegotiation-info"
@@ -5013,17 +5092,6 @@ code = '!lists.contains(kind)'
 broken = 'true'
 
 [[check]]
-name = "chain-algorithms/repeated"
-what = "A server of DTLS 1.2 takes the extension twice"
-rfc = "RFC 5246, section 7.4.1.4"
-tests = ["refusals::dtls12::neither_side_takes_an_extension_twice"]
-
-[[check.places]]
-file = "src/dtls12/message/extension.rs"
-code = 'Self::supported().contains(self)'
-broken = '(Self::supported().contains(self) && *self != ExtensionType::SignatureAlgorithmsCert)'
-
-[[check]]
 name = "13-client-server-name"
 what = "The client takes the answer to a name that it did not send"
 rfc = "RFC 8446, section 4.2"
@@ -5600,6 +5668,87 @@ tests = ["refusals::dtls12::srtp::a_client_takes_exactly_one_srtp_profile"]
 file = "src/dtls12/client.rs"
 code = 'server_hello.srtp_profile()'
 broken = 'server_hello.srtp_profile().filter(Option::is_some)'
+
+[[check]]
+name = "12-srtp-certificates"
+what = "A client refuses SRTP if the server does not ask for its certificate"
+rfc = "RFC 5764, section 4.1"
+tests = ["refusals::dtls12::srtp::srtp_goes_with_certificates_of_both_sides"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = '// RFC 5764, section 4.1: both sides show one.'
+code = 'hs.srtp_profile.is_some()'
+broken = 'false'
+
+[[check]]
+name = "12-srtp-certificates/psk"
+what = "It takes SRTP with a pre-shared key"
+rfc = "RFC 5764, section 4.1"
+tests = ["refusals::dtls12::srtp::a_client_refuses_srtp_with_a_key"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'cs.is_psk() && selected.is_some()'
+broken = 'false'
+
+[[check]]
+name = "12-srtp-certificates/resumed"
+what = "It takes SRTP with a session in which it has shown none"
+rfc = "RFC 5764, section 4.1"
+tests = ["refusals::dtls12::resumption::a_session_without_both_certificates_has_no_srtp"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'session.0.own.is_none()'
+broken = 'false'
+
+[[check]]
+name = "12-srtp-certificates/signed"
+what = "A session says that the client has shown a certificate, also if it has not"
+rfc = "RFC 5764, section 4.1"
+tests = ["refusals::dtls12::resumption::a_session_without_both_certificates_has_no_srtp"]
+
+[[check.places]]
+file = "src/dtls12/resume.rs"
+code = 'hs.has_signed || !is_client'
+broken = 'true'
+
+[[check]]
+name = "12-srtp-certificates/server"
+what = "A server agrees to SRTP without asking for a certificate"
+rfc = "RFC 5764, section 4.1"
+tests = [
+  "refusals::dtls12::srtp::srtp_goes_with_certificates_of_both_sides",
+  "refusals::dtls12::resumption::a_session_without_both_certificates_has_no_srtp",
+]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'client_srtp_profiles.filter(|_| both_shown)'
+broken = 'client_srtp_profiles'
+
+[[check]]
+name = "12-srtp-certificates/server-resumed"
+what = "It agrees to SRTP with a session in which the client has shown none"
+rfc = "RFC 5764, section 4.1"
+tests = ["refusals::dtls12::resumption::a_session_without_both_certificates_has_no_srtp"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'matches!(session.peer, Peer::Shown { .. })'
+broken = 'true'
+
+[[check]]
+name = "12-srtp-certificates/offered"
+what = "A client without certificates offers SRTP"
+rfc = "RFC 5764, section 4.1"
+tests = ["refusals::dtls12::srtp::nobody_has_srtp_who_does_not_ask_for_it"]
+
+[[check.places]]
+file = "src/dtls12/message/client_hello.rs"
+code = '!srtp_profiles.is_empty() && has_certificates'
+broken = '!srtp_profiles.is_empty()'
 
 [[check]]
 name = "12-client-chain-too-long"
@@ -7448,7 +7597,7 @@ tests = ["refusals::dtls13::a_record_that_must_not_be_empty_ends_the_session"]
 
 [[check.places]]
 file = "src/failure.rs"
-after = 'HandshakeOutOfOrder | EmptyRecord =>'
+after = 'HandshakeOutOfOrder | EmptyRecord | UnknownRecordType(_) =>'
 code = 'UNEXPECTED_MESSAGE'
 broken = 'DECODE_ERROR'
 
@@ -8494,7 +8643,7 @@ name = "12-alert/closed"
 what = "The session goes on after an error"
 rfc = "RFC 5246, section 7.2.2"
 tests = [
-  "refusals::dtls12::alerts::a_session_that_gives_up_waiting_is_closed_and_silent",
+  "refusals::dtls12::alerts::a_session_that_gives_up_waiting_closes",
   "refusals::dtls12::alerts::a_fatal_alert_gets_no_answer_and_closes_the_session",
 ]
 
@@ -8720,6 +8869,135 @@ code = 'self.end();'
 broken = 'self.has_ended = true;'
 
 [[check]]
+name = "12-own-alert"
+what = "The application ends the session with a fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = [
+  "refusals::dtls12::own_alert::an_alert_goes_in_the_place_of_the_server_hello",
+  "refusals::dtls12::own_alert::an_alert_ends_a_session_that_is_open",
+]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'pub fn refuse(&mut self, description: u8) {'
+code = 'self.end_with(FATAL, description)'
+broken = 'self.end_with(WARNING, description)'
+
+[[check]]
+name = "12-own-alert/before-cookie"
+what = "A server tells it to a client without its cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::own_alert::nobody_is_told_before_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'pub fn refuse(&mut self, description: u8) {'
+code = 'self.flight_no'
+broken = '1'
+
+[[check]]
+name = "12-own-alert/close-before-cookie"
+what = "A server closes for a client without its cookie"
+rfc = "RFC 6347, section 4.2.1"
+tests = ["refusals::dtls12::own_alert::nobody_is_told_before_a_handshake"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'pub fn cancel(&mut self) {'
+code = 'self.flight_no'
+broken = '1'
+
+[[check]]
+name = "12-own-alert/fatal-client"
+what = "The client sends any description as a fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::only_what_is_a_fatal_alert_can_be_sent_as_one"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_2)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/fatal-server"
+what = "The server sends any description as a fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::only_what_is_a_fatal_alert_can_be_sent_as_one"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_2)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/fatal-13-client"
+what = "The client of DTLS 1.3 sends any description as a fatal alert"
+rfc = "RFC 8446, appendix B.2"
+tests = ["refusals::dtls13::an_application_chooses_the_alert_that_ends_its_session"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_3)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/fatal-13-server"
+what = "The server of DTLS 1.3 sends any description as a fatal alert"
+rfc = "RFC 8446, appendix B.2"
+tests = ["refusals::dtls13::an_application_chooses_the_alert_that_ends_its_session"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_3)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/session"
+what = "A client goes on with the session of a connection that it has ended with an alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::a_client_forgets_its_session_with_its_own_alert"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'if let Some(session) = self.session.take() {'
+code = 'session.fail()'
+broken = '()'
+
+[[check]]
+name = "12-own-alert/session-asked"
+what = "A client goes on with a session that it has just asked for, and ended with an alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::a_client_forgets_its_session_with_its_own_alert"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'offer.session.fail()'
+broken = '()'
+
+[[check]]
+name = "12-close-before-finished"
+what = "A close_notify does not close a handshake whose Finished was lost"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::resumption::a_close_notify_closes_a_handshake_whose_finished_was_lost"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'self.closed_as_fatal = is_fatal;'
+code = 'self.release_app_data'
+broken = 'true'
+
+[[check]]
+name = "12-close-at-timeout"
+what = "A handshake that is out of time ends with a close_notify"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::alerts::a_session_that_gives_up_waiting_closes"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'matches!(error, Error::Timeout(_))'
+broken = 'false'
+
+[[check]]
 name = "12-alert/after-answer"
 what = "An alert follows our answer to a close_notify"
 rfc = "RFC 5246, section 7.2.1"
@@ -8908,11 +9186,17 @@ broken = '{ let _ = self.engine.send_flight(); Ok(()) }'
 name = "12-flight-ends-with-close"
 what = "Nothing of a flight goes once the session is closed"
 rfc = "RFC 5246, section 7.2.1"
-tests = ["client_hello::nothing_of_a_flight_goes_after_close"]
+tests = ["client_hello::only_close_notify_of_a_flight_goes_after_close"]
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
-after = "pub fn abort(&mut self) {"
+after = "fn end_with(&mut self, level: u8, description: u8) {"
+code = 'self.end_last_flight();'
+broken = '{ self.flight_dupe_timeout = Timeout::Disabled; }'
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = '        // With it the keys go.'
 code = 'self.end_last_flight();'
 broken = '{ self.flight_dupe_timeout = Timeout::Disabled; }'
 
@@ -9540,8 +9824,53 @@ tests = ["lib::dtls12::engine::tests::a_flight_is_cut_smaller_after_two_resends_
 
 [[check.places]]
 file = "src/dtls12/engine.rs"
+after = 'let can_be_smaller ='
 code = 'self.flight_no > LAST_HELLO_FLIGHT'
 broken = 'true'
+
+[[check]]
+name = "12-new-mtu"
+what = "A flight goes again at once if the path takes less"
+rfc = "RFC 6347, section 4.1.1.1"
+tests = ["refusals::dtls12::sizes::a_flight_goes_again_at_once_if_a_path_takes_less"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'is_less && is_in_handshake && self.flight_no > LAST_HELLO_FLIGHT'
+broken = 'false'
+
+[[check]]
+name = "12-new-mtu/hello"
+what = "A ClientHello does so too"
+rfc = "RFC 6347, section 4.1.1.1"
+tests = ["refusals::dtls12::sizes::a_first_hello_does_not_go_again_for_a_smaller_path"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'is_less && is_in_handshake && self.flight_no > LAST_HELLO_FLIGHT'
+broken = 'is_less && is_in_handshake'
+
+[[check]]
+name = "12-new-mtu/open"
+what = "The last flight does so too"
+rfc = "RFC 6347, section 4.1.1.1"
+tests = ["refusals::dtls12::sizes::an_open_session_sends_nothing_for_a_smaller_path"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+code = 'is_less && is_in_handshake && self.flight_no > LAST_HELLO_FLIGHT'
+broken = 'is_less && self.flight_no > LAST_HELLO_FLIGHT'
+
+[[check]]
+name = "12-new-mtu/small"
+what = "A flight that goes in smaller datagrams goes in those of 508 bytes also on a path that takes less"
+rfc = "RFC 6347, section 4.1.1.1"
+tests = ["refusals::dtls12::sizes::a_flight_in_smaller_datagrams_keeps_to_the_size_of_a_path"]
+
+[[check.places]]
+file = "src/queue.rs"
+code = 'SMALL_DATAGRAM.min(config.mtu())'
+broken = 'SMALL_DATAGRAM'
 
 [[check]]
 name = "12-smaller-datagrams/too-many"
@@ -9716,8 +10045,52 @@ tests = [
 
 [[check.places]]
 file = "src/timer.rs"
-code = 'self.rto = self.rto.saturating_mul(2);'
+code = 'self.rto.saturating_mul(2)'
+broken = 'self.rto'
+
+[[check]]
+name = "back-off/shorter"
+what = "Chance makes the first wait shorter"
+rfc = "RFC 6347, section 4.2.4.1"
+tests = ["lib::timer::test::no_wait_is_shorter_than_without_jitter"]
+
+[[check.places]]
+file = "src/timer.rs"
+code = 'rng.jitter_unit_f32() * MOST_JITTER'
+broken = '(rng.jitter_unit_f32() * MOST_JITTER - MOST_JITTER / 2.0)'
+
+[[check]]
+name = "back-off/longest"
+what = "A wait has no limit"
+rfc = "RFC 6347, section 4.2.4.1"
+tests = ["lib::timer::test::a_wait_doubles_up_to_a_minute_or_the_first_one"]
+
+[[check.places]]
+file = "src/timer.rs"
+code = 'LONGEST_RTO.max(self.start_rto)'
+broken = 'Duration::MAX'
+
+[[check]]
+name = "12-answer-to-repeat"
+what = "Each answer to a flight that comes again makes the next one wait longer"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["lib::timer::test::an_answer_takes_no_retry_and_begins_the_timer_again"]
+
+[[check.places]]
+file = "src/timer.rs"
+code = 'self.backoff.double(rng)'
 broken = '{}'
+
+[[check]]
+name = "12-answer-to-repeat/at-once"
+what = "The last flight goes again at once, however often it is asked for"
+rfc = "RFC 6347, section 4.2.4"
+tests = ["lib::dtls12::engine::tests::final_flight_duplicates_back_off_without_periodic_retransmissions"]
+
+[[check.places]]
+file = "src/timer.rs"
+code = 'self.backoff.rto / 2'
+broken = 'Duration::ZERO'
 
 # DTLS 1.3: what is acknowledged, and the epochs
 
@@ -11287,6 +11660,7 @@ tests = [
 
 [[check.places]]
 file = "src/own_chain.rs"
+after = 'let above = ||'
 code = 'config.intermediates().iter()'
 broken = 'config.intermediates()[..0].iter()'
 
@@ -11760,30 +12134,109 @@ tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is
 
 [[check.places]]
 file = "src/dtls12/auth.rs"
-code = 'own_chain::check_format(&identity.shown, is_raw)'
+code = 'own_chain::check_format(&identity.shown, true)'
 broken = 'Ok::<(), CertificateError>(())'
 
 [[check]]
 name = "12-own-point-format/certificate"
-what = "The same without credentials"
+what = "The same in a certificate"
 rfc = "RFC 8422, section 5.1.2"
 tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is_refused_at_once"]
 
 [[check.places]]
-file = "src/dtls12/auth.rs"
-code = 'own_chain::check_format(&certificate.certificate, false)'
+file = "src/own_chain.rs"
+code = 'check_format(certificate, false)'
 broken = 'Ok::<(), CertificateError>(())'
 
 [[check]]
-name = "12-own-point-format/both-versions"
-what = "The same for an endpoint of both versions"
-rfc = "RFC 8422, section 5.1.2"
-tests = ["refusals::dtls12::certificate_events::a_compressed_point_of_our_own_is_refused_at_once"]
+name = "12-own-chain"
+what = "What we show of ourselves is right for DTLS 1.2"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
 
 [[check.places]]
-file = "src/dtls13/server.rs"
-code = 'crate::own_chain::check_format(&certificate.certificate, false)'
-broken = 'Ok::<(), crate::CertificateError>(())'
+file = "src/lib.rs"
+after = 'pub fn new_12('
+code = 'own_chain::check_for_12(&certificate.certificate, &config)'
+broken = 'Ok::<(), CertificateError>(())'
+
+[[check]]
+name = "12-own-chain/credentials"
+what = "The same with credentials"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
+
+[[check.places]]
+file = "src/dtls12/auth.rs"
+code = 'own_chain::check_for_12(&identity.shown, config)'
+broken = 'Ok::<(), CertificateError>(())'
+
+[[check]]
+name = "12-own-chain/both-versions"
+what = "The same for an endpoint of both versions"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
+
+[[check.places]]
+file = "src/lib.rs"
+after = 'pub fn new_auto('
+code = 'own_chain::check_for_12(&certificate.certificate, &config)'
+broken = 'Ok::<(), CertificateError>(())'
+
+[[check]]
+name = "12-own-chain/only-for-12"
+what = "An endpoint without a cipher suite of DTLS 1.2 for its certificate takes what DTLS 1.3 does"
+rfc = "RFC 8446, section 4.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
+
+[[check.places]]
+file = "src/lib.rs"
+code = 'config.dtls12_cipher_suites().any(|cs| !cs.suite().is_psk())'
+broken = 'true'
+
+[[check]]
+name = "12-own-chain/order"
+what = "Each certificate is of who has issued the one before it"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = '!can_be_same(issuer, shown.subject)'
+broken = 'false'
+
+[[check]]
+name = "12-own-chain/names"
+what = "A name that is only written in another way is the same one"
+rfc = "RFC 5280, section 7.1"
+tests = ["refusals::own_chain::a_name_that_is_written_in_another_way_is_the_same_name"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = '!can_be_same(issuer, shown.subject)'
+broken = 'issuer != shown.subject'
+
+[[check]]
+name = "12-own-chain/text"
+what = "A name of other letters is another one"
+rfc = "RFC 5280, section 7.1"
+tests = ["refusals::own_chain::a_name_that_is_written_in_another_way_is_the_same_name"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = 'one == other'
+broken = 'true'
+
+[[check]]
+name = "12-own-chain/version"
+what = "Each certificate is of version 3"
+rfc = "RFC 5246, section 7.4.2"
+tests = ["refusals::own_chain::a_chain_out_of_order_has_no_session_of_dtls_12"]
+
+[[check.places]]
+file = "src/own_chain.rs"
+code = 'shown.as_ref().is_some_and(|shown| !shown.is_version_3)'
+broken = 'false'
 
 [[check]]
 name = "12-client-forward-secrecy-first"

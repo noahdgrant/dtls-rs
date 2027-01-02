@@ -159,7 +159,11 @@ fn only_a_client_with_a_certificate_asks_for_it() {
     let now = Instant::now();
     let config = Arc::new(with_url().build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    let client = Subject::new(Dtls::new_auto(config, certificate, now), true, now);
+    let client = Subject::new(
+        Dtls::new_auto(config, certificate, now).expect("a certificate"),
+        true,
+        now,
+    );
     assert!(!asks(honest(), client));
 }
 

@@ -26,7 +26,7 @@ use core::time::Duration;
 use arrayvec::ArrayVec;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::{Buf, ToBuf};
@@ -179,7 +179,8 @@ impl Client {
             timers,
             next_number,
         } = begun;
-        let auth = CertificateAuth::new(certificate, &config, "Client");
+        let auth =
+            CertificateAuth::new(certificate, &config).expect("`Dtls::new_auto` has read the key");
         let auth = AuthMode::Certificate(Box::new(auth));
         let mut client = Self::new_with_engine(Engine::new(config, auth), now);
         let hello = &hybrid.handshake_fragment;
@@ -436,13 +437,47 @@ impl Client {
         self.engine.send_data(data)
     }
 
+    /// End with a fatal alert. That of close_notify is no error.
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        if description == 0 {
+            return self.close();
+        }
+        alert::check_own(description, ProtocolVersion::DTLS1_2)?;
+        if matches!(self.state, State::Closed(_)) {
+            return Ok(());
+        }
+        // RFC 5246, section 7.2.2: nobody goes on with the session.
+        if let State::AwaitHello(hello) = &self.state
+            && !hello.is_due
+            && let Some(offer) = &hello.offer
+        {
+            offer.session.fail();
+        }
+        if let Some(session) = self.session.take() {
+            session.fail();
+        }
+        self.engine.refuse(description);
+        self.end();
+        Ok(())
+    }
+
+    /// See [`Engine::max_data_in`].
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.engine.max_data_in(datagram)
+    }
+
+    /// See [`Engine::set_mtu`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.engine.set_mtu(mtu)
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     pub fn close(&mut self) -> Result<(), Error> {
         if matches!(self.state, State::Closed(_)) {
             return Ok(());
         }
         if !matches!(self.state, State::Open(_)) {
-            self.engine.abort();
+            self.engine.cancel();
             self.end();
             return Ok(());
         }
@@ -869,6 +904,10 @@ impl AwaitHello {
             crypto_context.set_encrypt_then_mac(encrypt_then_mac);
         }
         let selected = server_hello.srtp_profile();
+        // RFC 5764, section 4.1: it goes with certificates, so a client with a pre-shared key has not offered it.
+        if cs.is_psk() && selected.is_some() {
+            return Err(SecurityError::UnexpectedUseSrtpExtension.into());
+        }
         let config = client.engine.config();
         config.validate_use_srtp(selected.is_some())?;
         let mut srtp_profile = None;
@@ -971,6 +1010,7 @@ impl AwaitHello {
             server_random: server_hello.random,
             srtp_profile,
             is_kept: client.engine.config().keep_session() && !cs.is_cbc(),
+            has_signed: false,
             session_id: server_hello.session_id,
             ticket_room,
         };
@@ -1005,6 +1045,10 @@ fn go_on_with(offer: Offer, hs: Hs, client: &mut Client) -> Result<State, Failur
     // RFC 5246, section 7.4.1.3
     if hs.suite != session.0.suite {
         return Err(SecurityError::ServerSelectedDisallowedCipherSuite(hs.suite).into());
+    }
+    // RFC 5764, section 4.1: both sides have shown a certificate in the session, or there is no SRTP.
+    if hs.srtp_profile.is_some() && session.0.own.is_none() {
+        return Err(SecurityError::SrtpWithoutCertificates.into());
     }
     // RFC 6066: the server says nothing about the size (section 1.1), and that of the session applies (section 4).
     // Some servers repeat it.
@@ -1233,6 +1277,10 @@ fn answer_with_certificate(
     trace!("Received ServerHelloDone");
     let hash = match asked {
         Asked::Sign(hash) => Some(hash),
+        // RFC 5764, section 4.1: both sides show one.
+        _ if hs.srtp_profile.is_some() => {
+            return Err(SecurityError::SrtpWithoutCertificates.into());
+        }
         Asked::Nothing | Asked::NothingFits => None,
     };
     client.engine.keep_transcript(hash);
@@ -1268,6 +1316,10 @@ fn answer_with_certificate(
         })?;
         engine.keep_transcript(None);
     }
+    let hs = Hs {
+        has_signed: hash.is_some(),
+        ..hs
+    };
     let state = hs.send_finished(master, Claim::Certificate(server), engine)?;
     Ok(Step::Ready(state))
 }
@@ -1797,7 +1849,7 @@ mod tests {
         );
         let cert =
             crate::certificate::generate_self_signed_certificate().expect("client certificate");
-        let auth = CertificateAuth::new(cert, &config, "Client");
+        let auth = CertificateAuth::new(cert, &config).expect("a certificate");
         let engine = Engine::new(config, AuthMode::Certificate(Box::new(auth)));
         let mut client = Client::new_with_engine(engine, Instant::now());
         client.handle_timeout(Instant::now()).expect("start client");
@@ -1827,7 +1879,7 @@ mod tests {
         let cert =
             crate::certificate::generate_self_signed_certificate().expect("client certificate");
         let config = Arc::new(Config::default());
-        let auth = CertificateAuth::new(cert, &config, "Client");
+        let auth = CertificateAuth::new(cert, &config).expect("a certificate");
         let engine = Engine::new(config, AuthMode::Certificate(Box::new(auth)));
         let mut client = Client::new_with_engine(engine, Instant::now());
         client.handle_timeout(Instant::now()).expect("start client");
@@ -1926,11 +1978,11 @@ mod tests {
         let config = Arc::new(Config::default());
         let certificate =
             || crate::certificate::generate_self_signed_certificate().expect("certificate");
-        let mut auth = CertificateAuth::new(certificate(), &config, "Client");
+        let mut auth = CertificateAuth::new(certificate(), &config).expect("a certificate");
         auth.client_states = states;
         let auth = AuthMode::Certificate(Box::new(auth));
         let mut client = Client::new_with_engine(Engine::new(Arc::clone(&config), auth), now);
-        let mut server = Server::new(config, certificate(), now);
+        let mut server = Server::new(config, certificate(), now).expect("a certificate");
         client.handle_timeout(now).expect("start client");
         server.handle_timeout(now).expect("start server");
 

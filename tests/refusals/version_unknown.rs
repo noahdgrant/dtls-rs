@@ -21,7 +21,11 @@ fn client(config: ConfigBuilder) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(Dtls::new_auto(config, certificate, now), true, now)
+    Subject::new(
+        Dtls::new_auto(config, certificate, now).expect("a certificate"),
+        true,
+        now,
+    )
 }
 
 fn default_client() -> Subject {
@@ -324,7 +328,11 @@ fn a_client_hello_is_as_long_as_its_length_can_say() {
         let client = || {
             let config = Arc::new(config().build().expect("config"));
             let certificate = generate_self_signed_certificate().expect("certificate");
-            Subject::new(new(config, certificate, now), true, now)
+            Subject::new(
+                new(config, certificate, now).expect("a certificate"),
+                true,
+                now,
+            )
         };
         let first = client().take().remove(0);
         let hello = &first[RECORD_HEADER + MESSAGE_HEADER..];
@@ -388,7 +396,7 @@ fn client_without_a_hello(now: Instant) -> Dtls {
     let config = Config::builder().with_crypto_provider(provider);
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    let mut client = Dtls::new_auto(config, certificate, now);
+    let mut client = Dtls::new_auto(config, certificate, now).expect("a certificate");
     client.set_active(true);
     client
 }
@@ -427,7 +435,7 @@ fn the_time_for_the_handshake_runs_from_the_version_on() {
     let config = config.flight_start_rto(Duration::from_secs(100));
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    let mut client = Dtls::new_auto(config, certificate, now);
+    let mut client = Dtls::new_auto(config, certificate, now).expect("a certificate");
     client.set_active(true);
     client.handle_timeout(now).expect("a ClientHello");
     let mut hello = server_hello(dtls12::ECDHE_ECDSA_AES128_GCM_SHA256);

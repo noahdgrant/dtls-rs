@@ -24,7 +24,7 @@ use crate::peer::dtls13::*;
 use crate::peer::*;
 use crate::{SRTP_WITH_AES_128_GCM, assert_each_record_is_taken_once};
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
 mod alerts;
 mod certificate_events;
@@ -40,7 +40,11 @@ fn subject(config: ConfigBuilder, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config.build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(Dtls::new_13(config, certificate, now), is_client, now)
+    Subject::new(
+        Dtls::new_13(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 /// The peer with a client of dtls-rs.
@@ -541,7 +545,7 @@ fn neither_side_lists_or_takes_a_scheme_whose_hash_the_provider_does_not_have() 
     let now = Instant::now();
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(without_sha384().build().expect("config"));
-    let of_either_version = Dtls::new_auto(config, certificate, now);
+    let of_either_version = Dtls::new_auto(config, certificate, now).expect("a certificate");
     for mut client in [
         subject(without_sha384(), true),
         Subject::new(of_either_version, true, now),
@@ -650,7 +654,11 @@ fn asks_for_cookie_with(config: ConfigBuilder, new: New) -> Subject {
     let now = Instant::now();
     let config = config.use_server_cookie(true).build().expect("config");
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(new(Arc::new(config), certificate, now), false, now)
+    Subject::new(
+        new(Arc::new(config), certificate, now).expect("a certificate"),
+        false,
+        now,
+    )
 }
 
 /// RFC 9147, section 5.1: it is told with `illegal_parameter`. Nothing was kept of the client then, so the
@@ -2207,7 +2215,7 @@ fn an_ack_for_a_part_takes_no_room_from_what_is_behind_it() {
 /// when the retries end, and the client gives up without it.
 #[test]
 fn a_client_that_waits_for_a_flight_goes_on_until_its_retries_end() {
-    for (has_gap, seed, expected) in [(false, 0, 5), (true, 0, 25), (true, 1718, 24)] {
+    for (has_gap, seed, expected) in [(false, 0, 5), (true, 0, 25), (true, 362, 24)] {
         let mut sent = Vec::new();
         for is_followed in [false, true] {
             let mut peer = honest();
@@ -2974,4 +2982,54 @@ fn a_server_gives_no_data_to_its_application_before_finished() {
     session.give(APPLICATION_DATA, DATA_EPOCH, b"too early");
     assert!(session.subject.data.is_empty());
     assert!(!session.subject.connected);
+}
+
+/// RFC 8446, section 6.2: the application ends the session with an alert of its choice. Before a server has a
+/// ClientHello there is nobody to tell (RFC 9147, section 5.1).
+#[test]
+fn an_application_chooses_the_alert_that_ends_its_session() {
+    const HANDSHAKE_FAILURE: u8 = 40;
+    for start in [client as fn(Peer) -> Session, server] {
+        let mut session = start(honest());
+        assert!(session.subject.connected);
+        // Those of DTLS 1.2 only, and user_canceled, which ends nothing (RFC 8446, section 6.1, and appendix B.2).
+        for description in [21, 30, 41, 60, 90, 100, 111, 114] {
+            let told = session.subject.dtls.close_with_alert(description);
+            assert_eq!(told, Err(Error::AlertNotToSend(description)));
+            assert!(!session.subject.dtls.is_closed());
+        }
+        let told = session.subject.dtls.close_with_alert(HANDSHAKE_FAILURE);
+        assert_eq!(told, Ok(()));
+        session.subject.take_output();
+        let opened = session.opened();
+        let (.., last) = opened.last().expect("an alert");
+        assert_eq!(last[..], [2, HANDSHAKE_FAILURE]);
+        assert!(session.subject.dtls.is_closed());
+        let sent = session.subject.dtls.send_application_data(b"data");
+        assert_eq!(sent, Err(Error::ConnectionClosed));
+    }
+    let mut waiting = subject(config(), false);
+    assert_eq!(waiting.dtls.close_with_alert(HANDSHAKE_FAILURE), Ok(()));
+    waiting.take_output();
+    assert!(!waiting.has_sent());
+    assert!(waiting.dtls.is_closed());
+}
+
+/// RFC 9147, section 4.4: an application can learn how much fits in the datagrams of its path.
+#[test]
+fn an_application_learns_how_much_fits_in_a_datagram() {
+    for start in [client as fn(Peer) -> Session, server] {
+        let mut session = start(honest());
+        session.subject.take();
+        for size in [100, 1200] {
+            let most = session.subject.dtls.max_data_in(size).expect("room");
+            session.subject.send(&vec![7; most]);
+            let sent = session.subject.take();
+            let sizes: Vec<usize> = sent.iter().map(Vec::len).collect();
+            assert_eq!(sizes, [size]);
+        }
+        assert_eq!(session.subject.dtls.max_data_in(10), None);
+    }
+    let waiting = subject(config(), true);
+    assert_eq!(waiting.dtls.max_data_in(1200), None);
 }

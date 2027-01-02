@@ -145,7 +145,7 @@ impl<P: Peer> Link<P> {
 
     pub fn new(
         config: Arc<Config>,
-        new_dtls_rs: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
+        new_dtls_rs: fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>,
         peer: P,
         dtls_rs_is_client: bool,
     ) -> Self {
@@ -153,7 +153,7 @@ impl<P: Peer> Link<P> {
 
         let now = Instant::now();
         let cert = generate_self_signed_certificate().expect("dtls-rs certificate");
-        let mut dtls_rs = new_dtls_rs(config, cert, now);
+        let mut dtls_rs = new_dtls_rs(config, cert, now).expect("a certificate");
         dtls_rs.set_active(dtls_rs_is_client);
 
         Self {

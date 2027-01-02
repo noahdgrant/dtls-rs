@@ -1,6 +1,6 @@
 //! Auto-sense server fallback tests.
 //!
-//! Tests the `Dtls::new_auto()` server path where the server starts as
+//! Tests the `Dtls::new_auto().expect("a certificate")` server path where the server starts as
 //! DTLS 1.3 and falls back to DTLS 1.2 when the client doesn't offer 1.3.
 //! Also tests that DTLS 1.3 clients connect without fallback.
 
@@ -67,10 +67,11 @@ fn auto_server_with_dtls13_client() {
     let server_cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, Instant::now());
+    let mut client =
+        Dtls::new_13(Arc::clone(&config), client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, Instant::now());
+    let mut server = Dtls::new_auto(config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -92,10 +93,11 @@ fn auto_server_send_application_data_pending() {
     let server_cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, Instant::now());
+    let mut client =
+        Dtls::new_12(Arc::clone(&config), client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, Instant::now());
+    let mut server = Dtls::new_auto(config, server_cert, Instant::now()).expect("a certificate");
 
     assert_eq!(
         server.send_application_data(b"early auto-server data"),
@@ -118,10 +120,11 @@ fn auto_server_protocol_version_pending() {
     let server_cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, Instant::now());
+    let mut client =
+        Dtls::new_12(Arc::clone(&config), client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, Instant::now());
+    let mut server = Dtls::new_auto(config, server_cert, Instant::now()).expect("a certificate");
 
     assert_eq!(server.protocol_version(), None);
 
@@ -143,10 +146,11 @@ fn auto_server_with_dtls12_client() {
     let server_cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, Instant::now());
+    let mut client =
+        Dtls::new_12(Arc::clone(&config), client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, Instant::now());
+    let mut server = Dtls::new_auto(config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -170,10 +174,11 @@ fn auto_server_with_auto_client() {
     let server_cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
 
-    let mut client = Dtls::new_auto(Arc::clone(&config), client_cert, Instant::now());
+    let mut client =
+        Dtls::new_auto(Arc::clone(&config), client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, Instant::now());
+    let mut server = Dtls::new_auto(config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -199,10 +204,12 @@ fn auto_server_with_dtls12_client_no_cookie() {
     let client_config = default_config();
     let server_config = no_cookie_config();
 
-    let mut client = Dtls::new_12(client_config, client_cert, Instant::now());
+    let mut client =
+        Dtls::new_12(client_config, client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, Instant::now());
+    let mut server =
+        Dtls::new_auto(server_config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -227,10 +234,12 @@ fn auto_server_with_dtls13_client_no_cookie() {
     let client_config = default_config();
     let server_config = no_cookie_config();
 
-    let mut client = Dtls::new_13(client_config, client_cert, Instant::now());
+    let mut client =
+        Dtls::new_13(client_config, client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, Instant::now());
+    let mut server =
+        Dtls::new_auto(server_config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -251,14 +260,14 @@ fn auto_server_tells_a_client_with_only_dtls10_so() {
 
     let now = Instant::now();
     let certificate = || generate_self_signed_certificate().unwrap();
-    let mut client = Dtls::new_12(default_config(), certificate(), now);
+    let mut client = Dtls::new_12(default_config(), certificate(), now).expect("a certificate");
     client.set_active(true);
     client.handle_timeout(now).unwrap();
     let mut hello = collect_packets(&mut client).remove(0);
     // The version is behind the headers of the record and the message.
     hello[13 + 12 + 1] = 0xff;
 
-    let mut server = Dtls::new_auto(default_config(), certificate(), now);
+    let mut server = Dtls::new_auto(default_config(), certificate(), now).expect("a certificate");
     server.handle_timeout(now).unwrap();
     let error = dtls::SecurityError::UnsupportedClientVersion(ProtocolVersion::DTLS1_0);
     assert_eq!(server.handle_packet(&hello), Ok(()));
@@ -277,7 +286,8 @@ fn auto_server_tells_a_client_with_only_dtls10_so() {
     assert!(!server.is_closed());
 
     // Another client can still come.
-    let mut client = Dtls::new_12(default_config(), certificate(), Instant::now());
+    let mut client =
+        Dtls::new_12(default_config(), certificate(), Instant::now()).expect("a certificate");
     client.set_active(true);
     let (client, server, ..) = run_handshake(&mut client, &mut server);
     assert!(client && server);
@@ -295,10 +305,10 @@ fn auto_server_dtls12_fallback_application_data() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, now);
+    let mut server = Dtls::new_auto(config, server_cert, now).expect("a certificate");
 
     // Complete handshake
     let (cc, sc, _, _) = run_handshake(&mut client, &mut server);
@@ -349,10 +359,10 @@ fn auto_server_dtls13_application_data() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, now);
+    let mut server = Dtls::new_auto(config, server_cert, now).expect("a certificate");
 
     // Complete handshake
     let (cc, sc, _, _) = run_handshake(&mut client, &mut server);
@@ -404,10 +414,10 @@ fn auto_server_dtls12_fallback_keying_material() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, now);
+    let mut server = Dtls::new_auto(config, server_cert, now).expect("a certificate");
 
     let mut client_km: Option<(Vec<u8>, SrtpProfile)> = None;
     let mut server_km: Option<(Vec<u8>, SrtpProfile)> = None;
@@ -464,10 +474,10 @@ fn auto_server_dtls13_keying_material() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(config, server_cert, now);
+    let mut server = Dtls::new_auto(config, server_cert, now).expect("a certificate");
 
     let mut client_km: Option<(Vec<u8>, SrtpProfile)> = None;
     let mut server_km: Option<(Vec<u8>, SrtpProfile)> = None;
@@ -518,7 +528,7 @@ fn auto_server_set_active_creates_client_pending() {
     let cert = generate_self_signed_certificate().unwrap();
     let config = default_config();
 
-    let mut dtls = Dtls::new_auto(config, cert, Instant::now());
+    let mut dtls = Dtls::new_auto(config, cert, Instant::now()).expect("a certificate");
     assert!(!dtls.is_active());
 
     dtls.set_active(true);
@@ -552,10 +562,12 @@ fn auto_server_with_fragmented_dtls13_client_hello() {
     let client_config = small_mtu_config(200);
     let server_config = default_config();
 
-    let mut client = Dtls::new_13(client_config, client_cert, Instant::now());
+    let mut client =
+        Dtls::new_13(client_config, client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, Instant::now());
+    let mut server =
+        Dtls::new_auto(server_config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -585,10 +597,12 @@ fn auto_server_with_heavily_fragmented_dtls13_client_hello() {
     );
     let server_config = default_config();
 
-    let mut client = Dtls::new_13(client_config, client_cert, Instant::now());
+    let mut client =
+        Dtls::new_13(client_config, client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, Instant::now());
+    let mut server =
+        Dtls::new_auto(server_config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, _cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -611,10 +625,10 @@ fn auto_server_fragmented_ch_application_data() {
     let server_config = default_config();
 
     let mut now = Instant::now();
-    let mut client = Dtls::new_13(client_config, client_cert, now);
+    let mut client = Dtls::new_13(client_config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, now);
+    let mut server = Dtls::new_auto(server_config, server_cert, now).expect("a certificate");
 
     // Complete handshake
     let (cc, sc, _, _) = run_handshake(&mut client, &mut server);
@@ -648,10 +662,12 @@ fn auto_server_fragmented_ch_no_cookie() {
     let client_config = small_mtu_config(200);
     let server_config = no_cookie_config();
 
-    let mut client = Dtls::new_13(client_config, client_cert, Instant::now());
+    let mut client =
+        Dtls::new_13(client_config, client_cert, Instant::now()).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, Instant::now());
+    let mut server =
+        Dtls::new_auto(server_config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, _cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -699,7 +715,8 @@ fn auto_server_psk_fallback_with_dtls12_psk_client() {
     let mut client = Dtls::new_12_psk(client_config, Instant::now());
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, Instant::now());
+    let mut server =
+        Dtls::new_auto(server_config, server_cert, Instant::now()).expect("a certificate");
 
     let (cc, sc, cv, sv) = run_handshake(&mut client, &mut server);
 
@@ -724,10 +741,10 @@ fn auto_server_fragmented_ch_keying_material() {
     let server_config = default_config();
 
     let mut now = Instant::now();
-    let mut client = Dtls::new_13(client_config, client_cert, now);
+    let mut client = Dtls::new_13(client_config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_auto(server_config, server_cert, now);
+    let mut server = Dtls::new_auto(server_config, server_cert, now).expect("a certificate");
 
     let mut client_km: Option<(Vec<u8>, SrtpProfile)> = None;
     let mut server_km: Option<(Vec<u8>, SrtpProfile)> = None;

@@ -125,9 +125,9 @@ fn connected_pair(config: Arc<Config>) -> (Dtls, Dtls, Instant) {
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
 
     let mut now = Instant::now();
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -187,9 +187,9 @@ fn server_does_not_echo_client_legacy_session_id() {
     );
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     server.handle_timeout(now).expect("server timeout");
 
@@ -234,9 +234,9 @@ fn server_rejects_non_empty_client_legacy_cookie() {
     );
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     server.handle_timeout(now).expect("server timeout");
 
@@ -263,9 +263,9 @@ fn client_aborts_on_distinct_second_hello_retry_request() {
     let config = dtls13_config();
     let now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     client.handle_timeout(now).expect("client timeout");
@@ -457,9 +457,9 @@ fn server_retransmits_final_ack_for_retransmitted_client_final_flight() {
     );
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_final_flight_seen = false;

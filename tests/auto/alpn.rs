@@ -9,7 +9,7 @@ use std::sync::Arc;
 use dtls::crypto::SignatureScheme;
 use dtls::{
     CachedCertificate, CertificateType, ClientCertificateUrl, Config, Credentials, Dtls,
-    DtlsCertificate,
+    DtlsCertificate, Error,
 };
 use dtls::{MaxFragmentLength, PeerRejected, PeerVerifier, ProtocolVersion, SrtpProfile};
 
@@ -69,7 +69,11 @@ impl PeerVerifier for Everybody {
 }
 
 /// A client that can show a certificate and a raw public key, and takes both.
-fn with_both_types(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Dtls {
+fn with_both_types(
+    config: Arc<Config>,
+    certificate: DtlsCertificate,
+    now: Instant,
+) -> Result<Dtls, Error> {
     let key = certificate.private_key.clone();
     let signing = config.crypto_provider().key_provider.load_private_key(&key);
     let public_key = signing
@@ -80,7 +84,7 @@ fn with_both_types(config: Arc<Config>, certificate: DtlsCertificate, now: Insta
     let credentials = credentials.with_raw_public_key(public_key, key);
     let both = [CertificateType::X509, CertificateType::RawPublicKey];
     let credentials = credentials.accept(&both);
-    Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
+    Dtls::new_12_with_credentials(config, credentials, now)
 }
 
 /// Each extension that the application can ask for has room in the hello, with the cookie of the server too.

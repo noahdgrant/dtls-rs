@@ -39,7 +39,7 @@ const WITH_RSA: [u16; 4] = [
 /// The content of `signature_algorithms`, and of `signature_algorithms_cert`.
 type Lists = (Vec<u16>, Option<Vec<u16>>);
 
-type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
 struct TrustAll(Option<Vec<SignatureScheme>>);
 
@@ -76,7 +76,11 @@ fn subject(new: New, listed: Option<&[u16]>, is_client: bool) -> Subject {
     let now = Instant::now();
     let config = Arc::new(config(listed).build().expect("config"));
     let certificate = generate_self_signed_certificate().expect("certificate");
-    Subject::new(new(config, certificate, now), is_client, now)
+    Subject::new(
+        new(config, certificate, now).expect("a certificate"),
+        is_client,
+        now,
+    )
 }
 
 /// One of DTLS 1.2 that has a verifier. The first list is that of the config.

@@ -21,6 +21,9 @@ use crate::{ConfigError, Error, SecurityError, SrtpProfile};
 
 const MAX_TIMING_DURATION: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 
+/// Room for the headers of a record and of a handshake message, and for some of it.
+const MIN_MTU: usize = 64;
+
 /// Room for a Finished in one record: the headers of the record (13) and of the message (12), its 12
 /// bytes, and the most that a suite with CBC adds.
 #[cfg(feature = "cbc")]
@@ -204,6 +207,28 @@ impl Config {
         self.mtu
     }
 
+    /// The same with another MTU, for a session that has learned it.
+    pub(crate) fn with_mtu(&self, mtu: usize) -> Result<Config, ConfigError> {
+        #[cfg(feature = "cbc")]
+        let has_cbc = cbc_cipher_suites(self.dtls12_cipher_suites.as_ref())
+            .next()
+            .is_some();
+        #[cfg(feature = "cbc")]
+        let minimum = if has_cbc { CBC_MIN_MTU } else { MIN_MTU };
+        #[cfg(not(feature = "cbc"))]
+        let minimum = MIN_MTU;
+        if mtu < minimum {
+            return Err(ConfigError::MtuTooSmall {
+                mtu: mtu as u16,
+                minimum: minimum as u16,
+            });
+        }
+        Ok(Config {
+            mtu,
+            ..self.clone()
+        })
+    }
+
     /// How many records with data are kept until the application takes them.
     #[inline(always)]
     pub fn max_queue_rx(&self) -> usize {
@@ -283,7 +308,7 @@ impl Config {
     /// Time of first retry.
     ///
     /// Every flight restarts with this value.
-    /// Doubled for every retry with a ±25% jitter.
+    /// Doubled for every retry, with up to a quarter more at random.
     #[inline(always)]
     pub fn flight_start_rto(&self) -> Duration {
         self.flight_start_rto
@@ -697,6 +722,11 @@ impl ConfigBuilder {
     /// Each call replaces the previous list. The default list is empty.
     ///
     /// At most 31 intermediates can accompany the leaf.
+    ///
+    /// Each has to be the certificate of who has issued the one before it, the first that of who has issued the leaf,
+    /// and they have to be X.509 of version 3 (RFC 5246, section 7.4.2). If not, there is
+    /// an error instead of an endpoint of DTLS 1.2, or of both versions:
+    /// [`CertificateError::OwnChainNotInOrder`](crate::CertificateError::OwnChainNotInOrder).
     /// Large chains may also need a higher [`max_queue_tx`](Self::max_queue_tx)
     /// on the sender and [`max_queue_rx`](Self::max_queue_rx) on the receiver.
     pub fn intermediates(mut self, certs: impl IntoIterator<Item = Vec<u8>>) -> Self {
@@ -751,7 +781,8 @@ impl ConfigBuilder {
     /// does not, a peer that did refuse is only noticed at the
     /// [`handshake_timeout`](Self::handshake_timeout).
     ///
-    /// When false, a fatal one ends the handshake. DTLS 1.3 ignores the level:
+    /// When false, a fatal one ends the handshake, and in DTLS 1.2 a
+    /// close_notify too, which then gets its answer. DTLS 1.3 ignores the level:
     /// there any ends it but user_canceled, and close_notify, after which later
     /// records are dropped.
     ///
@@ -785,10 +816,9 @@ impl ConfigBuilder {
     /// Set the time of first retry.
     ///
     /// Each flight starts its timer when its first packet is emitted. The base
-    /// interval doubles after every retry, with independent +/-25% jitter on
-    /// each interval. This is proportional even for sub-second values; the
-    /// minimum jittered interval is 1 nanosecond. Backoff arithmetic saturates
-    /// on overflow. Also governs DTLS 1.3 KeyUpdate flights.
+    /// interval doubles after every retry, up to one minute, or to this if it
+    /// is longer. Up to a quarter of it is added at random. The next flight
+    /// begins with this again. Also governs DTLS 1.3 KeyUpdate flights.
     ///
     /// Defaults to 1 second. Must be nonzero and at most ten years (3650 days).
     pub fn flight_start_rto(mut self, rto: Duration) -> Self {
@@ -799,10 +829,10 @@ impl ConfigBuilder {
     /// Set the max number of retries per flight.
     ///
     /// Excludes the initial transmission: zero disables retransmissions.
-    /// Timer-driven and duplicate-triggered retransmissions share this budget.
-    /// Once the handshake has completed locally, the final flight is still
-    /// resent in answer to the peer's retransmitted final flight, as
-    /// RFC 6347 §4.2.4 requires. Also governs DTLS 1.3 KeyUpdate flights.
+    /// In DTLS 1.2 it only counts what goes again as no answer came. A flight
+    /// also goes again when that of the peer does, as RFC 6347, section 4.2.4,
+    /// requires. In DTLS 1.3 both count, until the handshake has completed
+    /// locally. Also governs DTLS 1.3 KeyUpdate flights.
     /// Defaults to 4.
     pub fn flight_retries(mut self, retries: usize) -> Self {
         self.flight_retries = retries;
@@ -1441,10 +1471,10 @@ impl ConfigBuilder {
         crypto_provider.validate()?;
 
         // Validate MTU: must be large enough for DTLS record + handshake headers
-        if self.mtu < 64 {
+        if self.mtu < MIN_MTU {
             return Err(Error::ConfigError(ConfigError::MtuTooSmall {
                 mtu: self.mtu as u16,
-                minimum: 64,
+                minimum: MIN_MTU as u16,
             }));
         }
 

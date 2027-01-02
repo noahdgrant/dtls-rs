@@ -10,7 +10,7 @@ use dtls::{Config, ConfigBuilder, Dtls, DtlsCertificate, NamedGroup, ProtocolVer
 
 use crate::common::*;
 
-pub type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+pub type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>;
 
 const NAME: &str = "server.example.org";
 
@@ -24,7 +24,7 @@ fn config(groups: &[NamedGroup]) -> ConfigBuilder {
 pub fn endpoint(new: New, config: ConfigBuilder, is_client: bool, now: Instant) -> Dtls {
     let certificate = generate_self_signed_certificate().expect("certificate");
     let config = Arc::new(config.build().expect("config"));
-    let mut endpoint = new(config, certificate, now);
+    let mut endpoint = new(config, certificate, now).expect("a certificate");
     endpoint.set_active(is_client);
     endpoint
 }

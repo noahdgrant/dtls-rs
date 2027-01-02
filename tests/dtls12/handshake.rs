@@ -81,9 +81,9 @@ fn dtls12_client_certificate_not_required() {
             .build()
             .expect("build config"),
     );
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     complete_dtls12_handshake(&mut client, &mut server, now);
 }
 
@@ -97,9 +97,9 @@ fn dtls12_empty_client_certificate_is_rejected_when_required() {
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
     let config = Arc::new(Config::builder().build().expect("build config"));
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
 
     for step in 0..60 {
         client.handle_timeout(now).expect("client timeout");
@@ -157,10 +157,10 @@ fn dtls12_cookie_retry_proceeds_to_server_hello() {
 
     let config = Arc::new(Config::builder().build().expect("Failed to build config"));
 
-    let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now);
+    let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now);
+    let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now).expect("a certificate");
     server.set_active(false);
 
     // FLIGHT 1: Client sends ClientHello (no cookie)
@@ -276,9 +276,11 @@ fn dtls12_parallel_handshakes_with_cookies() {
     // Create 5 parallel client-server pairs
     let mut pairs: Vec<(Dtls, Dtls)> = (0..5)
         .map(|_| {
-            let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now);
+            let mut client =
+                Dtls::new_12(config.clone(), client_cert.clone(), now).expect("a certificate");
             client.set_active(true);
-            let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now);
+            let mut server =
+                Dtls::new_12(config.clone(), server_cert.clone(), now).expect("a certificate");
             server.set_active(false);
             (client, server)
         })
@@ -351,10 +353,10 @@ fn dtls12_retransmit_no_cookie_after_cookie_sent() {
 
     let config = Arc::new(Config::builder().build().expect("Failed to build config"));
 
-    let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now);
+    let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now);
+    let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now).expect("a certificate");
     server.set_active(false);
 
     // Flight 1: ClientHello (no cookie)
@@ -440,10 +442,10 @@ fn dtls12_retransmit_no_cookie_before_cookie_received() {
 
     let config = Arc::new(Config::builder().build().expect("Failed to build config"));
 
-    let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now);
+    let mut client = Dtls::new_12(config.clone(), client_cert.clone(), now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now);
+    let mut server = Dtls::new_12(config.clone(), server_cert.clone(), now).expect("a certificate");
     server.set_active(false);
 
     // Flight 1: ClientHello (no cookie)
@@ -544,10 +546,10 @@ fn dtls12_basic_handshake() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -596,10 +598,10 @@ fn dtls12_handshake_with_keying_material() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_km: Option<(Vec<u8>, SrtpProfile)> = None;
@@ -664,10 +666,10 @@ fn dtls12_peer_certificate_exchange() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_peer_cert: Option<Vec<u8>> = None;
@@ -741,10 +743,10 @@ fn dtls12_handshake_client_certificate_auth() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut server_connected = false;
@@ -831,10 +833,10 @@ fn dtls12_handshake_secp384r1_key_exchange() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(client_config, client_cert, now);
+    let mut client = Dtls::new_12(client_config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -890,10 +892,10 @@ fn dtls12_handshake_timeout_expires() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_timed_out = false;
     let mut server_timed_out = false;
@@ -967,7 +969,8 @@ fn dtls12_handshake_p384_certificate() {
                 .expect("client key der"),
         },
         now,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
 
     let mut server = Dtls::new_12(
@@ -980,7 +983,8 @@ fn dtls12_handshake_p384_certificate() {
                 .expect("server key der"),
         },
         now,
-    );
+    )
+    .expect("a certificate");
     server.set_active(false);
 
     let mut client_connected = false;
@@ -1027,11 +1031,11 @@ fn dtls12_client_rejects_non_named_curve() {
     let now = Instant::now();
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let error = client_error_with_tampered_server(&mut client, &mut server, |datagram| {
@@ -1072,7 +1076,7 @@ fn dtls12_client_rejects_group_it_did_not_offer() {
     let now = Instant::now();
 
     let client_cert = generate_self_signed_certificate().expect("gen client cert");
-    let mut client = Dtls::new_12(client_config, client_cert, now);
+    let mut client = Dtls::new_12(client_config, client_cert, now).expect("a certificate");
     client.set_active(true);
 
     let server_cert = OsslDtlsCert::new(DtlsCertOptions {
@@ -1086,7 +1090,7 @@ fn dtls12_client_rejects_group_it_did_not_offer() {
             .private_key_to_der()
             .expect("server key der"),
     };
-    let mut server = Dtls::new_12(dtls12_config(), server_cert, now);
+    let mut server = Dtls::new_12(dtls12_config(), server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let error = client_error_with_tampered_server(&mut client, &mut server, |datagram| {

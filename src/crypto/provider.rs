@@ -53,7 +53,7 @@
 //! //         .unwrap()
 //! // );
 //!
-//! let dtls = Dtls::new_12(config, cert, Instant::now());
+//! let dtls = Dtls::new_12(config, cert, Instant::now()).expect("a certificate");
 //! # }
 //! # #[cfg(not(all(feature = "aws-lc-rs", feature = "rcgen")))]
 //! # fn main() {}

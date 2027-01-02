@@ -2,8 +2,6 @@
 //! it has the private key, with the signature of ServerKeyExchange (RFC 5246, section 7.4.3) or
 //! CertificateVerify (section 7.4.8).
 
-use std::panic::catch_unwind;
-
 use dtls::{CertificateType, Credentials, DtlsCertificate, PeerRejected, PeerVerifier};
 use openssl::nid::Nid;
 
@@ -204,7 +202,7 @@ fn neither_side_takes_a_compressed_point_as_the_key_of_the_peer() {
 /// The same for our own key, which is refused at once. DTLS 1.3 takes the certificate, as RFC 5480 does.
 #[test]
 fn a_compressed_point_of_our_own_is_refused_at_once() {
-    type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+    type New = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>;
 
     for curve in [Nid::X9_62_PRIME256V1, Nid::SECP384R1] {
         for is_compressed in [false, true] {
@@ -223,14 +221,13 @@ fn a_compressed_point_of_our_own_is_refused_at_once() {
                 let made = Dtls::new_12_with_credentials(Arc::default(), credentials, now);
                 assert_eq!(made.err(), expected);
             }
-            for (new, is_taken) in [
-                (Dtls::new_12 as New, !is_compressed),
-                (Dtls::new_auto, !is_compressed),
-                (Dtls::new_13, true),
+            for (new, expected) in [
+                (Dtls::new_12 as New, &expected),
+                (Dtls::new_auto, &expected),
+                (Dtls::new_13, &None),
             ] {
-                let certificate = certificate.clone();
-                let made = catch_unwind(move || drop(new(Arc::default(), certificate, now)));
-                assert_eq!(made.is_ok(), is_taken);
+                let made = new(Arc::default(), certificate.clone(), now);
+                assert_eq!(&made.err(), expected);
             }
         }
     }

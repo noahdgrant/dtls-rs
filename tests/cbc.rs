@@ -729,8 +729,8 @@ fn under_a_changed_hello(mut client: Dtls, mut server: Dtls, change: Change) -> 
 const NO_SUITE: [u8; 2] = [0x0a, 0x0a];
 const ENCRYPT_THEN_MAC: [u8; 4] = [0, 22, 0, 0];
 const NO_EXTENSION: [u8; 4] = [0x0a, 0x0a, 0, 0];
-/// The answer to a server name, which the client has in its hello (RFC 6066, section 3).
-const SERVER_NAME: [u8; 4] = [0, 0, 0, 0];
+/// The answer of a server that will send a ticket, which the client has asked for (RFC 5077, section 3.2).
+const SESSION_TICKET: [u8; 4] = [0, 35, 0, 0];
 
 #[test]
 fn nobody_on_the_way_can_bring_a_client_to_cbc() {
@@ -759,7 +759,7 @@ fn nobody_on_the_way_can_bring_a_client_to_cbc() {
                 "no encrypt-then-MAC in the answer",
                 2,
                 &ENCRYPT_THEN_MAC,
-                &SERVER_NAME,
+                &SESSION_TICKET,
             ),
             &both[1..],
             PSK_CBC,
@@ -767,7 +767,7 @@ fn nobody_on_the_way_can_bring_a_client_to_cbc() {
     ];
     for (change, suites, expected) in changes {
         let (client, server) = (
-            psk_client_with(builder(suites).with_server_name("server.example")),
+            psk_client_with(builder(suites).keep_session(true)),
             psk_server_with(builder(suites)),
         );
         let suite = under_a_changed_hello(client, server, change);
@@ -1062,7 +1062,8 @@ mod certificates {
         let certificate = generate_self_signed_certificate().expect("certificate");
         let gcm = Dtls12CipherSuite::ECDHE_ECDSA_AES128_GCM_SHA256;
         let config = Arc::new(builder(&[ECDSA_CBC, gcm]).build().expect("config"));
-        let mut client = active(Dtls::new_auto(Arc::clone(&config), certificate, now));
+        let mut client =
+            active(Dtls::new_auto(Arc::clone(&config), certificate, now).expect("a certificate"));
         let (offers, encrypt_then_mac) = offered(&mut client);
         assert!(offers.contains(&gcm.as_u16()), "{offers:x?}");
         assert!(!offers.contains(&ECDSA_CBC.as_u16()), "{offers:x?}");
@@ -1077,12 +1078,13 @@ mod certificates {
         let config =
             |suites: &[Dtls12CipherSuite]| Arc::new(builder(suites).build().expect("config"));
         let clients = [
-            Dtls::new_12(config(&[gcm]), certificate(), now),
-            Dtls::new_auto(config(&[gcm, ECDSA_CBC]), certificate(), now),
+            Dtls::new_12(config(&[gcm]), certificate(), now).expect("a certificate"),
+            Dtls::new_auto(config(&[gcm, ECDSA_CBC]), certificate(), now).expect("a certificate"),
         ];
         for client in clients {
             let mut client = active(client);
-            let mut server = Dtls::new_12(config(&[gcm]), certificate(), now);
+            let mut server =
+                Dtls::new_12(config(&[gcm]), certificate(), now).expect("a certificate");
             server.handle_timeout(now).expect("start");
             for packet in poll(&mut client).packets {
                 server.handle_packet(&packet).expect("ClientHello");
@@ -1115,7 +1117,8 @@ mod certificates {
                 .build()
                 .expect("config");
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let mut server = Dtls::new_auto(Arc::new(config), certificate, Instant::now());
+            let mut server = Dtls::new_auto(Arc::new(config), certificate, Instant::now())
+                .expect("a certificate");
             let mut client = if expected == PSK_CBC {
                 ossl_with_cbc(true)
             } else {

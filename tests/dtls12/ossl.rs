@@ -80,7 +80,8 @@ fn ossl_client_handshake(profile: SrtpProfile, config: Arc<Config>) {
             private_key: client_pkey_der,
         },
         now,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
 
     // Collection to store server events
@@ -281,7 +282,8 @@ fn ossl_server_handshake(profile: SrtpProfile, config: Arc<Config>) {
             private_key: server_pkey_der,
         },
         now,
-    );
+    )
+    .expect("a certificate");
     server.set_active(false);
 
     // Buffers and flags
@@ -449,7 +451,8 @@ fn dtls12_ossl_client_retransmit_on_timeout() {
             private_key: client_pkey_der,
         },
         now,
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
 
     let mut server_events = VecDeque::new();
@@ -606,7 +609,8 @@ fn dtls12_ossl_client_handles_duplicates() {
             private_key: client_pkey_der,
         },
         Instant::now(),
-    );
+    )
+    .expect("a certificate");
     client.set_active(true);
 
     let mut server_events = VecDeque::new();
@@ -764,7 +768,8 @@ fn dtls12_ossl_server_bidirectional_data() {
             private_key: server_pkey_der,
         },
         Instant::now(),
-    );
+    )
+    .expect("a certificate");
     server.set_active(false);
 
     let mut client_events = VecDeque::new();

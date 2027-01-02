@@ -270,7 +270,7 @@
 //! fn mk_dtls_client() -> Dtls {
 //!     let cert = certificate::generate_self_signed_certificate().unwrap();
 //!     let cfg = Arc::new(Config::default());
-//!     let mut dtls = Dtls::new_12(cfg, cert, Instant::now());
+//!     let mut dtls = Dtls::new_12(cfg, cert, Instant::now()).expect("a certificate");
 //!     dtls.set_active(true); // client role
 //!     dtls
 //! }
@@ -503,6 +503,9 @@ enum Inner {
     ClientPending(Box<ClientPending>),
 }
 
+/// Why there can be a session of one version from that of both.
+const READ: &str = "`Dtls::new_auto` has read the key";
+
 /// A version only counts with a cipher suite of it (RFC 8446, section 4.2.1).
 fn has_dtls13(config: &Config) -> bool {
     config.dtls13_cipher_suites().next().is_some()
@@ -542,19 +545,22 @@ impl Dtls {
     /// one address uses [`new_auto`](Self::new_auto): only then does each side notice if both have
     /// DTLS 1.3 and somebody between them made them take 1.2 (RFC 8446, section 4.1.3).
     ///
-    /// # Panics
+    /// # Errors
     ///
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
     /// must not sign the handshake then (RFC 5280, section 4.2.1.3). Also if the point of its key is compressed, as
     /// DTLS 1.2 has only uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
+    ///
+    /// And if the [`intermediates`](ConfigBuilder::intermediates) are not in order, or a certificate is not of version 3
+    /// (RFC 5246, section 7.4.2).
     pub fn new_12(
         config: Arc<Config>,
         certificate: DtlsCertificate,
         now: impl Into<Instant>,
-    ) -> Self {
-        let now = now.into();
-        let inner = Inner::Server12(Box::new(Server12::new(config, certificate, now)));
-        Self::with(inner)
+    ) -> Result<Self, Error> {
+        own_chain::check_for_12(&certificate.certificate, &config)?;
+        let server = Server12::new(config, certificate, now.into())?;
+        Ok(Self::with(Inner::Server12(Box::new(server))))
     }
 
     /// Create a new DTLS 1.2 instance with [`Credentials`], in the server role.
@@ -574,7 +580,8 @@ impl Dtls {
     ///
     /// Fails if a private key cannot be read, if a raw public key is not one or not that of its
     /// private key, if the certificate has a key usage without digitalSignature, if the point of a public key is
-    /// compressed (RFC 8422, sections 5.1.2 and 5.6), and if there is no key and no certificate.
+    /// compressed (RFC 8422, sections 5.1.2 and 5.6), if the certificates are not in order or not of version 3 (RFC
+    /// 5246, section 7.4.2), and if there is no key and no certificate.
     pub fn new_12_with_credentials(
         config: Arc<Config>,
         credentials: Credentials,
@@ -615,7 +622,7 @@ impl Dtls {
     /// It is up to the application to validate that certificate according to its
     /// security policy.
     ///
-    /// # Panics
+    /// # Errors
     ///
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
     /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
@@ -623,10 +630,9 @@ impl Dtls {
         config: Arc<Config>,
         certificate: DtlsCertificate,
         now: impl Into<Instant>,
-    ) -> Self {
-        let now = now.into();
-        let inner = Inner::Server13(Box::new(Server13::new(config, certificate, now)));
-        Self::with(inner)
+    ) -> Result<Self, Error> {
+        let server = Server13::new(config, certificate, now.into())?;
+        Ok(Self::with(Inner::Server13(Box::new(server))))
     }
 
     /// Create a new DTLS instance that auto‑senses the version.
@@ -660,23 +666,34 @@ impl Dtls {
     /// random that it has 1.3, and a client then ends the handshake with [`SecurityError::Downgrade`]
     /// (RFC 8446, section 4.1.3).
     ///
-    /// # Panics
+    /// # Errors
     ///
     /// If the private key cannot be read, or if the certificate has a key usage without digitalSignature: its key
-    /// must not sign the handshake then (RFC 5280, section 4.2.1.3). Also if the point of its key is compressed, as
-    /// DTLS 1.2 has only uncompressed ones (RFC 8422, sections 5.1.2 and 5.6).
+    /// must not sign the handshake then (RFC 5280, section 4.2.1.3).
+    ///
+    /// With a suite of DTLS 1.2 that has a certificate, also if the point of the key is compressed (RFC 8422, sections
+    /// 5.1.2 and 5.6), if the [`intermediates`](ConfigBuilder::intermediates) are not in order, or if a certificate is
+    /// not of version 3 (RFC 5246, section 7.4.2).
     pub fn new_auto(
         config: Arc<Config>,
         certificate: DtlsCertificate,
         now: impl Into<Instant>,
-    ) -> Self {
+    ) -> Result<Self, Error> {
         let now = now.into();
         let inner = if is_dtls12_psk_only(config.as_ref()) {
             Inner::Server12(Box::new(Server12::new_psk(config, now)))
         } else {
-            Inner::Server13(Box::new(Server13::new_auto(config, certificate, now)))
+            if certificate.certificate.is_empty() {
+                return Err(CertificateError::NoCredentials.into());
+            }
+            // Only a session of DTLS 1.2 needs that.
+            let has_12 = config.dtls12_cipher_suites().any(|cs| !cs.suite().is_psk());
+            if has_12 {
+                own_chain::check_for_12(&certificate.certificate, &config)?;
+            }
+            Inner::Server13(Box::new(Server13::new_auto(config, certificate, now)?))
         };
-        Self::with(inner)
+        Ok(Self::with(inner))
     }
 
     /// Returns the negotiated DTLS protocol version.
@@ -1047,7 +1064,7 @@ impl Dtls {
             let (config, cert, now, hello, deadline) = server.into_parts();
 
             let has_dtls13 = has_dtls13(&config);
-            let mut server12 = Server12::new(config, cert, now);
+            let mut server12 = Server12::new(config, cert, now).expect(READ);
             server12.allow_psk();
             server12.set_handshake_deadline(deadline);
             server12.set_has_dtls13(has_dtls13);
@@ -1157,14 +1174,90 @@ impl Dtls {
         .map(|()| data.len())
     }
 
+    /// The most application data that goes in one datagram of this size, which is that of the payload of UDP.
+    ///
+    /// It tells by how much a record is longer than its data (RFC 6347, section 4.1.1.1, and RFC 9147, section 4.4):
+    /// by 29 bytes with AES-CCM-8 in DTLS 1.2, for example. With more data the datagram is larger, as one record has
+    /// it all. `None` until the handshake has keys, after the session, and if the size has no room for any record.
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        match self.inner.as_ref()? {
+            Inner::Client12(client) => client.max_data_in(datagram),
+            Inner::Server12(server) => server.max_data_in(datagram),
+            Inner::Client13(client) => client.max_data_in(datagram),
+            Inner::Server13(server) => server.max_data_in(datagram),
+            Inner::ClientPending(_) => None,
+        }
+    }
+
+    /// Change the [`mtu`](ConfigBuilder::mtu) of this session, as when the path turns out to take less.
+    ///
+    /// It is for all datagrams from now on, but for data: what does not fit with its record has a larger datagram, so
+    /// see [`max_data_in`](Self::max_data_in). If the value is less than before, a handshake of DTLS 1.2 sends its
+    /// flight again at once, cut to this size (RFC 6347, section 4.1.1.1). Only a ClientHello is not cut again.
+    ///
+    /// The error is [`ConfigError::MtuTooSmall`], as for the configuration, and then nothing changes. The session gets
+    /// a configuration of its own, which takes memory.
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        match self.inner.as_mut().unwrap() {
+            Inner::Client12(client) => client.set_mtu(mtu),
+            Inner::Server12(server) => server.set_mtu(mtu),
+            Inner::Client13(client) => client.set_mtu(mtu),
+            Inner::Server13(server) => server.set_mtu(mtu),
+            Inner::ClientPending(client) => client.set_mtu(mtu),
+        }
+    }
+
+    /// End the session with a fatal alert that has this description (RFC 5246, section 7.2.2, or RFC 8446, section
+    /// 6.2), for what only the application can judge.
+    ///
+    /// A server that does not know the [name](Self::server_name) that the client wants says `unrecognized_name`, 112
+    /// (RFC 6066, section 3), before it takes the next output: nothing of its answer has gone then, and the alert goes
+    /// in its place. One that gets a warning it does not want to go on after can also end the session so (see
+    /// [`poll_alert`](Self::poll_alert)), or one without a [profile for SRTP](ConfigBuilder::srtp_profiles) in common
+    /// (RFC 5764, section 4.1.1).
+    ///
+    /// What waits to be sent is lost. The next [`poll_output`](Self::poll_output) has the alert. There is none if no
+    /// handshake has begun, as a server has not seen the cookie of a client yet, if the session has ended, or if the
+    /// version is not known yet.
+    ///
+    /// A client goes on with this session no more, and neither does one that has a clone of it. Nor does a server, once
+    /// the client has shown that it has the keys: a session that a client has only named stays. A server cannot take
+    /// a [ticket](ConfigBuilder::session_ticket_keys) back.
+    ///
+    /// 0 is close_notify, which is no error: it is as [`close`](Self::close). The error is
+    /// [`Error::AlertNotToSend`], and the session goes on, for what is no fatal alert:
+    ///
+    /// - decryption_failed (21), no_certificate (41) and export_restriction (60), which must not be sent (RFC 5246,
+    ///   section 7.2.2), and decompression_failure (30), as there is no compression
+    /// - user_canceled (90) and no_renegotiation (100), which are warnings. To cancel a handshake, use `close`
+    /// - certificate_unobtainable (111) and bad_certificate_hash_value (114) in DTLS 1.3 (RFC 8446, appendix B.2)
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        match self.inner.as_mut().unwrap() {
+            Inner::Client12(client) => client.close_with_alert(description),
+            Inner::Server12(server) => server.close_with_alert(description),
+            Inner::Client13(client) => client.close_with_alert(description),
+            Inner::Server13(server) => server.close_with_alert(description),
+            Inner::ClientPending(client) => {
+                if description != 0 {
+                    alert::check_own(description, ProtocolVersion::DTLS1_2)?;
+                }
+                client.close();
+                Ok(())
+            }
+        }
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     ///
     /// **Connected** (`AwaitApplicationData`): queues a `close_notify` alert;
     /// the next [`poll_output`](Self::poll_output) cycle yields it as
     /// [`Output::Packet`].
     ///
-    /// **Handshake in progress**: aborts immediately without sending an
-    /// alert (no authenticated channel exists). Subsequent calls to
+    /// **Handshake in progress**: ends it at once. In DTLS 1.2 the next
+    /// [`poll_output`](Self::poll_output) has a `close_notify` alert too (RFC 5246, section 7.2.1),
+    /// which nothing protects before there are keys. None goes if no handshake
+    /// has begun, as a server has not seen the cookie of a client yet, and
+    /// none in DTLS 1.3. Subsequent calls to
     /// [`send_application_data`](Self::send_application_data) will return
     /// an error.
     ///
@@ -1176,8 +1269,8 @@ impl Dtls {
     /// [`handle_timeout`](Self::handle_timeout) until [`is_closed`](Self::is_closed).
     ///
     /// In DTLS 1.2 a session forgets its keys once both sides have closed. Only the side that has sent the last
-    /// flight of the handshake keeps them if it got no data from the other, as that flight may have to go again:
-    /// the server, or the client if the two went on with an earlier session. It forgets them at the first
+    /// flight of the handshake keeps them, as that flight may have to go again: the server, or the client if the two
+    /// went on with an earlier session. It forgets them at the first
     /// [`handle_timeout`](Self::handle_timeout) after 4 minutes, for which [`poll_output`](Self::poll_output)
     /// does not ask, or when it is dropped.
     pub fn close(&mut self) -> Result<(), Error> {
@@ -1208,11 +1301,11 @@ impl Inner {
             Inner::Server13(server) if server.is_auto_mode() => {
                 let (config, certificate, now, _, _) = server.into_parts();
                 if !has_dtls13(&config) {
-                    let server = Server12::new(config, certificate, now);
+                    let server = Server12::new(config, certificate, now).expect(READ);
                     return Inner::Client12(Box::new(server.into_client()));
                 }
                 if auto::dtls12_suites(&config).next().is_none() {
-                    let server = Server13::new(config, certificate, now);
+                    let server = Server13::new(config, certificate, now).expect(READ);
                     return Inner::Client13(Box::new(server.into_client()));
                 }
                 Inner::ClientPending(Box::new(ClientPending::new(config, certificate, now)))
@@ -1369,7 +1462,7 @@ mod test {
         let client_cert =
             generate_self_signed_certificate().expect("Failed to generate client cert");
         let config = Arc::new(Config::default());
-        Dtls::new_12(config, client_cert, Instant::now())
+        Dtls::new_12(config, client_cert, Instant::now()).expect("a certificate")
     }
 
     fn new_instance_12_no_cookie() -> Dtls {
@@ -1380,19 +1473,19 @@ mod test {
                 .build()
                 .expect("config"),
         );
-        Dtls::new_12(config, cert, Instant::now())
+        Dtls::new_12(config, cert, Instant::now()).expect("a certificate")
     }
 
     fn new_instance_13() -> Dtls {
         let cert = generate_self_signed_certificate().expect("Failed to generate cert");
         let config = Arc::new(Config::default());
-        Dtls::new_13(config, cert, Instant::now())
+        Dtls::new_13(config, cert, Instant::now()).expect("a certificate")
     }
 
     fn new_instance_auto() -> Dtls {
         let cert = generate_self_signed_certificate().expect("Failed to generate cert");
         let config = Arc::new(Config::default());
-        Dtls::new_auto(config, cert, Instant::now())
+        Dtls::new_auto(config, cert, Instant::now()).expect("a certificate")
     }
 
     #[test]
@@ -1424,7 +1517,7 @@ mod test {
 
     #[test]
     fn client_hello_preserves_configured_srtp_order() {
-        type Constructor = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+        type Constructor = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, Error>;
 
         for profiles in [
             &[
@@ -1445,7 +1538,7 @@ mod test {
                     .expect("client config");
                 let cert = generate_self_signed_certificate().expect("client certificate");
                 let now = Instant::now();
-                let mut client = constructor(Arc::new(config), cert, now);
+                let mut client = constructor(Arc::new(config), cert, now).expect("a certificate");
                 client.set_active(true);
                 client.handle_timeout(now).expect("start handshake");
                 let mut buffer = [0; 2048];
@@ -1536,7 +1629,7 @@ mod test {
                 .expect("PSK-only DTLS 1.2 config should build"),
         );
 
-        let mut dtls = Dtls::new_auto(config, cert, Instant::now());
+        let mut dtls = Dtls::new_auto(config, cert, Instant::now()).expect("a certificate");
         dtls.set_active(true);
 
         assert!(dtls.is_active(), "client should become active");
@@ -1592,15 +1685,20 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "Server certificate cannot be empty")]
-    fn new_12_panics_on_empty_certificate() {
+    fn an_empty_certificate_is_an_error() {
         let cert = generate_self_signed_certificate().expect("Failed to generate cert");
         let config = Arc::new(Config::default());
         let empty = DtlsCertificate {
             certificate: vec![],
             private_key: cert.private_key,
         };
-        let _ = Dtls::new_12(config, empty, Instant::now());
+        let now = Instant::now();
+        for made in [
+            Dtls::new_12(Arc::clone(&config), empty.clone(), now),
+            Dtls::new_auto(config, empty, now),
+        ] {
+            assert_eq!(made.err(), Some(CertificateError::NoCredentials.into()));
+        }
     }
 
     #[test]

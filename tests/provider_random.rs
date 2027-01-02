@@ -53,8 +53,12 @@ fn endpoint(version: Version, secure_random: &'static dyn SecureRandom, active: 
     let certificate = generate_self_signed_certificate().expect("certificate");
     let now = Instant::now();
     let mut dtls = match version {
-        Version::Dtls12 => Dtls::new_12(config(secure_random), certificate, now),
-        Version::Dtls13 => Dtls::new_13(config(secure_random), certificate, now),
+        Version::Dtls12 => {
+            Dtls::new_12(config(secure_random), certificate, now).expect("a certificate")
+        }
+        Version::Dtls13 => {
+            Dtls::new_13(config(secure_random), certificate, now).expect("a certificate")
+        }
     };
     dtls.set_active(active);
     dtls
@@ -168,7 +172,7 @@ fn a_failure_when_the_version_is_found_out_is_an_error_and_no_panic() {
     };
 
     let certificate = generate_self_signed_certificate().expect("certificate");
-    let mut server = Dtls::new_auto(config(&ONE), certificate, now);
+    let mut server = Dtls::new_auto(config(&ONE), certificate, now).expect("a certificate");
     server.handle_timeout(now).expect("a first random");
     let failure = CryptoError::OperationFailed(CryptoOperation::FillRandom);
     assert_eq!(server.handle_packet(hello), Err(failure.into()));
@@ -185,7 +189,7 @@ fn a_client_of_both_versions_without_a_client_hello_is_an_error_and_no_panic() {
     let error = CryptoError::OperationFailed(CryptoOperation::FillRandom);
     let now = Instant::now();
     let certificate = generate_self_signed_certificate().expect("certificate");
-    let mut client = Dtls::new_auto(config(&Failing), certificate, now);
+    let mut client = Dtls::new_auto(config(&Failing), certificate, now).expect("a certificate");
     client.set_active(true);
     // Without a ClientHello nothing is an answer.
     assert_eq!(client.handle_packet(&HELLO_VERIFY_REQUEST), Ok(()));

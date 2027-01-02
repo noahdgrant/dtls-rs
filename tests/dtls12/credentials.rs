@@ -635,7 +635,8 @@ fn endpoints_without_credentials_only_take_certificates() {
     let (client, server) = (Identity::new(), Identity::new());
     let plain = |identity: &Identity, active| {
         let certificate = identity.certificate.clone();
-        let mut dtls = Dtls::new_12(config(Config::builder()), certificate, Instant::now());
+        let mut dtls = Dtls::new_12(config(Config::builder()), certificate, Instant::now())
+            .expect("a certificate");
         dtls.set_active(active);
         dtls
     };
@@ -720,7 +721,13 @@ fn without_a_pre_shared_key_a_forged_finished_gets_no_alert() {
         let later = Instant::now() + Duration::from_secs(60);
         let result = server.handle_timeout(later);
         assert!(matches!(result, Err(Error::Timeout(_))));
-        assert!(drain_outputs(&mut server).packets.is_empty());
+        let told = drain_outputs(&mut server).packets;
+        assert_eq!(told.len(), 1);
+        // A close_notify in plaintext, as nobody has said what is wrong
+        assert_eq!(
+            (told[0][0], told[0][4], &told[0][13..]),
+            (21, 0, &[1, 0][..])
+        );
     }
 }
 
@@ -810,7 +817,8 @@ impl PskResolver for AnyPsk {
 fn a_certificate_only_server_takes_no_pre_shared_key() {
     let builder = Config::builder().with_psk_server(None, Arc::new(OnePsk));
     let certificate = Identity::new().certificate;
-    let mut server_end = Dtls::new_12(config(builder), certificate, Instant::now());
+    let mut server_end =
+        Dtls::new_12(config(builder), certificate, Instant::now()).expect("a certificate");
     let builder = Config::builder().with_psk_client(b"device".to_vec(), Arc::new(OnePsk));
     let mut client_end = Dtls::new_12_psk(config(builder), Instant::now());
     client_end.set_active(true);
@@ -1131,7 +1139,8 @@ fn the_server_learns_the_name_that_the_client_asks_for() {
         assert!(outcome.is_connected(), "{outcome:?}");
         assert_eq!(server.server_name(), name);
         assert_eq!(client.server_name(), None);
-        assert_eq!(answers, 0);
+        // RFC 6066, section 3: the server says that it uses the name.
+        assert_eq!(answers, usize::from(name.is_some()));
     }
 }
 

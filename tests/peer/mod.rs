@@ -500,7 +500,14 @@ impl Identity {
 
     fn sign_with(&self, scheme: u16, content: &[u8]) -> Vec<u8> {
         let key = self.key();
-        let mut signer = Signer::new(digest_of(scheme), &key).expect("signer");
+        // Also with one that dtls-rs does not take.
+        let digest = match scheme {
+            0x0203 => MessageDigest::sha1(),
+            0x0603 => MessageDigest::sha512(),
+            0x0401 => MessageDigest::sha256(),
+            _ => digest_of(scheme),
+        };
+        let mut signer = Signer::new(digest, &key).expect("signer");
         signer.sign_oneshot_to_vec(content).expect("sign")
     }
 }

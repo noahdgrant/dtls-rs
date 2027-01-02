@@ -101,9 +101,9 @@ fn assert_pre_encryption_records_need_no_queue_slot(dtls13: bool, capacity: usiz
     );
     let certificate = generate_self_signed_certificate().expect("certificate");
     let mut server = if dtls13 {
-        Dtls::new_13(config, certificate, now)
+        Dtls::new_13(config, certificate, now).expect("a certificate")
     } else {
-        Dtls::new_12(config, certificate, now)
+        Dtls::new_12(config, certificate, now).expect("a certificate")
     };
     server.set_active(false);
     let mut observed = Observed::default();
@@ -165,9 +165,9 @@ fn dtls13_first_flight() -> FirstFlight {
     );
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_out = Observed::default();
     let mut server_out = Observed::default();
@@ -279,9 +279,9 @@ fn dtls12_last_flight() -> LastFlight {
     );
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_out = Observed::default();
     let mut server_out = Observed::default();
@@ -384,9 +384,9 @@ fn dtls12_pre_encryption_handshake_ciphertext_cannot_advance_the_handshake() {
     );
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_out = Observed::default();
     let mut server_out = Observed::default();
@@ -464,9 +464,9 @@ fn dtls12_pre_encryption_ciphertext_cannot_substitute_for_plaintext_ccs() {
     );
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
     let mut client_out = Observed::default();
     let mut server_out = Observed::default();
@@ -532,15 +532,15 @@ fn assert_old_plaintext_hello_preserves_authenticated_data(dtls13: bool, plainte
     let client_cert = generate_self_signed_certificate().expect("client certificate");
     let server_cert = generate_self_signed_certificate().expect("server certificate");
     let mut client = if dtls13 {
-        Dtls::new_13(Arc::clone(&config), client_cert, now)
+        Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate")
     } else {
-        Dtls::new_12(Arc::clone(&config), client_cert, now)
+        Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate")
     };
     client.set_active(true);
     let mut server = if dtls13 {
-        Dtls::new_13(config, server_cert, now)
+        Dtls::new_13(config, server_cert, now).expect("a certificate")
     } else {
-        Dtls::new_12(config, server_cert, now)
+        Dtls::new_12(config, server_cert, now).expect("a certificate")
     };
     server.set_active(false);
     let mut client_out = Observed::default();

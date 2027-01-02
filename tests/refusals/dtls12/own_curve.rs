@@ -89,7 +89,11 @@ fn a_server_of_both_versions_shows_only_a_key_on_a_curve_that_the_client_lists()
             private_key: identity.private_key,
         };
         let config = Arc::new(any_chain().build().expect("config"));
-        let server = Subject::new(Dtls::new_auto(config, certificate, now), false, now);
+        let server = Subject::new(
+            Dtls::new_auto(config, certificate, now).expect("a certificate"),
+            false,
+            now,
+        );
         let mut session = Session::connect(with_curves(honest(), Some(listed)), server);
         if connects {
             assert_connected(&mut session);

@@ -24,7 +24,11 @@ fn server_of(new: New, peer: Peer) -> Session {
     let certificate = generate_self_signed_certificate().expect("certificate");
     Session::connect(
         peer,
-        Subject::new(new(config, certificate, now), false, now),
+        Subject::new(
+            new(config, certificate, now).expect("a certificate"),
+            false,
+            now,
+        ),
     )
 }
 

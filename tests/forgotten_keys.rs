@@ -107,6 +107,7 @@ impl End {
                     false => {
                         let certificate = generate_self_signed_certificate();
                         Dtls::new_12(config, certificate.expect("a certificate"), now)
+                            .expect("a certificate")
                     }
                 })
             }),
@@ -217,7 +218,9 @@ impl Pair {
         pair.watched.give(&last.concat()).expect("the last flight");
         pair.answer();
         assert!(pair.watched.is_connected && pair.other.is_connected);
-        assert!(pair.watched.has_srtp_keys, "{}", pair.why);
+        // SRTP goes with certificates (RFC 5764, section 4.1).
+        let is_psk = pair.why.contains("PSK");
+        assert_eq!(pair.watched.has_srtp_keys, !is_psk, "{}", pair.why);
         pair
     }
 
@@ -371,6 +374,21 @@ fn a_handshake_that_fails_forgets_its_secrets() {
         let result = pair.watched.give(&last.concat());
         assert_eq!(result, Err(limit_error()), "{}", pair.why);
         assert_eq!(pair.watched.packets.len(), 1, "{}", pair.why);
+        pair.assert_forgotten();
+    });
+}
+
+/// RFC 5246, section 7.2.1.
+#[test]
+fn a_handshake_that_the_peer_closes_forgets_its_secrets() {
+    each(|suite, is_client| {
+        let (mut pair, mut last) = Pair::new(suite, is_client);
+        // Finished does not come.
+        last.pop();
+        pair.watched.give(&last.concat()).expect("the others");
+        pair.other.close();
+        assert_eq!(pair.hear(), Ok(()), "{}", pair.why);
+        assert!(!pair.watched.is_connected, "{}", pair.why);
         pair.assert_forgotten();
     });
 }

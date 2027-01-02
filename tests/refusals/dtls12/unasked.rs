@@ -28,7 +28,8 @@ fn auto() -> Subject {
         Arc::new(config().build().expect("config")),
         certificate,
         now,
-    );
+    )
+    .expect("a certificate");
     Subject::new(dtls, true, now)
 }
 
@@ -72,7 +73,11 @@ fn a_client_refuses_the_algorithms_of_a_server() {
             for new in [Dtls::new_12, Dtls::new_auto] {
                 let now = Instant::now();
                 let certificate = generate_self_signed_certificate().expect("certificate");
-                let client = Subject::new(new(config.clone(), certificate, now), true, now);
+                let client = Subject::new(
+                    new(config.clone(), certificate, now).expect("a certificate"),
+                    true,
+                    now,
+                );
                 let peer = with(honest(), extension, &[0, 2, 4, 3]);
                 assert_unasked(Session::accept(peer, client), extension);
             }

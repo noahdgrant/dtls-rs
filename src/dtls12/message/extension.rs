@@ -1,5 +1,6 @@
 use crate::buffer::Buf;
 use crate::{Error, SecurityError};
+use alloc::vec::Vec;
 use arrayvec::ArrayVec;
 use core::{fmt, ops::Range};
 use nom::combinator::all_consuming;
@@ -52,6 +53,19 @@ impl Extension {
             output.extend_from_slice(extension_data);
         }
     }
+}
+
+/// Whether two of these extensions have the same type. What cannot be read ends the search.
+pub fn has_repeated_type(mut extensions: &[u8]) -> bool {
+    let mut types = Vec::new();
+    while let Some((&[t0, t1, l0, l1], rest)) = extensions.split_first_chunk() {
+        types.push([t0, t1]);
+        let len = usize::from(u16::from_be_bytes([l0, l1]));
+        extensions = rest.get(len..).unwrap_or(&[]);
+    }
+    // There can be thousands, so they are not each compared with all others.
+    types.sort_unstable();
+    types.windows(2).any(|pair| pair[0] == pair[1])
 }
 
 #[repr(transparent)]

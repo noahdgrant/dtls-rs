@@ -80,7 +80,7 @@ fn session(is_auto: bool, mut peer: Peer, others: &[u16], are_first: bool) -> Se
     let server = match is_auto {
         true => {
             let certificate = generate_self_signed_certificate().expect("certificate");
-            Dtls::new_auto(config, certificate, now)
+            Dtls::new_auto(config, certificate, now).expect("a certificate")
         }
         false => Dtls::new_12_with_credentials(config, credentials(), now).expect("credentials"),
     };

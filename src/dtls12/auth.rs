@@ -116,22 +116,17 @@ fn raw_public_key_alert(alert: u8) -> u8 {
 impl CertificateAuth {
     /// One certificate, and an application that looks at that of the peer itself.
     ///
-    /// Panics if the certificate is empty or the private key cannot be read: `DtlsCertificate`
-    /// then has a mistake of the program that made it.
-    pub fn new(certificate: DtlsCertificate, config: &Config, role: &str) -> Self {
-        assert!(
-            !certificate.certificate.is_empty(),
-            "{role} certificate cannot be empty"
-        );
+    /// Whether the certificate is good for DTLS 1.2 is for [`own_chain::check_for_12`] to say.
+    pub fn new(certificate: DtlsCertificate, config: &Config) -> Result<Self, Error> {
+        if certificate.certificate.is_empty() {
+            return Err(Error::CertificateError(CertificateError::NoCredentials));
+        }
         let key_der = Zeroizing::new(certificate.private_key);
         let private_key = config
             .crypto_provider()
             .key_provider
             .load_private_key(&key_der)
-            .unwrap_or_else(|e| panic!("Failed to parse {role} private key: {e:?}"));
-        own_chain::check_key_usage(&certificate.certificate)
-            .and_then(|()| own_chain::check_format(&certificate.certificate, false))
-            .unwrap_or_else(|e| panic!("{role} certificate: {e}"));
+            .map_err(Error::CryptoError)?;
         let identity = LoadedIdentity {
             curve: own_chain::curve_of_certificate(&certificate.certificate),
             certificate_type: CertificateType::X509,
@@ -144,7 +139,7 @@ impl CertificateAuth {
         let mut client_hello_extensions = chain_extensions(&chain_algorithms, &accepted, config);
         client_hello_extensions.extend(cached_info(&accepted, config));
         client_hello_extensions.extend(certificate_url(&identities, config));
-        CertificateAuth {
+        Ok(CertificateAuth {
             client_hello_extensions,
             server_name: None,
             chain_algorithms,
@@ -156,7 +151,7 @@ impl CertificateAuth {
             peer_type: None,
             takes_url: false,
             client_states: certificate_states,
-        }
+        })
     }
 
     pub fn with_credentials(credentials: Credentials, config: &Config) -> Result<Self, Error> {
@@ -174,15 +169,14 @@ impl CertificateAuth {
             let curve = match identity.certificate_type {
                 CertificateType::RawPublicKey => {
                     check_key_pair(&identity.shown, &mut *private_key, config)?;
+                    own_chain::check_format(&identity.shown, true)?;
                     own_chain::curve_of_public_key(&identity.shown)
                 }
                 CertificateType::X509 => {
-                    own_chain::check_key_usage(&identity.shown)?;
+                    own_chain::check_for_12(&identity.shown, config)?;
                     own_chain::curve_of_certificate(&identity.shown)
                 }
             };
-            let is_raw = identity.certificate_type == CertificateType::RawPublicKey;
-            own_chain::check_format(&identity.shown, is_raw)?;
             identities.push(LoadedIdentity {
                 certificate_type: identity.certificate_type,
                 shown: identity.shown,

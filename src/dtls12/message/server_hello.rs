@@ -23,6 +23,8 @@ pub struct Answer {
     pub renegotiation_info: bool,
     /// For a suite with a curve (RFC 8422, section 5.2)
     pub point_formats: bool,
+    /// Empty, as the name of the client is in use (RFC 6066, section 3)
+    pub server_name: bool,
     /// The value that the client has sent (RFC 6066, section 4)
     pub max_fragment_length: Option<MaxFragmentLength>,
     /// The data of the extension with the protocol that we have chosen (RFC 7301)
@@ -125,6 +127,11 @@ impl ServerHello {
             let start = buf.len();
             buf.extend_from_slice(&UNCOMPRESSED_ONLY);
             ranges.push((ExtensionType::EcPointFormats, start, buf.len()));
+        }
+
+        if answer.server_name {
+            let start = buf.len();
+            ranges.push((ExtensionType::ServerName, start, start));
         }
 
         if let Some(size) = answer.max_fragment_length {

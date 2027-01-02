@@ -26,7 +26,7 @@ const SCHEMES: [(SignatureScheme, HashAlgorithm, NamedGroup); 2] = [
     ),
 ];
 
-type NewDtls = fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls;
+type NewDtls = fn(Arc<Config>, DtlsCertificate, Instant) -> Result<Dtls, dtls::Error>;
 
 #[allow(unused_mut, clippy::vec_init_then_push)]
 fn providers() -> Vec<(&'static str, CryptoProvider)> {
@@ -130,8 +130,9 @@ fn generated_certificates_complete_a_handshake() {
                         .unwrap_or_else(|e| panic!("{context}: config: {e}")),
                 );
                 let now = Instant::now();
-                let mut client = new(config.clone(), client_cert.clone(), now);
-                let mut server = new(config, server_cert.clone(), now);
+                let mut client =
+                    new(config.clone(), client_cert.clone(), now).expect("a certificate");
+                let mut server = new(config, server_cert.clone(), now).expect("a certificate");
                 client.set_active(true);
                 server.set_active(false);
 
@@ -182,12 +183,14 @@ fn intermediate_events_precede_the_leaf_in_reverse_wire_order() {
         };
         for (new_client, new_server) in versions {
             let now = Instant::now();
-            let mut client = new_client(config(vec![parent.clone()]), client_cert.clone(), now);
+            let mut client = new_client(config(vec![parent.clone()]), client_cert.clone(), now)
+                .expect("a certificate");
             let mut server = new_server(
                 config(vec![parent.clone(), grandparent.clone()]),
                 server_cert.clone(),
                 now,
-            );
+            )
+            .expect("a certificate");
             client.set_active(true);
             server.set_active(false);
             let (client_saw, server_saw) = handshake(&mut client, &mut server, now, name);

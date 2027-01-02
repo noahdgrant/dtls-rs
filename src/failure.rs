@@ -43,6 +43,7 @@ pub fn alert(error: &Error, version: ProtocolVersion) -> Option<u8> {
         | Error::PskError(_)
         | Error::TransmitQueueFull
         | Error::RecordTooLarge
+        | Error::AlertNotToSend(_)
         | Error::ConfigError(_)
         | Error::ConnectionClosed
         | Error::TooManyClientHelloFragments
@@ -54,7 +55,7 @@ pub fn alert(error: &Error, version: ProtocolVersion) -> Option<u8> {
 fn of_message(error: &UnexpectedMessageError) -> u8 {
     use UnexpectedMessageError::*;
     match error {
-        HandshakeOutOfOrder | EmptyRecord => UNEXPECTED_MESSAGE,
+        HandshakeOutOfOrder | EmptyRecord | UnknownRecordType(_) => UNEXPECTED_MESSAGE,
         MalformedHandshake
         | CertificateRequestContextTruncated
         | CertificateRequestExtensionsTruncated => DECODE_ERROR,
@@ -153,6 +154,8 @@ fn of_certificate(error: &CertificateError) -> u8 {
         | NoCredentials
         | KeyUsageForbidsSigning
         | CompressedPublicKey
+        | OwnChainNotInOrder(_)
+        | OwnCertificateNotVersion3(_)
         | PrivateKeyMismatch => INTERNAL_ERROR,
     }
 }
@@ -172,6 +175,7 @@ pub fn of_security(error: &SecurityError) -> Option<u8> {
         | NoCommonKeyExchangeGroup
         | UnsupportedKeyExchangeAlgorithm
         | ExtendedMasterSecretNotNegotiated
+        | SrtpWithoutCertificates
         // RFC 5746, sections 3.4 and 3.6
         | RenegotiationInfoNotAcknowledged
         | RenegotiationInfoNotEmpty => HANDSHAKE_FAILURE,

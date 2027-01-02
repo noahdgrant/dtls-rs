@@ -23,7 +23,7 @@ impl PskResolver for TwoServers {
 }
 
 /// The peer asks for this name, if there is one.
-fn asking_for(mut peer: Peer, name: Option<&str>) -> Peer {
+pub(super) fn asking_for(mut peer: Peer, name: Option<&str>) -> Peer {
     let extension = |name: &str| {
         let host_name = [&[0], &with_len::<2>(name.as_bytes())[..]].concat();
         (SERVER_NAME, with_len::<2>(&host_name))
@@ -56,6 +56,24 @@ fn the_server_name_guides_the_choice_of_the_key() {
                     assert_eq!(session.subject.error, None);
                     assert_eq!(session.alerts(), []);
                 }
+            }
+        }
+    }
+}
+
+/// RFC 6066, section 3: the answer is an empty extension. `resumption` has a session that goes on.
+#[test]
+fn a_server_says_that_it_uses_the_name() {
+    for suite in suites() {
+        for uses_cookie in [false, true] {
+            for name in [None, Some("one.example")] {
+                let peer = asking_for(honest_with(suite), name);
+                let config = config().use_server_cookie(uses_cookie);
+                let subject = new(&peer, config, false);
+                let mut session = Session::connect(peer, subject);
+                let answer = session.extension_of_hello(SERVER_NAME);
+                assert_eq!(answer, name.map(|_| Vec::new()));
+                assert_connected(&mut session);
             }
         }
     }

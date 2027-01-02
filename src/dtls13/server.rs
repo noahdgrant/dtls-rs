@@ -34,7 +34,7 @@ use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
@@ -183,9 +183,13 @@ enum State {
 
 impl Server {
     /// Create a new DTLS 1.3 server.
-    pub fn new(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
-        let engine = Engine::new(config, certificate);
-        Self::new_with_engine(engine, now, false)
+    pub fn new(
+        config: Arc<Config>,
+        certificate: DtlsCertificate,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let engine = Engine::new(config, certificate)?;
+        Ok(Self::new_with_engine(engine, now, false))
     }
 
     /// Create a new DTLS 1.3 server in auto-sense mode.
@@ -195,12 +199,13 @@ impl Server {
     /// instead of a fatal security error, allowing the caller to switch
     /// to a DTLS 1.2 server. If the config asks for a cookie, the server
     /// first answers with a HelloVerifyRequest and keeps nothing.
-    pub fn new_auto(config: Arc<Config>, certificate: DtlsCertificate, now: Instant) -> Server {
-        // The session can become one of DTLS 1.2.
-        crate::own_chain::check_format(&certificate.certificate, false)
-            .unwrap_or_else(|e| panic!("certificate: {e}"));
-        let engine = Engine::new(config, certificate);
-        Self::new_with_engine(engine, now, true)
+    pub fn new_auto(
+        config: Arc<Config>,
+        certificate: DtlsCertificate,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let engine = Engine::new(config, certificate)?;
+        Ok(Self::new_with_engine(engine, now, true))
     }
 
     pub fn new_with_engine(mut engine: Engine, now: Instant, auto_mode: bool) -> Server {
@@ -422,6 +427,36 @@ impl Server {
         let sent = queued.and_then(|()| self.engine.send_data(data));
         self.close_if_ended();
         sent
+    }
+
+    /// End with a fatal alert. That of close_notify is no error.
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        if description == 0 {
+            return self.close();
+        }
+        alert::check_own(description, ProtocolVersion::DTLS1_3)?;
+        match self.state {
+            State::Closed => return Ok(()),
+            // There is nobody to tell.
+            State::AwaitClientHello => self.engine.abort(),
+            _ => {
+                _ = self
+                    .engine
+                    .end_session(description, Error::ConnectionClosed)
+            }
+        }
+        self.state = State::Closed;
+        Ok(())
+    }
+
+    /// See [`Engine::max_data_in`].
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.engine.max_data_in(datagram)
+    }
+
+    /// See [`Engine::set_mtu`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.engine.set_mtu(mtu)
     }
 
     /// Initiate graceful shutdown by sending a `close_notify` alert.
@@ -1558,7 +1593,8 @@ mod tests {
             Some(KeyUpdateRequest::UpdateRequested),
         ] {
             let certificate = generate_self_signed_certificate().expect("certificate");
-            let mut server = Server::new(Arc::new(Config::default()), certificate, Instant::now());
+            let mut server = Server::new(Arc::new(Config::default()), certificate, Instant::now())
+                .expect("a certificate");
             server.engine = Engine::connected();
             server.state = State::AwaitApplicationData;
             let mut peer = Engine::connected();

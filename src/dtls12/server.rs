@@ -25,7 +25,7 @@ use core::ops::Range;
 use arrayvec::ArrayVec;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::buffer::{Buf, ToBuf};
 use crate::cached_info;
@@ -222,11 +222,15 @@ struct Finishing {
 
 impl Server {
     /// Create a new DTLS server
-    pub fn new(config: Arc<Config>, certificate: crate::DtlsCertificate, now: Instant) -> Server {
-        let auth = CertificateAuth::new(certificate, &config, "Server");
+    pub fn new(
+        config: Arc<Config>,
+        certificate: crate::DtlsCertificate,
+        now: Instant,
+    ) -> Result<Server, Error> {
+        let auth = CertificateAuth::new(certificate, &config)?;
         let auth = AuthMode::Certificate(Box::new(auth));
         let engine = Engine::new(config, auth);
-        Self::new_with_engine(engine, now)
+        Ok(Self::new_with_engine(engine, now))
     }
 
     /// Create a new DTLS server with credentials that say whom to trust.
@@ -532,13 +536,39 @@ impl Server {
         self.engine.send_data(data)
     }
 
+    /// End with a fatal alert. That of close_notify is no error.
+    pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
+        if description == 0 {
+            return self.close();
+        }
+        alert::check_own(description, ProtocolVersion::DTLS1_2)?;
+        if matches!(self.state, State::Closed(_)) {
+            return Ok(());
+        }
+        // The client may only have named its session yet, so that stays until the client has shown that it has the
+        // keys. See [`Engine::session_has_failed`].
+        self.engine.refuse(description);
+        self.end();
+        Ok(())
+    }
+
+    /// See [`Engine::max_data_in`].
+    pub fn max_data_in(&self, datagram: usize) -> Option<usize> {
+        self.engine.max_data_in(datagram)
+    }
+
+    /// See [`Engine::set_mtu`].
+    pub fn set_mtu(&mut self, mtu: usize) -> Result<(), Error> {
+        self.engine.set_mtu(mtu)
+    }
+
     /// Initiate graceful shutdown by sending a `close_notify` alert.
     pub fn close(&mut self) -> Result<(), Error> {
         if matches!(self.state, State::Closed(_)) {
             return Ok(());
         }
         if !matches!(self.state, State::Open(_)) {
-            self.engine.abort();
+            self.engine.cancel();
             self.end();
             return Ok(());
         }
@@ -783,9 +813,19 @@ impl AwaitHello {
 
         let renegotiation_info = ch.asks_for_renegotiation_info(&server.defragment_buffer)?;
 
-        // Select a shared SRTP profile in the server's configured or default order.
+        // If the client has to sign, it does so with one of the algorithms that we list.
+        let asks = !cs.is_psk()
+            && resumed.is_none()
+            && server.engine.config().require_client_certificate();
+
+        // Select a shared SRTP profile in the server's configured or default order. Both sides show a certificate or a
+        // raw public key with it (RFC 5764, section 4.1), or have done so in the session of before.
+        let both_shown = match of_session {
+            Some(session) => matches!(session.peer, Peer::Shown { .. }),
+            None => asks,
+        };
         let mut srtp_profile: Option<SrtpProfile> = None;
-        if let Some(profiles) = client_srtp_profiles {
+        if let Some(profiles) = client_srtp_profiles.filter(|_| both_shown) {
             for &preferred in server.engine.config().srtp_profiles() {
                 if profiles.iter().any(|pid| preferred == (*pid).into()) {
                     srtp_profile = Some(preferred);
@@ -797,8 +837,8 @@ impl AwaitHello {
             }
         }
 
-        // RFC 6066, section 3: we do not answer, as we cannot tell whether the name made a difference. The
-        // application gets to know it, and it guides the choice of a pre-shared key (RFC 7925, section 4.2).
+        // RFC 6066, section 3: the name guides the choice of a pre-shared key (RFC 7925, section 4.2), and what the
+        // application does, so the client is told that it is in use. That of a session of before is not answered.
         let server_name = ch
             .extensions
             .iter()
@@ -809,6 +849,7 @@ impl AwaitHello {
             Some(Err(error)) => return Err(error.into()),
             None => None,
         };
+        let uses_name = server.server_name.is_some() && resumed.is_none();
 
         // RFC 7301, section 3.2
         let protocols = server.engine.config().alpn_protocols();
@@ -842,14 +883,8 @@ impl AwaitHello {
             None => None,
         };
 
-        // If the client has to sign, it does so with one of the algorithms that we list.
-        let asks = !cs.is_psk()
-            && resumed.is_none()
-            && server.engine.config().require_client_certificate();
-        let requested = asks.then(|| {
-            let ours = server.engine.crypto_context().signature_algorithms();
-            select_certificate_request_sig_algs(ch.signature_algorithms(), &ours)
-        });
+        // All that we can check, and not only what the client can (RFC 5246, section 7.4.4).
+        let requested = asks.then(|| server.engine.crypto_context().signature_algorithms());
         let signed = requested.as_deref().unwrap_or_default();
         server.engine.run_transcript(signed.iter().map(|a| a.hash));
 
@@ -894,6 +929,7 @@ impl AwaitHello {
                 server_random: self.random.unwrap(),
                 srtp_profile,
                 is_kept: has_store || ticket_room.is_some(),
+                has_signed: false,
                 session_id,
                 ticket_room,
             },
@@ -902,6 +938,7 @@ impl AwaitHello {
                 encrypt_then_mac,
                 renegotiation_info,
                 point_formats,
+                server_name: uses_name,
                 max_fragment_length,
                 protocol,
                 cached_info: cached.is_some(),
@@ -1690,30 +1727,9 @@ fn choose_signature(
         .find(|algorithm| theirs.contains(algorithm))
 }
 
-/// The signature algorithms of the client that we have, for a CertificateRequest.
-fn select_certificate_request_sig_algs(
-    client_algs: Option<&SignatureAndHashAlgorithmVec>,
-    ours: &[SignatureAndHashAlgorithm],
-) -> SignatureAndHashAlgorithmVec {
-    // Build intersection preserving client preference order
-    let mut out = ArrayVec::new();
-    if let Some(list) = client_algs {
-        for alg in list.iter() {
-            if ours
-                .iter()
-                .any(|a| a.hash == alg.hash && a.signature == alg.signature)
-            {
-                out.push(*alg);
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dtls12::message::SignatureAlgorithm;
 
     fn named_group_vec(groups: &[NamedGroup]) -> NamedGroupVec {
         let mut out = NamedGroupVec::new();
@@ -1780,43 +1796,5 @@ mod tests {
         let selected = select_named_group(Some(&client), provider.into_iter());
 
         assert_eq!(selected, None);
-    }
-
-    #[test]
-    fn certificate_request_does_not_select_rsa_signatures() {
-        let mut client = SignatureAndHashAlgorithmVec::new();
-        client.push(SignatureAndHashAlgorithm::new(
-            HashAlgorithm::SHA256,
-            SignatureAlgorithm::ECDSA,
-        ));
-        client.push(SignatureAndHashAlgorithm::new(
-            HashAlgorithm::SHA256,
-            SignatureAlgorithm::RSA,
-        ));
-
-        let selected = select_certificate_request_sig_algs(
-            Some(&client),
-            SignatureAndHashAlgorithm::supported(),
-        );
-
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].signature, SignatureAlgorithm::ECDSA);
-        assert_eq!(selected[0].hash, HashAlgorithm::SHA256);
-    }
-
-    #[test]
-    fn certificate_request_rejects_rsa_only_signatures() {
-        let mut client = SignatureAndHashAlgorithmVec::new();
-        client.push(SignatureAndHashAlgorithm::new(
-            HashAlgorithm::SHA256,
-            SignatureAlgorithm::RSA,
-        ));
-
-        let selected = select_certificate_request_sig_algs(
-            Some(&client),
-            SignatureAndHashAlgorithm::supported(),
-        );
-
-        assert!(selected.is_empty());
     }
 }

@@ -49,7 +49,8 @@ fn exchange(dtls_rs_is_client: bool) {
             private_key: local.pkey.private_key_to_pkcs8().unwrap(),
         },
         Instant::now(),
-    );
+    )
+    .expect("a certificate");
     dtls.set_active(dtls_rs_is_client);
 
     let mut buf = [0; 2048];

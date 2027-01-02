@@ -520,7 +520,7 @@ fn data_of_another_session_is_no_wrong_finished() {
         data[0] = 23;
         server.handle_packet(&data).unwrap();
         let (told, _) = until_it_gives_up(&mut server);
-        assert!(told.is_empty(), "nobody is there");
+        assert_eq!(told, [[1, 0]], "only a close_notify");
     }
 }
 

@@ -142,10 +142,10 @@ pub fn setup_connected_13_pair(now: Instant) -> (Dtls, Dtls, Instant) {
     let server_cert = generate_self_signed_certificate().expect("gen server cert");
     let config = dtls13_config();
 
-    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_13(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_13(config, server_cert, now);
+    let mut server = Dtls::new_13(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let now = complete_dtls13_handshake(&mut client, &mut server, now);

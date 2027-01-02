@@ -1,5 +1,7 @@
 use arrayvec::ArrayVec;
 
+use crate::{Error, ProtocolVersion};
+
 /// How many alerts are kept until the application takes them.
 const MAX_ALERTS: usize = 8;
 
@@ -48,6 +50,26 @@ impl ReceivedAlert {
     pub fn is_protected(&self) -> bool {
         self.is_protected
     }
+}
+
+/// Whether an application can end a session with this fatal alert.
+pub fn check_own(description: u8, version: ProtocolVersion) -> Result<(), Error> {
+    let is_fatal = match description {
+        // They must not be sent (RFC 5246, section 7.2.2).
+        21 | 41 | 60 => false,
+        // There is no compression that could fail.
+        30 => false,
+        // user_canceled and no_renegotiation are warnings. In DTLS 1.3 the first ends nothing (RFC 8446, section 6.1).
+        90 | 100 => false,
+        // RFC 8446, appendix B.2
+        ReceivedAlert::CERTIFICATE_UNOBTAINABLE | ReceivedAlert::BAD_CERTIFICATE_HASH_VALUE => {
+            version != ProtocolVersion::DTLS1_3
+        }
+        _ => true,
+    };
+    is_fatal
+        .then_some(())
+        .ok_or(Error::AlertNotToSend(description))
 }
 
 /// The last alerts, oldest first.

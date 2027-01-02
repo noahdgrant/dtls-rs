@@ -115,7 +115,7 @@ fn dtls12_records_before_one_that_is_cut_short_count() {
     );
     let now = Instant::now();
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut packet = dtls12_alert_record(1, 2, 40);
@@ -133,7 +133,7 @@ fn dtls12_a_datagram_may_have_many_control_records() {
     let config = dtls12_config();
     let now = Instant::now();
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     let mut packet = Vec::new();
@@ -162,10 +162,10 @@ fn dtls12_recovers_from_corrupted_packet() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // FLIGHT 1: Client sends ClientHello
@@ -320,10 +320,11 @@ fn dtls12_short_encrypted_records_do_not_panic() {
 
         let mut now = Instant::now();
 
-        let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+        let mut client =
+            Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
         client.set_active(true);
 
-        let mut server = Dtls::new_12(config, server_cert, now);
+        let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
         server.set_active(false);
 
         now = complete_dtls12_handshake(&mut client, &mut server, now);
@@ -369,10 +370,10 @@ fn dtls12_discards_truncated_record() {
 
     let mut now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Inject a truncated packet before the handshake begins
@@ -717,9 +718,9 @@ fn check_buffered_finished(failures: usize) {
     let config = dtls12_config();
     let now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     server.handle_timeout(now).expect("initialize server");
@@ -816,7 +817,7 @@ fn dtls12_app_data_after_close_notify_is_ignored() {
 }
 
 #[test]
-fn dtls12_close_during_handshake_emits_no_packets() {
+fn dtls12_close_during_handshake_sends_close_notify() {
     //! Call close() on the client while the handshake is in progress.
     //! Per `Dtls::close` API contract, close() during handshake silently
     //! discards state without sending any packets.
@@ -830,10 +831,10 @@ fn dtls12_close_during_handshake_emits_no_packets() {
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut server = Dtls::new_12(config, server_cert, now);
+    let mut server = Dtls::new_12(config, server_cert, now).expect("a certificate");
     server.set_active(false);
 
     // Start handshake — client sends ClientHello
@@ -852,12 +853,12 @@ fn dtls12_close_during_handshake_emits_no_packets() {
     // Now abort the client mid-handshake
     client.close().unwrap();
 
-    // After close(), polling must not emit any more packets (library policy, not RFC mandate).
+    // RFC 5246, section 7.2.1. There are no keys yet.
     let client_out = drain_outputs(&mut client);
-    assert!(
-        client_out.packets.is_empty(),
-        "Client should not emit packets after close() during handshake"
-    );
+    assert_eq!(client_out.packets.len(), 1);
+    let told = &client_out.packets[0];
+    assert_eq!((told[0], told[4], &told[13..]), (21, 0, &[1, 0][..]));
+    assert!(client.is_closed());
 
     // Even after a timeout, no packets should appear.
     let later = now + Duration::from_secs(5);
@@ -1064,10 +1065,10 @@ fn dtls12_fatal_alert_during_handshake() {
 
     let now = Instant::now();
 
-    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now);
+    let mut client = Dtls::new_12(Arc::clone(&config), client_cert, now).expect("a certificate");
     client.set_active(true);
 
-    let mut _server = Dtls::new_12(config, server_cert, now);
+    let mut _server = Dtls::new_12(config, server_cert, now).expect("a certificate");
 
     // Start the handshake so the client is expecting a response
     client.handle_timeout(now).expect("client timeout");

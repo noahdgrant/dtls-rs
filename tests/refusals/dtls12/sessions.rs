@@ -114,7 +114,9 @@ impl End {
         let credentials = Credentials::new(self.trust.clone());
         let mut dtls = match kind {
             Kind::Psk => Dtls::new_12_psk(config, now),
-            Kind::Certificate if is_client => Dtls::new_12(config, self.certificate(), now),
+            Kind::Certificate if is_client => {
+                Dtls::new_12(config, self.certificate(), now).expect("a certificate")
+            }
             Kind::Certificate | Kind::Verified => {
                 let credentials = credentials.with_certificate(self.certificate());
                 Dtls::new_12_with_credentials(config, credentials, now).expect("credentials")
@@ -591,7 +593,8 @@ fn only_a_client_before_its_handshake_can_ask_for_a_session() {
     assert!(!server.resume(&session));
     let config = Arc::new(pair.client.config().build().expect("config"));
     for new in [Dtls::new_13, Dtls::new_auto] {
-        let mut client = new(config.clone(), pair.client.certificate(), now);
+        let mut client =
+            new(config.clone(), pair.client.certificate(), now).expect("a certificate");
         client.set_active(true);
         assert!(!client.resume(&session));
         assert!(client.session().is_none());
@@ -826,7 +829,8 @@ fn a_server_of_both_versions_goes_on_with_a_session() {
         let mut session = None;
         for is_resumed in [false, true] {
             let now = pair.start;
-            let server = Dtls::new_auto(config.clone(), pair.server.certificate(), now);
+            let server = Dtls::new_auto(config.clone(), pair.server.certificate(), now)
+                .expect("a certificate");
             let mut connection = Connection {
                 server: Subject::new(server, false, now),
                 ..pair.begin(session.as_ref(), Duration::ZERO)
@@ -982,7 +986,8 @@ fn a_server_keeps_the_sessions_of_clients_that_its_verifier_accepts() {
         let without_verifier = || {
             let now = pair.start;
             let config = Arc::new(pair.server.config().build().expect("config"));
-            let server = Dtls::new_12(config, pair.server.certificate(), now);
+            let server =
+                Dtls::new_12(config, pair.server.certificate(), now).expect("a certificate");
             Subject::new(server, false, now)
         };
         for session in [None, Some(&session)] {
