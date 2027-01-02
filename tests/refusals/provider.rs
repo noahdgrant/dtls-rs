@@ -1,5 +1,7 @@
 //! What a cryptographic provider has to refuse, for each of its cipher suites, curves and groups.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use dtls::CryptoProviderValidationError::{self, KeyExchangeMismatchedSharedSecret};
 use dtls::CryptoProviderValidationError::{KeyExchangeStartFailed, SignatureVerificationFailed};
 use dtls::crypto::{
@@ -395,4 +397,72 @@ fn a_provider_whose_key_exchange_does_not_work_is_refused() {
             assert_eq!(result, expected, "{name:?}");
         }
     }
+}
+
+/// A group that counts how often it starts an exchange.
+#[derive(Debug)]
+struct Counted(&'static dyn SupportedKxGroup, AtomicUsize);
+
+impl SupportedKxGroup for Counted {
+    fn name(&self) -> NamedGroup {
+        self.0.name()
+    }
+
+    fn start_exchange(&self, buffer: Buf) -> Result<Box<dyn ActiveKeyExchange>, CryptoError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.start_exchange(buffer)
+    }
+}
+
+fn secp256r1() -> &'static dyn SupportedKxGroup {
+    let mut groups = provider().kx_groups.iter();
+    *(groups.find(|group| group.name() == NamedGroup::Secp256r1)).expect("each provider has it")
+}
+
+/// With a group that has this fault.
+fn provider_with(fault: Fault) -> CryptoProvider {
+    let group: &'static dyn SupportedKxGroup = Box::leak(Box::new(Group(secp256r1(), fault)));
+    CryptoProvider {
+        kx_groups: Box::leak(Box::new([group])),
+        ..provider()
+    }
+}
+
+#[test]
+fn a_validated_provider_is_tried_out_once() {
+    let counted: &'static Counted = Box::leak(Box::new(Counted(secp256r1(), AtomicUsize::new(0))));
+    let provider = CryptoProvider {
+        kx_groups: Box::leak(Box::new([counted as &dyn SupportedKxGroup])),
+        ..provider()
+    };
+    let count = || counted.1.load(Ordering::Relaxed);
+    let validated = provider.clone().validated().expect("a provider that works");
+    let once = count();
+    assert!(once > 0);
+    for _ in 0..3 {
+        let config = Config::builder().with_validated_crypto_provider(validated.clone());
+        config.build().expect("a valid configuration");
+    }
+    assert_eq!(count(), once);
+    build_with(provider).expect("a provider that works");
+    assert_eq!(count(), 2 * once);
+}
+
+/// Nothing but the trial makes a provider a validated one, and one that takes its place is tried out.
+#[test]
+fn a_provider_that_does_not_work_is_never_a_validated_one() {
+    let mismatched = |error| {
+        let expected = KeyExchangeMismatchedSharedSecret(NamedGroup::Secp256r1);
+        assert_eq!(
+            error,
+            Error::ConfigError(ConfigError::CryptoProvider(expected))
+        );
+    };
+    let result = provider_with(Fault::Secret).validated();
+    mismatched(result.expect_err("it does not work"));
+    let works = provider().validated().expect("a provider that works");
+    let config = Config::builder()
+        .with_validated_crypto_provider(works)
+        .with_crypto_provider(provider_with(Fault::Secret));
+    mismatched(config.build().expect_err("the other one does not work"));
 }

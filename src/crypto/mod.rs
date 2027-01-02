@@ -44,6 +44,7 @@ pub use provider::{
 };
 #[cfg(feature = "_crypto-common")]
 pub use provider::{OID_P256, OID_P384, cert_named_group};
+pub use validation::ValidatedCryptoProvider;
 
 // Re-export shared types for provider trait implementations
 pub use crate::dtls12::message::Dtls12CipherSuite;
