@@ -2980,22 +2980,28 @@ fn a_server_gives_no_data_to_its_application_before_finished() {
 /// ClientHello there is nobody to tell (RFC 9147, section 5.1).
 #[test]
 fn an_application_chooses_the_alert_that_ends_its_session() {
-    const USER_CANCELED: u8 = 90;
+    const HANDSHAKE_FAILURE: u8 = 40;
     for start in [client as fn(Peer) -> Session, server] {
         let mut session = start(honest());
         assert!(session.subject.connected);
-        let told = session.subject.dtls.close_with_alert(USER_CANCELED);
+        // Those of DTLS 1.2 only, and user_canceled, which ends nothing (RFC 8446, section 6.1, and appendix B.2).
+        for description in [21, 30, 41, 60, 90, 100, 111, 114] {
+            let told = session.subject.dtls.close_with_alert(description);
+            assert_eq!(told, Err(Error::AlertNotToSend(description)));
+            assert!(!session.subject.dtls.is_closed());
+        }
+        let told = session.subject.dtls.close_with_alert(HANDSHAKE_FAILURE);
         assert_eq!(told, Ok(()));
         session.subject.take_output();
         let opened = session.opened();
         let (.., last) = opened.last().expect("an alert");
-        assert_eq!(last[..], [2, USER_CANCELED]);
+        assert_eq!(last[..], [2, HANDSHAKE_FAILURE]);
         assert!(session.subject.dtls.is_closed());
         let sent = session.subject.dtls.send_application_data(b"data");
         assert_eq!(sent, Err(Error::ConnectionClosed));
     }
     let mut waiting = subject(config(), false);
-    assert_eq!(waiting.dtls.close_with_alert(USER_CANCELED), Ok(()));
+    assert_eq!(waiting.dtls.close_with_alert(HANDSHAKE_FAILURE), Ok(()));
     waiting.take_output();
     assert!(!waiting.has_sent());
     assert!(waiting.dtls.is_closed());

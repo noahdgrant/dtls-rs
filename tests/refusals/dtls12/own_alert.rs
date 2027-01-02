@@ -2,12 +2,14 @@
 
 use dtls::UnexpectedMessageError::UnknownRecordType;
 
+use std::time::Duration;
+
 use super::alerts::assert_silent;
-use super::sessions::{KINDS, Pair, exchange};
+use super::sessions::{KINDS, Kind, Pair, exchange};
 use super::*;
 
 const UNEXPECTED_MESSAGE: u8 = 10;
-const USER_CANCELED: u8 = 90;
+const HANDSHAKE_FAILURE: u8 = 40;
 const UNRECOGNIZED_NAME: u8 = 112;
 
 const PLAINTEXT: u16 = 0;
@@ -41,9 +43,9 @@ fn an_alert_goes_in_the_place_of_the_server_hello() {
 #[test]
 fn nobody_is_told_before_a_handshake() {
     for (has_hello, description) in [
-        (false, USER_CANCELED),
+        (false, HANDSHAKE_FAILURE),
         (false, 0),
-        (true, USER_CANCELED),
+        (true, HANDSHAKE_FAILURE),
         (true, 0),
     ] {
         let server = with_certificate(config().use_server_cookie(true), false);
@@ -62,10 +64,10 @@ fn nobody_is_told_before_a_handshake() {
     // The client of before has begun one.
     let mut client = with_certificate(config(), true);
     assert_eq!(client.take().len(), 1);
-    assert_eq!(client.dtls.close_with_alert(USER_CANCELED), Ok(()));
+    assert_eq!(client.dtls.close_with_alert(HANDSHAKE_FAILURE), Ok(()));
     client.take_output();
     let sent = client.take();
-    assert_eq!(sent, [record(ALERT, 0, 1, &[2, USER_CANCELED])]);
+    assert_eq!(sent, [record(ALERT, 0, 1, &[2, HANDSHAKE_FAILURE])]);
     assert_silent(&mut client, "a client");
 }
 
@@ -74,7 +76,7 @@ fn nobody_is_told_before_a_handshake() {
 fn an_alert_ends_a_session_that_is_open() {
     for kind in KINDS {
         for is_client in [true, false] {
-            for description in [USER_CANCELED, 0] {
+            for description in [HANDSHAKE_FAILURE, 0] {
                 let pair = Pair::new(kind);
                 let mut open = pair.connect(None);
                 let session = open.session();
@@ -98,13 +100,59 @@ fn an_alert_ends_a_session_that_is_open() {
                 assert_eq!(sent, Err(Error::ConnectionClosed));
 
                 // A second one changes nothing.
-                assert_eq!(ours.dtls.close_with_alert(USER_CANCELED), Ok(()));
+                assert_eq!(ours.dtls.close_with_alert(HANDSHAKE_FAILURE), Ok(()));
                 ours.take_output();
                 assert!(!ours.has_sent(), "{kind:?}, {description}");
 
                 let mut again = pair.connect(Some(&session));
                 assert_eq!(again.is_resumed(), !is_fatal, "{kind:?}, {is_client}");
             }
+        }
+    }
+}
+
+/// RFC 5246, section 7.2.2: some must not be sent, and some are only warnings. The session goes on then.
+#[test]
+fn only_what_is_a_fatal_alert_can_be_sent_as_one() {
+    for start in SIDES {
+        for description in [21, 30, 41, 60, 90, 100] {
+            let mut session = start(honest());
+            let told = session.subject.dtls.close_with_alert(description);
+            assert_eq!(told, Err(Error::AlertNotToSend(description)));
+            session.subject.take_output();
+            assert_eq!(session.alerts(), []);
+            assert_connected(&mut session);
+        }
+        for description in [HANDSHAKE_FAILURE, 111, 114, 255] {
+            let mut session = start(honest());
+            let told = session.subject.dtls.close_with_alert(description);
+            assert_eq!(told, Ok(()));
+            session.subject.take_output();
+            assert_eq!(session.alerts(), [(PROTECTED, vec![2, description])]);
+        }
+    }
+}
+
+/// RFC 5246, section 7.2.2: a client goes on with its session no more, wherever the handshake is.
+#[test]
+fn a_client_forgets_its_session_with_its_own_alert() {
+    for has_answer in [false, true] {
+        for description in [HANDSHAKE_FAILURE, 0] {
+            let pair = Pair::new(Kind::Psk);
+            let session = pair.session();
+            let mut begun = pair.begin(Some(&session), Duration::ZERO);
+            assert!(begun.is_asked);
+            let hello = begun.client.take();
+            if has_answer {
+                hello.iter().for_each(|packet| begun.server.give(packet));
+                // The first of its flight is the ServerHello.
+                let answer = records(&begun.server.take());
+                begun.client.give(&answer[0]);
+            }
+            let told = begun.client.dtls.close_with_alert(description);
+            assert_eq!(told, Ok(()));
+            let again = pair.begin(Some(&session), Duration::ZERO);
+            assert_eq!(again.is_asked, description == 0, "{has_answer}");
         }
     }
 }

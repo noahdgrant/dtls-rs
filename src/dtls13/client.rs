@@ -27,7 +27,7 @@ use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::Buf;
@@ -368,6 +368,7 @@ impl Client {
         if description == 0 {
             return self.close();
         }
+        alert::check_own(description, ProtocolVersion::DTLS1_3)?;
         match self.state {
             State::Closed => return Ok(()),
             // There is nobody to tell.

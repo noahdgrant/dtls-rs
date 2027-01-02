@@ -8908,6 +8908,85 @@ code = 'self.flight_no'
 broken = '1'
 
 [[check]]
+name = "12-own-alert/fatal-client"
+what = "The client sends any description as a fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::only_what_is_a_fatal_alert_can_be_sent_as_one"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_2)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/fatal-server"
+what = "The server sends any description as a fatal alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::only_what_is_a_fatal_alert_can_be_sent_as_one"]
+
+[[check.places]]
+file = "src/dtls12/server.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_2)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/fatal-13-client"
+what = "The client of DTLS 1.3 sends any description as a fatal alert"
+rfc = "RFC 8446, appendix B.2"
+tests = ["refusals::dtls13::an_application_chooses_the_alert_that_ends_its_session"]
+
+[[check.places]]
+file = "src/dtls13/client.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_3)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/fatal-13-server"
+what = "The server of DTLS 1.3 sends any description as a fatal alert"
+rfc = "RFC 8446, appendix B.2"
+tests = ["refusals::dtls13::an_application_chooses_the_alert_that_ends_its_session"]
+
+[[check.places]]
+file = "src/dtls13/server.rs"
+code = 'alert::check_own(description, ProtocolVersion::DTLS1_3)'
+broken = 'Ok::<(), Error>(())'
+
+[[check]]
+name = "12-own-alert/session"
+what = "A client goes on with the session of a connection that it has ended with an alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::a_client_forgets_its_session_with_its_own_alert"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+after = 'if let Some(session) = self.session.take() {'
+code = 'session.fail()'
+broken = '()'
+
+[[check]]
+name = "12-own-alert/session-asked"
+what = "A client goes on with a session that it has just asked for, and ended with an alert"
+rfc = "RFC 5246, section 7.2.2"
+tests = ["refusals::dtls12::own_alert::a_client_forgets_its_session_with_its_own_alert"]
+
+[[check.places]]
+file = "src/dtls12/client.rs"
+code = 'offer.session.fail()'
+broken = '()'
+
+[[check]]
+name = "12-close-before-finished"
+what = "A close_notify does not close a handshake whose Finished was lost"
+rfc = "RFC 5246, section 7.2.1"
+tests = ["refusals::dtls12::resumption::a_close_notify_closes_a_handshake_whose_finished_was_lost"]
+
+[[check.places]]
+file = "src/dtls12/engine.rs"
+after = 'self.closed_as_fatal = is_fatal;'
+code = 'self.release_app_data'
+broken = 'true'
+
+[[check]]
 name = "12-close-at-timeout"
 what = "A handshake that is out of time ends with a close_notify"
 rfc = "RFC 5246, section 7.2.1"

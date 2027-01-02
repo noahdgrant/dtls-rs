@@ -25,7 +25,7 @@ use core::ops::Range;
 use arrayvec::ArrayVec;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::buffer::{Buf, ToBuf};
 use crate::cached_info;
@@ -537,10 +537,14 @@ impl Server {
         if description == 0 {
             return self.close();
         }
-        if !matches!(self.state, State::Closed(_)) {
-            self.engine.refuse(description);
-            self.end();
+        alert::check_own(description, ProtocolVersion::DTLS1_2)?;
+        if matches!(self.state, State::Closed(_)) {
+            return Ok(());
         }
+        // The client may only have named its session yet, so that stays until the client has shown that it has the
+        // keys. See [`Engine::session_has_failed`].
+        self.engine.refuse(description);
+        self.end();
         Ok(())
     }
 

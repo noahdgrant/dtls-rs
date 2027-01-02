@@ -1206,10 +1206,21 @@ impl Dtls {
     /// [`poll_alert`](Self::poll_alert)), or one without a [profile for SRTP](ConfigBuilder::srtp_profiles) in common
     /// (RFC 5764, section 4.1.1).
     ///
-    /// What waits to be sent is lost, and nobody can go on with this session later. The next
-    /// [`poll_output`](Self::poll_output) has the alert. There is none if no handshake has begun, as a server has not
-    /// seen the cookie of a client yet, if the session has ended, or if the version is not known yet. 0 is
-    /// close_notify, which is no error: it is as [`close`](Self::close).
+    /// What waits to be sent is lost. The next [`poll_output`](Self::poll_output) has the alert. There is none if no
+    /// handshake has begun, as a server has not seen the cookie of a client yet, if the session has ended, or if the
+    /// version is not known yet.
+    ///
+    /// A client goes on with this session no more, and neither does one that has a clone of it. Nor does a server, once
+    /// the client has shown that it has the keys: a session that a client has only named stays. A server cannot take
+    /// a [ticket](ConfigBuilder::session_ticket_keys) back.
+    ///
+    /// 0 is close_notify, which is no error: it is as [`close`](Self::close). The error is
+    /// [`Error::AlertNotToSend`], and the session goes on, for what is no fatal alert:
+    ///
+    /// - decryption_failed (21), no_certificate (41) and export_restriction (60), which must not be sent (RFC 5246,
+    ///   section 7.2.2), and decompression_failure (30), as there is no compression
+    /// - user_canceled (90) and no_renegotiation (100), which are warnings. To cancel a handshake, use `close`
+    /// - certificate_unobtainable (111) and bad_certificate_hash_value (114) in DTLS 1.3 (RFC 8446, appendix B.2)
     pub fn close_with_alert(&mut self, description: u8) -> Result<(), Error> {
         match self.inner.as_mut().unwrap() {
             Inner::Client12(client) => client.close_with_alert(description),
@@ -1217,6 +1228,9 @@ impl Dtls {
             Inner::Client13(client) => client.close_with_alert(description),
             Inner::Server13(server) => server.close_with_alert(description),
             Inner::ClientPending(client) => {
+                if description != 0 {
+                    alert::check_own(description, ProtocolVersion::DTLS1_2)?;
+                }
                 client.close();
                 Ok(())
             }

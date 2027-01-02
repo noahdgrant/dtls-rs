@@ -39,6 +39,8 @@ pub enum Error {
     /// More application data than a DTLS 1.2 record can have, which is 2^14 bytes (RFC 5246, section
     /// 6.2.1). Nothing was sent.
     RecordTooLarge,
+    /// This is not the description of a fatal alert that can be sent. Nothing was sent, and the session goes on.
+    AlertNotToSend(u8),
     /// Missing fields when parsing ServerHello.
     IncompleteServerHello,
     /// Something timed out.
@@ -855,6 +857,7 @@ impl fmt::Display for Error {
             Error::PskError(err) => write!(f, "psk error: {err}"),
             Error::TransmitQueueFull => write!(f, "transmit queue full"),
             Error::RecordTooLarge => write!(f, "too much data for a record"),
+            Error::AlertNotToSend(alert) => write!(f, "{alert} is no fatal alert to send"),
             Error::IncompleteServerHello => write!(f, "incomplete ServerHello"),
             Error::Timeout(err) => write!(f, "timeout: {err}"),
             Error::ConfigError(err) => write!(f, "config error: {err}"),

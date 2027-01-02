@@ -26,7 +26,7 @@ use core::time::Duration;
 use arrayvec::ArrayVec;
 
 use crate::Instant;
-use crate::alert::ReceivedAlert;
+use crate::alert::{self, ReceivedAlert};
 use crate::alpn;
 use crate::auto::{Begun, HybridClientHello};
 use crate::buffer::{Buf, ToBuf};
@@ -441,10 +441,22 @@ impl Client {
         if description == 0 {
             return self.close();
         }
-        if !matches!(self.state, State::Closed(_)) {
-            self.engine.refuse(description);
-            self.end();
+        alert::check_own(description, ProtocolVersion::DTLS1_2)?;
+        if matches!(self.state, State::Closed(_)) {
+            return Ok(());
         }
+        // RFC 5246, section 7.2.2: nobody goes on with the session.
+        if let State::AwaitHello(hello) = &self.state
+            && !hello.is_due
+            && let Some(offer) = &hello.offer
+        {
+            offer.session.fail();
+        }
+        if let Some(session) = self.session.take() {
+            session.fail();
+        }
+        self.engine.refuse(description);
+        self.end();
         Ok(())
     }
 

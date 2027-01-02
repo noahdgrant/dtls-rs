@@ -151,14 +151,16 @@ fn an_application_chooses_the_size_and_the_last_alert() {
     assert!(client.set_mtu(10).is_err());
     assert_eq!(client.set_mtu(100), Ok(()));
 
-    client.close_with_alert(90).expect("close");
+    let refused = client.close_with_alert(90);
+    assert_eq!(refused, Err(Error::AlertNotToSend(90)));
+    client.close_with_alert(40).expect("close");
     client_out.packets.clear();
     client_out.drain_client(&mut client);
     assert!(client.is_closed());
     let [alert] = &client_out.packets[..] else {
         panic!("one alert");
     };
-    let error = SecurityError::FatalAlert { description: 90 };
+    let error = SecurityError::FatalAlert { description: 40 };
     assert_eq!(server.handle_packet(alert), Err(error.into()));
 }
 

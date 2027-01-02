@@ -1473,24 +1473,29 @@ fn a_server_that_ends_before_its_finished_says_so_in_plaintext() {
 }
 
 /// The client can only read the answer once it has the Finished of the server. A handshake that ends is
-/// no data that waits (RFC 5246, section 7.2.1).
+/// no data that waits (RFC 5246, section 7.2.1). Before the Finished of the client, the handshake is closed at once.
 #[test]
 fn a_server_sends_its_finished_before_it_answers_close_notify() {
     for suite in suites() {
-        for close in [Close::BeforeFinished, Close::AfterFinished] {
-            let mut peer = honest_with(suite);
-            peer.close = Some(close);
-            let mut session = server(peer);
-            assert!(session.subject.close_notify, "{suite:04x}, {close:?}");
-            let opened = session.opened();
-            let kinds: Vec<_> = opened.iter().map(|content| content[0]).collect();
-            assert_eq!(kinds, [FINISHED, 1], "{suite:04x}, {close:?}");
-            let last = session.received.iter().rposition(|record| record[4] == 0);
-            assert_eq!(
-                session.received[last.expect("a record")][0],
-                CHANGE_CIPHER_SPEC
-            );
-        }
+        let mut peer = honest_with(suite);
+        peer.close = Some(Close::AfterFinished);
+        let mut session = server(peer);
+        assert!(session.subject.close_notify, "{suite:04x}");
+        let opened = session.opened();
+        let kinds: Vec<_> = opened.iter().map(|content| content[0]).collect();
+        assert_eq!(kinds, [FINISHED, 1], "{suite:04x}");
+        let last = session.received.iter().rposition(|record| record[4] == 0);
+        assert_eq!(
+            session.received[last.expect("a record")][0],
+            CHANGE_CIPHER_SPEC
+        );
+
+        let mut peer = honest_with(suite);
+        peer.close = Some(Close::BeforeFinished);
+        let mut session = server(peer);
+        assert!(session.subject.close_notify && !session.subject.connected);
+        assert!(session.opened().is_empty(), "{suite:04x}");
+        assert_eq!(session.alerts(), [(0, vec![1, 0])]);
     }
 }
 

@@ -603,7 +603,11 @@ impl Engine {
         if is_protected && description == CLOSE_NOTIFY {
             self.close_notify_received = true;
             self.closed_as_fatal = is_fatal;
-            self.forget_keys();
+            match self.release_app_data {
+                true => self.forget_keys(),
+                // RFC 5246, section 7.2.1: it closes the handshake at once, and waits for no message that was lost.
+                false => self.cancel(),
+            }
             return Ok(());
         }
         // Anyone can send one that is not protected. Once there are keys it never counts, and before that

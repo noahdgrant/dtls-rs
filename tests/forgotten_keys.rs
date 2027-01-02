@@ -377,6 +377,21 @@ fn a_handshake_that_fails_forgets_its_secrets() {
     });
 }
 
+/// RFC 5246, section 7.2.1.
+#[test]
+fn a_handshake_that_the_peer_closes_forgets_its_secrets() {
+    each(|suite, is_client| {
+        let (mut pair, mut last) = Pair::new(suite, is_client);
+        // Finished does not come.
+        last.pop();
+        pair.watched.give(&last.concat()).expect("the others");
+        pair.other.close();
+        assert_eq!(pair.hear(), Ok(()), "{}", pair.why);
+        assert!(!pair.watched.is_connected, "{}", pair.why);
+        pair.assert_forgotten();
+    });
+}
+
 #[test]
 fn a_handshake_that_is_out_of_time_forgets_its_secrets() {
     each(|suite, is_client| {

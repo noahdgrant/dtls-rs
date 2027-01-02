@@ -11,6 +11,7 @@ use dtls::crypto::{HashAlgorithm, HmacProvider};
 use dtls::{Credentials, DtlsCertificate, MaxFragmentLength, MemorySessionStore};
 use dtls::{PeerRejected, PeerVerifier, SessionStore};
 
+use super::alerts::assert_silent;
 use super::server_name::asking_for;
 use super::srtp::{asking, with_profiles};
 use super::*;
@@ -568,6 +569,67 @@ fn a_session_goes_with_a_protected_alert_before_finished() {
         session.give(ALERT, 1, &FATAL);
         assert!(!is_there() && session.subject.error.is_some());
         assert!(session.subject.dtls.session().is_none());
+    }
+}
+
+/// An application has ended the connection with an alert of its own. An ID alone does not say that the client has the
+/// session, so that stays at a server until something has come under its keys.
+#[test]
+fn a_session_goes_with_our_own_alert_once_the_client_has_its_keys() {
+    for has_shown_keys in [false, true] {
+        let ours = Ours::new(config);
+        let mut peer = ours.known_client(PSK, honest_psk());
+        let id = peer.session.as_ref().expect("a session").0.clone();
+        peer.held_back = Some(FINISHED);
+        let mut session = ours.serve(peer);
+        assert!(session.is_resumed && !session.subject.connected);
+        if has_shown_keys {
+            session.give(ALERT, 1, &[1, 100]);
+        }
+        let told = session.subject.dtls.close_with_alert(HANDSHAKE_FAILURE);
+        assert_eq!(told, Ok(()));
+        assert_eq!(ours.has(&id), !has_shown_keys);
+    }
+}
+
+/// RFC 5246, section 7.2.1: a close_notify of the peer closes at once, also when the Finished before it was lost or
+/// is late. The application gets no data of a handshake that never ended, and nobody goes on with its session.
+#[test]
+fn a_close_notify_closes_a_handshake_whose_finished_was_lost() {
+    for is_client in [true, false] {
+        for resumes in [true, false] {
+            let ours = Ours::new(config);
+            let mut session = match (is_client, resumes) {
+                (_, true) => ours.resume(is_client, PSK, |peer| peer.held_back = Some(FINISHED)),
+                (true, false) => {
+                    let mut peer = honest_psk();
+                    peer.held_back = Some(FINISHED);
+                    ours.connect(peer, None)
+                }
+                (false, false) => {
+                    let mut peer = honest_psk();
+                    peer.held_back = Some(FINISHED);
+                    ours.serve(peer)
+                }
+            };
+            session.give(APPLICATION_DATA, 1, b"before Finished");
+            // Anybody can have sent this one.
+            session.give(ALERT, 0, &[1, 0]);
+            assert!(!session.subject.connected && !session.subject.dtls.is_closed());
+            session.give(ALERT, 1, &[1, 0]);
+            let subject = &session.subject;
+            assert!(subject.close_notify && subject.error.is_none());
+            assert!(subject.dtls.is_closed() && !subject.connected);
+            assert!(subject.data.is_empty() && subject.dtls.session().is_none());
+            assert!(!ours.has(&session.kept.0));
+            // Before our own ChangeCipherSpec the answer has no protection.
+            let epoch = u16::from(is_client != resumes);
+            assert_eq!(session.alerts(), [(epoch, vec![1, 0])]);
+            let late = session.held.clone();
+            session.subject.give(&late);
+            assert!(!session.subject.connected && session.subject.data.is_empty());
+            assert_silent(&mut session.subject, "a close_notify");
+        }
     }
 }
 
